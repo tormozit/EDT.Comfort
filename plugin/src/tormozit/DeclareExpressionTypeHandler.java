@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.LinkedHashSet;
 
 import org.eclipse.emf.ecore.EObject;
+import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.jface.text.BadLocationException;
 import org.eclipse.jface.text.IDocument;
 import org.eclipse.jface.text.IRegion;
@@ -25,11 +26,13 @@ import com._1c.g5.v8.dt.bsl.documentation.comment.BslMultiLineCommentDocumentati
 import com._1c.g5.v8.dt.bsl.documentation.comment.TypeSection;
 import com._1c.g5.v8.dt.bsl.documentation.comment.TypeSection.TypeDefinition;
 import com._1c.g5.v8.dt.bsl.documentation.comment.TextPart;
+import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.Expression;
 import com._1c.g5.v8.dt.bsl.model.FeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.FormalParam;
 import com._1c.g5.v8.dt.bsl.model.Function;
 import com._1c.g5.v8.dt.bsl.model.IndexAccess;
+import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
 import com._1c.g5.v8.dt.bsl.model.Statement;
@@ -48,7 +51,7 @@ import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
 import com._1c.g5.v8.dt.core.platform.IDtProject;
 
 /**
- * Объявление типа выражения или параметра/результата метода, с приоритетом подключённого ИР.
+ * Объявление типа выражения или параметра/результата метода. Явный тип колонки выделяется в EDT.
  */
 public final class DeclareExpressionTypeHandler
 {
@@ -92,6 +95,9 @@ public final class DeclareExpressionTypeHandler
             toast(MENU_LABEL, "Откройте модуль BSL и повторите команду"); //$NON-NLS-1$
             return;
         }
+
+        if (LocalDeclaration.selectExplicitColumnType(editor))
+            return;
 
         IDtProject dtProject = Global.getDtProjectFromBslEditor(editor);
         IRSession irSession = IRApplication.peekConnectedSession(dtProject);
@@ -139,6 +145,41 @@ public final class DeclareExpressionTypeHandler
     /** Локальное объявление через AST и парсер комментариев EDT. Все offset — модельные. */
     private static final class LocalDeclaration
     {
+        static boolean selectExplicitColumnType(BslXtextEditor editor)
+        {
+            var viewer = editor.getInternalSourceViewer();
+            var document = editor.getDocument();
+            if (viewer == null || document == null)
+                return false;
+            int caret = viewer.getSelectedRange().x;
+            try
+            {
+                var target = document.readOnly(resource -> {
+                    EObject object = objectAt(resource, document, caret);
+                    if (object == null)
+                        return null;
+                    var column = BslStructureInsertCommentTypes.explicitColumnTypeTarget(
+                        EcoreUtil2.getContainerOfType(object, Invocation.class));
+                    if (column != null)
+                        return column;
+                    var assignment = EcoreUtil2.getContainerOfType(object, SimpleStatement.class);
+                    if (assignment != null && assignment.getRight() != null
+                        && assignment.getLeft() instanceof DynamicFeatureAccess access
+                        && (access == object || EcoreUtil.isAncestor(access, object)))
+                        return BslExpectedTypeQuickFix.assignmentTarget(access, assignment, resource, true);
+                    return null;
+                });
+                if (target == null)
+                    return false;
+                BslExpectedTypeQuickFix.reveal(target);
+                return true;
+            }
+            catch (RuntimeException ignored)
+            {
+                return false;
+            }
+        }
+
         static void execute(BslXtextEditor editor)
         {
             var viewer = editor.getInternalSourceViewer();
@@ -162,7 +203,7 @@ public final class DeclareExpressionTypeHandler
             }
         }
 
-        private static Edit plan(XtextResource resource, IDocument document, int caret)
+        private static EObject objectAt(XtextResource resource, IDocument document, int caret)
             throws BadLocationException
         {
             if (resource == null || resource.getParseResult() == null || document.getLength() == 0)
@@ -172,9 +213,15 @@ public final class DeclareExpressionTypeHandler
                 && (caret == document.getLength() || !Character.isJavaIdentifierPart(document.getChar(caret))))
                 lookup = caret - 1;
             ILeafNode leaf = BslNodeLookup.leafAt(resource.getParseResult().getRootNode(), lookup);
-            if (leaf == null)
+            return leaf == null ? null : NodeModelUtils.findActualSemanticObjectFor(leaf);
+        }
+
+        private static Edit plan(XtextResource resource, IDocument document, int caret)
+            throws BadLocationException
+        {
+            EObject object = objectAt(resource, document, caret);
+            if (object == null)
                 return null;
-            EObject object = NodeModelUtils.findActualSemanticObjectFor(leaf);
             Method method = EcoreUtil2.getContainerOfType(object, Method.class);
             FormalParam parameter = EcoreUtil2.getContainerOfType(object, FormalParam.class);
             Statement statement = EcoreUtil2.getContainerOfType(object, Statement.class);

@@ -55,14 +55,15 @@ import com.e1c.g5.v8.dt.check.settings.ICheckRepository;
 
 /**
  * Быстрое исправление «Редактировать ожидаемый тип» для несовместимости типов из проверки Комфорта:
- * Открывает объявление ожидаемого типа. У ключа структуры при необходимости создаёт боковой комментарий.
+ * Открывает объявление ожидаемого типа. Для динамического свойства при необходимости создаёт боковой комментарий.
  * Используется и предложением редактора, и framework-исправлением маркера проверки.
  */
 public final class BslExpectedTypeQuickFix
 {
     public static final String TITLE = "Редактировать ожидаемый тип";
     public static final String DESCRIPTION =
-        "Открыть объявление ожидаемого типа и выделить его. Для ключа структуры при необходимости создаётся боковой комментарий.";
+        "Открыть объявление ожидаемого типа и выделить его. Для ключа структуры или колонки таблицы или дерева значений "
+            + "при необходимости создаётся боковой комментарий.";
 
     private static final String CHECK_ID = ComfortCheckIds.BSL_VALUE_TYPE;
     private static final String CHECK_BUNDLE = "tormozit.comfort.checks"; //$NON-NLS-1$
@@ -80,6 +81,12 @@ public final class BslExpectedTypeQuickFix
         public Target(URI uri, int offset, int length, String typeText)
         {
             this(uri, offset, length, typeText, null);
+        }
+
+        boolean selectsExistingType()
+        {
+            return length > 0 || sideComment != null && sideComment.edit().text().isEmpty()
+                && sideComment.edit().length() > 0;
         }
     }
 
@@ -170,10 +177,7 @@ public final class BslExpectedTypeQuickFix
             return;
         var editor = GetRef.getActiveBslEditor(part);
         if (editor == null || editor.getDocument() == null)
-        {
-            Global.tempLog("expected-type-structure-key", "source editor unavailable uri=" + target.uri());
             return;
-        }
         var document = editor.getDocument();
         var sideComment = target.sideComment();
         try
@@ -184,16 +188,12 @@ public final class BslExpectedTypeQuickFix
             var line = document.getLineInformationOfOffset(end);
             if (line.getOffset() + line.getLength() != end
                 || !sideComment.statementText().equals(document.get(target.offset(), length)))
-            {
-                Global.tempLog("expected-type-structure-key", "source changed uri=" + target.uri()
-                    + " offset=" + target.offset());
                 return;
-            }
             DeclareExpressionTypeHandler.applyEdit(editor, sideComment.edit());
         }
-        catch (BadLocationException e)
+        catch (BadLocationException ignored)
         {
-            Global.tempLogException("expected-type-structure-key", "apply uri=" + target.uri(), e);
+            // Место правки уже недоступно в текущей версии документа.
         }
     }
 
@@ -223,7 +223,7 @@ public final class BslExpectedTypeQuickFix
             return null;
         if (element.eContainer() instanceof SimpleStatement assignment
             && assignment.getRight() == element && assignment.getLeft() instanceof DynamicFeatureAccess access)
-            return structureKeyTarget(access, assignment, resource);
+            return assignmentTarget(access, assignment, resource, false);
         Invocation invocation = EcoreUtil2.getContainerOfType(element, Invocation.class);
         int index = argumentIndex(element, invocation);
         if (index < 0 || invocation == null)
@@ -248,14 +248,12 @@ public final class BslExpectedTypeQuickFix
         return null;
     }
 
-    private static Target structureKeyTarget(DynamicFeatureAccess access, SimpleStatement assignment,
-        XtextResource resource)
+    static Target assignmentTarget(DynamicFeatureAccess access, SimpleStatement assignment,
+        XtextResource resource, boolean columnsOnly)
     {
         IBslPreferences preferences = resource.getResourceServiceProvider().get(IBslPreferences.class);
         Environments envs = preferences == null ? Environments.EMPTY : environments(assignment, preferences);
         List<FeatureEntry> members = entries(access, assignment, resource);
-        Global.tempLog("expected-type-structure-key", "assignment key=" + access.getName()
-            + " environments=" + envs + " members=" + members.size());
         Target result = null;
         for (FeatureEntry entry : members)
         {
@@ -263,7 +261,7 @@ public final class BslExpectedTypeQuickFix
                 continue;
             if (!(entry.getFeature() instanceof Property property) || property.eIsProxy())
                 return null;
-            Target target = BslStructureInsertCommentTypes.expectedKeyTypeTarget(property, assignment);
+            Target target = BslStructureInsertCommentTypes.expectedPropertyTypeTarget(property, assignment, columnsOnly);
             if (target == null || (result != null && !result.equals(target)))
                 return null;
             result = target;

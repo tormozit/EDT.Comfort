@@ -69,6 +69,7 @@ import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.IndexAccess;
 import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.Module;
+import com._1c.g5.v8.dt.bsl.model.OperatorStyleCreator;
 import com._1c.g5.v8.dt.bsl.model.PropertyType;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.Statement;
@@ -1138,21 +1139,14 @@ public final class BslStructureInsertCommentTypes
     }
 
     /**
-     * Имя ключа, если это {@code X.Вставить("Ключ", …)} / {@code X.Добавить("Ключ", …)}.
+     * Имя ключа структуры или колонки.
      * Разбор литерала — как у EDT в {@code expandStructureType}: кавычки снимаются, остаток
      * прогоняется через {@link BslCommentUtils#trim}.
      */
     private static String insertedKey(Invocation invocation)
     {
-        FeatureAccess access = invocation.getMethodAccess();
-        if (!(access instanceof DynamicFeatureAccess))
-            return null;
-        String name = access.getName();
-        if (name == null || !KEY_METHODS.contains(name.toLowerCase(Locale.ROOT)))
-            return null;
-        List<Expression> params = invocation.getParams();
-        if (params.isEmpty() || !(params.get(0) instanceof StringLiteral literal)
-            || literal.getLines().size() != 1)
+        StringLiteral literal = insertedKeyLiteral(invocation);
+        if (literal == null || literal.getLines().size() != 1)
             return null;
         String line = literal.getLines().get(0);
         if (line == null || line.length() < 2)
@@ -1161,6 +1155,32 @@ public final class BslStructureInsertCommentTypes
             BslCommentUtils.trim(line.substring(1, line.length() - 1));
         String key = trimmed != null ? trimmed.getFirst() : null;
         return key == null || key.isEmpty() ? null : key;
+    }
+
+    private static StringLiteral insertedKeyLiteral(Invocation invocation)
+    {
+        if (!(invocation.getMethodAccess() instanceof DynamicFeatureAccess access))
+            return null;
+        String name = access.getName();
+        if (name == null || !KEY_METHODS.contains(name.toLowerCase(Locale.ROOT)))
+            return null;
+        List<Expression> params = invocation.getParams();
+        if (!params.isEmpty() && params.get(0) instanceof StringLiteral literal)
+            return literal;
+        // Вставить у коллекции колонок принимает позицию перед именем.
+        return isInsert(name) && isColumnCollection(access.getSource())
+            && params.size() > 1 && params.get(1) instanceof StringLiteral literal ? literal : null;
+    }
+
+    private static boolean isInsert(String name)
+    {
+        return "Вставить".equalsIgnoreCase(name) || "Insert".equalsIgnoreCase(name); //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
+    private static boolean isColumnCollection(Expression expression)
+    {
+        return expression instanceof DynamicFeatureAccess access
+            && ("Колонки".equalsIgnoreCase(access.getName()) || "Columns".equalsIgnoreCase(access.getName())); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     /** Описания из Pass; после перезапуска тип может быть восстановлен EDT раньше нашего прохода. */
@@ -1527,8 +1547,9 @@ public final class BslStructureInsertCommentTypes
         return EcoreUtil2.getContainerOfType(semantic, Invocation.class);
     }
 
-    /** Боковой комментарий к вставке, по которой EDT создала свойство структуры. */
-    static BslExpectedTypeQuickFix.Target expectedKeyTypeTarget(Property property, EObject context)
+    /** Описание типа в вызове, по которому EDT создала ключ структуры или колонку. */
+    static BslExpectedTypeQuickFix.Target expectedPropertyTypeTarget(Property property, EObject context,
+        boolean columnsOnly)
     {
         if (!(property instanceof DerivedProperty derived) || property.getName() == null
             || !(derived.getSource() instanceof BslDerivedPropertySource source)
@@ -1545,20 +1566,53 @@ public final class BslStructureInsertCommentTypes
         Block block = module == null ? null : methodName == null || methodName.isEmpty()
             ? module : methodNamed(module, methodName);
         Invocation invocation = block == null ? null : invocationAtSource(source, block);
+        DynamicFeatureAccess access = invocation != null && invocation.getMethodAccess() instanceof DynamicFeatureAccess call
+            ? call : null;
+        boolean column = access != null && isColumnCollection(access.getSource());
         Statement statement = null;
-        if (invocation != null && property.getName().equalsIgnoreCase(insertedKey(invocation)))
-        {
-            String name = invocation.getMethodAccess().getName();
-            if ("Вставить".equalsIgnoreCase(name) || "Insert".equalsIgnoreCase(name))
-                statement = EcoreUtil2.getContainerOfType(invocation, Statement.class);
-        }
-        var target = statement == null ? null
-            : BslExpectedTypeQuickFix.sideCommentTarget(statement, property.getTypes());
-        Global.tempLog("expected-type-structure-key", "origin key=" + property.getName() + " uri=" + uri
-            + " method=" + methodName + " localOffset=" + source.getLocalOffset()
-            + " moduleLoaded=" + (module != null) + " invocationFound=" + (invocation != null)
-            + " statementFound=" + (statement != null) + " targetOffset=" + (target == null ? -1 : target.offset()));
+        if (access != null && (column || !columnsOnly && isInsert(access.getName()))
+            && property.getName().equalsIgnoreCase(insertedKey(invocation)))
+            statement = EcoreUtil2.getContainerOfType(invocation, Statement.class);
+        var target = statement != null && column ? explicitColumnTypeTarget(invocation) : null;
+        if (target == null && statement != null && !columnsOnly)
+            target = BslExpectedTypeQuickFix.sideCommentTarget(statement, property.getTypes());
         return target;
+    }
+
+    /** Сначала боковой комментарий с типом, затем статическое ОписаниеТипов. */
+    static BslExpectedTypeQuickFix.Target explicitColumnTypeTarget(Invocation invocation)
+    {
+        if (invocation == null || !(invocation.getMethodAccess() instanceof DynamicFeatureAccess access)
+            || !isColumnCollection(access.getSource()))
+            return null;
+        String name = access.getName();
+        boolean insert = isInsert(name);
+        if (!insert && !"Добавить".equalsIgnoreCase(name) && !"Add".equalsIgnoreCase(name)) //$NON-NLS-1$ //$NON-NLS-2$
+            return null;
+
+        Statement statement = EcoreUtil2.getContainerOfType(invocation, Statement.class);
+        var comment = statement == null ? null : BslExpectedTypeQuickFix.sideCommentTarget(statement, List.of());
+        boolean typedComment = comment != null && comment.selectsExistingType();
+        // Индексы аргументов и статический конструктор соответствуют expandValueTableAndTreeType в EDT.
+        int index = insert ? 2 : 1;
+        List<Expression> params = invocation.getParams();
+        BslExpectedTypeQuickFix.Target staticType = null;
+        if (!typedComment && index < params.size() && params.get(index) instanceof OperatorStyleCreator creator
+            && creator.getType() != null && "TypeDescription".equals(McoreUtil.getTypeName(creator.getType())) //$NON-NLS-1$
+            && !creator.getParams().isEmpty() && creator.getParams().get(0) instanceof StringLiteral types)
+        {
+            ICompositeNode node = NodeModelUtils.findActualNodeFor(types);
+            if (node != null && node.getLength() >= 2)
+            {
+                int start = node.getOffset();
+                int end = node.getEndOffset();
+                String source = node.getRootNode().getText();
+                if (source.charAt(start) == '"' && source.charAt(end - 1) == '"')
+                    staticType = new BslExpectedTypeQuickFix.Target(EcoreUtil.getURI(types),
+                        start + 1, end - start - 2, source.substring(start + 1, end - 1));
+            }
+        }
+        return typedComment ? comment : staticType;
     }
 
     /**
@@ -2133,7 +2187,7 @@ public final class BslStructureInsertCommentTypes
             return queryField;
         Invocation invocation = invocationAtSource(source, method);
         if (invocation != null && property.getName().equalsIgnoreCase(insertedKey(invocation)))
-            return new PropertySourceTarget(EcoreUtil.getURI(invocation.getParams().get(0)), -1, 0);
+            return new PropertySourceTarget(EcoreUtil.getURI(insertedKeyLiteral(invocation)), -1, 0);
         ICompositeNode node = NodeModelUtils.findActualNodeFor(method);
         if (node != null)
         {
@@ -2269,7 +2323,7 @@ public final class BslStructureInsertCommentTypes
                 && access.getSource() instanceof StaticFeatureAccess receiver
                 && returned.contains(sourceVariable(receiver)))
             {
-                ICompositeNode key = NodeModelUtils.findActualNodeFor(call.getParams().get(0));
+                ICompositeNode key = NodeModelUtils.findActualNodeFor(insertedKeyLiteral(call));
                 if (key != null)
                 {
                     int start = key.getText().toLowerCase(Locale.ROOT)
@@ -2838,14 +2892,22 @@ public final class BslStructureInsertCommentTypes
         if (types == null || types.isEmpty())
             return;
 
-        // Свойство колонки таблицы значений EDT кладёт на тип СТРОКИ (collectionElementTypes),
-        // а не на саму таблицу. На коллекцию «Колонки» уходит копия с типом ValueTableColumn —
-        // туда дописывать нельзя, поэтому вглубь свойств не идём, только к элементу коллекции.
+        // Типы значений колонок EDT хранит у свойств строки. Для таблицы строки лежат
+        // в collectionElementTypes, для дерева — в элементах коллекции «Строки».
         List<TypeItem> search = new ArrayList<>(types);
         Collection<TypeItem> elements =
             TypeSystemUtil.getCollectionElementTypes(types, invocation);
         if (elements != null)
             search.addAll(elements);
+        for (TypeItem item : types)
+            if ("ValueTree".equals(McoreUtil.getTypeName(item)) //$NON-NLS-1$
+                && EcoreUtil.resolve(item, invocation) instanceof Type tree && !tree.eIsProxy()
+                && tree.getContextDef() != null)
+            {
+                TypeContainer rows = ValueTreeDynamicContextDefProvider.getValueTreeCollectionElementType(tree);
+                if (rows != null)
+                    search.addAll(rows.allTypes());
+            }
 
         for (TypeItem item : search)
         {
