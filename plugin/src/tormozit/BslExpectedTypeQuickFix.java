@@ -12,6 +12,7 @@ import org.eclipse.emf.ecore.EcoreFactory;
 import org.eclipse.emf.ecore.InternalEObject;
 import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.emf.ecore.util.EcoreUtil;
+import org.eclipse.jface.text.BadLocationException;
 import org.eclipse.jface.text.IDocument;
 import org.eclipse.jface.text.TextSelection;
 import org.eclipse.jface.text.contentassist.ICompletionProposal;
@@ -41,8 +42,12 @@ import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.Module;
+import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
+import com._1c.g5.v8.dt.bsl.model.Statement;
 import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
 import com._1c.g5.v8.dt.mcore.Environmental;
+import com._1c.g5.v8.dt.mcore.Property;
+import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.util.Environments;
 import com._1c.g5.v8.dt.ui.util.OpenHelper;
 import com.e1c.g5.v8.dt.check.settings.CheckUid;
@@ -50,12 +55,14 @@ import com.e1c.g5.v8.dt.check.settings.ICheckRepository;
 
 /**
  * Быстрое исправление «Редактировать ожидаемый тип» для несовместимости типов из проверки Комфорта:
- * открывает модуль, где явно задан ожидаемый тип, и выделяет его текст для редактирования.
+ * Открывает объявление ожидаемого типа. У ключа структуры при необходимости создаёт боковой комментарий.
  * Используется и предложением редактора, и framework-исправлением маркера проверки.
  */
 public final class BslExpectedTypeQuickFix
 {
     public static final String TITLE = "Редактировать ожидаемый тип";
+    public static final String DESCRIPTION =
+        "Открыть объявление ожидаемого типа и выделить его. Для ключа структуры при необходимости создаётся боковой комментарий.";
 
     private static final String CHECK_ID = ComfortCheckIds.BSL_VALUE_TYPE;
     private static final String CHECK_BUNDLE = "tormozit.comfort.checks"; //$NON-NLS-1$
@@ -67,10 +74,16 @@ public final class BslExpectedTypeQuickFix
     {
     }
 
-    /** Место явного типа в модуле: URI метода, смещение и длина текста типа. */
-    public record Target(URI uri, int offset, int length, String typeText)
+    /** Место ожидаемого типа и, при необходимости, правка бокового комментария. */
+    public record Target(URI uri, int offset, int length, String typeText, SideComment sideComment)
     {
+        public Target(URI uri, int offset, int length, String typeText)
+        {
+            this(uri, offset, length, typeText, null);
+        }
     }
+
+    private record SideComment(String statementText, DeclareExpressionTypeHandler.Edit edit) {}
 
     /** Предложение Ctrl+1 для аннотации редактора модуля. */
     public static ICompletionProposal proposal(XtextAnnotation annotation, Image icon)
@@ -90,7 +103,8 @@ public final class BslExpectedTypeQuickFix
             return null;
         try
         {
-            return xtext.readOnly(resource -> isThisCheck(issue, resource) ? locate(issue, resource) : null);
+            return ContentAssistSessionReloader.readOnlyPeekAst(xtext,
+                resource -> resource != null && isThisCheck(issue, resource) ? locate(issue, resource) : null);
         }
         catch (RuntimeException e)
         {
@@ -124,7 +138,7 @@ public final class BslExpectedTypeQuickFix
         }
     }
 
-    /** Открывает модуль с явным типом и выделяет его текст, сохраняя позицию в истории переходов. */
+    /** Открывает объявление типа для редактирования, сохраняя позицию в истории переходов. */
     public static void reveal(Target target)
     {
         if (target == null)
@@ -150,8 +164,37 @@ public final class BslExpectedTypeQuickFix
 
     private static void open(IWorkbenchPage page, Target target)
     {
-        new OpenHelper(page).openEditor(target.uri(),
+        IEditorPart part = new OpenHelper(page).openEditor(target.uri(),
             new TextSelection(target.offset(), Math.max(target.length(), 0)));
+        if (target.sideComment() == null)
+            return;
+        var editor = GetRef.getActiveBslEditor(part);
+        if (editor == null || editor.getDocument() == null)
+        {
+            Global.tempLog("expected-type-structure-key", "source editor unavailable uri=" + target.uri());
+            return;
+        }
+        var document = editor.getDocument();
+        var sideComment = target.sideComment();
+        try
+        {
+            // Маркер мог устареть, пока исходный модуль был открыт или изменён.
+            int length = sideComment.statementText().length();
+            int end = target.offset() + length;
+            var line = document.getLineInformationOfOffset(end);
+            if (line.getOffset() + line.getLength() != end
+                || !sideComment.statementText().equals(document.get(target.offset(), length)))
+            {
+                Global.tempLog("expected-type-structure-key", "source changed uri=" + target.uri()
+                    + " offset=" + target.offset());
+                return;
+            }
+            DeclareExpressionTypeHandler.applyEdit(editor, sideComment.edit());
+        }
+        catch (BadLocationException e)
+        {
+            Global.tempLogException("expected-type-structure-key", "apply uri=" + target.uri(), e);
+        }
     }
 
     private static boolean isThisCheck(Issue issue, XtextResource resource)
@@ -176,6 +219,11 @@ public final class BslExpectedTypeQuickFix
         if (problem == null || problem.fragment() == null)
             return null;
         EObject element = resource.getEObject(problem.fragment());
+        if (element == null)
+            return null;
+        if (element.eContainer() instanceof SimpleStatement assignment
+            && assignment.getRight() == element && assignment.getLeft() instanceof DynamicFeatureAccess access)
+            return structureKeyTarget(access, assignment, resource);
         Invocation invocation = EcoreUtil2.getContainerOfType(element, Invocation.class);
         int index = argumentIndex(element, invocation);
         if (index < 0 || invocation == null)
@@ -200,8 +248,51 @@ public final class BslExpectedTypeQuickFix
         return null;
     }
 
-    /** Разрешение вызова так же, как в самой проверке: статический доступ либо динамический через точку. */
-    private static List<FeatureEntry> entries(FeatureAccess access, Invocation invocation, XtextResource resource)
+    private static Target structureKeyTarget(DynamicFeatureAccess access, SimpleStatement assignment,
+        XtextResource resource)
+    {
+        IBslPreferences preferences = resource.getResourceServiceProvider().get(IBslPreferences.class);
+        Environments envs = preferences == null ? Environments.EMPTY : environments(assignment, preferences);
+        List<FeatureEntry> members = entries(access, assignment, resource);
+        Global.tempLog("expected-type-structure-key", "assignment key=" + access.getName()
+            + " environments=" + envs + " members=" + members.size());
+        Target result = null;
+        for (FeatureEntry entry : members)
+        {
+            if (!envs.containsAny(entry.getEnvironments()))
+                continue;
+            if (!(entry.getFeature() instanceof Property property) || property.eIsProxy())
+                return null;
+            Target target = BslStructureInsertCommentTypes.expectedKeyTypeTarget(property, assignment);
+            if (target == null || (result != null && !result.equals(target)))
+                return null;
+            result = target;
+        }
+        return result;
+    }
+
+    static Target sideCommentTarget(Statement statement, List<TypeItem> types)
+    {
+        ICompositeNode node = NodeModelUtils.findActualNodeFor(statement);
+        if (node == null)
+            return null;
+        int start = node.getOffset();
+        int end = node.getEndOffset();
+        String source = node.getRootNode().getText();
+        int lineEnd = source.indexOf('\n', end);
+        if (lineEnd < 0)
+            lineEnd = source.length();
+        if (lineEnd > end && source.charAt(lineEnd - 1) == '\r')
+            lineEnd--;
+        var edit = DeclareExpressionTypeHandler.planSideComment(source.substring(end, lineEnd), end, types);
+        if (edit == null)
+            return null;
+        return new Target(EcoreUtil.getURI(statement), start, 0, null,
+            new SideComment(source.substring(start, lineEnd), edit));
+    }
+
+    /** Разрешение обращения так же, как в самой проверке. */
+    private static List<FeatureEntry> entries(FeatureAccess access, EObject context, XtextResource resource)
     {
         if (access instanceof StaticFeatureAccess stat)
             return stat.getFeatureEntries();
@@ -212,7 +303,7 @@ public final class BslExpectedTypeQuickFix
             IBslPreferences preferences = services.get(IBslPreferences.class);
             if (dynamic == null || preferences == null)
                 return List.of();
-            Environments envs = environments(invocation, preferences);
+            Environments envs = environments(context, preferences);
             return dynamic.getLastObject(dyn, envs, true);
         }
         return List.of();
@@ -329,8 +420,7 @@ public final class BslExpectedTypeQuickFix
         @Override
         public String getAdditionalProposalInfo()
         {
-            return "Открыть модуль, где явно задан ожидаемый тип, и выделить его текст для редактирования."
-                + Global.pluginSignForTooltip();
+            return DESCRIPTION + Global.pluginSignForTooltip();
         }
 
         @Override

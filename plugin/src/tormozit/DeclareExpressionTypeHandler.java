@@ -41,6 +41,7 @@ import com._1c.g5.v8.dt.bsl.util.BslUtil;
 import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
 import com._1c.g5.v8.dt.lcore.ui.texteditor.IndentTextEditorProvider;
 import com._1c.g5.v8.dt.mcore.Environmental;
+import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
 
 import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
@@ -55,6 +56,34 @@ public final class DeclareExpressionTypeHandler
     static final String MENU_LABEL = "Объявить тип выражения"; //$NON-NLS-1$
 
     private DeclareExpressionTypeHandler() {}
+
+    static Edit planSideComment(String suffix, int end, List<TypeItem> types)
+    {
+        return LocalDeclaration.withTypeNames(LocalDeclaration.sideCommentEdit(suffix, end), types);
+    }
+
+    static void applyEdit(BslXtextEditor editor, Edit edit) throws BadLocationException
+    {
+        var viewer = editor.getInternalSourceViewer();
+        var document = editor.getDocument();
+        if (viewer == null || document == null || !editor.isEditable())
+            return;
+        if (!edit.text().isEmpty() || edit.replaced() > 0)
+            document.replace(edit.offset(), edit.replaced(), edit.text());
+        if (viewer instanceof ITextViewerExtension5 extension)
+            extension.exposeModelRange(new Region(edit.selection(), edit.length()));
+        viewer.setSelectedRange(edit.selection(), edit.length());
+        viewer.revealRange(edit.selection(), edit.length());
+    }
+
+    /** Длина заменяемого текста и диапазон выделения после замены. */
+    record Edit(int offset, int replaced, String text, int selection, int length)
+    {
+        Edit(int offset, String text, int selection, int length)
+        {
+            this(offset, 0, text, selection, length);
+        }
+    }
 
     public static void declareExpressionType(BslXtextEditor editor)
     {
@@ -125,12 +154,7 @@ public final class DeclareExpressionTypeHandler
                     toast(MENU_LABEL, "Не найдено присвоение выражению или объявление параметра/результата метода. Активна экономная генерация комментария к методу.");
                     return;
                 }
-                if (!edit.text().isEmpty() || edit.replaced() > 0)
-                    document.replace(edit.offset(), edit.replaced(), edit.text());
-                if (viewer instanceof ITextViewerExtension5 extension)
-                    extension.exposeModelRange(new Region(edit.selection(), edit.length()));
-                viewer.setSelectedRange(edit.selection(), edit.length());
-                viewer.revealRange(edit.selection(), edit.length());
+                applyEdit(editor, edit);
             }
             catch (Exception e)
             {
@@ -213,6 +237,13 @@ public final class DeclareExpressionTypeHandler
                 return edit;
             var types = resource.getResourceServiceProvider().get(TypesComputer.class)
                 .computeTypes(target, owner.environments());
+            return withTypeNames(edit, types);
+        }
+
+        private static Edit withTypeNames(Edit edit, List<TypeItem> types)
+        {
+            if (edit == null || edit.length() > 0)
+                return edit;
             // McoreUtil получает имя прокси через штатный ITypeNameResolver EDT.
             // Форматирование для автодополнения при пустом имени возвращает TypeItem.toString().
             var names = new LinkedHashSet<String>();
@@ -269,27 +300,35 @@ public final class DeclareExpressionTypeHandler
             int end = NodeModelUtils.findActualNodeFor(assignment).getEndOffset();
             IRegion line = document.getLineInformationOfOffset(end);
             int limit = line.getOffset() + line.getLength();
-            // SEMICOLON — разделитель списка инструкций, в SimpleStatement не входит.
-            int tail = end;
-            while (tail < limit && Character.isWhitespace(document.getChar(tail)))
+            return sideCommentEdit(document.get(end, limit - end), end);
+        }
+
+        private static Edit sideCommentEdit(String suffix, int end)
+        {
+            int limit = end + suffix.length();
+            // SEMICOLON — разделитель списка инструкций и может находиться за узлом инструкции.
+            int tail = 0;
+            while (tail < suffix.length() && Character.isWhitespace(suffix.charAt(tail)))
                 tail++;
-            if (tail < limit && document.getChar(tail) == ';')
-                end = tail + 1;
-            String suffix = document.get(end, limit - end);
-            int comment = suffix.indexOf("//");
+            if (tail >= suffix.length() || suffix.charAt(tail) != ';')
+                tail = 0;
+            else
+                tail++;
+            int comment = suffix.indexOf("//", tail);
             if (comment < 0)
-                return suffix.isBlank() ? new Edit(limit, " // ", limit + 4, 0) : null;
-            if (!suffix.substring(0, comment).isBlank())
+                return suffix.substring(tail).isBlank() ? new Edit(limit, " // ", limit + 4, 0) : null;
+            if (!suffix.substring(tail, comment).isBlank())
                 return null;
             int start = end + comment;
             BslDocumentationComment parsed = new BslDocumentationComment();
-            parsed.parseOldFormat(List.of("// Возвращаемое значение:", document.get(start, limit - start)), List.of());
+            parsed.parseOldFormat(List.of("// Возвращаемое значение:", suffix.substring(comment)), List.of());
             TypeDefinition type = targetType(parsed, null);
             if (type != null)
                 return new Edit(0, "", start + type.getNameOffset(), type.getTypeName().length());
-            int insert = start + 2;
-            while (insert < limit && Character.isWhitespace(document.getChar(insert)))
-                insert++;
+            int content = comment + 2;
+            while (content < suffix.length() && Character.isWhitespace(suffix.charAt(content)))
+                content++;
+            int insert = end + content;
             if (insert == limit)
             {
                 // После // уже есть место ввода: повторный вызов не меняет документ.
@@ -654,14 +693,6 @@ public final class DeclareExpressionTypeHandler
             return prefix.startsWith("//") && prefix.substring(2).isBlank() ? prefix : null;
         }
 
-        /** {@code replaced} — длина заменяемого с {@code offset} текста; {@code selection} — уже после замены. */
-        private static record Edit(int offset, int replaced, String text, int selection, int length)
-        {
-            Edit(int offset, String text, int selection, int length)
-            {
-                this(offset, 0, text, selection, length);
-            }
-        }
     }
 
     private static void ensureCodeEditor(IRSession irSession)

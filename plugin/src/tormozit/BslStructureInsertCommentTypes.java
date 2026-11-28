@@ -1514,9 +1514,9 @@ public final class BslStructureInsertCommentTypes
     }
 
     /** Вызов {@code Вставить/Добавить} в месте создания свойства — то же чтение, что в описании свойства. */
-    private static Invocation invocationAtSource(BslDerivedPropertySource source, Method method)
+    private static Invocation invocationAtSource(BslDerivedPropertySource source, Block block)
     {
-        ICompositeNode node = NodeModelUtils.findActualNodeFor(method);
+        ICompositeNode node = NodeModelUtils.findActualNodeFor(block);
         if (node == null)
             return null;
         int offset = node.getTotalOffset() + source.getLocalOffset();
@@ -1525,6 +1525,40 @@ public final class BslStructureInsertCommentTypes
         var leaf = BslNodeLookup.leafAt(node, offset);
         EObject semantic = leaf == null ? null : NodeModelUtils.findActualSemanticObjectFor(leaf);
         return EcoreUtil2.getContainerOfType(semantic, Invocation.class);
+    }
+
+    /** Боковой комментарий к вставке, по которой EDT создала свойство структуры. */
+    static BslExpectedTypeQuickFix.Target expectedKeyTypeTarget(Property property, EObject context)
+    {
+        if (!(property instanceof DerivedProperty derived) || property.getName() == null
+            || !(derived.getSource() instanceof BslDerivedPropertySource source)
+            || source.getModuleUri() == null || context.eResource() == null)
+            return null;
+        URI uri = URI.createURI(source.getModuleUri()).trimFragment();
+        // При построении списка исправлений используем модель уже загруженного исходного модуля.
+        Resource current = context.eResource();
+        Resource origin = uri.equals(current.getURI()) ? current : current.getResourceSet() == null ? null
+            : current.getResourceSet().getResource(uri, false);
+        Module module = origin != null && origin.isLoaded() && !origin.getContents().isEmpty()
+            && origin.getContents().get(0) instanceof Module found ? found : null;
+        String methodName = source.getMethodName();
+        Block block = module == null ? null : methodName == null || methodName.isEmpty()
+            ? module : methodNamed(module, methodName);
+        Invocation invocation = block == null ? null : invocationAtSource(source, block);
+        Statement statement = null;
+        if (invocation != null && property.getName().equalsIgnoreCase(insertedKey(invocation)))
+        {
+            String name = invocation.getMethodAccess().getName();
+            if ("Вставить".equalsIgnoreCase(name) || "Insert".equalsIgnoreCase(name))
+                statement = EcoreUtil2.getContainerOfType(invocation, Statement.class);
+        }
+        var target = statement == null ? null
+            : BslExpectedTypeQuickFix.sideCommentTarget(statement, property.getTypes());
+        Global.tempLog("expected-type-structure-key", "origin key=" + property.getName() + " uri=" + uri
+            + " method=" + methodName + " localOffset=" + source.getLocalOffset()
+            + " moduleLoaded=" + (module != null) + " invocationFound=" + (invocation != null)
+            + " statementFound=" + (statement != null) + " targetOffset=" + (target == null ? -1 : target.offset()));
+        return target;
     }
 
     /**

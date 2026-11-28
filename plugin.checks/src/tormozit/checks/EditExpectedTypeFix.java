@@ -71,8 +71,7 @@ public final class EditExpectedTypeFix extends AbstractExternalQuickfixProvider
     public FixVariantDescriptor describeChanges(IFixContext context, IFixSession session)
     {
         return new FixVariantDescriptor(BslExpectedTypeQuickFix.TITLE,
-            "Открыть модуль, где явно задан ожидаемый тип, и выделить его текст для редактирования."
-                + Global.pluginSignForTooltip());
+            BslExpectedTypeQuickFix.DESCRIPTION + Global.pluginSignForTooltip());
     }
 
     @Override

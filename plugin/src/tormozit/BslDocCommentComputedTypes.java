@@ -708,8 +708,10 @@ public final class BslDocCommentComputedTypes
             // переименования в «…1»).
             if (!resolvingDocLink())
                 return comment;
-            // Только готовое: модуль цели ещё не считался — штатный тип без слияния.
+            // Для простого JSON-конструктора достаточно его AST, даже если EDT ещё не заполнила кэш возврата.
             List<?> computed = docReturnTypesFor(methodObject);
+            if ((computed == null || computed.isEmpty()) && methodObject instanceof Method bslMethod)
+                computed = BslInvocationTypeRules.jsonReaderReturnTypes(bslMethod);
             if (computed != null && !computed.isEmpty())
             {
                 fillReturnSection(comment, computed, methodObject);

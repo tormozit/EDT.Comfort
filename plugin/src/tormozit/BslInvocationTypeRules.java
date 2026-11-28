@@ -38,6 +38,7 @@ import com._1c.g5.v8.dt.bsl.common.DefaultStringLiteralTextProvider;
 import com._1c.g5.v8.dt.bsl.model.BinaryExpression;
 import com._1c.g5.v8.dt.bsl.model.BinaryOperation;
 import com._1c.g5.v8.dt.bsl.model.BooleanLiteral;
+import com._1c.g5.v8.dt.bsl.model.BslDerivedPropertySource;
 import com._1c.g5.v8.dt.bsl.model.BslFactory;
 import com._1c.g5.v8.dt.bsl.model.BslPackage;
 import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
@@ -50,6 +51,7 @@ import com._1c.g5.v8.dt.bsl.model.NumberLiteral;
 import com._1c.g5.v8.dt.bsl.model.OperatorStyleCreator;
 import com._1c.g5.v8.dt.bsl.model.ReturnStatement;
 import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
+import com._1c.g5.v8.dt.bsl.model.Statement;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.StringLiteral;
 import com._1c.g5.v8.dt.bsl.model.Variable;
@@ -371,6 +373,22 @@ public class BslInvocationTypeRules
             if (adapter instanceof JsonMapEntries json)
                 return json.entries;
         return Map.of();
+    }
+
+    /** Точный тип простого конструктора для ссылки «см. …» до появления готового возврата EDT. */
+    static List<TypeItem> jsonReaderReturnTypes(Method method)
+    {
+        List<Statement> statements = method.getStatements();
+        int last = statements.size() - 1;
+        if (last < 2 || !(statements.get(last) instanceof ReturnStatement returned)
+            || !(returned.getExpression() instanceof Invocation invocation)
+            || !(invocation.getMethodAccess() instanceof StaticFeatureAccess access))
+            return List.of();
+        Entry entry = RULES.get(Call.lower(access.getName()));
+        if (entry == null || entry.rule() != Rule.READ_JSON
+            || statements.subList(0, last).stream().anyMatch(statement -> !(statement instanceof SimpleStatement)))
+            return List.of();
+        return new Call(invocation, access).readJson(true);
     }
 
     static void copyJsonMapEntries(TypeItem source, TypeItem target)
@@ -1009,11 +1027,17 @@ public class BslInvocationTypeRules
         /** {@code ВычислитьПрочитатьJSON}: тип из JSON с учётом параметра «ПрочитатьВСоответствие». */
         List<TypeItem> readJson()
         {
+            return readJson(false);
+        }
+
+        private List<TypeItem> readJson(boolean requireReaderText)
+        {
             String flag = text(param(1));
             boolean structures = flag.isEmpty() || flag.equalsIgnoreCase("Ложь") || flag.equalsIgnoreCase("False"); //$NON-NLS-1$ //$NON-NLS-2$
             boolean maps = flag.equalsIgnoreCase("Истина") || flag.equalsIgnoreCase("True"); //$NON-NLS-1$ //$NON-NLS-2$
-            List<TypeItem> types = params.size() <= 2 && (structures || maps) ? readJsonText(structures) : List.of();
-            if (!types.isEmpty())
+            List<TypeItem> types = params.size() <= 2 && (structures || maps)
+                ? readJsonText(structures, requireReaderText) : List.of();
+            if (!types.isEmpty() || requireReaderText)
                 return types;
 
             List<String> names;
@@ -1033,21 +1057,20 @@ public class BslInvocationTypeRules
             return types.isEmpty() ? null : types;
         }
 
-        List<TypeItem> readJsonText(boolean structures)
+        List<TypeItem> readJsonText(boolean structures, boolean requireReaderText)
         {
             Expression readerText = jsonReaderText(param(0));
+            if (readerText == null && requireReaderText)
+                return List.of();
             List<Expression> texts = readerText == null ? origins(param(0)) : List.of(readerText);
             List<TypeItem> types = new ArrayList<>();
             for (Expression origin : texts)
             {
                 String json = stringValue(origin);
                 Object data = json == null ? null : Json.parse(json);
-                if (readerText != null)
-                    Global.tempLog("bsl-json-reader", "parse length=" + (json == null ? -1 : json.length()) //$NON-NLS-1$ //$NON-NLS-2$
-                        + " parsed=" + (data != null) + " structures=" + structures); //$NON-NLS-1$ //$NON-NLS-2$
                 if (data == null || structures && !Json.allKeysAreNames(data))
                     return List.of();
-                TypeItem type = jsonType(data, structures);
+                TypeItem type = jsonType(data, structures, jsonPropertySource(origin));
                 if (type == null)
                     return List.of();
                 types.add(type);
@@ -1055,36 +1078,65 @@ public class BslInvocationTypeRules
             return types;
         }
 
-        /** Чтение только что созданного ЧтениеJSON с известной строкой в том же блоке операторов. */
+        /** Ближайшая установка строки на новом ЧтениеJSON в том же линейном участке кода. */
         private Expression jsonReaderText(Expression argument)
         {
             if (!(argument instanceof StaticFeatureAccess reader) || reader.getName() == null)
                 return null;
-            EObject statement = invocation.eContainer();
-            if (!(statement instanceof ReturnStatement
-                || statement instanceof SimpleStatement assignment && assignment.getRight() == invocation)
+            String readerName = reader.getName();
+            Statement statement = EcoreUtil2.getContainerOfType(invocation, Statement.class);
+            if (!(statement instanceof ReturnStatement || statement instanceof SimpleStatement)
                 || !statement.eContainingFeature().isMany()
-                || !(statement.eContainer().eGet(statement.eContainingFeature(), false) instanceof List<?> statements))
+                || !(statement.eContainer().eGet(statement.eContainingFeature(), false) instanceof List<?> statements)
+                || referencesJsonReader(statement, readerName, invocation))
                 return null;
 
             int index = statements.indexOf(statement);
-            if (index < 2 || !(statements.get(index - 1) instanceof SimpleStatement setter)
-                || setter.getRight() != null || !(setter.getLeft() instanceof Invocation call)
-                || !(call.getMethodAccess() instanceof DynamicFeatureAccess method)
-                || !(method.getSource() instanceof StaticFeatureAccess receiver)
-                || !reader.getName().equalsIgnoreCase(receiver.getName())
-                || !("УстановитьСтроку".equalsIgnoreCase(method.getName()) //$NON-NLS-1$
-                    || "SetString".equalsIgnoreCase(method.getName())) //$NON-NLS-1$
-                || call.getParams().size() != 1)
-                return null;
+            Expression text = null;
+            for (int i = index - 1; i >= 0 && statements.get(i) instanceof SimpleStatement previous; i--)
+            {
+                BslNodeLookup.checkCanceled();
+                if (previous.getLeft() instanceof StaticFeatureAccess target
+                    && readerName.equalsIgnoreCase(target.getName()))
+                {
+                    boolean initialized = previous.getRight() instanceof OperatorStyleCreator creator
+                        && "JSONReader".equals(McoreUtil.getTypeName(creator.getType())); //$NON-NLS-1$
+                    return initialized ? text : null;
+                }
+                if (previous.getRight() == null && previous.getLeft() instanceof Invocation call
+                    && call.getMethodAccess() instanceof DynamicFeatureAccess setter
+                    && setter.getSource() instanceof StaticFeatureAccess receiver
+                    && readerName.equalsIgnoreCase(receiver.getName())
+                    && ("УстановитьСтроку".equalsIgnoreCase(setter.getName()) //$NON-NLS-1$
+                        || "SetString".equalsIgnoreCase(setter.getName())) //$NON-NLS-1$
+                    && call.getParams().size() == 1)
+                {
+                    Expression value = call.getParams().get(0);
+                    if (referencesJsonReader(value, readerName, null))
+                        return null;
+                    if (text == null)
+                        text = value;
+                }
+                else if (referencesJsonReader(previous, readerName, null))
+                    return null;
+            }
+            return null;
+        }
 
-            boolean initialized = statements.get(index - 2) instanceof SimpleStatement initializer
-                && initializer.getLeft() instanceof StaticFeatureAccess target
-                && reader.getName().equalsIgnoreCase(target.getName())
-                && initializer.getRight() instanceof OperatorStyleCreator creator
-                && "JSONReader".equals(McoreUtil.getTypeName(creator.getType())); //$NON-NLS-1$
-            Global.tempLog("bsl-json-reader", "setString matched initialized=" + initialized); //$NON-NLS-1$ //$NON-NLS-2$
-            return initialized ? call.getParams().get(0) : null;
+        private static boolean referencesJsonReader(EObject root, String name, Invocation ignored)
+        {
+            if (root instanceof StaticFeatureAccess reference && name.equalsIgnoreCase(reference.getName()))
+                return true;
+            for (var descendants = root.eAllContents(); descendants.hasNext();)
+            {
+                BslNodeLookup.checkCanceled();
+                EObject child = descendants.next();
+                if (child == ignored)
+                    descendants.prune();
+                else if (child instanceof StaticFeatureAccess reference && name.equalsIgnoreCase(reference.getName()))
+                    return true;
+            }
+            return false;
         }
 
         /**
@@ -1157,7 +1209,7 @@ public class BslInvocationTypeRules
                 Object data = json == null ? null : Json.parse(json);
                 if (data == null)
                     continue;
-                TypeItem type = jsonType(data, Json.allKeysAreNames(data));
+                TypeItem type = jsonType(data, Json.allKeysAreNames(data), jsonPropertySource(origin));
                 if (type != null)
                     return List.of(type);
             }
@@ -1287,8 +1339,23 @@ public class BslInvocationTypeRules
             return result;
         }
 
+        /** Источник поля для переноса в секцию возврата посредством штатного TypeSection.fill. */
+        private static BslDerivedPropertySource jsonPropertySource(Expression origin)
+        {
+            Method method = EcoreUtil2.getContainerOfType(origin, Method.class);
+            ICompositeNode valueNode = NodeModelUtils.findActualNodeFor(origin);
+            ICompositeNode methodNode = method == null ? null : NodeModelUtils.findActualNodeFor(method);
+            if (valueNode == null || methodNode == null || method.eResource() == null)
+                return null;
+            BslDerivedPropertySource source = BslFactory.eINSTANCE.createBslDerivedPropertySource();
+            source.setMethodName(method.getName());
+            source.setModuleUri(method.eResource().getURI().toString());
+            source.setLocalOffset(valueNode.getOffset() - methodNode.getTotalOffset());
+            return source;
+        }
+
         /** Тип данных JSON ({@code ОбъектИзТекстаЖСОНЛкс}): объекты — структуры, а если ключ не имя — соответствия. */
-        TypeItem jsonType(Object data, boolean structures)
+        TypeItem jsonType(Object data, boolean structures, BslDerivedPropertySource source)
         {
             if (data == Json.NULL)
                 return platformType("Undefined"); //$NON-NLS-1$
@@ -1302,7 +1369,7 @@ public class BslInvocationTypeRules
             {
                 List<TypeItem> elements = new ArrayList<>();
                 for (Object element : list)
-                    addDistinct(elements, jsonType(element, structures));
+                    addDistinct(elements, jsonType(element, structures, source));
                 return arrayType(elements);
             }
             if (!(data instanceof Map<?, ?> object))
@@ -1313,7 +1380,7 @@ public class BslInvocationTypeRules
                 Map<String, List<TypeItem>> entries = new LinkedHashMap<>();
                 for (Map.Entry<?, ?> field : object.entrySet())
                 {
-                    TypeItem value = jsonType(field.getValue(), false);
+                    TypeItem value = jsonType(field.getValue(), false, source);
                     addDistinct(values, value);
                     entries.put((String)field.getKey(), value == null ? List.of() : List.of(value));
                 }
@@ -1323,10 +1390,10 @@ public class BslInvocationTypeRules
             Map<String, Collection<TypeItem>> fields = new LinkedHashMap<>();
             for (Map.Entry<?, ?> field : object.entrySet())
             {
-                TypeItem type = jsonType(field.getValue(), true);
+                TypeItem type = jsonType(field.getValue(), true, source);
                 fields.put(String.valueOf(field.getKey()), type == null ? List.of() : List.of(type));
             }
-            return newStructure(fields);
+            return newStructure(fields, source);
         }
 
         /** Простые типы — по одному на имя; составные (структуры с полями и т.п.) — все. */
@@ -1639,11 +1706,21 @@ public class BslInvocationTypeRules
 
         Type newStructure(Map<String, Collection<TypeItem>> fields)
         {
+            return newStructure(fields, null);
+        }
+
+        private Type newStructure(Map<String, Collection<TypeItem>> fields, BslDerivedPropertySource source)
+        {
             Type structure = baseStructure();
             if (structure == null)
                 return null;
             for (Map.Entry<String, Collection<TypeItem>> field : fields.entrySet())
-                structure.getContextDef().getProperties().add(newProperty(field.getKey(), field.getValue(), true));
+            {
+                DerivedProperty property = newProperty(field.getKey(), field.getValue(), true);
+                if (source != null)
+                    property.setSource(EcoreUtil.copy(source));
+                structure.getContextDef().getProperties().add(property);
+            }
             return structure;
         }
 

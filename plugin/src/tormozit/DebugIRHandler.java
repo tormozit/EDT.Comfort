@@ -32,7 +32,6 @@ import com.e1c.g5.dt.applications.IApplication;
 public final class DebugIRHandler
 {
     static final String JSON_CONSTRUCTOR_TITLE = "В json-конструктор ИР"; //$NON-NLS-1$
-    private static final String JSON_CONSTRUCTOR_LOG = "debug-json-constructor"; //$NON-NLS-1$
     private static final String JSON_SNAPSHOT_END = "#"; //$NON-NLS-1$
     private static final String JSON_SERIALIZER = "ирОбщий.ОбъектВТекстЖСОНЛкс"; //$NON-NLS-1$
     private static final String REQUIRE_DEFERRED_DEBUG = "Ложь"; //$NON-NLS-1$
@@ -83,8 +82,6 @@ public final class DebugIRHandler
             case "Массив", "Array", "Структура", "Structure", "Соответствие", "Map" -> true; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$ //$NON-NLS-5$ //$NON-NLS-6$
             default -> false;
         };
-        Global.tempLog(JSON_CONSTRUCTOR_LOG, "selection type=" + type + " framePresent=" + (frame != null) //$NON-NLS-1$ //$NON-NLS-2$
-            + " suspended=" + suspended + " supported=" + supported); //$NON-NLS-1$ //$NON-NLS-2$
         return suspended && supported ? value : null;
     }
 
@@ -98,8 +95,6 @@ public final class DebugIRHandler
         String expression = element instanceof IBslVariable variable
             ? BslInspectSupport.resolveVariableInspectExpression(variable)
             : BslInspectSupport.watchExpressionText((IWatchExpression) element);
-        Global.tempLog(JSON_CONSTRUCTOR_LOG, "run expressionLength=" + expression.length() //$NON-NLS-1$
-            + " frameLevel=" + frame.getLevel()); //$NON-NLS-1$
         if (expression.isBlank())
         {
             toast(JSON_CONSTRUCTOR_TITLE, "Не удалось определить контекст отладки выбранного объекта"); //$NON-NLS-1$
@@ -124,14 +119,9 @@ public final class DebugIRHandler
             String serializer = jsonSerializer(frame);
             // Метка в конце позволяет отличить полный JSON от строки, усечённой отладчиком.
             String evaluation = serializer + '(' + expression + ") + " + bslStringLiteral(JSON_SNAPSHOT_END); //$NON-NLS-1$
-            Global.tempLog(JSON_CONSTRUCTOR_LOG, "evaluate frameLevel=" + frame.getLevel() //$NON-NLS-1$
-                + " readAsMap=" + readAsMap + " portable=" + !JSON_SERIALIZER.equals(serializer)); //$NON-NLS-1$ //$NON-NLS-2$
             DebugSessionHelper.EvalResult result =
                 DebugSessionHelper.evaluateRawStringExpression(frame, evaluation, EVAL_TIMEOUT_MS);
             boolean complete = result.hasValue() && result.valueText.endsWith(JSON_SNAPSHOT_END);
-            Global.tempLog(JSON_CONSTRUCTOR_LOG, "snapshot type=" + result.typeText //$NON-NLS-1$
-                + " length=" + (result.valueText == null ? 0 : result.valueText.length()) //$NON-NLS-1$
-                + " complete=" + complete + " error=" + result.error); //$NON-NLS-1$ //$NON-NLS-2$
             if (!complete)
             {
                 String message = result.hasValue() ? "Снимок JSON получен не полностью" //$NON-NLS-1$
@@ -152,14 +142,12 @@ public final class DebugIRHandler
             if (!display.isDisposed())
                 display.asyncExec(() ->
                 {
-                    Global.tempLog(JSON_CONSTRUCTOR_LOG, "show embedded text parentDisposed=" + parent.isDisposed()); //$NON-NLS-1$
                     if (!parent.isDisposed())
                         EditEmbeddedTextHandler.showText(parent, "JSON-конструктор", constructor); //$NON-NLS-1$
                 });
         }
         catch (Exception e)
         {
-            Global.tempLogException(JSON_CONSTRUCTOR_LOG, "constructor failed", e); //$NON-NLS-1$
             toast(JSON_CONSTRUCTOR_TITLE, "Не удалось создать JSON-конструктор\n" + e.getMessage(), 5_000); //$NON-NLS-1$
         }
     }
@@ -167,15 +155,12 @@ public final class DebugIRHandler
     private static String jsonSerializer(IBslStackFrame frame)
     {
         File portable = Activator.getDefault().getStateLocation().append("ИР").append("ирПортативный.epf").toFile(); //$NON-NLS-1$ //$NON-NLS-2$
-        boolean portableAvailable = portable.isFile();
-        Global.tempLog(JSON_CONSTRUCTOR_LOG, "serializer portableFilePresent=" + portableAvailable); //$NON-NLS-1$
-        if (!portableAvailable)
+        if (!portable.isFile())
             return JSON_SERIALIZER;
 
         // Проверяем общий модуль без повторного вычисления пользовательского выражения.
         DebugSessionHelper.EvalResult probe = DebugSessionHelper.evaluateRawStringExpression(
             frame, JSON_SERIALIZER + "(Новый Массив)", EVAL_TIMEOUT_MS); //$NON-NLS-1$
-        Global.tempLog(JSON_CONSTRUCTOR_LOG, "serializer commonModule=" + probe.hasValue() + " error=" + probe.error); //$NON-NLS-1$ //$NON-NLS-2$
         if (probe.hasValue())
             return JSON_SERIALIZER;
 
