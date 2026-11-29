@@ -169,3 +169,4 @@ main	com.e1c.g5.v8.dt.bsl.check	com.e1c.g5.v8.dt.internal.bsl.check.BslQlDelegat
 main	org.eclipse.e4.ui.workbench.renderers.swt	org.eclipse.e4.ui.internal.workbench.renderers.swt.AbstractTableInformationControl$NamePatternFilter	tormozit.WorkbenchTabsHook$PartListLabels
 main	org.eclipse.e4.ui.workbench.renderers.swt	org.eclipse.e4.ui.internal.workbench.renderers.swt.BasicPartList$BasicStackListLabelProvider	tormozit.WorkbenchTabsHook$PartListLabels
 main	org.eclipse.equinox.p2.operations	org.eclipse.equinox.p2.operations.UpdateOperation	tormozit.AvailableSoftwareDialogHook$UpdateSitesRefresh
+main	org.eclipse.search	org.eclipse.search.internal.ui.SearchDialog	tormozit.ConfigSearchDialogHook$SearchPageFilter

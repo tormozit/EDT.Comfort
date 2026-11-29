@@ -11,6 +11,7 @@ import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -22,6 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.eclipse.core.runtime.OperationCanceledException;
 import org.eclipse.core.runtime.SubMonitor;
 import org.eclipse.emf.common.util.URI;
+import org.eclipse.emf.ecore.EClass;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.EReference;
 import org.eclipse.emf.ecore.EStructuralFeature;
@@ -90,6 +92,7 @@ import org.eclipse.swt.widgets.Menu;
 import org.eclipse.swt.widgets.MenuItem;
 import org.eclipse.swt.widgets.ToolBar;
 import org.eclipse.swt.widgets.ToolItem;
+import org.eclipse.swt.widgets.ToolTip;
 import org.eclipse.swt.widgets.Tree;
 import org.eclipse.swt.widgets.TreeColumn;
 import org.eclipse.swt.widgets.TreeItem;
@@ -167,7 +170,6 @@ import com._1c.g5.v8.dt.core.platform.IDtProject;
 import com._1c.g5.v8.dt.export.IExportOperation;
 import com._1c.g5.v8.dt.export.IExportOperationFactory;
 import com._1c.g5.v8.dt.export.IExportStrategy;
-import com.google.common.net.HttpHeaders.ReferrerPolicyValues;
 import com.google.inject.Inject;
 import java.io.ByteArrayInputStream;
 import java.io.File;
@@ -177,6 +179,8 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.util.UUID;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -198,6 +202,12 @@ import org.eclipse.swt.dnd.DropTargetEvent;
 import org.eclipse.swt.dnd.TextTransfer;
 import org.eclipse.swt.dnd.Transfer;
 import org.eclipse.core.resources.IProject;
+import org.eclipse.core.resources.IResource;
+import org.eclipse.core.resources.IResourceChangeEvent;
+import org.eclipse.core.resources.IResourceChangeListener;
+import org.eclipse.core.resources.IResourceDelta;
+import org.eclipse.core.resources.ResourcesPlugin;
+import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.IPath;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.IStatus;
@@ -213,9 +223,11 @@ import org.eclipse.jface.viewers.TreeViewer;
 import org.eclipse.swt.widgets.Shell;
 import org.eclipse.ui.handlers.CollapseAllHandler;
 import org.eclipse.ui.handlers.ExpandAllHandler;
+import org.eclipse.ui.forms.widgets.Form;
 import org.eclipse.ui.handlers.HandlerUtil;
 import org.eclipse.ui.handlers.IHandlerService;
 import org.osgi.framework.BundleContext;
+import org.osgi.framework.ServiceEvent;
 import org.osgi.framework.ServiceReference;
 import com._1c.g5.v8.dt.compare.ui.partialmodel.node.AbstractDirectPartialModelNode;
 import com._1c.g5.v8.dt.compare.ui.partialmodel.node.ProjectPartialModelNode;
@@ -229,6 +241,17 @@ import org.eclipse.xtext.naming.QualifiedName;
 
 import com._1c.g5.v8.dt.common.EObjectTrie;
 import com._1c.g5.v8.dt.compare.model.SymlinkComparisonNode;
+import com._1c.g5.v8.dt.compare.core.CompareMergeProcessBatch;
+import com._1c.g5.v8.dt.compare.core.CompareMergeProcessBatchStatus;
+import com._1c.g5.v8.dt.compare.core.CompareMergeProcessDescriptor;
+import com._1c.g5.v8.dt.compare.core.ComparisonProcessHandle;
+import com._1c.g5.v8.dt.compare.core.ComparisonProcessSettings;
+import com._1c.g5.v8.dt.compare.core.ComparisonProcessStatus;
+import com._1c.g5.v8.dt.compare.core.ComparisonScope;
+import com._1c.g5.v8.dt.compare.core.IComparisonProcessSettings;
+import com._1c.g5.v8.dt.compare.core.SerializableMergeSettings;
+import com._1c.g5.v8.dt.compare.settings.model.IMergeSettingsModel;
+import com._1c.g5.v8.dt.compare.ui.editor.IDtComparisonViewListener;
 
 /**
  * Добавляет пункты в контекстное меню и командную панель редактора сравнения EDT.
@@ -294,6 +317,8 @@ public class CompareConfigMenuHook implements IStartup
                 + (value == null ? "null" : value.getClass().getName()) + " callers="
                 + java.util.Arrays.toString(Thread.currentThread().getStackTrace()));
             if (!(value instanceof IEditorPart editor))
+                return Boolean.FALSE;
+            if (ComparisonRefresh.blocksMerge(editor))
                 return Boolean.FALSE;
             Global.tempLog("broken-links-merge", "gate editor=" + System.identityHashCode(editor)
                 + " title=" + editor.getTitle() + " pending=" + pending.contains(editor)
@@ -1653,6 +1678,7 @@ public class CompareConfigMenuHook implements IStartup
     public void earlyStartup()
     {
         MergePreflight.install();
+        MergeImportNotifications.install();
         // До UI: сравнение может стартовать раньше, чем отработает asyncExec ниже.
         BslCompareParseErrorSuppressor.ensureInstalled();
         SpreadsheetMergePlan.ensureInstalled("startup"); //$NON-NLS-1$
@@ -1746,6 +1772,8 @@ public class CompareConfigMenuHook implements IStartup
     private void hookEditor(IEditorPart editor)
     {
         SpreadsheetMergePlan.ensureInstalled("editor"); //$NON-NLS-1$
+        if (Global.getField(editor, "comparisonManager") instanceof IComparisonManager manager)
+            MergeImportNotifications.install(manager);
         IContextService cs = editor.getSite().getService(IContextService.class);
         if (cs != null) cs.activateContext(CONTEXT_ID);
 
@@ -1760,6 +1788,7 @@ public class CompareConfigMenuHook implements IStartup
         Tree tree = getCompareTree(editor);
         if (tree == null)
         {
+            ComparisonRefresh.installWhenReady(editor);
             Display.getDefault().asyncExec(() ->
             {
                 Tree t = getCompareTree(editor);
@@ -1780,6 +1809,7 @@ public class CompareConfigMenuHook implements IStartup
         CompareConfigMethodColors.install(tree);
         CompareConfigMultiMarkSupport.install(editor, tree);
         CompareConfigUndoSupport.install(editor, tree);
+        ComparisonRefresh.install(editor, tree);
         TreeExpander.bindCompareConfigTree(tree, editor);
         NavigatorDropSupport.install(editor, tree);
     }
@@ -2219,6 +2249,1563 @@ public class CompareConfigMenuHook implements IStartup
         AbstractTreeViewer viewer = getTreeViewerFromEditor(editor);
         if (viewer instanceof CheckboxTreeViewer ctv)
             multiMark.applyMark(ctv, mark);
+    }
+
+    /** Уведомляет о неполной привязке при любом импорте пометок в процесс сравнения EDT. */
+    private static final class MergeImportNotifications implements IComparisonManager.ICompareMergeStatusListener
+    {
+        private static final String LOG = "compare-merge-import"; //$NON-NLS-1$
+        private static final int MAX_REPORTED_OBJECTS = 10;
+        private static MergeImportNotifications installed;
+        private final IComparisonManager manager;
+        private final Map<CompareMergeProcessBatch, Map<ComparisonProcessHandle, IMergeSettingsModel>> imports =
+            Collections.synchronizedMap(new IdentityHashMap<>());
+        private final Map<CompareMergeProcessBatch, Runnable> beforeTreeReconnect =
+            Collections.synchronizedMap(new IdentityHashMap<>());
+
+        private MergeImportNotifications(IComparisonManager manager)
+        {
+            this.manager = manager;
+        }
+
+        static void install()
+        {
+            IComparisonManager manager = Global.getOsgiService(IComparisonManager.class);
+            if (manager != null)
+            {
+                install(manager);
+                return;
+            }
+            BundleContext context = Global.ourContext();
+            if (context == null)
+                return;
+            try
+            {
+                context.addServiceListener(event ->
+                {
+                    if (event.getType() == ServiceEvent.REGISTERED
+                        && context.getService(event.getServiceReference()) instanceof IComparisonManager registered)
+                        install(registered);
+                }, "(objectClass=" + IComparisonManager.class.getName() + ")"); //$NON-NLS-1$ //$NON-NLS-2$
+                // Служба могла зарегистрироваться до установки слушателя.
+                manager = Global.getOsgiService(IComparisonManager.class);
+                if (manager != null)
+                    install(manager);
+            }
+            catch (Exception e)
+            {
+                Global.tempLogException(LOG, "comparison manager registration", e);
+            }
+        }
+
+        static synchronized void install(IComparisonManager manager)
+        {
+            IComparisonManager service = (IComparisonManager) Global.unwrapServiceProxy(manager);
+            if (installed != null && installed.manager == service)
+                return;
+            try
+            {
+                MergeImportNotifications listener = new MergeImportNotifications(service);
+                service.addStatusListener(listener);
+                if (installed != null)
+                    installed.manager.removeStatusListener(installed);
+                installed = listener;
+                Global.tempLog(LOG, "installed: " + service.getClass().getName());
+            }
+            catch (RuntimeException e)
+            {
+                Global.tempLogException(LOG, "install import notification", e);
+            }
+        }
+
+        @Override
+        public void statusChanged(ComparisonProcessHandle handle, ComparisonProcessStatus status) {}
+
+        static synchronized void finishImportBeforeReconnect(CompareMergeProcessBatch batch, Runnable reconnect)
+        {
+            if (installed == null)
+                throw new IllegalStateException("The comparison import listener is not installed");
+            installed.beforeTreeReconnect.put(batch, reconnect);
+        }
+
+        static synchronized void cancelReconnect(CompareMergeProcessBatch batch)
+        {
+            if (installed != null)
+                installed.beforeTreeReconnect.remove(batch);
+        }
+
+        @Override
+        public void statusChanged(CompareMergeProcessBatch batch, CompareMergeProcessBatchStatus status)
+        {
+            if (status == CompareMergeProcessBatchStatus.COMPARISON_STARTED)
+            {
+                Map<ComparisonProcessHandle, IMergeSettingsModel> models = new LinkedHashMap<>();
+                for (CompareMergeProcessDescriptor descriptor : batch.getDescriptors())
+                {
+                    IMergeSettingsModel model = descriptor.getSettings().getMergeSettingsModel();
+                    if (model != null && !model.isEmpty())
+                        models.put(descriptor.getHandle(), model);
+                }
+                if (!models.isEmpty())
+                {
+                    imports.put(batch, models);
+                    Global.tempLog(LOG, "import started: sessions=" + models.size());
+                }
+            }
+            else if (status == CompareMergeProcessBatchStatus.COMPARISON_FINISHED)
+            {
+                Map<ComparisonProcessHandle, IMergeSettingsModel> models = imports.remove(batch);
+                Runnable reconnect = beforeTreeReconnect.remove(batch);
+                if (models != null || reconnect != null)
+                    Job.create("Проверка загруженных настроек объединения",
+                        (org.eclipse.core.runtime.ICoreRunnable) monitor -> verifyImport(models != null ? models : Map.of(), reconnect)).schedule();
+            }
+        }
+
+        private void verifyImport(Map<ComparisonProcessHandle, IMergeSettingsModel> models, Runnable reconnect)
+        {
+            int count = 0;
+            Set<String> objects = new LinkedHashSet<>();
+            for (var entry : models.entrySet())
+            {
+                try
+                {
+                    IComparisonSession session = manager.getComparisonSession(entry.getKey());
+                    if (session == null || session.getStatus() != ComparisonProcessStatus.COMPARISON_PROCESS_FINISHED)
+                        continue;
+                    IMergeSettingsModel model = entry.getValue();
+                    ImportResult result = inspectImport(session, model);
+                    if (reconnect != null && !result.unapplied().isEmpty())
+                    {
+                        // При обновлении ветки новые идентификаторы готовы только после пересчёта.
+                        // Передаём их штатному восстановителю, пока дерево отвязано от модели.
+                        try
+                        {
+                            boolean restored = Global.invokeVoid(session, "applyRestoredMergeSettings", result.unapplied(), model);
+                            Global.tempLog(LOG, "reapply import: session=" + session.getId() + " invoked=" + restored);
+                        }
+                        catch (RuntimeException e)
+                        {
+                            Global.tempLogException(LOG, "reapply imported marks", e);
+                        }
+                        result = inspectImport(session, model);
+                    }
+                    if (reconnect != null && !result.uncheckedLeaves().isEmpty())
+                    {
+                        // Штатный импорт пересчитывает пометку только при смене правила.
+                        // Устанавливаем её штатной командой EDT на конкретных узлах без потомков.
+                        for (long nodeId : result.uncheckedLeaves())
+                        {
+                            try
+                            {
+                                boolean applied = session.setMustBeMerged(nodeId, true, false);
+                                Global.tempLog(LOG, "restore imported mark: id=" + nodeId + " applied=" + applied);
+                            }
+                            catch (RuntimeException e)
+                            {
+                                Global.tempLogException(LOG, "restore imported mark: id=" + nodeId, e);
+                            }
+                        }
+                        result = inspectImport(session, model);
+                    }
+                    count += result.unmatched() + result.unapplied().size();
+                    objects.addAll(result.objects());
+                }
+                catch (RuntimeException e)
+                {
+                    Global.tempLogException(LOG, "count unmatched import entries", e);
+                }
+            }
+            if (count > 0 || reconnect != null)
+            {
+                String message = count == 0 ? null : importReport(count, objects);
+                Display display = Display.getDefault();
+                if (!display.isDisposed())
+                    display.asyncExec(() ->
+                    {
+                        if (reconnect != null)
+                            reconnect.run();
+                        if (message != null)
+                            ToastNotification.showFullMessage("Загрузка настроек объединения", message);
+                    });
+            }
+        }
+
+        private static String importReport(int count, Set<String> objects)
+        {
+            String summary = "Не удалось восстановить пометки (" + count + ")";
+            if (objects.isEmpty())
+                return summary + ".";
+            String names = String.join(", ", objects.stream().limit(MAX_REPORTED_OBJECTS).toList());
+            return summary + " в объектах: " + names
+                + (objects.size() > MAX_REPORTED_OBJECTS ? ", …" : ".");
+        }
+
+        private record ImportResult(int unmatched, List<Long> unapplied, List<Long> uncheckedLeaves, Set<String> objects) {}
+
+        private static ImportResult inspectImport(IComparisonSession session, IMergeSettingsModel model)
+        {
+            Map<SerializableMergeSettings, String> pending = new LinkedHashMap<>();
+            collectImportedRules(Global.getField(model, "root"), pending, "", null);
+            int total = pending.size();
+            List<Long> unapplied = new ArrayList<>();
+            List<Long> uncheckedLeaves = new ArrayList<>();
+            Set<String> objects = new LinkedHashSet<>();
+            Boolean compared = session.runComparisonTreeReadonlyTask(new AbstractBmTask<Boolean>("Проверка пометок объединения")
+            {
+                @Override
+                public Boolean execute(IBmTransaction transaction, IProgressMonitor monitor)
+                {
+                    if (!pending.isEmpty())
+                        inspectRules(session.getRootNode(), session, model, pending, unapplied, uncheckedLeaves, objects, null);
+                    return Boolean.TRUE;
+                }
+            });
+            if (!Boolean.TRUE.equals(compared))
+                throw new IllegalStateException("Unable to read comparison tree for import notification");
+            Global.tempLog(LOG, "import binding result: session=" + session.getId() + " rules=" + total
+                + " unmatched=" + pending.size() + " unapplied=" + unapplied.size()
+                + " uncheckedLeaves=" + uncheckedLeaves.size());
+            pending.values().stream().filter(java.util.Objects::nonNull).forEach(objects::add);
+            return new ImportResult(pending.size(), unapplied, uncheckedLeaves, objects);
+        }
+
+        private static void collectImportedRules(Object archiveNode, Map<SerializableMergeSettings, String> pending,
+            String archiveKey, String objectName)
+        {
+            if (archiveNode == null || !(Global.invoke(archiveNode, "getChildren") instanceof Set<?> children))
+                throw new IllegalStateException("EDT merge settings tree is unavailable");
+            if (Global.invoke(archiveNode, "getMergeSettingsContainer") instanceof SerializableMergeSettings settings
+                && settings.hasMergeRule())
+                pending.put(settings, objectName);
+            for (Object child : children)
+                if (child instanceof Map.Entry<?, ?> entry && entry.getKey() instanceof String key)
+                    collectImportedRules(entry.getValue(), pending, key, archivedObjectName(archiveKey, key, objectName));
+        }
+
+        private static String archivedObjectName(String parentKey, String key, String owner)
+        {
+            // TopNodePathGenerator пишет имена трёх сторон через двоеточие. Тип объекта — в ключе коллекции.
+            String[] sides = key.split(":", -1); //$NON-NLS-1$
+            if (sides.length != 3 || parentKey.isEmpty())
+                return owner;
+            String kind = MdTypeMapping.anyToRu(Character.toUpperCase(parentKey.charAt(0)) + parentKey.substring(1));
+            if (kind == null)
+                return owner;
+            for (String name : sides)
+                if (!name.isEmpty() && !"NONE".equals(name)) //$NON-NLS-1$
+                {
+                    String qualified = kind + '.' + name;
+                    return owner == null ? qualified : owner + '.' + qualified;
+                }
+            return owner;
+        }
+
+        private static void inspectRules(ComparisonNode node, IComparisonSession session, IMergeSettingsModel model,
+            Map<SerializableMergeSettings, String> pending, List<Long> unapplied, List<Long> uncheckedLeaves,
+            Set<String> objects, String owner)
+        {
+            if (node == null || pending.isEmpty() || !model.hasSettingsUnderTree(node, session))
+                return;
+            if (node instanceof TopComparisonNode top)
+            {
+                EClass type = session.getMatchedObjectsEClass(top);
+                if (type != null && MdClassPackage.Literals.MD_OBJECT.isSuperTypeOf(type))
+                {
+                    for (ComparisonSide side : ComparisonSide.values())
+                    {
+                        String fqn = top.getSymlink(side);
+                        if (fqn == null)
+                            continue;
+                        String displayName = MdTypeMapping.bmFqnToRuFullName(fqn);
+                        owner = displayName == null ? MdTypeMapping.ru(fqn) : displayName;
+                        break;
+                    }
+                }
+            }
+            SerializableMergeSettings saved = model.getMergeSettingContainer(node, session);
+            if (pending.containsKey(saved))
+            {
+                String archivedName = pending.remove(saved);
+                MergeSettings actual = node.getMergeSettings();
+                MergeRule expected = saved.getMergeRule();
+                if (actual == null || actual.getMergeRule() != expected
+                    || (expected != MergeRule.DO_NOT_MERGE && !actual.isMustBeMerged()))
+                {
+                    unapplied.add(node.bmGetId());
+                    boolean leaf = !node.hasChildren() && node.getChildren().isEmpty();
+                    boolean canBeMerged = actual != null && actual.isCanBeMerged();
+                    if (leaf && canBeMerged && actual.getMergeRule() == expected && expected != MergeRule.DO_NOT_MERGE)
+                        uncheckedLeaves.add(node.bmGetId());
+                    String name = owner != null ? owner : archivedName;
+                    if (name != null)
+                        objects.add(name);
+                    Global.tempLog(LOG, "import mark not applied: id=" + node.bmGetId() + " object=" + name + " expected=" + expected
+                        + " actual=" + (actual == null ? null : actual.getMergeRule())
+                        + " checked=" + (actual != null && actual.isMustBeMerged())
+                        + " leaf=" + leaf + " canBeMerged=" + canBeMerged + " type=" + node.eClass().getName());
+                }
+            }
+            for (ComparisonNode child : node.getChildren())
+                inspectRules(child, session, model, pending, unapplied, uncheckedLeaves, objects, owner);
+        }
+    }
+
+    /** Пересчёт в той же вкладке. Старая модель остаётся живой до готовности новой. */
+    private static final class ComparisonRefresh implements IResourceChangeListener,
+        IComparisonManager.ICompareMergeStatusListener
+    {
+        private static final String KEY = "tormozit.compare.refresh"; //$NON-NLS-1$
+        private static final String WAIT_KEY = KEY + ".wait"; //$NON-NLS-1$
+        private static final String LOG = "compare-config-987"; //$NON-NLS-1$
+        private static final String TITLE = "Обновление сравнения конфигураций";
+        private final IEditorPart editor;
+        private final CheckboxTreeViewer viewer;
+        private final Tree tree;
+        private final Display display;
+        private final DtComparisonView view;
+        private final ToolBarManager toolbar;
+        private final IComparisonManager manager;
+        private final Action refresh;
+        private final ActionContributionItem refreshContribution;
+        private final Map<ChangedFile, Long> changes = new LinkedHashMap<>();
+        private long revision;
+        private boolean updating;
+        private OverlayTreeState suspendedTree;
+        private boolean addedRightStyle;
+        private volatile boolean stale;
+        private volatile boolean disposed;
+        private Button blockedMergeButton;
+        private MergeBlockTooltip mergeBlockTooltip;
+        private boolean previousMergeEnabled;
+        private String previousMergeTooltip;
+
+        private ComparisonRefresh(IEditorPart editor, CheckboxTreeViewer viewer, DtComparisonView view,
+            ToolBarManager toolbar, IComparisonManager manager)
+        {
+            this.editor = editor;
+            this.viewer = viewer;
+            this.view = view;
+            this.toolbar = toolbar;
+            this.manager = manager;
+            tree = viewer.getTree();
+            display = tree.getDisplay();
+            refresh = new Action("Обновить", PlatformUI.getWorkbench().getSharedImages()
+                .getImageDescriptor(org.eclipse.ui.ISharedImages.IMG_ELCL_SYNCED))
+            {
+                @Override public void run() { start(); }
+            };
+            refresh.setId(KEY);
+            refreshContribution = new ActionContributionItem(refresh);
+            refreshContribution.setMode(ActionContributionItem.MODE_FORCE_TEXT);
+        }
+
+        static void install(IEditorPart editor, Tree tree)
+        {
+            if (tree.getData(KEY) != null)
+                return;
+            if (!(getTreeViewerFromEditor(editor) instanceof CheckboxTreeViewer viewer)
+                || !(Global.getField(editor, "comparisonView") instanceof DtComparisonView view)
+                || !(Global.getField(editor, "toolBarManager") instanceof ToolBarManager toolbar)
+                || !(Global.getField(editor, "comparisonManager") instanceof IComparisonManager manager)
+                || !(Global.getField(view, "context") instanceof DtComparisonViewContext context))
+            {
+                Global.tempLog(LOG, "install: editor, tree, toolbar or comparison context unavailable");
+                return;
+            }
+            ComparisonRefresh support = new ComparisonRefresh(editor, viewer, view, toolbar, manager);
+            IDtComparisonViewListener original = context.getListener();
+            IDtComparisonViewListener guarded = (IDtComparisonViewListener) Proxy.newProxyInstance(
+                IDtComparisonViewListener.class.getClassLoader(), new Class<?>[] { IDtComparisonViewListener.class },
+                (proxy, method, arguments) ->
+                {
+                    String name = method.getName();
+                    switch (name)
+                    {
+                        case "nodeCheckStateChanged":
+                            if (blocksMark(tree, arguments[0]))
+                            {
+                                support.repaintMark(arguments[0]);
+                                return List.of();
+                            }
+                            break;
+                        case "mergeRuleChanged", "mergeRuleToSubtreeChanged", "orderSideToSubtreeChanged",
+                            "mergeUsingExternalToolCommandCalled":
+                            if (support.blocked(arguments[0]))
+                            {
+                                viewer.update(arguments[0], null);
+                                return null;
+                            }
+                            break;
+                        case "mergeSettingsClicked":
+                            if (support.blocked(arguments[1]))
+                                return null;
+                            break;
+                        default:
+                            break;
+                    }
+                    try
+                    {
+                        return method.invoke(original, arguments);
+                    }
+                    catch (InvocationTargetException e)
+                    {
+                        throw e.getCause();
+                    }
+                });
+            if (!Global.setFieldForce(context, "listener", guarded))
+            {
+                Global.tempLog(LOG, "install: comparison listener could not be replaced");
+                return;
+            }
+            tree.setData(KEY, support);
+            Listener mergeGuard = event ->
+            {
+                if (support.stale && event.widget == support.blockedMergeButton)
+                    event.type = SWT.None;
+            };
+            support.display.addFilter(SWT.Selection, mergeGuard);
+            tree.addDisposeListener(event ->
+            {
+                support.disposed = true;
+                support.display.removeFilter(SWT.Selection, mergeGuard);
+                support.disposeMergeBlockTooltip();
+                manager.removeStatusListener(support);
+                ResourcesPlugin.getWorkspace().removeResourceChangeListener(support);
+            });
+            ResourcesPlugin.getWorkspace().addResourceChangeListener(support, IResourceChangeEvent.POST_CHANGE);
+            manager.addStatusListener(support);
+            Global.tempLog(LOG, "install: " + editor.getTitle());
+        }
+
+        static void installWhenReady(IEditorPart editor)
+        {
+            if (!(Global.getField(editor, "form") instanceof Form form) || form.isDisposed()
+                || form.getData(WAIT_KEY) != null)
+                return;
+            form.setData(WAIT_KEY, Boolean.TRUE);
+            Global.tempLog(LOG, "install: waiting for the comparison tree");
+            Display display = form.getDisplay();
+            display.asyncExec(new Runnable()
+            {
+                private int attempts;
+
+                @Override
+                public void run()
+                {
+                    if (form.isDisposed())
+                        return;
+                    if (getTreeViewerFromEditor(editor) instanceof CheckboxTreeViewer viewer)
+                    {
+                        form.setData(WAIT_KEY, null);
+                        install(editor, viewer.getTree());
+                    }
+                    else if (++attempts < 480)
+                        display.timerExec(250, this);
+                    else
+                    {
+                        form.setData(WAIT_KEY, null);
+                        Global.tempLog(LOG, "install: comparison tree did not become ready");
+                    }
+                }
+            });
+        }
+
+        static boolean blocksMerge(IEditorPart editor)
+        {
+            if (Display.getCurrent() == null)
+                return false;
+            AbstractTreeViewer viewer = getTreeViewerFromEditor(editor);
+            return viewer != null && !viewer.getControl().isDisposed()
+                && viewer.getControl().getData(KEY) instanceof ComparisonRefresh refresh
+                && (refresh.suspendedTree != null || refresh.firstChangedMergeInput() != null);
+        }
+
+        static boolean blocks(IEditorPart editor, Object element)
+        {
+            if (Display.getCurrent() == null)
+                return false;
+            AbstractTreeViewer viewer = getTreeViewerFromEditor(editor);
+            return viewer != null && !viewer.getControl().isDisposed() && blocks(viewer.getControl(), element);
+        }
+
+        static boolean blocks(Control control, Object element)
+        {
+            return control.getData(KEY) instanceof ComparisonRefresh refresh && refresh.blocked(element);
+        }
+
+        static boolean blocksMark(Control control, Object element)
+        {
+            if (!(control.getData(KEY) instanceof ComparisonRefresh refresh) || !refresh.blocked(element))
+                return false;
+            refresh.notifyMarkBlocked();
+            return true;
+        }
+
+        private void notifyMarkBlocked()
+        {
+            Global.tempLog(LOG, "mark blocked: updating=" + updating + " changedFiles=" + changes.size());
+            ToastNotification.show(TITLE, updating ? "Дождитесь окончания пересчёта сравнения."
+                : "Сравнение устарело. Чтобы изменить эти пометки, нажмите «Обновить» в командной панели.");
+        }
+
+        @Override
+        public void statusChanged(ComparisonProcessHandle handle, ComparisonProcessStatus status)
+        {
+            if (stale && !disposed && !display.isDisposed())
+                display.asyncExec(() ->
+                {
+                    if (stale && !disposed && artifacts().stream()
+                        .anyMatch(artifact -> handle.equals(Global.getField(artifact, "handle"))))
+                        updateControls();
+                });
+        }
+
+        @Override
+        public void statusChanged(CompareMergeProcessBatch batch, CompareMergeProcessBatchStatus status)
+        {
+            // EDT может включить «Объединить» в своём асинхронном обработчике завершения пакета.
+            if (status == CompareMergeProcessBatchStatus.COMPARISON_FINISHED)
+                batch.getDescriptors().forEach(descriptor -> statusChanged(descriptor.getHandle(), null));
+        }
+
+        @Override
+        public void resourceChanged(IResourceChangeEvent event)
+        {
+            if (disposed || event.getDelta() == null)
+                return;
+            List<ChangedFile> files = new ArrayList<>();
+            try
+            {
+                event.getDelta().accept(delta ->
+                {
+                    IResource resource = delta.getResource();
+                    if (resource.getType() == IResource.ROOT)
+                        return true;
+                    IPath path = resource.getProjectRelativePath();
+                    if (path.segmentCount() > 0 && !"src".equals(path.segment(0)) && !"DT-INF".equals(path.segment(0)))
+                        return false;
+                    if (resource.getType() == IResource.FILE && (delta.getKind() != IResourceDelta.CHANGED
+                        || (delta.getFlags() & (IResourceDelta.CONTENT | IResourceDelta.REPLACED)) != 0))
+                    {
+                        files.add(new ChangedFile(resource.getProject(), path.toPortableString(), null));
+                    }
+                    return true;
+                });
+            }
+            catch (CoreException e)
+            {
+                Global.tempLogException(LOG, "workspace delta", e);
+            }
+            if (!files.isEmpty() && !display.isDisposed())
+                display.asyncExec(() -> registerChanges(files));
+        }
+
+        private void registerChanges(List<ChangedFile> files)
+        {
+            if (disposed)
+                return;
+            List<IComparisonSession> sessions = sessions();
+            IQualifiedNameFilePathConverter converter = comparisonFilePathConverter();
+            for (ChangedFile file : files)
+            {
+                if (sessions.stream().noneMatch(session -> affects(session, null, file)))
+                    continue;
+                QualifiedName name = null;
+                try
+                {
+                    if (converter != null)
+                        name = converter.getFqn(file.path());
+                }
+                catch (RuntimeException | AssertionError e)
+                {
+                    Global.tempLogException(LOG, "file name: " + file.path(), e);
+                }
+                ChangedFile resolved = new ChangedFile(file.project(), file.path(), name == null ? null : name.toString());
+                boolean relevant = sessions.stream().anyMatch(session -> affects(session, null, resolved));
+                Global.tempLog(LOG, "delta: " + file.project().getName() + '/' + file.path()
+                    + " fqn=" + resolved.fqn() + " displayName=" + resolved.displayName() + " inScope=" + relevant);
+                if (relevant)
+                    changes.put(resolved, ++revision);
+            }
+            updateControls();
+        }
+
+        private static boolean affects(IComparisonSession session, TopComparisonNode top, ChangedFile file)
+        {
+            for (ComparisonSide side : ComparisonSide.values())
+            {
+                if (!isComparedProject(session, side, file))
+                    continue;
+                if (file.fqn() == null)
+                    return true;
+                if (top == null)
+                {
+                    if (session.isGlobalScope())
+                        return true;
+                    for (String fqn = file.fqn(); !fqn.isEmpty(); fqn = parentName(fqn))
+                        if (session.isInScope(fqn, side))
+                            return true;
+                    continue;
+                }
+                String fqn = top.getSymlink(side);
+                if (fqn != null && (file.fqn().equals(fqn) || file.fqn().startsWith(fqn + '.')
+                    || fqn.startsWith(file.fqn() + '.')))
+                    return true;
+            }
+            return false;
+        }
+
+        private static boolean isComparedProject(IComparisonSession session, ComparisonSide side, ChangedFile file)
+        {
+            return session.getDataSource(side) instanceof IActiveComparisonDataSource source
+                && file.project().equals(source.getProject());
+        }
+
+        private ChangedFile firstChangedMergeInput()
+        {
+            if (changes.isEmpty())
+                return null;
+            List<IComparisonSession> sessions = sessions();
+            for (ChangedFile file : changes.keySet())
+            {
+                for (IComparisonSession session : sessions)
+                {
+                    if (!affects(session, null, file))
+                        continue;
+                    try
+                    {
+                        Boolean selected = session.runComparisonTreeReadonlyTask(new AbstractBmTask<Boolean>(TITLE)
+                        {
+                            @Override
+                            public Boolean execute(IBmTransaction transaction, IProgressMonitor monitor)
+                            {
+                                return affectsMergeInput(session, file);
+                            }
+                        });
+                        Global.tempLog(LOG, "merge input: " + file.path() + " session=" + session.getId()
+                            + " checked=" + selected);
+                        if (!Boolean.FALSE.equals(selected))
+                            return file;
+                    }
+                    catch (RuntimeException e)
+                    {
+                        Global.tempLogException(LOG, "merge input: " + file.path(), e);
+                        return file;
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static boolean affectsMergeInput(IComparisonSession session, ChangedFile file)
+        {
+            if (file.fqn() == null)
+            {
+                return session.getRootNode() != null && session.getRootNode().getTopDescendants().stream()
+                    .anyMatch(top -> needsMerge(session, top));
+            }
+            for (ComparisonSide side : ComparisonSide.values())
+            {
+                if (!isComparedProject(session, side, file))
+                    continue;
+                for (String fqn = file.fqn(); !fqn.isEmpty(); fqn = parentName(fqn))
+                {
+                    TopComparisonNode top = session.getTopNode(fqn, side);
+                    if (top != null)
+                    {
+                        boolean selected = needsMerge(session, top);
+                        Global.tempLog(LOG, "merge match: " + file.path() + " side=" + side + " node=" + fqn
+                            + " exact=" + fqn.equals(file.fqn()) + " checked=" + selected);
+                        if (selected)
+                            return true;
+                        break;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static boolean needsMerge(IComparisonSession session, TopComparisonNode top)
+        {
+            return session.isInScope(top) && top.getMergeSettings() != null && top.getMergeSettings().isMustBeMerged();
+        }
+
+        private static String parentName(String fqn)
+        {
+            int dot = fqn.lastIndexOf('.');
+            return dot < 0 ? "" : fqn.substring(0, dot);
+        }
+
+        private boolean blocked(Object element)
+        {
+            if (changes.isEmpty())
+                return false;
+            if (updating || !(element instanceof IPartialModelNode node))
+                return true;
+            IComparisonSession session = node.getComparisonSession();
+            if (session == null)
+                return true;
+            TopComparisonNode top = null;
+            for (IPartialModelNode current = node; current != null; current = current.getParent())
+            {
+                if (current instanceof ProjectPartialModelNode)
+                    break;
+                ComparisonNode modelNode = current.retrieveComparisonNode();
+                if (modelNode != null)
+                {
+                    top = session.getTopNodeOf(modelNode);
+                    break;
+                }
+            }
+            TopComparisonNode owner = top;
+            return changes.keySet().stream().anyMatch(file -> affects(session, owner, file));
+        }
+
+        private void repaintMark(Object element)
+        {
+            if (element instanceof IPartialModelNode node)
+                viewer.setChecked(node, node.isChecked());
+        }
+
+        private void updateControls()
+        {
+            stale = !changes.isEmpty();
+            ToolBar bar = toolbar.getControl();
+            boolean hasAction = toolbar.find(KEY) != null;
+            int previousHeight = hasAction != stale && bar != null ? bar.getClientArea().height : -1;
+            if (stale)
+            {
+                ChangedFile first = changes.keySet().iterator().next();
+                String reason = "Сравнение устарело. Первый изменённый объект — " + first.displayName() + ".";
+                refresh.setToolTipText(TooltipText.wrap(bar, (updating ? "Выполняется пересчёт. " : "Обновить сравнение. ")
+                    + reason + Global.pluginSignForTooltip()));
+                refresh.setEnabled(!updating);
+                if (!hasAction)
+                {
+                    // Панель «Проблемы конфигурации» получает SWT.RIGHT от ToolBarManagerRenderer.
+                    // FormHeading создаёт штатную панель без этого бита. ToolBar.layoutItems читает его
+                    // при добавлении и удалении кнопок и сам применяет раскладку Win32.
+                    if (bar != null && "win32".equals(SWT.getPlatform()) && (bar.getStyle() & SWT.RIGHT) == 0)
+                    {
+                        Global.setField(bar, "style", Integer.valueOf(bar.getStyle() | SWT.RIGHT));
+                        addedRightStyle = (bar.getStyle() & SWT.RIGHT) != 0;
+                    }
+                    toolbar.insert(0, refreshContribution);
+                }
+                updateMergeButton(suspendedTree == null ? firstChangedMergeInput() : null);
+            }
+            else
+            {
+                if (hasAction)
+                {
+                    if (addedRightStyle && bar != null)
+                        Global.setField(bar, "style", Integer.valueOf(bar.getStyle() & ~SWT.RIGHT));
+                    addedRightStyle = false;
+                    toolbar.remove(KEY);
+                }
+                updateMergeButton(null);
+            }
+            if (hasAction != stale)
+            {
+                if (Global.getField(editor, "form") instanceof Form form && !form.isDisposed())
+                    form.updateToolBar();
+                else
+                    toolbar.update(true);
+                ToolBar rendered = toolbar.getControl();
+                ToolItem item = rendered == null ? null : Arrays.stream(rendered.getItems())
+                    .filter(candidate -> candidate.getData() == refreshContribution).findFirst().orElse(null);
+                Global.tempLog(LOG, "refresh toolbar: visible=" + stale + " previousHeight=" + previousHeight + " widget="
+                    + (item == null ? "none" : "index=" + rendered.indexOf(item) + " bounds=" + item.getBounds()
+                        + " toolbar=" + rendered.getClientArea() + " right=" + ((rendered.getStyle() & SWT.RIGHT) != 0)
+                        + " text=" + item.getText() + " image=" + (item.getImage() != null)));
+            }
+        }
+
+        private void updateMergeButton(ChangedFile changedMergeInput)
+        {
+            if (changedMergeInput == null && suspendedTree == null)
+            {
+                disposeMergeBlockTooltip();
+                if (blockedMergeButton != null && !blockedMergeButton.isDisposed())
+                {
+                    blockedMergeButton.setToolTipText(previousMergeTooltip);
+                    blockedMergeButton.setEnabled((previousMergeEnabled
+                        || Boolean.TRUE.equals(Global.getField(editor, "canMerge"))) && sessions().stream()
+                        .allMatch(session -> session.getStatus() == ComparisonProcessStatus.COMPARISON_PROCESS_FINISHED));
+                }
+                blockedMergeButton = null;
+                return;
+            }
+            if (!(Global.getField(editor, "mergeButton") instanceof Button merge) || merge.isDisposed())
+                return;
+            if (blockedMergeButton != merge)
+            {
+                disposeMergeBlockTooltip();
+                blockedMergeButton = merge;
+                previousMergeEnabled = merge.getEnabled();
+                previousMergeTooltip = merge.getToolTipText();
+                merge.setToolTipText(null);
+                mergeBlockTooltip = new MergeBlockTooltip(merge);
+            }
+            String message = suspendedTree != null ? "Выполняется пересчёт сравнения."
+                : "Изменён объект, помеченный к объединению — " + changedMergeInput.displayName() + ". Нажмите «Обновить».";
+            mergeBlockTooltip.tooltip.setMessage(TooltipText.wrap(merge, message + Global.pluginSignForTooltip()));
+            merge.setEnabled(false);
+        }
+
+        private void disposeMergeBlockTooltip()
+        {
+            if (mergeBlockTooltip != null)
+            {
+                mergeBlockTooltip.dispose();
+                mergeBlockTooltip = null;
+            }
+        }
+
+        private static final class MergeBlockTooltip
+        {
+            private final Button button;
+            private final Composite parent;
+            private final ToolTip tooltip;
+            private final Listener mouseListener = this::onMouse;
+
+            MergeBlockTooltip(Button button)
+            {
+                this.button = button;
+                parent = button.getParent();
+                tooltip = new ToolTip(button.getShell(), SWT.NONE);
+                tooltip.setAutoHide(true);
+                // Над отключённой кнопкой Windows направляет события мыши родителю.
+                addMouseListeners(parent);
+                addMouseListeners(button);
+                Global.tempLog(LOG, "merge tooltip: attached bounds=" + button.getBounds());
+            }
+
+            private void addMouseListeners(Control control)
+            {
+                control.addListener(SWT.MouseHover, mouseListener);
+                control.addListener(SWT.MouseMove, mouseListener);
+                control.addListener(SWT.MouseExit, mouseListener);
+            }
+
+            private void onMouse(Event event)
+            {
+                if (tooltip.isDisposed())
+                    return;
+                Point cursor = event.display.getCursorLocation();
+                boolean over = !button.isDisposed() && button.isVisible() && !button.isEnabled()
+                    && button.getBounds().contains(parent.toControl(cursor));
+                if (!over)
+                    tooltip.setVisible(false);
+                else if (event.type == SWT.MouseHover)
+                {
+                    tooltip.setLocation(cursor.x, cursor.y + 16);
+                    tooltip.setVisible(true);
+                    Global.tempLog(LOG, "merge tooltip: hover on " + event.widget.getClass().getSimpleName()
+                        + " visible=" + tooltip.getVisible());
+                }
+            }
+
+            void dispose()
+            {
+                for (Control control : List.of(parent, button))
+                {
+                    if (control.isDisposed())
+                        continue;
+                    control.removeListener(SWT.MouseHover, mouseListener);
+                    control.removeListener(SWT.MouseMove, mouseListener);
+                    control.removeListener(SWT.MouseExit, mouseListener);
+                }
+                if (!tooltip.isDisposed())
+                    tooltip.dispose();
+            }
+        }
+
+        private List<?> artifacts()
+        {
+            return Global.getField(editor, "comparisonArtifactsList") instanceof List<?> list ? list : List.of();
+        }
+
+        private List<IComparisonSession> sessions()
+        {
+            return artifacts().stream().map(artifact -> Global.getField(artifact, "session"))
+                .filter(IComparisonSession.class::isInstance).map(IComparisonSession.class::cast).toList();
+        }
+
+        private void start()
+        {
+            if (disposed || changes.isEmpty() || updating)
+                return;
+            List<?> previous = List.copyOf(artifacts());
+            List<IComparisonSession> sessions = new ArrayList<>();
+            for (Object artifact : previous)
+            {
+                if (!(Global.getField(artifact, "session") instanceof IComparisonSession session)
+                    || session.getStatus() != ComparisonProcessStatus.COMPARISON_PROCESS_FINISHED)
+                {
+                    fail("Предыдущее сравнение ещё выполняется.", null);
+                    return;
+                }
+                sessions.add(session);
+            }
+            if (sessions.isEmpty())
+            {
+                Global.tempLog(LOG, "start: no comparison sessions, editor artifacts=" + previous.size());
+                fail("Не удалось получить настройки объединения.", null);
+                return;
+            }
+            long requestedRevision = revision;
+            List<ChangedFile> requestedFiles = List.copyOf(changes.keySet());
+            boolean inPlace = sessions.stream().anyMatch(ComparisonRefresh::hasOverlaySource);
+            if (inPlace && manager.hasActiveComparison())
+            {
+                fail("Дождитесь завершения текущего пересчёта и нажмите «Обновить».", null);
+                return;
+            }
+            updating = true;
+            if (inPlace)
+            {
+                try
+                {
+                    suspendOverlayTree(previous);
+                }
+                catch (RuntimeException e)
+                {
+                    fail("Не удалось подготовить дерево к обновлению.", e);
+                    return;
+                }
+            }
+            updateControls();
+            Global.tempLog(LOG, "start: revision=" + requestedRevision + " sessions=" + sessions.size() + " overlay=" + inPlace);
+            Job.create(TITLE, monitor ->
+            {
+                Path archive = null;
+                try
+                {
+                    Path temp = Activator.getDefault().getStateLocation().append(".tmp").toFile().toPath(); //$NON-NLS-1$
+                    archive = Files.createTempFile(Files.createDirectories(temp), "compare-refresh-", ".zip"); //$NON-NLS-1$ //$NON-NLS-2$
+                    List<CompareMergeProcessDescriptor> descriptors = new ArrayList<>();
+                    Map<IComparisonSession, Map<String, EClass>> updates = new LinkedHashMap<>();
+                    if (inPlace)
+                    {
+                        for (IComparisonSession session : sessions)
+                            updates.put(session, resolveOverlayUpdates(session, requestedFiles));
+                    }
+                    for (IComparisonSession session : sessions)
+                    {
+                        ComparisonProcessHandle old = session.getHandle();
+                        if (inPlace && updates.get(session).isEmpty())
+                            continue;
+                        Global.tempLog(LOG, "export begin: session=" + session.getId() + " manager="
+                            + manager.getClass().getName() + " handle=" + old.hashCode());
+                        manager.serializeMergeSettings(List.of(old), archive.toString());
+                        Global.tempLog(LOG, "import begin: session=" + session.getId() + " bytes=" + Files.size(archive));
+                        var restored = manager.deserializeMergeSettings(old, archive.toString());
+                        if (restored == null)
+                            throw new IOException("EDT returned no merge settings for comparison " + session.getId());
+                        Global.tempLog(LOG, "import done: session=" + session.getId() + " global=" + session.isGlobalScope());
+                        if (inPlace)
+                        {
+                            if (disposed || session.getStatus() != ComparisonProcessStatus.COMPARISON_PROCESS_FINISHED)
+                                throw new IllegalStateException("The current comparison is busy");
+                            IComparisonProcessSettings settings = session.getSettings();
+                            settings.setRestoredMergeSettings(restored);
+                            bindImportedSettingsAncestors(session, settings.getMergeSettingsModel(), updates.get(session).keySet());
+                            for (var entry : updates.get(session).entrySet())
+                            {
+                                boolean scheduled = Global.invokeVoid(session, "mainTopObjectUpdated", entry.getKey(), entry.getValue());
+                                Global.tempLog(LOG, "overlay update: session=" + session.getId() + " owner=" + entry.getKey()
+                                    + " eClass=" + entry.getValue().getName() + " scheduled=" + scheduled);
+                                if (!scheduled)
+                                    throw new IllegalStateException("Unable to schedule EDT comparison for " + entry.getKey());
+                            }
+                            pruneRemovedMarks(session);
+                            descriptors.add(new CompareMergeProcessDescriptor(old, settings));
+                            continue;
+                        }
+                        IComparisonProcessSettings settings = copySettings(session.getSettings());
+                        settings.setRestoredMergeSettings(restored);
+                        ComparisonProcessHandle fresh = new ComparisonProcessHandle(old.getMainDescriptor(),
+                            old.getOtherDescriptor(), old.getCommonAncestorDescriptor(), new RefreshScope(old.getFullScope()));
+                        if (old.equals(fresh) || fresh.equals(old) || old.hashCode() == fresh.hashCode()
+                            || manager.getComparisonSession(fresh) != null)
+                            throw new IllegalStateException("The new comparison handle is already registered");
+                        descriptors.add(new CompareMergeProcessDescriptor(fresh, settings));
+                    }
+                    if (!display.isDisposed())
+                        display.asyncExec(() ->
+                        {
+                            if (descriptors.isEmpty())
+                            {
+                                fail("Не удалось найти изменённые объекты в сравнении.", null);
+                                return;
+                            }
+                            launch(descriptors, inPlace,
+                                inPlace ? () -> finishOverlayUpdate(descriptors, requestedRevision)
+                                    : () -> publish(previous, descriptors, requestedRevision));
+                        });
+                }
+                catch (IllegalArgumentException e)
+                {
+                    if (!display.isDisposed())
+                        display.asyncExec(() -> fail("Не удалось определить ветку изменённого файла для обновления.", e));
+                }
+                catch (Exception | LinkageError e)
+                {
+                    if (!display.isDisposed())
+                        display.asyncExec(() -> fail("Не удалось перенести настройки объединения.", e));
+                    else
+                        Global.tempLogException(LOG, "merge settings transfer", e);
+                }
+                finally
+                {
+                    if (archive != null)
+                    {
+                        try
+                        {
+                            Files.deleteIfExists(archive);
+                        }
+                        catch (IOException e)
+                        {
+                            Global.tempLogException(LOG, "merge settings archive cleanup", e);
+                        }
+                    }
+                }
+                return Status.OK_STATUS;
+            }).schedule();
+        }
+
+        private static boolean hasOverlaySource(IComparisonSession session)
+        {
+            List<IComparisonDataSource> sources = Arrays.stream(ComparisonSide.values()).map(session::getDataSource)
+                .filter(java.util.Objects::nonNull).toList();
+            // У наложения, построенного на IDtProject, isOverlayOf по контракту EDT возвращает false.
+            boolean overlay = sources.stream().anyMatch(source -> source.getClass().getName()
+                .equals("com._1c.g5.v8.dt.internal.compare.datasource.OverlayComparisonDataSource") //$NON-NLS-1$
+                || sources.stream().anyMatch(base -> base != source && source.isOverlayOf(base)));
+            Global.tempLog(LOG, "comparison sources: session=" + session.getId() + " overlay=" + overlay
+                + " types=" + sources.stream().map(source -> source.getClass().getName()).toList());
+            return overlay;
+        }
+
+        private static Map<String, EClass> resolveOverlayUpdates(IComparisonSession session, List<ChangedFile> files)
+        {
+            return session.runComparisonTreeReadonlyTask(new AbstractBmTask<Map<String, EClass>>(TITLE)
+            {
+                @Override
+                public Map<String, EClass> execute(IBmTransaction transaction, IProgressMonitor monitor)
+                {
+                    Map<String, EClass> result = new LinkedHashMap<>();
+                    for (ChangedFile file : files)
+                    {
+                        if (!affects(session, null, file))
+                            continue;
+                        boolean found = false;
+                        if (file.fqn() != null)
+                        {
+                            for (ComparisonSide side : ComparisonSide.values())
+                            {
+                                if (!isComparedProject(session, side, file))
+                                    continue;
+                                for (String fqn = file.fqn(); !fqn.isEmpty(); fqn = parentName(fqn))
+                                {
+                                    TopComparisonNode top = session.getTopNode(fqn, side);
+                                    if (top == null || top.getMainSymlink() == null)
+                                        continue;
+                                    var type = session.getMatchedObjectsEClass(top);
+                                    if (type == null || !MdClassPackage.Literals.MD_OBJECT.isSuperTypeOf(type))
+                                        continue;
+                                    result.put(top.getMainSymlink(), type);
+                                    Global.tempLog(LOG, "overlay target: " + file.path() + " side=" + side
+                                        + " owner=" + top.getMainSymlink() + " type=" + type.getName());
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!found)
+                            throw new IllegalArgumentException("No matched metadata owner: " + file.path());
+                    }
+                    return result;
+                }
+            });
+        }
+
+        private void suspendOverlayTree(List<?> artifacts)
+        {
+            suspendedTree = new OverlayTreeState(viewer.getInput(), TreePosition.capture(tree), artifacts);
+            viewer.setInput(null);
+            for (Object artifact : artifacts)
+            {
+                if (Global.getField(artifact, "session") instanceof IComparisonSession session
+                    && Global.getField(artifact, "treeListener") instanceof IComparisonSession.IComparisonTreeListener listener)
+                    session.removeComparisonTreeListener(listener);
+                if (Global.getField(artifact, "receivedEvents") instanceof List<?> events)
+                    synchronized (events)
+                    {
+                        events.clear();
+                    }
+            }
+            Global.tempLog(LOG, "overlay tree detached: artifacts=" + artifacts.size() + " input=" + viewer.getInput());
+        }
+
+        private void restoreOverlayTree()
+        {
+            OverlayTreeState state = suspendedTree;
+            if (state == null)
+                return;
+            for (Object artifact : state.artifacts())
+            {
+                if (!Global.setFieldForce(artifact, "partialModel", null)
+                    || !Global.setFieldForce(artifact, "viewModelCreated", Boolean.FALSE)
+                    || !Global.invokeVoid(editor, "createPartialModelIfNecessary", artifact))
+                    throw new IllegalStateException("Unable to rebuild comparison tree after refresh");
+            }
+            Object search = Global.getField(editor, "searchEngineMediator");
+            for (Object artifact : state.artifacts())
+            {
+                if (!Global.invokeVoid(editor, "handleComparisonProcessInitializationFinished", artifact))
+                    throw new IllegalStateException("Unable to reattach the comparison tree listener");
+                if (search != null && Global.getField(artifact, "session") instanceof IComparisonSession session)
+                    Global.invokeVoid(search, "refreshInputForRoot", session);
+            }
+            view.setInput(state.input());
+            boolean visibleBeforeRefresh = tree.isVisible();
+            // refresh() также обновляет StackLayout панели и убирает заглушку пустого дерева.
+            view.refresh();
+            state.position().restore(viewer);
+            Global.tempLog(LOG, "overlay tree reattached: artifacts=" + state.artifacts().size()
+                + " roots=" + tree.getItemCount() + " treeVisible=" + visibleBeforeRefresh + "->" + tree.isVisible()
+                + " selected=" + viewer.getSelection());
+            suspendedTree = null;
+        }
+
+        private static void bindImportedSettingsAncestors(IComparisonSession session, IMergeSettingsModel model,
+            Set<String> owners)
+        {
+            if (model == null)
+                throw new IllegalStateException("EDT did not install the imported comparison settings");
+            // MergeSettingsTree ищет дочерние настройки в уже сопоставленном родителе. При полном
+            // сравнении EDT проходит путь от корня сама, при пересчёте ветки нужно начать с её предков.
+            Boolean bound = session.runComparisonTreeReadonlyTask(new AbstractBmTask<Boolean>(TITLE)
+            {
+                @Override
+                public Boolean execute(IBmTransaction transaction, IProgressMonitor monitor)
+                {
+                    for (String owner : owners)
+                    {
+                        ComparisonNode node = session.getTopNode(owner, ComparisonSide.MAIN);
+                        Deque<ComparisonNode> path = new ArrayDeque<>();
+                        for (ComparisonNode ancestor = node; ancestor != null; ancestor = ancestor.getParent())
+                            path.addFirst(ancestor);
+                        for (ComparisonNode ancestor : path)
+                            model.hasSettingsUnderTree(ancestor, session);
+                        Global.tempLog(LOG, "import binding: session=" + session.getId() + " owner=" + owner
+                            + " depth=" + path.size() + " hasSettings=" + (node != null && model.hasSettingsUnderTree(node, session)));
+                    }
+                    return Boolean.TRUE;
+                }
+            });
+            if (!Boolean.TRUE.equals(bound))
+                throw new IllegalStateException("Unable to bind the imported comparison settings to the existing tree");
+        }
+
+        private static void pruneRemovedMarks(IComparisonSession session)
+        {
+            Set<Long> tracked = CompareConfigUndoSupport.copyMarkedNodes(session);
+            List<Long> removed = session.runComparisonTreeReadonlyTask(new AbstractBmTask<List<Long>>(TITLE)
+            {
+                @Override
+                public List<Long> execute(IBmTransaction transaction, IProgressMonitor monitor)
+                {
+                    return tracked.stream().filter(id -> transaction.getObjectById(id) == null).toList();
+                }
+            });
+            if (removed == null)
+                throw new IllegalStateException("Unable to verify existing comparison marks");
+            Object store = Global.getField(session, "comparisonProcessStore");
+            synchronized (Global.getField(store, "lock"))
+            {
+                CompareConfigUndoSupport.markedNodes(session).removeAll(removed);
+            }
+            Global.tempLog(LOG, "overlay marks: session=" + session.getId() + " tracked=" + tracked.size()
+                + " removed=" + removed.size());
+        }
+
+        private record OverlayTreeState(Object input, TreePosition position, List<?> artifacts) {}
+
+        private void finishOverlayUpdate(List<CompareMergeProcessDescriptor> descriptors, long requestedRevision)
+        {
+            if (disposed)
+                return;
+            try
+            {
+                for (CompareMergeProcessDescriptor descriptor : descriptors)
+                {
+                    ComparisonProcessStatus status = manager.getStatus(descriptor.getHandle());
+                    if (status != ComparisonProcessStatus.COMPARISON_PROCESS_FINISHED)
+                        throw new IllegalStateException("Comparison did not finish: " + status);
+                }
+                restoreOverlayTree();
+                CompareConfigUndoSupport undo = CompareConfigUndoSupport.get(viewer);
+                if (undo != null)
+                    undo.failed();
+                Global.tempLog(LOG, "overlay update done: selection=" + viewer.getSelection());
+                changes.values().removeIf(value -> value <= requestedRevision);
+                updating = false;
+                updateControls();
+            }
+            catch (RuntimeException e)
+            {
+                fail("Не удалось обновить сравнение.", e);
+            }
+        }
+
+        private static IComparisonProcessSettings copySettings(IComparisonProcessSettings original)
+        {
+            var builder = ComparisonProcessSettings.builder(original.getMatchingStrategy())
+                .correspondences(original.getCorrespondences()).mergeSettingsModel(original.getMergeSettingsModel())
+                .mergeWithInfobase(original.isMergeWithInfobase())
+                .mainSideModifiedObjectsTrie(original.getMainSideModifiedObjectsTrie())
+                .otherSideModifiedObjectsTrie(original.getOtherSideModifiedObjectsTrie())
+                .mainSideObjectsDeletionAllowed(original.isMainSideObjectsDeletionAllowed())
+                .parseBslModuleStructure(original.isParseBslModuleStructure())
+                .mergeObjectsContent(original.isMergeObjectsContent()).mergeReadOnlyObjects(original.isMergeReadOnlyObjects())
+                .skipCheckFeatureChanges(original.isIgnoreDoubleChanges())
+                .avoidExternalMergeToolSupport(original.isAvoidExternalMergeToolSupport());
+            original.getComparisonTreeFilters().forEach(builder::addComparisonTreeFilter);
+            IComparisonProcessSettings copy = builder.build();
+            copy.setIntegrationSettingsName(original.getIntegrationSettingsName());
+            copy.setPlatformSupplySettingsFileName(original.getPlatformSupplySettingsFileName());
+            return copy;
+        }
+
+        private void launch(List<CompareMergeProcessDescriptor> descriptors, boolean inPlace, Runnable finished)
+        {
+            if (disposed)
+                return;
+            CompareMergeProcessBatch batch = new CompareMergeProcessBatch(descriptors);
+            IComparisonManager.ICompareMergeStatusListener listener = new IComparisonManager.ICompareMergeStatusListener()
+            {
+                @Override
+                public void statusChanged(ComparisonProcessHandle handle, ComparisonProcessStatus status)
+                {
+                    if (descriptors.stream().anyMatch(descriptor -> descriptor.getHandle().equals(handle)))
+                        Global.tempLog(LOG, "status: " + handle.hashCode() + ' ' + status);
+                }
+
+                @Override
+                public void statusChanged(CompareMergeProcessBatch candidate, CompareMergeProcessBatchStatus status)
+                {
+                    if (candidate != batch)
+                        return;
+                    Global.tempLog(LOG, "batch: " + status);
+                    if (status == CompareMergeProcessBatchStatus.COMPARISON_FINISHED)
+                    {
+                        manager.removeStatusListener(this);
+                        if (!inPlace && !display.isDisposed())
+                            display.asyncExec(finished);
+                        else if (!inPlace)
+                            stopLater(descriptors.stream().map(CompareMergeProcessDescriptor::getHandle).toList());
+                    }
+                }
+            };
+            manager.addStatusListener(listener);
+            try
+            {
+                if (inPlace)
+                    MergeImportNotifications.finishImportBeforeReconnect(batch, finished);
+                manager.startComparison(batch);
+            }
+            catch (RuntimeException e)
+            {
+                manager.removeStatusListener(listener);
+                if (inPlace)
+                    MergeImportNotifications.cancelReconnect(batch);
+                else
+                    stopLater(descriptors.stream().map(CompareMergeProcessDescriptor::getHandle).toList());
+                fail("Не удалось запустить сравнение.", e);
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        private void publish(List<?> previous, List<CompareMergeProcessDescriptor> descriptors, long requestedRevision)
+        {
+            List<ComparisonProcessHandle> handles = descriptors.stream().map(CompareMergeProcessDescriptor::getHandle).toList();
+            if (disposed)
+            {
+                stopLater(handles);
+                return;
+            }
+            List<Object> artifacts = (List<Object>) artifacts();
+            List<Object> replacement = new ArrayList<>();
+            List<IComparisonSession> sessions = new ArrayList<>();
+            TreePosition position = TreePosition.capture(tree);
+            Object oldSearch = Global.getField(editor, "searchEngineMediator");
+            Object newSearch = null;
+            boolean swapped = false;
+            try
+            {
+                if (!artifacts.equals(previous))
+                    throw new IllegalStateException("The comparison model changed during refresh");
+                if (Boolean.TRUE.equals(Global.getField(editor, "mergeStarted")) || sessions().stream()
+                    .anyMatch(session -> session.getStatus() != ComparisonProcessStatus.COMPARISON_PROCESS_FINISHED))
+                    throw new IllegalStateException("The current comparison is busy");
+                for (int i = 0; i < handles.size(); i++)
+                {
+                    IComparisonSession session = manager.getComparisonSession(handles.get(i));
+                    if (session == null || session.getStatus() != ComparisonProcessStatus.COMPARISON_PROCESS_FINISHED)
+                        throw new IllegalStateException("Comparison did not finish: " + manager.getStatus(handles.get(i)));
+                    sessions.add(session);
+                    var constructor = previous.get(i).getClass().getDeclaredConstructor(editor.getClass());
+                    constructor.setAccessible(true);
+                    Object artifact = constructor.newInstance(editor);
+                    if (!Global.setFieldForce(artifact, "session", session)
+                        || !Global.setFieldForce(artifact, "handle", handles.get(i))
+                        || !Global.setFieldForce(artifact, "lastStatus", session.getStatus())
+                        || !Global.invokeVoid(artifact, "setSettings", descriptors.get(i).getSettings())
+                        || !Global.invokeVoid(editor, "createPartialModelIfNecessary", artifact))
+                        throw new IllegalStateException("Unable to initialize the new editor model");
+                    replacement.add(artifact);
+                }
+                if (oldSearch != null)
+                {
+                    var constructor = oldSearch.getClass().getConstructor(List.class);
+                    newSearch = constructor.newInstance(sessions);
+                    if (Global.getField(oldSearch, "treeFilters") instanceof List<?> filters)
+                        Global.invokeVoid(newSearch, "setTreeFilters", List.copyOf(filters));
+                    Global.invokeVoid(newSearch, "setTreeReadyForSearch", true);
+                }
+                viewer.setSelection(StructuredSelection.EMPTY);
+                tree.setRedraw(false);
+                swapped = true;
+                for (int i = 0; i < replacement.size(); i++)
+                {
+                    Object artifact = replacement.get(i);
+                    artifacts.set(i, artifact);
+                    Global.invokeVoid(editor, "handleComparisonProcessInitializationFinished", artifact);
+                    Global.invokeVoid(editor, "addFilterBySubsystemsToComparisonSession", artifact);
+                }
+                if (newSearch != null && (!Global.setFieldForce(editor, "searchEngineMediator", newSearch)
+                    || !Global.invokeVoid(view, "setComparisonTreeSearchEngineMediator", newSearch)))
+                    throw new IllegalStateException("Unable to connect search to the new comparison model");
+                view.refresh();
+                position.restore(viewer);
+                CompareConfigMultiMarkSupport multiMark = CompareConfigMultiMarkSupport.get(tree);
+                if (multiMark != null)
+                    multiMark.clearSelectionHighlight();
+                Global.tempLog(LOG, "publish: sessions=" + sessions.stream().map(IComparisonSession::getId).toList()
+                    + " selected=" + viewer.getSelection() + " expanded=" + position.expanded().size());
+            }
+            catch (ReflectiveOperationException | RuntimeException e)
+            {
+                if (swapped)
+                {
+                    for (int i = 0; i < previous.size(); i++)
+                        artifacts.set(i, previous.get(i));
+                    if (oldSearch != null)
+                    {
+                        Global.setFieldForce(editor, "searchEngineMediator", oldSearch);
+                        Global.invokeVoid(view, "setComparisonTreeSearchEngineMediator", oldSearch);
+                    }
+                    try
+                    {
+                        view.refresh();
+                        position.restore(viewer);
+                    }
+                    catch (RuntimeException restoreError)
+                    {
+                        e.addSuppressed(restoreError);
+                    }
+                }
+                if (newSearch != null)
+                    Global.invokeVoid(newSearch, "dispose");
+                stopLater(handles);
+                fail("Не удалось обновить сравнение.", e);
+                return;
+            }
+            finally
+            {
+                if (swapped && !tree.isDisposed())
+                    tree.setRedraw(true);
+            }
+            if (oldSearch != null)
+                Global.invokeVoid(oldSearch, "dispose");
+            List<ComparisonProcessHandle> retired = new ArrayList<>();
+            for (Object artifact : previous)
+            {
+                if (Global.getField(artifact, "session") instanceof IComparisonSession session)
+                {
+                    if (Global.getField(artifact, "treeListener") instanceof IComparisonSession.IComparisonTreeListener listener)
+                        session.removeComparisonTreeListener(listener);
+                    retired.add(session.getHandle());
+                }
+            }
+            CompareConfigUndoSupport undo = CompareConfigUndoSupport.get(viewer);
+            if (undo != null)
+                undo.failed();
+            stopLater(retired);
+            changes.values().removeIf(value -> value <= requestedRevision);
+            updating = false;
+            updateControls();
+        }
+
+        private void stopLater(List<ComparisonProcessHandle> handles)
+        {
+            Job.create(TITLE, monitor ->
+            {
+                for (ComparisonProcessHandle handle : handles)
+                {
+                    try
+                    {
+                        manager.stop(handle);
+                    }
+                    catch (RuntimeException e)
+                    {
+                        Global.tempLogException(LOG, "retire comparison " + handle.hashCode(), e);
+                    }
+                }
+                return Status.OK_STATUS;
+            }).schedule();
+        }
+
+        private void fail(String message, Throwable error)
+        {
+            if (error == null)
+                Global.tempLog(LOG, message);
+            else
+                Global.tempLogException(LOG, message, error);
+            if (disposed)
+                return;
+            if (suspendedTree != null)
+            {
+                try
+                {
+                    restoreOverlayTree();
+                }
+                catch (RuntimeException restoreError)
+                {
+                    Global.tempLogException(LOG, "overlay tree restoration after failure", restoreError);
+                }
+            }
+            updating = false;
+            updateControls();
+            ToastNotification.show(TITLE, message, 5000);
+        }
+
+        private record ChangedFile(IProject project, String path, String fqn)
+        {
+            String displayName()
+            {
+                if (fqn == null)
+                    return path;
+                String[] parts = fqn.split("\\.", -1); //$NON-NLS-1$
+                // Чередуются типы и имена. Последний сегмент может быть типом модуля без собственного имени.
+                for (int i = 0; i < parts.length; i += 2)
+                    parts[i] = MdTypeMapping.ru(parts[i]);
+                return String.join(".", parts); //$NON-NLS-1$
+            }
+        }
+
+        /** Область с отдельным ключом в EDT. Состав объектов и исключения берутся из исходной области. */
+        private static final class RefreshScope extends ComparisonScope
+        {
+            private final ComparisonScope scope;
+
+            RefreshScope(ComparisonScope original)
+            {
+                super(List.of(UUID.randomUUID().toString()), List.of());
+                scope = new ComparisonScope(original.getInputScope(ComparisonSide.MAIN),
+                    original.getInputScope(ComparisonSide.OTHER), original.getInputScope(ComparisonSide.COMMON_ANCESTOR),
+                    original.getExclusions(), original.isLockRemovableObjects());
+                for (ComparisonSide side : ComparisonSide.values())
+                    for (String fqn : original.getExtendedScope(side))
+                        scope.extendScope(fqn, side);
+            }
+
+            @Override public List<String> getScope(ComparisonSide side) { return scope.getScope(side); }
+            @Override public List<String> getInputScope(ComparisonSide side) { return scope.getInputScope(side); }
+            @Override public List<String> getExtendedScope(ComparisonSide side) { return scope.getExtendedScope(side); }
+            @Override public Set<String> getExclusions() { return scope.getExclusions(); }
+            @Override public boolean isLockRemovableObjects() { return scope.isLockRemovableObjects(); }
+            @Override public void extendScope(String fqn, ComparisonSide side) { scope.extendScope(fqn, side); }
+        }
+
+        private record TreePosition(List<List<String>> expanded, List<String> selection, List<String> top)
+        {
+            static TreePosition capture(Tree tree)
+            {
+                List<List<String>> expanded = new ArrayList<>();
+                captureExpanded(tree.getItems(), expanded);
+                TreeItem[] selection = tree.getSelection();
+                return new TreePosition(expanded, path(selection.length == 0 ? null : selection[0]), path(tree.getTopItem()));
+            }
+
+            private static void captureExpanded(TreeItem[] items, List<List<String>> paths)
+            {
+                for (TreeItem item : items)
+                    if (item.getExpanded())
+                    {
+                        paths.add(path(item));
+                        captureExpanded(item.getItems(), paths);
+                    }
+            }
+
+            private static List<String> path(TreeItem item)
+            {
+                List<String> result = new ArrayList<>();
+                for (TreeItem current = item; current != null; current = current.getParentItem())
+                    result.add(key(current));
+                Collections.reverse(result);
+                return result;
+            }
+
+            private static String key(TreeItem item)
+            {
+                Object element = item.getData();
+                return (element == null ? "" : element.getClass().getName()) + '\0' + item.getText(0);
+            }
+
+            void restore(CheckboxTreeViewer viewer)
+            {
+                Tree tree = viewer.getTree();
+                for (List<String> path : expanded)
+                {
+                    TreeItem item = find(tree, path, false);
+                    if (item != null && item.getData() != null)
+                        viewer.setExpandedState(item.getData(), true);
+                }
+                TreeItem selected = find(tree, selection, true);
+                if (selected != null && selected.getData() != null)
+                    viewer.setSelection(new StructuredSelection(selected.getData()), true);
+                TreeItem firstVisible = find(tree, top, true);
+                if (firstVisible != null)
+                    tree.setTopItem(firstVisible);
+            }
+
+            private static TreeItem find(Tree tree, List<String> path, boolean nearest)
+            {
+                TreeItem parent = null;
+                TreeItem[] items = tree.getItems();
+                for (String segment : path)
+                {
+                    TreeItem found = null;
+                    for (TreeItem item : items)
+                        if (segment.equals(key(item)))
+                        {
+                            if (found != null)
+                                return nearest ? parent : null;
+                            found = item;
+                        }
+                    if (found == null)
+                        return nearest ? parent : null;
+                    parent = found;
+                    items = parent.getItems();
+                }
+                return parent;
+            }
+        }
     }
 
     // ---- Получение Tree из редактора ----
@@ -2673,9 +4260,15 @@ public class CompareConfigMenuHook implements IStartup
 
         private void applyMarkGroup(CheckboxTreeViewer ctv, boolean checked)
         {
+            boolean notified = false;
             for (IPartialModelNode node : absorbDescendants())
             {
                 if (!node.isCheckable()) continue;
+                if (notified ? ComparisonRefresh.blocks(tree, node) : ComparisonRefresh.blocksMark(tree, node))
+                {
+                    notified = true;
+                    continue;
+                }
                 ctv.setChecked(node, checked);
                 fireCheckStateChanged(ctv, node, checked);
             }
@@ -3214,6 +4807,12 @@ public class CompareConfigMenuHook implements IStartup
                 viewer.removeCheckStateListener(delegate);
             viewer.addCheckStateListener(event ->
             {
+                if (ComparisonRefresh.blocksMark(tree, event.getElement()))
+                {
+                    if (event.getElement() instanceof IPartialModelNode node)
+                        viewer.setChecked(node, node.isChecked());
+                    return;
+                }
                 Runnable notify = () -> delegates.forEach(listener -> listener.checkStateChanged(event));
                 // После установки filter-aware хука он сам записывает фактическую BM-фазу.
                 if (Boolean.TRUE.equals(viewer.getData(
@@ -3576,6 +5175,8 @@ public class CompareConfigMenuHook implements IStartup
 
         private void undo()
         {
+            if (ComparisonRefresh.blocksMark(viewer.getTree(), null))
+                return;
             try
             {
                 undoLast();
@@ -3777,7 +5378,8 @@ public class CompareConfigMenuHook implements IStartup
             @Override
             public void run()
             {
-                record(support.viewer, original::run);
+                if (!ComparisonRefresh.blocksMark(support.viewer.getTree(), null))
+                    record(support.viewer, original::run);
             }
         }
     }
@@ -5410,7 +7012,8 @@ public class CompareConfigMenuHook implements IStartup
                 @Override
                 public void run()
                 {
-                    CompareConfigUndoSupport.group(ctv, this::runGroup);
+                    if (!ComparisonRefresh.blocksMark(ctv.getTree(), null))
+                        CompareConfigUndoSupport.group(ctv, this::runGroup);
                 }
 
                 private void runGroup()
@@ -5459,6 +7062,12 @@ public class CompareConfigMenuHook implements IStartup
                 @Override
                 public void checkStateChanged(CheckStateChangedEvent event)
                 {
+                    if (ComparisonRefresh.blocksMark(ctv.getTree(), event.getElement()))
+                    {
+                        if (event.getElement() instanceof IPartialModelNode node)
+                            ctv.setChecked(node, node.isChecked());
+                        return;
+                    }
                     CompareConfigUndoSupport.group(ctv, () -> checkGroup(event));
                 }
 
@@ -7616,6 +9225,8 @@ public class CompareConfigMenuHook implements IStartup
          */
         private static void openMergeSettings(IEditorPart editor, IPartialModelNode node, Shell shell)
         {
+            if (ComparisonRefresh.blocks(editor, node))
+                return;
             Object artifacts = resolveComparisonArtifacts(editor, node);
             if (artifacts == null)
                 return;

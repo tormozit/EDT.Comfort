@@ -80,6 +80,7 @@ import org.eclipse.xtext.ui.editor.contentassist.ConfigurableCompletionProposal;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 
 import com._1c.g5.v8.dt.bsl.model.BslContextDefMethod;
+import com._1c.g5.v8.dt.bsl.model.BslContextDefMockMethod;
 import com._1c.g5.v8.dt.bsl.model.DeclareStatement;
 import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.ExplicitVariable;
@@ -1884,12 +1885,15 @@ final class BslExpectedTypePremiums
                 if (parameter != null)
                 {
                     types.addAll(parameter.getType());
-                    // Экспортный метод общего модуля: тип параметра — у его метода в модуле.
-                    com._1c.g5.v8.dt.bsl.model.Method source = types.isEmpty()
+                    // Временная сигнатура EDT содержит Param1 и т. п. Имя есть в объявлении метода.
+                    boolean mock = method instanceof BslContextDefMockMethod;
+                    var source = mock || types.isEmpty()
                         ? ParamHintHtmlModifier.ParameterSeeLinks.sourceMethod(method) : null;
-                    if (source != null && source.getFormalParams().size() > index)
-                        types.addAll(formalParameterTypes(source, source.getFormalParams().get(index)));
-                    String name = parameterName(parameter);
+                    FormalParam formal = source != null && source.getFormalParams().size() > index
+                        ? source.getFormalParams().get(index) : null;
+                    if (types.isEmpty() && formal != null)
+                        types.addAll(formalParameterTypes(source, formal));
+                    String name = mock ? nullToEmpty(formal != null ? formal.getName() : null) : parameterName(parameter);
                     return new CallExpectation(types, name, "", //$NON-NLS-1$
                         containsIgnoreCase(typeNames(types), BOOLEAN)
                             ? ParamHintHtmlModifier.booleanParameterDefault(method, index, name) : null);

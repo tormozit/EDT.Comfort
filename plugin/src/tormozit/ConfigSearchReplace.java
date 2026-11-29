@@ -791,8 +791,7 @@ public final class ConfigSearchReplace
             int count = refactoring.matchCount();
             int owners = refactoring.ownerCount();
             Label description = new Label(result, SWT.NONE);
-            description.setText("Будет заменено " + count + " " + Global.russianPlural(count, "вхождение", "вхождения", "вхождений") //$NON-NLS-1$ //$NON-NLS-2$
-                + " в " + owners + " " + Global.russianPlural(owners, "объекте", "объектах", "объектах") + "."); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            description.setText("Будут заменены вхождения (" + count + ") в объектах (" + owners + ")."); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             description.setLayoutData(new GridData(SWT.BEGINNING, SWT.CENTER, false, false, 2, 1));
 
             new Label(result, SWT.NONE).setText("Найти:");

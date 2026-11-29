@@ -57,8 +57,7 @@ public final class FormXmlPatcher
         {
             String message = fixedCount == 0
                 ? "Проблем, требующих исправления, не найдено" //$NON-NLS-1$
-                : "Исправлено " + fixedCount + " выгруженных xml " //$NON-NLS-1$ //$NON-NLS-2$
-                    + Global.russianPlural(fixedCount, "файл", "файла", "файлов"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                : "Исправлены выгруженные XML-файлы (" + fixedCount + ")"; //$NON-NLS-1$ //$NON-NLS-2$
             if (errorCount > 0)
                 message += "\nОшибок при исправлении: " + errorCount; //$NON-NLS-1$
             ToastNotification.show(TOAST_TITLE, message, 6_000);

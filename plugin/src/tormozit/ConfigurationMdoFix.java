@@ -286,9 +286,7 @@ public final class ConfigurationMdoFix
         // parentShell — кликабельность поверх modal Deploy/Export (см. ToastNotification).
         display.asyncExec(() ->
         {
-            String message = "Удалено " + removed + " " //$NON-NLS-1$ //$NON-NLS-2$
-                + Global.russianPlural(removed, "дубль", "дубля", "дублей") //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " записей в Configuration.mdo"; //$NON-NLS-1$
+            String message = "Удалены дубли записей в Configuration.mdo (" + removed + ")"; //$NON-NLS-1$ //$NON-NLS-2$
             ToastNotification.show(TOAST_TITLE, message, 10_000,
                 () -> openDiffs(snapshot), ACTION_LABEL, parentShell);
         });

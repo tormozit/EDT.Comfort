@@ -36,9 +36,8 @@ public class ProblemViewRecomputeDeferredHandler extends AbstractHandler impleme
         // Рядом кнопка «Запустить проверки» — слова в подписи не повторяем
         element.setText("Отложенные (" + count + ")");
         element.setTooltip(count > 0
-            ? "Запустить проверки отложенных: " + count + " "
-                + Global.russianPlural(count, "объект", "объекта", "объектов")
-                + ". Открытый в редакторе объект пересчитывается сам." + Global.pluginSignForTooltip()
+            ? "Запустить проверки отложенных объектов (" + count
+                + "). Проверки открытых в редакторах объектов запускаются автоматически." + Global.pluginSignForTooltip()
             : "Отложенного пересчета проверок нет." + Global.pluginSignForTooltip());
     }
 }

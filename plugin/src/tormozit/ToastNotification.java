@@ -71,11 +71,12 @@ public final class ToastNotification
         final int durationMs;
         final Runnable action;
         final String actionLabel;
+        final boolean fullMessage;
         /** Липкий тост (∞): автоскрытие только после наведения на сам тост. */
         final boolean stickyUntilToastHover;
 
         ToastEntry(Shell s, int y, int h, String title, String message, int durationMs,
-            Runnable action, String actionLabel, boolean stickyUntilToastHover)
+            Runnable action, String actionLabel, boolean stickyUntilToastHover, boolean fullMessage)
         {
             shell = s;
             this.y = y;
@@ -86,6 +87,7 @@ public final class ToastNotification
             this.action = action;
             this.actionLabel = actionLabel;
             this.stickyUntilToastHover = stickyUntilToastHover;
+            this.fullMessage = fullMessage;
         }
     }
 
@@ -98,6 +100,12 @@ public final class ToastNotification
     public static Shell show(String title, String message)
     {
         return show(title, message, DEFAULT_DURATION_MS, null, null);
+    }
+
+    /** Показывает ограниченный вызывающим кодом список целиком в теле уведомления. */
+    public static Shell showFullMessage(String title, String message)
+    {
+        return show(title, message, DEFAULT_DURATION_MS, null, null, null, false, false, true);
     }
 
     public static Shell show(String title, String message, int durationMs)
@@ -166,6 +174,14 @@ public final class ToastNotification
         String actionLabel, Shell inputParentShell, boolean skipSlide,
         boolean stickyUntilToastHover)
     {
+        return show(title, message, durationMs, action, actionLabel, inputParentShell, skipSlide,
+            stickyUntilToastHover, false);
+    }
+
+    private static Shell show(String title, String message, int durationMs, Runnable action,
+        String actionLabel, Shell inputParentShell, boolean skipSlide,
+        boolean stickyUntilToastHover, boolean fullMessage)
+    {
         Display display = Display.getDefault();
         if (display == null || display.isDisposed()) return null;
         Shell[] holder = new Shell[1];
@@ -192,7 +208,7 @@ public final class ToastNotification
                 {
                     if (!shell.isDisposed())
                         display.asyncExec(() -> show(title, message, durationMs, action, actionLabel, null, true,
-                            stickyUntilToastHover));
+                            stickyUntilToastHover, fullMessage));
                 };
                 owner.addListener(SWT.Dispose, ownerClosed);
                 shell.addDisposeListener(e ->
@@ -301,7 +317,7 @@ public final class ToastNotification
                 msgLbl.setBackground(bgColor);
                 msgLbl.setForeground(fgColor);
                 msgLbl.setFont(makeRegularFont(msgLbl, display));
-                msgLbl.setText(truncateToMaxLines(message, msgLbl.getFont(), textWidth, display));
+                msgLbl.setText(fullMessage ? message : truncateToMaxLines(message, msgLbl.getFont(), textWidth, display));
                 msgLbl.addListener(SWT.MouseDown, clickListener);
             }
 
@@ -340,7 +356,7 @@ public final class ToastNotification
 
             // Регистрируем ДО показа, чтобы следующие тосты учитывали нашу позицию
             ToastEntry entry = new ToastEntry(shell, targetY, finalSize.y,
-                title, message, durationMs, action, actionLabel, stickyUntilToastHover);
+                title, message, durationMs, action, actionLabel, stickyUntilToastHover, fullMessage);
             activeToasts.add(entry);
             shell.addDisposeListener(e -> activeToasts.remove(entry));
 
@@ -697,7 +713,7 @@ public final class ToastNotification
             for (ToastEntry entry : recipes)
             {
                 show(entry.title, entry.message, entry.durationMs, entry.action,
-                    entry.actionLabel, modal, true, entry.stickyUntilToastHover);
+                    entry.actionLabel, modal, true, entry.stickyUntilToastHover, entry.fullMessage);
             }
         }
         finally

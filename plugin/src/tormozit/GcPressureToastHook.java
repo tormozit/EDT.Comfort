@@ -141,9 +141,8 @@ public final class GcPressureToastHook implements IStartup
                 inEpisode = true;
                 int seconds = (int) (ENTER_WINDOW_MS / 1000);
                 showToast("Острая нехватка памяти процессу EDT", //$NON-NLS-1$
-                    "Сборка мусора заняла " + Math.round(gcShare * 100) + "% времени за " + seconds + " " //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                        + Global.russianPlural(seconds, "секунду", "секунды", "секунд") //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                        + ". Процессу доступно " + formatBytes(max) + " " + limitSource() + "."); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    "Сборка мусора заняла " + Math.round(gcShare * 100) + "% времени за последние " + seconds //$NON-NLS-1$ //$NON-NLS-2$
+                        + " с. Процессу доступно " + formatBytes(max) + " " + limitSource() + "."); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             }
         }
 

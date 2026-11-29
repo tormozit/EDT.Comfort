@@ -573,8 +573,7 @@ public class Activator extends AbstractUIPlugin
             boolean autoHide)
         {
             String title = "Запустить проверки проекта «" + project.getName() + "»?";
-            String message = "Отложен пересчет проверок " + objects + " " //$NON-NLS-1$
-                + Global.russianPlural(objects, "объекта", "объектов", "объектов") + ".\nПричина запуска: " + reasons; //$NON-NLS-1$
+            String message = "Отложен пересчёт проверок объектов (" + objects + ").\nПричина запуска: " + reasons; //$NON-NLS-1$ //$NON-NLS-2$
             Runnable run = () -> DeferredCheckContexts.recompute(project);
             // Число в предложении — весь список проекта: прежнее предложение проекта устарело
             Shell previous = gateOffers.remove(project.getName());

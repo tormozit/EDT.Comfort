@@ -305,8 +305,7 @@ public final class ComfortCheckRecompute
         {
             // Счёт объектов читает модель — здесь, а не в потоке UI нажатия «Запустить»
             int count = quiet ? 0 : countContextObjects(project, contexts);
-            String label = count + " " + Global.russianPlural(count, "объекта", "объектов", "объектов") //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
-                + " проекта " + project.getName(); //$NON-NLS-1$
+            String label = "объектов проекта " + project.getName() + " (" + count + ")"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             long deadline = System.currentTimeMillis() + PROJECT_WAIT_TIMEOUT_MS;
             boolean completed = false;
             try
