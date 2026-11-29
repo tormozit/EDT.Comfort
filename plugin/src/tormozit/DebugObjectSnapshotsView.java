@@ -741,7 +741,7 @@ public final class DebugObjectSnapshotsView extends ViewPart
 
         String moduleName()
         {
-            return location != null ? location.module() : ""; //$NON-NLS-1$
+            return location != null ? GetRef.stripLowValueModuleSuffix(location.module()) : ""; //$NON-NLS-1$
         }
 
         String methodName()

@@ -130,6 +130,7 @@ public class ConfigSearchDialogHook implements IStartup
     /** Регистрируется из Activator.start до первой загрузки поискового класса EDT. */
     public static void installWeavingHook()
     {
+        SearchPageFilter.install();
         ChoiceParameterSearchPatch.install();
     }
 
@@ -137,6 +138,7 @@ public class ConfigSearchDialogHook implements IStartup
     public void earlyStartup()
     {
         ChoiceParameterSearchPatch.installFallback();
+        SearchPageFilter.installFallback();
         Display.getDefault().asyncExec(() -> {
             Display.getDefault().addFilter(SWT.Show, event ->
             {
@@ -230,7 +232,7 @@ public class ConfigSearchDialogHook implements IStartup
         if (page == null || !PAGE_CLASS.equals(page.getClass().getName())
             || Global.getField(page, "searchExecutorProvider") == null)
             return false;
-        patchPage(shell, dialog, page);
+        patchPage(shell, page);
         return true;
     }
 
@@ -246,7 +248,7 @@ public class ConfigSearchDialogHook implements IStartup
         }
     }
 
-    private static void patchPage(Shell shell, Object dialog, Object page)
+    private static void patchPage(Shell shell, Object page)
     {
         if (shell.getData(HOOKED_KEY) != null)
             return;
@@ -320,66 +322,11 @@ public class ConfigSearchDialogHook implements IStartup
         installSearchInCountTitle(page);
         SearchScopeGroup.patch(shell, page);
         NStrCategory.patchLabels(page);
-        hideForeignSearchTabs(shell, dialog);
         IndexFreshness.install(page);
         fitHeldSize(shell, true);
         scheduleRestoreShellSize(shell);
 
         patchExecutor(page);
-    }
-
-    /**
-     * Скрыть вкладки чужих движков поиска («Plugin search», «Java Search») в окне
-     * {@code org.eclipse.search.internal.ui.SearchDialog}. Вкладка несёт свой дескриптор в
-     * {@code CTabItem.getData("descriptor")}, переключение страниц идёт по нему, а не по индексу —
-     * удаление лишних {@code CTabItem} безопасно (issue #419).
-     */
-    private static void hideForeignSearchTabs(Shell shell, Object dialog)
-    {
-        CTabFolder folder =
-            Global.findControl(shell, CTabFolder.class, f -> true);
-        if (folder == null || folder.isDisposed())
-            return;
-        CTabItem configItem = null;
-        List<CTabItem> foreign = new ArrayList<>();
-        for (CTabItem item : folder.getItems())
-        {
-            String id = descriptorId(item);
-            boolean isForeign = id != null
-                && (id.startsWith("org.eclipse.pde") || id.startsWith("org.eclipse.jdt"));
-            if (!isForeign && id == null)
-            {
-                String label = item.getText() != null ? item.getText().toLowerCase(Locale.ROOT) : "";
-                isForeign = label.contains("plugin search") || label.contains("java search");
-            }
-            if (isForeign)
-                foreign.add(item);
-            else if (configItem == null)
-                configItem = item;
-        }
-        if (foreign.isEmpty())
-            return;
-        if (configItem != null && foreign.contains(folder.getSelection()))
-            folder.setSelection(configItem);
-        for (CTabItem item : foreign)
-        {
-            Control control = item.getControl();
-            item.dispose();
-            if (control != null && !control.isDisposed())
-                control.dispose();
-        }
-        // SearchDialog.turnToPage читает fCurrentIndex как индекс в CTabFolder — после удаления
-        // вкладок он мог «съехать»; выравниваем на оставшуюся выбранную вкладку.
-        if (dialog != null)
-            Global.setField(dialog, "fCurrentIndex", folder.getSelectionIndex()); //$NON-NLS-1$
-        folder.getParent().layout(true, true);
-    }
-
-    private static String descriptorId(CTabItem item)
-    {
-        Object descriptor = item.getData("descriptor"); //$NON-NLS-1$
-        Object id = descriptor != null ? Global.invoke(descriptor, "getId") : null;
-        return id instanceof String ? (String) id : null;
     }
 
     private static Button findCaseSensitiveButton(Shell shell)
@@ -2973,6 +2920,129 @@ public class ConfigSearchDialogHook implements IStartup
             Global.log("ConfigSearchHook", msg);
         Activator.getDefault().getLog().log(
             new Status(Status.INFO, "tormozit.comfort", "ConfigurationSearchHook: " + msg));
+    }
+
+    /** Фильтрует Java Search и Plug-in Search до создания страниц и при настройке вкладок. */
+    private static final class SearchPageFilter implements WeavingHook, ClassFileTransformer
+    {
+        private static final String JAVA_SEARCH_ID = "org.eclipse.jdt.ui.JavaSearchPage"; //$NON-NLS-1$
+        private static final String PLUGIN_SEARCH_ID = "org.eclipse.pde.internal.ui.search.SearchPage"; //$NON-NLS-1$
+        private static final String DIALOG_INTERNAL = SEARCH_DIALOG_CLASS.replace('.', '/');
+        private static volatile boolean woven;
+
+        private static void install()
+        {
+            Bundle bundle = FrameworkUtil.getBundle(ConfigSearchDialogHook.class);
+            BundleContext context = bundle != null ? bundle.getBundleContext() : null;
+            if (context != null)
+                context.registerService(WeavingHook.class, new SearchPageFilter(), null);
+        }
+
+        private static void installFallback()
+        {
+            if (woven)
+                return;
+            BslDocCommentDescriptionFix.registerExtraTransformer(new SearchPageFilter(), SEARCH_DIALOG_CLASS);
+        }
+
+        @Override
+        public void weave(WovenClass wovenClass)
+        {
+            if (wovenClass.getState() != WovenClass.TRANSFORMING
+                || !SEARCH_DIALOG_CLASS.equals(wovenClass.getClassName()))
+                return;
+            byte[] changed = tryPatch(wovenClass.getBytes());
+            if (changed != null)
+                wovenClass.setBytes(changed);
+        }
+
+        @Override
+        public byte[] transform(ClassLoader loader, String className, Class<?> classBeingRedefined,
+            ProtectionDomain protectionDomain, byte[] classfileBuffer)
+        {
+            return DIALOG_INTERNAL.equals(className) ? tryPatch(classfileBuffer) : null;
+        }
+
+        private static byte[] tryPatch(byte[] original)
+        {
+            try
+            {
+                byte[] changed = patch(original);
+                if (changed != null)
+                    woven = true;
+                return changed;
+            }
+            catch (RuntimeException ignored)
+            {
+                return null;
+            }
+        }
+
+        private static byte[] patch(byte[] original)
+        {
+            ClassReader reader = new ClassReader(original);
+            ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+            AtomicBoolean changed = new AtomicBoolean();
+            reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+            {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor,
+                    String signature, String[] exceptions)
+                {
+                    MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                    if (!"filterByActivities".equals(name) //$NON-NLS-1$
+                        || !"(Ljava/util/List;)Ljava/util/List;".equals(descriptor)) //$NON-NLS-1$
+                        return mv;
+                    return new MethodVisitor(Opcodes.ASM9, mv)
+                    {
+                        private boolean alreadyPatched;
+
+                        @Override
+                        public void visitLdcInsn(Object value)
+                        {
+                            alreadyPatched |= PLUGIN_SEARCH_ID.equals(value);
+                            super.visitLdcInsn(value);
+                        }
+
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String method,
+                            String desc, boolean isInterface)
+                        {
+                            if (!alreadyPatched && opcode == Opcodes.INVOKESTATIC
+                                && "org/eclipse/ui/activities/WorkbenchActivityHelper".equals(owner) //$NON-NLS-1$
+                                && "filterItem".equals(method) && "(Ljava/lang/Object;)Z".equals(desc)) //$NON-NLS-1$ //$NON-NLS-2$
+                            {
+                                // Сравнить ID с обеими страницами, затем учесть штатный фильтр.
+                                super.visitInsn(Opcodes.DUP);
+                                super.visitMethodInsn(Opcodes.INVOKEVIRTUAL,
+                                    "org/eclipse/search/internal/ui/SearchPageDescriptor", "getId", //$NON-NLS-1$ //$NON-NLS-2$
+                                    "()Ljava/lang/String;", false); //$NON-NLS-1$
+                                super.visitInsn(Opcodes.DUP);
+                                compareId(JAVA_SEARCH_ID);
+                                super.visitInsn(Opcodes.SWAP);
+                                compareId(PLUGIN_SEARCH_ID);
+                                super.visitInsn(Opcodes.IOR);
+                                super.visitInsn(Opcodes.SWAP);
+                                super.visitMethodInsn(opcode, owner, method, desc, isInterface);
+                                super.visitInsn(Opcodes.IOR);
+                                changed.set(true);
+                            }
+                            else
+                                super.visitMethodInsn(opcode, owner, method, desc, isInterface);
+                        }
+
+                        private void compareId(String pageId)
+                        {
+                            super.visitLdcInsn(pageId);
+                            super.visitInsn(Opcodes.SWAP);
+                            super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/String", "equals", //$NON-NLS-1$ //$NON-NLS-2$
+                                "(Ljava/lang/Object;)Z", false); //$NON-NLS-1$
+                        }
+                    };
+                }
+            }, 0);
+            return changed.get() ? writer.toByteArray() : null;
+        }
     }
 
     /** Добавляет имя параметра выбора к полям, просматриваемым штатным поиском элементов языка. */

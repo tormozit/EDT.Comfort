@@ -15,6 +15,12 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
+import org.eclipse.core.runtime.IProgressMonitor;
+import org.eclipse.core.runtime.IStatus;
+import org.eclipse.core.runtime.Status;
+import org.eclipse.core.runtime.jobs.IJobChangeEvent;
+import org.eclipse.core.runtime.jobs.Job;
+import org.eclipse.core.runtime.jobs.JobChangeAdapter;
 import org.eclipse.egit.core.RepositoryUtil;
 import org.eclipse.jgit.lib.AnyObjectId;
 import org.eclipse.jgit.lib.ObjectId;
@@ -74,7 +80,8 @@ public final class GitChangeSearch
         private final AtomicInteger version = new AtomicInteger();
         private volatile State state = State.RUNNING;
         private volatile String error;
-        private volatile Process process;
+        private volatile boolean stopRequested;
+        private Process process;
 
         private Session(Repository repository, Query query)
         {
@@ -130,14 +137,27 @@ public final class GitChangeSearch
             return paths != null ? paths : Set.of();
         }
 
-        void stop()
+        synchronized void stop()
         {
-            if (state != State.RUNNING)
+            if (state != State.RUNNING || stopRequested)
                 return;
-            state = State.STOPPED;
+            stopRequested = true;
+            releaseProcess();
+        }
+
+        private synchronized void releaseProcess()
+        {
             Process running = process;
-            if (running != null)
-                running.destroy();
+            process = null;
+            if (running == null || !running.isAlive())
+                return;
+
+            // Git for Windows может запускать рабочий git.exe дочерним процессом.
+            ProcessHandle root = running.toHandle();
+            List<ProcessHandle> descendants = root.descendants().toList();
+            root.destroyForcibly();
+            for (ProcessHandle child : descendants)
+                child.destroyForcibly();
         }
 
         String repositoryName()
@@ -155,66 +175,90 @@ public final class GitChangeSearch
 
         private void run()
         {
-            List<String> command = command(query);
-            File directory = repository.isBare() ? repository.getDirectory() : repository.getWorkTree();
+            String failure = null;
             try
             {
-                ProcessBuilder builder = new ProcessBuilder(command);
-                builder.directory(directory);
-                Process started0 = builder.start();
-                process = started0;
-                if (state != State.RUNNING)
-                    started0.destroy();
-                StringBuilder errors = new StringBuilder();
-                Thread errorReader = new Thread(() -> drain(started0, errors), "Comfort git log stderr"); //$NON-NLS-1$
-                errorReader.setDaemon(true);
-                errorReader.start();
-
-                Set<String> current = null;
-                try (BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(started0.getInputStream(), StandardCharsets.UTF_8)))
-                {
-                    for (String line = reader.readLine(); line != null; line = reader.readLine())
-                    {
-                        if (line.isEmpty())
-                            continue;
-                        if (line.charAt(0) == COMMIT_MARK)
-                        {
-                            current = commitPaths(line.substring(1).trim());
-                            continue;
-                        }
-                        if (current == null)
-                            continue;
-                        // «M<TAB>путь», для переименования — «R100<TAB>старый<TAB>новый»
-                        String[] parts = line.split("\t"); //$NON-NLS-1$
-                        for (int i = 1; i < parts.length; i++)
-                            current.add(parts[i]);
-                    }
-                }
-                int exit = started0.waitFor();
-                errorReader.join(2000);
-                if (state == State.RUNNING)
-                {
-                    if (exit == 0)
-                        state = State.DONE;
-                    else
-                    {
-                        error = errors.toString().trim();
-                        state = State.FAILED;
-                    }
-                }
+                failure = search();
             }
-            catch (IOException e)
+            catch (IOException | RuntimeException e)
             {
-                error = "Не удалось запустить git: " + e.getMessage(); //$NON-NLS-1$
-                state = State.FAILED;
-                Global.logError(TAG, "git start failed", e); //$NON-NLS-1$
+                if (!stopRequested)
+                {
+                    failure = "Ошибка выполнения git: " + e.getMessage(); //$NON-NLS-1$
+                    Global.logError(TAG, "git search failed", e); //$NON-NLS-1$
+                }
             }
             catch (InterruptedException e)
             {
-                state = State.STOPPED;
+                stop();
                 Thread.currentThread().interrupt();
             }
+            finally
+            {
+                synchronized (this)
+                {
+                    releaseProcess();
+                    error = failure;
+                    if (stopRequested)
+                        state = State.STOPPED;
+                    else
+                        state = failure == null ? State.DONE : State.FAILED;
+                }
+            }
+        }
+
+        private String search() throws IOException, InterruptedException
+        {
+            if (stopRequested)
+                return null;
+            List<String> command = command(query);
+            File directory = repository.isBare() ? repository.getDirectory() : repository.getWorkTree();
+            ProcessBuilder builder = new ProcessBuilder(command);
+            builder.directory(directory);
+            Process started = builder.start();
+            synchronized (this)
+            {
+                process = started;
+                if (stopRequested)
+                    releaseProcess();
+            }
+            if (stopRequested)
+            {
+                started.waitFor();
+                return null;
+            }
+            StringBuffer errors = new StringBuffer();
+            Thread errorReader = new Thread(() -> drain(started, errors), "Comfort git log stderr"); //$NON-NLS-1$
+            errorReader.setDaemon(true);
+            errorReader.start();
+
+            Set<String> current = null;
+            try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(started.getInputStream(), StandardCharsets.UTF_8)))
+            {
+                while (!stopRequested)
+                {
+                    String line = reader.readLine();
+                    if (line == null)
+                        break;
+                    if (line.isEmpty())
+                        continue;
+                    if (line.charAt(0) == COMMIT_MARK)
+                    {
+                        current = commitPaths(line.substring(1).trim());
+                        continue;
+                    }
+                    if (current == null)
+                        continue;
+                    // «M<TAB>путь», для переименования — «R100<TAB>старый<TAB>новый»
+                    String[] parts = line.split("\t"); //$NON-NLS-1$
+                    for (int i = 1; i < parts.length; i++)
+                        current.add(parts[i]);
+                }
+            }
+            int exit = started.waitFor();
+            errorReader.join(2000);
+            return exit == 0 ? null : errors.toString().trim();
         }
 
         /** Коммит слияния с {@code -m} выводится по разу на родителя — пути копятся в одном наборе. */
@@ -244,6 +288,47 @@ public final class GitChangeSearch
         Thread thread = new Thread(session::run, "Comfort git log -G"); //$NON-NLS-1$
         thread.setDaemon(true);
         thread.start();
+
+        Job progress = new Job("Поиск по изменениям файлов Git") //$NON-NLS-1$
+        {
+            @Override
+            protected IStatus run(IProgressMonitor monitor)
+            {
+                monitor.beginTask(session.label(), IProgressMonitor.UNKNOWN);
+                try
+                {
+                    thread.join();
+                    return session.state() == State.STOPPED ? Status.CANCEL_STATUS : Status.OK_STATUS;
+                }
+                catch (InterruptedException e)
+                {
+                    session.stop();
+                    Thread.currentThread().interrupt();
+                    return Status.CANCEL_STATUS;
+                }
+                finally
+                {
+                    monitor.done();
+                }
+            }
+
+            @Override
+            protected void canceling()
+            {
+                session.stop();
+            }
+        };
+        progress.addJobChangeListener(new JobChangeAdapter()
+        {
+            @Override
+            public void done(IJobChangeEvent event)
+            {
+                // Для отмены в очереди Eclipse не вызывает canceling().
+                if (event.getResult() != null && event.getResult().getSeverity() == IStatus.CANCEL)
+                    session.stop();
+            }
+        });
+        progress.schedule();
         return session;
     }
 
@@ -265,7 +350,7 @@ public final class GitChangeSearch
         }
     }
 
-    private static void drain(Process process, StringBuilder target)
+    private static void drain(Process process, StringBuffer target)
     {
         try (BufferedReader reader = new BufferedReader(
             new InputStreamReader(process.getErrorStream(), StandardCharsets.UTF_8)))
