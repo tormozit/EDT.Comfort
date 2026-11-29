@@ -43,9 +43,6 @@ import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.handly.model.ISourceElementExtension;
 import org.eclipse.handly.model.ISourceElementInfo;
 import org.eclipse.handly.util.TextRange;
-import org.eclipse.jface.text.contentassist.ICompletionProposal;
-import org.eclipse.jface.text.contentassist.ICompletionProposalExtension3;
-import org.eclipse.jface.text.contentassist.ICompletionProposalExtension5;
 import org.eclipse.jface.text.Region;
 import org.eclipse.jface.viewers.StyledString;
 import org.eclipse.xtext.nodemodel.INode;
@@ -54,7 +51,6 @@ import org.eclipse.xtext.resource.IResourceServiceProvider;
 import org.eclipse.xtext.resource.XtextResource;
 import org.eclipse.xtext.ui.editor.hover.IEObjectHover;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
-import org.eclipse.xtext.util.concurrent.IUnitOfWork;
 
 /**
  * Боковая подсказка для BSL outline-popup (Quick Outline и аналоги). ContentOutline — вне scope.
@@ -309,7 +305,7 @@ public final class BslSideHintOutlineInstall
             return;
         }
 
-        // Подсказка берёт readOnly документа Xtext: в UI-потоке это ожидание конца переразбора модуля.
+        // Штатное построение описания выполняется в фоновом задании.
         final int[] generation = tree.getData("tormozit.bslSideHintGeneration") instanceof int[] g ? g : null; //$NON-NLS-1$
         final int hintGen = gen >= 0 ? gen : resolveGeneration(tree, -1);
         IProgressMonitor staleMonitor = new NullProgressMonitor()
@@ -996,55 +992,8 @@ public final class BslSideHintOutlineInstall
     }
 
 
-    /**
-     * Единая генерация боковой подсказки: образец — {@code getAdditionalProposalInfo} автодополнения EDT.
-     */
     private static final class BslSideHintResolver
     {
-
-        private BslSideHintResolver() {}
-
-        public static BslItemSideHint fromCompletionProposal(ICompletionProposal proposal, ITextViewer viewer)
-        {
-
-            if (proposal == null)
-                return null;
-            ICompletionProposal delegate = SmartContentAssistProcessor.unwrapProposal(proposal);
-            IInformationControlCreator creator = null;
-            Object info = null;
-            if (delegate instanceof ICompletionProposalExtension3)
-                creator = ((ICompletionProposalExtension3) delegate).getInformationControlCreator();
-            if (delegate instanceof ICompletionProposalExtension5)
-            {
-
-                info = ((ICompletionProposalExtension5) delegate)
-                        .getAdditionalProposalInfo(new NullProgressMonitor());
-            }
-
-            else
-            {
-
-                info = delegate.getAdditionalProposalInfo();
-            }
-
-            info = normalizeInfo(info);
-            if (info == null || creator == null)
-            {
-
-                BslSideHintDebug.log("fromCompletionProposal: empty info=" + (info != null) //$NON-NLS-1$
-                        + " creator=" + (creator != null)); //$NON-NLS-1$
-                return null;
-            }
-
-            return new BslItemSideHint(info, creator);
-        }
-
-        public static BslItemSideHint fromOutlineElement(Object element, ITextViewer viewer)
-        {
-
-            return fromOutlineElement(element, viewer, new NullProgressMonitor());
-        }
-
         public static BslItemSideHint fromOutlineElement(Object element, ITextViewer viewer,
                 IProgressMonitor monitor)
         {
@@ -1079,20 +1028,11 @@ public final class BslSideHintOutlineInstall
             try
             {
 
-                if (monitor != null && monitor.isCanceled())
+                if (monitor.isCanceled())
                     return null;
                 Region region = new Region(range[0], range[1]);
-                Object info = hover.getHoverInfo2(viewer, region);
-                info = normalizeInfo(info);
-                IInformationControlCreator creator = hover.getHoverControlCreator();
-                if (info == null || creator == null)
-                {
-
-                    BslSideHintDebug.log("fromOutlineElement: empty hover offset=" + range[0]); //$NON-NLS-1$
-                    return null;
-                }
-
-                return new BslItemSideHint(info, creator, range[0]);
+                Object info = BslEditorHoverHook.readSideHint(hover, viewer, region, monitor::isCanceled);
+                return finishSideHint(info, hover, range[0], "offset=" + range[0]); //$NON-NLS-1$
             }
 
             catch (Exception e)
@@ -1135,22 +1075,14 @@ public final class BslSideHintOutlineInstall
             try
             {
 
-                if (monitor != null && monitor.isCanceled())
+                if (monitor.isCanceled())
                     return null;
                 Region region = new Region(Math.max(0, target.offset), 1);
-                Object info = hover.getHoverInfo(target.eObject, viewer, region);
+                Object info = BslEditorHoverHook.readSideHint(hover, target.eObject, viewer, region, viewer,
+                    monitor::isCanceled);
                 if (info == null)
-                    info = hover.getHoverInfo2(viewer, region);
-                info = normalizeInfo(info);
-                IInformationControlCreator creator = hover.getHoverControlCreator();
-                if (info == null || creator == null)
-                {
-
-                    BslSideHintDebug.log("tryFromSubscriptionHandler: empty hover uri=" + handlerUri); //$NON-NLS-1$
-                    return null;
-                }
-
-                return new BslItemSideHint(info, creator, target.offset);
+                    info = BslEditorHoverHook.readSideHint(hover, viewer, region, monitor::isCanceled);
+                return finishSideHint(info, hover, target.offset, "uri=" + handlerUri); //$NON-NLS-1$
             }
 
             catch (Exception e)
@@ -1192,20 +1124,12 @@ public final class BslSideHintOutlineInstall
             try
             {
 
-                if (monitor != null && monitor.isCanceled())
+                if (monitor.isCanceled())
                     return null;
                 Region region = new Region(0, 1);
-                Object info = hover.getHoverInfo(mcoreEvent, viewer, region);
-                info = normalizeInfo(info);
-                IInformationControlCreator creator = hover.getHoverControlCreator();
-                if (info == null || creator == null)
-                {
-
-                    BslSideHintDebug.log("tryFromOutlineEvent: empty hover for " + eventName); //$NON-NLS-1$
-                    return null;
-                }
-
-                return new BslItemSideHint(info, creator, -1);
+                Object info = BslEditorHoverHook.readSideHint(hover, mcoreEvent, viewer, region, viewer,
+                    monitor::isCanceled);
+                return finishSideHint(info, hover, -1, "event=" + eventName); //$NON-NLS-1$
             }
 
             catch (Exception e)
@@ -1217,12 +1141,17 @@ public final class BslSideHintOutlineInstall
 
         }
 
-        private static Object normalizeInfo(Object info)
+        private static BslItemSideHint finishSideHint(Object info, BslDispatchingEObjectTextHover hover,
+                int offset, String source)
         {
-
-            if (info instanceof StyledString)
-                return ((StyledString) info).getString();
-            return info;
+            IInformationControlCreator creator = hover.getHoverControlCreator();
+            if (info == null || creator == null)
+            {
+                BslSideHintDebug.log("empty outline hover " + source); //$NON-NLS-1$
+                return null;
+            }
+            Object normalized = info instanceof StyledString styled ? styled.getString() : info;
+            return new BslItemSideHint(normalized, creator, offset);
         }
 
         public static int peekSourceOffset(Object element)
@@ -1340,7 +1269,7 @@ public final class BslSideHintOutlineInstall
             try
             {
 
-                return contextDoc.readOnly((IUnitOfWork<ResolvedHandlerTarget, XtextResource>) resource ->
+                return ContentAssistSessionReloader.readOnlyPeekAst(contextDoc, resource ->
                         resolveHandlerTargetInResourceSet(resource, handlerUri, handlerName));
             }
 

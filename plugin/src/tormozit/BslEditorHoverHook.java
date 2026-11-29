@@ -9,6 +9,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import org.eclipse.jface.dialogs.IPageChangedListener;
 import org.eclipse.jface.dialogs.PageChangedEvent;
 import org.eclipse.jface.text.AbstractInformationControlManager;
@@ -45,6 +46,8 @@ import org.eclipse.jface.text.ITextHoverExtension2;
 import org.eclipse.jface.text.ITextViewer;
 import org.eclipse.jface.text.contentassist.ICompletionProposal;
 import org.eclipse.emf.ecore.EObject;
+import org.eclipse.emf.ecore.InternalEObject;
+import org.eclipse.emf.ecore.util.InternalEList;
 import org.eclipse.xtext.Keyword;
 import org.eclipse.xtext.nodemodel.ILeafNode;
 import org.eclipse.xtext.nodemodel.INode;
@@ -63,6 +66,8 @@ import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import org.eclipse.xtext.util.concurrent.IUnitOfWork;
 import com._1c.g5.v8.dt.bsl.model.BslPackage;
 import com._1c.g5.v8.dt.bsl.model.ImplicitVariable;
+import com._1c.g5.v8.dt.bsl.model.Method;
+import com._1c.g5.v8.dt.bsl.model.ProposalElement;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 
 /**
@@ -647,16 +652,9 @@ public final class BslEditorHoverHook implements IStartup
         @Override
         public Object getHoverInfo(EObject object, ITextViewer viewer, IRegion region)
         {
-            // Провайдер предложения может вернуть EObject только здесь, после первой проверки строки.
-            if (!SmartCompletionProposal.isEdtDocumentationObjectReady(object))
-                return null;
-            Object info = interactiveDocumentation("side-documentation", null,
-                () -> delegate.getHoverInfo(object, viewer, region));
             // EDT не всегда задаёт viewer предложения; используем контекст общего чтения описания.
             ITextViewer context = viewer != null ? viewer : proposalViewer;
-            info = recoverMemberDocumentation(context, object, -1, info);
-            BslStructureInsertCommentTypes.completePropertyHover(info, object, context);
-            return PlatformTemplateTypes.withNote(decorateSideHint(info, object, context), object);
+            return readSideHint(delegate, object, viewer, region, context, () -> false);
         }
 
         @Override
@@ -665,6 +663,57 @@ public final class BslEditorHoverHook implements IStartup
             return delegate instanceof ITextHoverExtension extension
                 ? IrBslHoverHtml.wrapCreator(extension.getHoverControlCreator()) : null;
         }
+    }
+
+    /** Общее содержимое боковых подсказок автодополнения и быстрой схемы модуля. */
+    static Object readSideHint(IEObjectHover hover, EObject member, ITextViewer viewer,
+        IRegion region, ITextViewer context, BooleanSupplier canceled)
+    {
+        if (canceled.getAsBoolean() || !SmartCompletionProposal.isEdtDocumentationObjectReady(member))
+            return null;
+        Object info = interactiveDocumentation("side-documentation", canceled, //$NON-NLS-1$
+            () -> hover.getHoverInfo(member, viewer, region));
+        return canceled.getAsBoolean() ? null : completeSideHint(info, member, context);
+    }
+
+    static Object readSideHint(BslDispatchingEObjectTextHover hover, ITextViewer viewer,
+        IRegion region, BooleanSupplier canceled)
+    {
+        if (!(viewer.getDocument() instanceof IXtextDocument document))
+            return null;
+        NativeDocumentation nativeInfo = readNativeDocumentation(hover, viewer, region, document, canceled);
+        return nativeInfo == null || canceled.getAsBoolean() ? null
+            : completeSideHint(nativeInfo.info(), nativeInfo.member(), viewer);
+    }
+
+    private static Object completeSideHint(Object info, EObject member, ITextViewer viewer)
+    {
+        Object recovered = recoverMemberDocumentation(viewer, member, -1, info);
+        BslStructureInsertCommentTypes.completePropertyHover(recovered, member, viewer);
+        Object decorated = PlatformTemplateTypes.withNote(decorateSideHint(recovered, member, viewer), member);
+        return FunctionReturnTypes.withFunctionReturnType(decorated, FunctionReturnTypes.targetOf(member, 0), viewer);
+    }
+
+    private record NativeDocumentation(Object info, EObject member) {}
+
+    /** Штатное описание для позиции в готовом AST. Используется и при наведении. */
+    private static NativeDocumentation readNativeDocumentation(BslDispatchingEObjectTextHover hover,
+        ITextViewer viewer, IRegion region, IXtextDocument document, BooleanSupplier canceled)
+    {
+        return ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
+        {
+            if (canceled.getAsBoolean()
+                || !(BslNodeLookup.rootAst(resource) instanceof com._1c.g5.v8.dt.bsl.model.Module module))
+                return null;
+            INode root = NodeModelUtils.findActualNodeFor(module);
+            ILeafNode leaf = root == null ? null : BslNodeLookup.leafAt(root, region.getOffset());
+            if (canceled.getAsBoolean())
+                return null;
+            EObject source = leaf == null ? null : NodeModelUtils.findActualSemanticObjectFor(leaf);
+            Object info = interactiveDocumentation("hover-documentation", canceled, //$NON-NLS-1$
+                () -> hover.getHoverInfo(source, viewer, region));
+            return new NativeDocumentation(info, source);
+        });
     }
 
     /**
@@ -679,18 +728,23 @@ public final class BslEditorHoverHook implements IStartup
             if (info == null || viewer == null || !IrBslHoverHtml.isBslBrowserInput(info)
                 || !(viewer.getDocument() instanceof IXtextDocument document))
                 return info;
+            String directive = ContentAssistSessionReloader.readOnlyPeekAst(document,
+                resource -> resource == null ? null : sideHintMethodDirective(member));
+            String baseHtml = IrBslHoverHtml.readHtml(info);
+            String withDirective = IrBslHoverHtml.injectDirectiveIntoHtml(baseHtml, directive);
             var links = BslStructureInsertCommentTypes.seeLinksFor(member, viewer);
             String block = ParamHintHtmlModifier.memberSeeLinksBlock(links, document.getResourceURI(),
                 MethodDefinitionLink::registerAction);
-            String html = MetadataTypeMenu.decorate(IrBslHoverHtml.readHtml(info), viewer,
+            String html = MetadataTypeMenu.decorate(withDirective, viewer,
                 SmartContentAssistProcessor.resolveEditorForLiteralAudit(viewer));
             String injected = ParamHintHtmlModifier.injectMemberSeeLinks(html, block);
             String result = injected != null ? injected : html;
             String descriptionHtml = result;
             result = ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
             {
-                var descriptionLinks = ParamHintHtmlModifier.methodDescriptionLinksForInput(info,
-                    document.getResourceURI(), MethodDefinitionLink::registerAction);
+                var descriptionLinks = member instanceof Method ? Map.<String, String>of()
+                    : ParamHintHtmlModifier.methodDescriptionLinksForInput(info,
+                        document.getResourceURI(), MethodDefinitionLink::registerAction);
                 if (descriptionLinks.isEmpty())
                     descriptionLinks = ParamHintHtmlModifier.methodDescriptionLinks(member,
                         document.getResourceURI(), MethodDefinitionLink::registerAction);
@@ -698,12 +752,29 @@ public final class BslEditorHoverHook implements IStartup
             });
             if (result == null)
                 result = descriptionHtml;
-            return result.equals(IrBslHoverHtml.readHtml(info)) ? info : IrBslHoverHtml.withHtml(info, result);
+            return result.equals(baseHtml) ? info : IrBslHoverHtml.withHtml(info, result);
         }
         catch (Throwable ex)
         {
             return info;
         }
+    }
+
+    private static String sideHintMethodDirective(EObject member)
+    {
+        if (member instanceof Method method)
+            return ParamHintHtmlModifier.extractMethodDirective(method);
+        if (member instanceof ProposalElement && member instanceof InternalEObject proposal
+            && proposal.eGet(BslPackage.PROPOSAL_ELEMENT__LIST, false, false) instanceof InternalEList<?> list)
+        {
+            var entries = list.basicIterator();
+            while (entries.hasNext())
+            {
+                if (entries.next() instanceof Method method && !method.eIsProxy())
+                    return ParamHintHtmlModifier.extractMethodDirective(method);
+            }
+        }
+        return null;
     }
 
     /** Мост клика без навигации браузера, как в подсказке параметров. */
@@ -1092,25 +1163,9 @@ public final class BslEditorHoverHook implements IStartup
             org.eclipse.xtext.util.CancelIndicator cancellation =
                 Global.invoke(document, "getCancelIndicator") instanceof org.eclipse.xtext.util.CancelIndicator indicator
                     ? indicator : org.eclipse.xtext.util.CancelIndicator.NullImpl;
-            return ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
-            {
-                if (cancellation.isCanceled())
-                    return null;
-                IParseResult parsed = resource == null ? null : resource.getParseResult();
-                if (parsed == null || !(parsed.getRootASTElement() instanceof com._1c.g5.v8.dt.bsl.model.Module module))
-                    return null;
-                INode root = NodeModelUtils.findActualNodeFor(module);
-                ILeafNode leaf = root == null ? null
-                    : com._1c.g5.v8.dt.lcore.nodemodel.util.CustomNodeModelUtils
-                        .findLeafNodeAtOffset(root, region.getOffset());
-                if (cancellation.isCanceled())
-                    return null;
-                EObject source = leaf == null ? null : NodeModelUtils.findActualSemanticObjectFor(leaf);
-                // Получатель метода нужен при создании штатной страницы, а не только
-                // позднее для строки результата. UI читает прежнюю готовую модель.
-                return interactiveDocumentation("hover-documentation", cancellation::isCanceled,
-                    () -> hover.getHoverInfo(source, viewer, region));
-            });
+            NativeDocumentation nativeInfo = readNativeDocumentation(hover, viewer, region, document,
+                cancellation::isCanceled);
+            return nativeInfo != null ? nativeInfo.info() : null;
         }
 
         private void prepareHoverDecorations(ITextViewer textViewer, IRegion region, Object info)

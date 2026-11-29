@@ -2212,6 +2212,12 @@ final class FunctionReturnTypes
                 int close = edtType.lastIndexOf("&gt;"); //$NON-NLS-1$
                 inner = edtType.startsWith("&lt;") && close > 4 //$NON-NLS-1$
                     ? edtType.substring(4, close).trim() : edtType;
+                // После дополнения HTML из ИР заголовок может уже содержать признак ожидания.
+                String pendingPrefix = UNKNOWN + " | "; //$NON-NLS-1$
+                if (inner.equals(UNKNOWN))
+                    inner = ""; //$NON-NLS-1$
+                else if (inner.startsWith(pendingPrefix))
+                    inner = inner.substring(pendingPrefix.length());
             }
             type = inner.isEmpty()
                 ? "&lt;" + FunctionReturnTypes.UNKNOWN + "&gt;" //$NON-NLS-1$ //$NON-NLS-2$

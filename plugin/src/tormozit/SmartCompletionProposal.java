@@ -2909,7 +2909,7 @@ return pinned;
         if (irHtml == null || irHtml.isEmpty())
             return;
         String merged = IrBslHoverHtml.isBslBrowserInput(baseInput)
-            ? IrBslHoverHtml.mergeHtml(IrBslHoverHtml.readHtml(baseInput), irHtml)
+            ? IrBslHoverHtml.mergeHtml(IrBslHoverHtml.readDisplayHtml(baseInput), irHtml)
             : irHtml;
         reloader.putIrMergedHtml(cacheKey, merged);
         if (ContentAssistPopupSync.isSelectedDisplay(assistant, displayKey))

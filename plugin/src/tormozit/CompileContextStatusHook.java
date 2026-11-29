@@ -296,6 +296,11 @@ public final class CompileContextStatusHook implements IStartup
         return text.indexOf(' ') < 0 ? text : "(" + text + ")"; //$NON-NLS-1$ //$NON-NLS-2$
     }
 
+    static boolean isCompilationDirective(String symbol)
+    {
+        return symbol != null && COMPILE_DIRECTIVES.contains(symbol.toLowerCase(Locale.ROOT));
+    }
+
     private static Segment directiveSegment(PragmaTarget target, int offset)
     {
         if (target instanceof Method)
@@ -308,7 +313,7 @@ public final class CompileContextStatusHook implements IStartup
         for (Pragma pragma : target.getPragmas())
         {
             String symbol = pragma.getSymbol();
-            if (symbol == null || !COMPILE_DIRECTIVES.contains(symbol.toLowerCase(Locale.ROOT)))
+            if (!isCompilationDirective(symbol))
                 continue;
             ICompositeNode node = NodeModelUtils.getNode(pragma);
             if (node != null)

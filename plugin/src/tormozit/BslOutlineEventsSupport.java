@@ -3189,9 +3189,10 @@ public final class BslOutlineEventsSupport
             return null;
         try
         {
-            return document.readOnly((IUnitOfWork<com._1c.g5.v8.dt.mcore.Event, XtextResource>) resource ->
+            return ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
             {
-                Module root = (Module) resource.getParseResult().getRootASTElement();
+                if (!(BslNodeLookup.rootAst(resource) instanceof Module root))
+                    return null;
                 List<com._1c.g5.v8.dt.mcore.Event> events = contextDefService.getModuleEvents(root);
                 return findMcoreEvent(events, eventName);
             });

@@ -7927,8 +7927,7 @@ public final class ParamHintHtmlModifier
 
     /**
      * Извлекает директиву компиляции метода ({@code &НаСервере}, {@code &НаКлиенте} и т.д.)
-     * из текстовых токенов AST-узла метода перед ключевым словом
-     * {@code Процедура}/{@code Функция}/{@code Procedure}/{@code Function}.
+     * из объявления вызываемого метода.
      *
      * @return директива (напр. {@code &НаСервере}) или {@code null}
      */
@@ -7953,41 +7952,24 @@ public final class ParamHintHtmlModifier
             EObject feature = entry.getFeature();
             if (!(feature instanceof com._1c.g5.v8.dt.bsl.model.Method bslMethod))
                 continue;
-            return extractDirectiveFromBslMethodNode(bslMethod);
+            return extractMethodDirective(bslMethod);
         }
         return null;
     }
 
-    private static String extractDirectiveFromBslMethodNode(
-        com._1c.g5.v8.dt.bsl.model.Method bslMethod)
+    static String extractMethodDirective(com._1c.g5.v8.dt.bsl.model.Method method)
     {
-        ICompositeNode methodNode = NodeModelUtils.findActualNodeFor(bslMethod);
-        if (methodNode == null)
+        if (method.eIsProxy())
             return null;
-        String fullText = NodeModelUtils.getTokenText(methodNode);
-        if (fullText == null || fullText.isEmpty())
-            return null;
-        String[] keywords = { "Процедура", "Procedure", "Функция", "Function" }; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
-        int keywordIdx = -1;
-        for (String kw : keywords)
-        {
-            keywordIdx = fullText.indexOf(kw);
-            if (keywordIdx >= 0)
-                break;
-        }
-        if (keywordIdx <= 0)
-            return null;
-        String prefix = fullText.substring(0, keywordIdx);
         StringBuilder directive = new StringBuilder();
-        for (String line : prefix.split("\\r?\\n")) //$NON-NLS-1$
+        for (var pragma : method.getPragmas())
         {
-            String trimmed = line.trim();
-            if (trimmed.startsWith("&")) //$NON-NLS-1$
-            {
-                if (directive.length() > 0)
-                    directive.append('\n');
-                directive.append(trimmed);
-            }
+            String symbol = pragma.getSymbol();
+            if (!CompileContextStatusHook.isCompilationDirective(symbol))
+                continue;
+            if (directive.length() > 0)
+                directive.append('\n');
+            directive.append('&').append(symbol);
         }
         return directive.length() > 0 ? directive.toString() : null;
     }
