@@ -366,6 +366,50 @@ public class BslInvocationTypeRules
         }
     }
 
+    /**
+     * Интерактивный расчёт уже прочитал сигнатуру метода и результат EDT. Применяем правило ИР
+     * к сигнатуре, затем сохраняем из результата EDT расширения только вычисленного элемента.
+     * {@code null} оставляет обычное объединение типов.
+     */
+    static List<TypeItem> interactiveCollectionAdd(Invocation invocation, List<TypeItem> owners,
+        List<TypeItem> signature, List<TypeItem> nativeTypes)
+    {
+        FeatureAccess access = invocation.getMethodAccess();
+        Entry entry = access == null ? null : RULES.get(Call.lower(access.getName()));
+        if (entry == null || entry.rule() != Rule.COLLECTION_ADD || signature.size() < 2 || owners.isEmpty()
+            || invocation.getParams().isEmpty() || invocation.getParams().get(0) == null)
+            return null;
+        try
+        {
+            Call call = new Call(invocation, access);
+            int index = call.collectionAddTypeIndex(owners);
+            List<TypeItem> computed = call.collectionAdd(signature, index, true);
+            if (computed == null || computed.stream().anyMatch(element ->
+                signature.stream().noneMatch(type -> Call.typeName(element).equals(Call.typeName(type)))))
+                return null;
+            List<TypeItem> result = new ArrayList<>();
+            for (TypeItem type : nativeTypes)
+            {
+                String name = Call.typeName(type);
+                if (computed.stream().anyMatch(element ->
+                    Call.typeName(element).equals(name) || FormItemTypes.isExtensionOfBase(type, element)))
+                    result.add(type);
+            }
+            for (TypeItem element : computed)
+                if (result.stream().noneMatch(type -> Call.typeName(element).equals(Call.typeName(type))))
+                    result.add(element);
+            return result;
+        }
+        catch (java.util.concurrent.CancellationException | org.eclipse.core.runtime.OperationCanceledException canceled)
+        {
+            throw canceled;
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+            return null;
+        }
+    }
+
     /** Ключи и типы значений соответствия, полученного при разборе JSON. */
     static Map<String, List<TypeItem>> jsonMapEntries(TypeItem type)
     {
@@ -939,12 +983,34 @@ public class BslInvocationTypeRules
             List<TypeItem> stock = stockTypes();
             if (stock.size() < 2)
                 return null;
-            int index = "ВсеЭлементыФормы".equals(receiverTypes().stream().map(Call::typeNameRu).findFirst().orElse(null)) ? 1 //$NON-NLS-1$
-                : name.equalsIgnoreCase("Вставить") || name.equalsIgnoreCase("Insert") ? 1 : 0; //$NON-NLS-1$ //$NON-NLS-2$
+            return collectionAdd(stock, collectionAddTypeIndex(receiverTypes()), false);
+        }
+
+        /** Позиция аргумента из ИР: у «Вставить» и «ВсеЭлементыФормы» тип второй, у остальных первый. */
+        int collectionAddTypeIndex(List<TypeItem> owners)
+        {
+            if (name.equalsIgnoreCase("Вставить") || name.equalsIgnoreCase("Insert")) //$NON-NLS-1$ //$NON-NLS-2$
+                return 1;
+            long formCollections = owners.stream().filter(type -> "FormAllItems".equals(typeName(type))).count(); //$NON-NLS-1$
+            if (formCollections == 0)
+                return 0;
+            return formCollections == owners.size() ? 1 : -1;
+        }
+
+        List<TypeItem> collectionAdd(List<TypeItem> stock, int index, boolean signatureOnly)
+        {
+            if (index < 0)
+                return null;
             Expression typeExpression = param(index);
             String typeLiteral = typeLiteral(typeExpression);
             if (typeLiteral != null)
             {
+                String literal = typeLiteral.trim();
+                for (TypeItem candidate : stock)
+                    if (literal.equalsIgnoreCase(typeName(candidate)) || literal.equalsIgnoreCase(typeNameRu(candidate)))
+                        return List.of(candidate);
+                if (signatureOnly)
+                    return null;
                 Type type = typeByName(typeLiteral);
                 if (type == null)
                     return null;

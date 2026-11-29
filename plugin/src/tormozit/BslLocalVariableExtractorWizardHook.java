@@ -51,15 +51,9 @@ public final class BslLocalVariableExtractorWizardHook implements IStartup
         var activeEditor = page != null ? page.getActiveEditor() : null;
         BslXtextEditor editor = GetRef.getActiveBslEditor(activeEditor);
         ITextViewer sourceViewer = editor != null ? editor.getInternalSourceViewer() : null;
-        Global.tempLog("create-variable", "command requested offset=" + offset + " selected=" + selected //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            + " editor=" + (activeEditor == null ? null : activeEditor.getClass().getName()) //$NON-NLS-1$
-            + " bslEditor=" + (editor == null ? null : editor.getClass().getName()) //$NON-NLS-1$
-            + " suppliedViewer=" + (viewer != null) + " sourceViewer=" + (sourceViewer != null) //$NON-NLS-1$ //$NON-NLS-2$
-            + " sameDocument=" + (editor != null && editor.getDocument() == document)); //$NON-NLS-1$
         if (editor == null || editor.getDocument() != document || sourceViewer == null
             || sourceViewer.getTextWidget() == null || sourceViewer.getTextWidget().isDisposed())
         {
-            Global.tempLog("create-variable", "command skipped: no matching live editor/viewer"); //$NON-NLS-1$ //$NON-NLS-2$
             return;
         }
         sourceViewer.getTextWidget().getDisplay().asyncExec(() ->
@@ -71,20 +65,17 @@ public final class BslLocalVariableExtractorWizardHook implements IStartup
                     || GetRef.getActiveBslEditor(editor.getSite().getPage().getActiveEditor()) != editor
                     || !document.get(offset, selected.length()).equals(selected))
                 {
-                    Global.tempLog("create-variable", "command skipped: editor or selection changed"); //$NON-NLS-1$ //$NON-NLS-2$
                     return;
                 }
                 sourceViewer.setSelectedRange(offset, selected.length());
                 sourceViewer.getTextWidget().setFocus();
                 editor.getSelectionProvider().setSelection(new TextSelection(document, offset, selected.length()));
                 IHandlerService handlers = editor.getSite().getService(IHandlerService.class);
-                Global.tempLog("create-variable", "execute command service=" + (handlers != null)); //$NON-NLS-1$ //$NON-NLS-2$
                 if (handlers != null)
                     handlers.executeCommand(COMMAND_ID, null);
             }
             catch (Exception e)
             {
-                Global.tempLog("create-variable", "command error=" + e); //$NON-NLS-1$ //$NON-NLS-2$
             }
         });
     }
@@ -127,7 +118,6 @@ public final class BslLocalVariableExtractorWizardHook implements IStartup
         {
             String proposal = editor.getDocument().readOnly(resource ->
                 BslExpectedTypePremiums.suggestExtractedVariableName(resource, editor.getDocument(), selection));
-            Global.tempLog("create-variable", "wizard selected=" + selection.getText() + " proposal=" + proposal); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             if (proposal == null || proposal.isBlank())
                 return;
             String previous = text.getText();
@@ -144,7 +134,6 @@ public final class BslLocalVariableExtractorWizardHook implements IStartup
             }
             if (!(status instanceof RefactoringStatus validation) || validation.hasError())
             {
-                Global.tempLog("create-variable", "wizard name rejected=" + proposal + " status=" + status); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 return;
             }
             text.setText(proposal);
@@ -152,7 +141,6 @@ public final class BslLocalVariableExtractorWizardHook implements IStartup
         }
         catch (Exception e)
         {
-            Global.tempLog("create-variable", "wizard error=" + e); //$NON-NLS-1$ //$NON-NLS-2$
         }
     }
 
@@ -177,7 +165,6 @@ public final class BslLocalVariableExtractorWizardHook implements IStartup
         FilterHistoryUi.addHistoryButton(buttons, text, NAME_HISTORY_SCOPE,
             TooltipText.wrap(buttons, "История имён переменной (Ctrl+↓)" + Global.pluginSignForTooltip())); //$NON-NLS-1$
         parent.layout(true, true);
-        Global.tempLog("create-variable", "name-history installed count=" + FilterHistoryStore.load(NAME_HISTORY_SCOPE).size()); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     /**
@@ -198,7 +185,6 @@ public final class BslLocalVariableExtractorWizardHook implements IStartup
             Object found = Global.getField(refactoring, "additionalReplaceRegions"); //$NON-NLS-1$
             if (!(found instanceof TextRegion[] regions))
             {
-                Global.tempLog("create-variable", "replace-all regions unavailable=" + found); //$NON-NLS-1$ //$NON-NLS-2$
                 return;
             }
             int count = 0;
@@ -211,10 +197,7 @@ public final class BslLocalVariableExtractorWizardHook implements IStartup
             button.setText("Заменить остальные вхождения (" + count + ")"); //$NON-NLS-1$ //$NON-NLS-2$
             button.setEnabled(allowed && count > 0);
             parent.layout(true, true);
-            Global.tempLog("create-variable", "replace-all total=" + regions.length + " other=" + count //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " allowed=" + allowed + " enabled=" + button.getEnabled()); //$NON-NLS-1$ //$NON-NLS-2$
             return;
         }
-        Global.tempLog("create-variable", "replace-all control not found"); //$NON-NLS-1$ //$NON-NLS-2$
     }
 }

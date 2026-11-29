@@ -3,8 +3,6 @@ package tormozit;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
-import java.io.PrintWriter;
-import java.io.StringWriter;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
@@ -137,7 +135,6 @@ import com._1c.g5.wiring.ServiceAccess;
 public final class SpreadsheetMergeWindow
 {
     /** Тема временного лога. */
-    private static final String TEMP_LOG = "spreadsheet-merge-1015"; //$NON-NLS-1$
 
     public static final String MENU_LABEL = "Сравнить таблично"; //$NON-NLS-1$
 
@@ -197,17 +194,12 @@ public final class SpreadsheetMergeWindow
     public static Consumer<String> viewerWriter(SourceViewer viewer, String tag)
     {
         boolean editable = viewer != null && viewer.getDocument() != null && viewer.isEditable();
-        tempLog("viewerWriter[" + tag + "]: viewer=" + (viewer != null) + ", editable=" + editable); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         if (!editable)
             return null;
         return xml -> {
             IDocument document = viewer.getDocument();
             String before = document.get();
             document.set(xml);
-            // #region agent log — временный, #1015: запись в штатный просмотрщик
-            tempLog("viewerWriter[" + tag + "]: записано, было=" + before.length() + ", стало=" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + document.getLength() + ", совпадает=" + before.equals(xml)); //$NON-NLS-1$
-            // #endregion
         };
     }
 
@@ -242,10 +234,6 @@ public final class SpreadsheetMergeWindow
                 existing.forceActive();
             return;
         }
-        tempLog("open: project=" + (dtProject != null ? dtProject.getName() : null) //$NON-NLS-1$
-            + ", main=" + describe(main) + ", other=" + describe(other) //$NON-NLS-1$ //$NON-NLS-2$
-            + ", ancestor=" + describe(ancestor) + ", result=" + describe(result) //$NON-NLS-1$ //$NON-NLS-2$
-            + ", writer=" + (writer != null)); //$NON-NLS-1$
 
         IPresentationService presentationService = null;
         try
@@ -254,7 +242,6 @@ public final class SpreadsheetMergeWindow
         }
         catch (RuntimeException | LinkageError e)
         {
-            tempLog("presentationService: исключение " + stackTrace(e)); //$NON-NLS-1$
         }
 
         Shell shell = new Shell(parent, SWT.SHELL_TRIM);
@@ -341,15 +328,10 @@ public final class SpreadsheetMergeWindow
         else
             shell.setSize(1200, 800);
         shell.open();
-        tempLog("open: окно показано"); //$NON-NLS-1$
         shell.getDisplay().asyncExec(() -> {
             if (!shell.isDisposed())
                 session.goToGroup(0);
         });
-        // #region agent log — временный, #1015: состояние контролов после первой отрисовки
-        shell.getDisplay().timerExec(700, () -> dumpControls(shell, "700ms")); //$NON-NLS-1$
-        shell.getDisplay().timerExec(3000, () -> dumpControls(shell, "3000ms")); //$NON-NLS-1$
-        // #endregion
     }
 
     /** Кнопка шириной не меньше штатной кнопки диалога JFace ({@link IDialogConstants#BUTTON_WIDTH}). */
@@ -442,7 +424,6 @@ public final class SpreadsheetMergeWindow
             }
             catch (RuntimeException e)
             {
-                tempLog("[" + label + "] finishInplaceEdit при закрытии: исключение " + stackTrace(e)); //$NON-NLS-1$ //$NON-NLS-2$
             }
             if (!context.isDisposed())
             {
@@ -567,39 +548,6 @@ public final class SpreadsheetMergeWindow
                 signatures.sort(null);
                 full[row][column] += '\u0003' + String.join("\u0003", signatures); //$NON-NLS-1$
             }
-            tempLog("attributes: [" + label + "] rows=" + rowCount + " cols=" + columnCount + " formats=" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
-                + formats.size() + " drawings+merges=" + drawings.size() + " ms=" //$NON-NLS-1$ //$NON-NLS-2$
-                + (System.nanoTime() - started) / 1_000_000);
-            // #region agent log — временный, #1015: наборы колонок строк (ширина колонки берётся из набора строки)
-            try
-            {
-                Map<Object, StringBuilder> sets = new java.util.LinkedHashMap<>();
-                for (int rowIndex = 0; rowIndex < rowCount; rowIndex++)
-                {
-                    Row row = document.getRows().get(Integer.valueOf(rowIndex));
-                    Columns rowColumns = sheet.getRowColumns(rowIndex);
-                    String own = row == null ? "нет строки" : row.getColumns() == null ? "строка без набора" : "свой"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    sets.computeIfAbsent(rowColumns, key -> new StringBuilder()).append(rowIndex).append('(').append(own)
-                        .append(") "); //$NON-NLS-1$
-                }
-                StringBuilder log = new StringBuilder("column-sets: [").append(label).append("] default=") //$NON-NLS-1$ //$NON-NLS-2$
-                    .append(document.getColumns() != null ? document.getColumns().getColumnsId() : null);
-                for (Map.Entry<Object, StringBuilder> entry : sets.entrySet())
-                {
-                    Columns set = (Columns) entry.getKey();
-                    log.append("\n  набор ").append(set != null ? set.getColumnsId() : null).append(" size=") //$NON-NLS-1$ //$NON-NLS-2$
-                        .append(set != null ? set.getSize() : -1).append(" ширины="); //$NON-NLS-1$
-                    for (int column = 0; set != null && column < Math.min(columnCount, 24); column++)
-                        log.append(sheet.getColumnWidthCharUnits(set, column)).append(',');
-                    log.append(" строки: ").append(entry.getValue()); //$NON-NLS-1$
-                }
-                tempLog(log.toString());
-            }
-            catch (RuntimeException e)
-            {
-                tempLog("column-sets: [" + label + "] исключение " + stackTrace(e)); //$NON-NLS-1$ //$NON-NLS-2$
-            }
-            // #endregion
             fixedRow = control.getFixedRow();
             fixedColumn = control.getFixedColumn();
             resetMarks();
@@ -1042,10 +990,6 @@ public final class SpreadsheetMergeWindow
                         {
                             event.doit = false;
                             pane.control.finishInplaceEdit(false);
-                            // #region agent log — временный, #1015: фиксация ввода по Enter
-                            tempLog("enter: [" + pane.label + "] после finishInplaceEdit(false) isInplaceEdit=" //$NON-NLS-1$ //$NON-NLS-2$
-                                + pane.control.isInplaceEdit() + ", contextDirty=" + pane.context.isDirty()); //$NON-NLS-1$
-                            // #endregion
                             return;
                         }
                     return;
@@ -1066,7 +1010,6 @@ public final class SpreadsheetMergeWindow
                     for (Pane pane : allPanes())
                         if (!pane.control.isDisposed() && isInside(event.widget, pane.control))
                         {
-                            tempLog("ctrl+c: KeyDown дошёл до фильтра окна"); //$NON-NLS-1$
                             copySelection(pane);
                             event.doit = false;
                             return;
@@ -1096,10 +1039,6 @@ public final class SpreadsheetMergeWindow
                             event.doit = false;
                             event.detail = SWT.TRAVERSE_NONE;
                             pane.control.finishInplaceEdit(false);
-                            // #region agent log — временный, #1015: фиксация ввода по Enter
-                            tempLog("enter(traverse): [" + pane.label + "] после finishInplaceEdit(false) isInplaceEdit=" //$NON-NLS-1$ //$NON-NLS-2$
-                                + pane.control.isInplaceEdit() + ", contextDirty=" + pane.context.isDirty()); //$NON-NLS-1$
-                            // #endregion
                             return;
                         }
                     return;
@@ -1282,7 +1221,6 @@ public final class SpreadsheetMergeWindow
             }
             catch (RuntimeException | LinkageError e)
             {
-                tempLog("edtIcon: " + key + " исключение " + stackTrace(e)); //$NON-NLS-1$ //$NON-NLS-2$
                 return null;
             }
         }
@@ -1444,7 +1382,6 @@ public final class SpreadsheetMergeWindow
             }
             catch (RuntimeException | LinkageError e)
             {
-                tempLog("compare: исключение " + stackTrace(e)); //$NON-NLS-1$
                 updateStatus("Ошибка сопоставления: " + e); //$NON-NLS-1$
                 return;
             }
@@ -1510,7 +1447,6 @@ public final class SpreadsheetMergeWindow
                 }
                 catch (RuntimeException | LinkageError e)
                 {
-                    tempLog("properties: исключение " + stackTrace(e)); //$NON-NLS-1$
                 }
             });
         }
@@ -1569,7 +1505,6 @@ public final class SpreadsheetMergeWindow
             }
             catch (PartInitException | RuntimeException | LinkageError e)
             {
-                tempLog("properties: границы: исключение " + stackTrace(e)); //$NON-NLS-1$
                 return null;
             }
         }
@@ -1594,7 +1529,6 @@ public final class SpreadsheetMergeWindow
             }
             catch (RuntimeException | LinkageError e)
             {
-                tempLog("properties: возврат: исключение " + stackTrace(e)); //$NON-NLS-1$
             }
         }
 
@@ -1606,7 +1540,6 @@ public final class SpreadsheetMergeWindow
         private static void copySelection(Pane pane)
         {
             MoxelControl control = pane.control;
-            String outcome;
             try
             {
                 if (control.isDisposed())
@@ -1625,7 +1558,6 @@ public final class SpreadsheetMergeWindow
                     List<?> selections = control.getCellsSelection();
                     if (selections == null || selections.isEmpty())
                     {
-                        tempLog("ctrl+c: [" + pane.label + "] нет выделения"); //$NON-NLS-1$ //$NON-NLS-2$
                         return;
                     }
                     operation = (BaseOperation) bundle.loadClass(MOXEL_OPERATIONS + "CopyCellsOperation") //$NON-NLS-1$
@@ -1638,15 +1570,10 @@ public final class SpreadsheetMergeWindow
                 bundle.loadClass(MOXEL_OPERATIONS + "OperationsHelper") //$NON-NLS-1$
                     .getMethod("executeOperation", BaseOperation.class, IEditingContext.class) //$NON-NLS-1$
                     .invoke(null, operation, pane.context);
-                outcome = "выполнено " + operation.getClass().getSimpleName(); //$NON-NLS-1$
             }
             catch (ReflectiveOperationException | RuntimeException | LinkageError e)
             {
-                outcome = "исключение " + stackTrace(e); //$NON-NLS-1$
             }
-            // #region agent log — временный, #1015: Ctrl+C стороны
-            tempLog("ctrl+c: [" + pane.label + "] " + outcome); //$NON-NLS-1$ //$NON-NLS-2$
-            // #endregion
         }
 
         /** Правка правимой стороны (ввод, копирование изменений) — пересчёт отличий и победителей. */
@@ -1660,9 +1587,6 @@ public final class SpreadsheetMergeWindow
                 public void contextChanged()
                 {
                     changed = true;
-                    // #region agent log — временный, #1015: изменение правимой стороны
-                    tempLog("contextChanged: [" + target.label + "] thread=" + Thread.currentThread().getName()); //$NON-NLS-1$ //$NON-NLS-2$
-                    // #endregion
                     if (!display.isDisposed())
                         display.asyncExec(() -> scheduleRefresh());
                 }
@@ -1676,7 +1600,6 @@ public final class SpreadsheetMergeWindow
                 }
                 catch (RuntimeException ex)
                 {
-                    tempLog("removeListener: исключение " + stackTrace(ex)); //$NON-NLS-1$
                 }
             });
         }
@@ -1705,7 +1628,6 @@ public final class SpreadsheetMergeWindow
             }
             catch (RuntimeException | LinkageError e)
             {
-                tempLog("refresh: исключение " + stackTrace(e)); //$NON-NLS-1$
                 updateStatus("Ошибка сопоставления: " + e); //$NON-NLS-1$
                 return;
             }
@@ -1754,7 +1676,6 @@ public final class SpreadsheetMergeWindow
                         gapColumn[v] = true;
             boolean[] differs = new boolean[rows.size];
             boolean[] conflicts = new boolean[rows.size];
-            cellSamples = 0;
             String[] values = new String[panes.size()];
             boolean[] present = new boolean[panes.size()];
             for (int u = 0; u < rows.size; u++)
@@ -1772,17 +1693,6 @@ public final class SpreadsheetMergeWindow
                         values[p] = present[p] ? Objects.toString(panes.get(p).cell(row, column), "") : null; //$NON-NLS-1$
                     }
                     byte[] kinds = three ? compareThree(values) : compareTwo(values);
-                    // #region agent log — временный, #1015: что отличается в ячейке (первые отличия, все стороны есть)
-                    if (cellSamples < 12 && allPresent(present) && !Objects.equals(values[0], values[1]))
-                    {
-                        cellSamples++;
-                        StringBuilder sample = new StringBuilder("cell-diff: u=").append(u).append(" v=").append(v); //$NON-NLS-1$ //$NON-NLS-2$
-                        for (int p = 0; p < panes.size(); p++)
-                            sample.append(" | [").append(p).append("] ").append(rows.index[p][u]).append(':') //$NON-NLS-1$ //$NON-NLS-2$
-                                .append(columns.index[p][v]).append(' ').append(visible(values[p]));
-                        tempLog(sample.toString());
-                    }
-                    // #endregion
                     for (int p = 0; p < panes.size(); p++)
                     {
                         if (kinds[p] == MARK_NONE || !present[p])
@@ -1847,29 +1757,8 @@ public final class SpreadsheetMergeWindow
             // Сначала группы колонок (они затрагивают все строки), затем группы строк
             addGroups(columnDiffers, columnConflicts, true);
             addGroups(differs, conflicts, false);
-            tempLog("compare: panes=" + panes.size() + ", rows=" + rows.size + ", columns=" + columns.size //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + ", groups=" + groups.size() + ", колонок в группах=" + countTrue(columnDiffers) //$NON-NLS-1$ //$NON-NLS-2$
-                + describeFixation());
         }
 
-        // #region agent log — временный, #1015: образцы отличающихся ячеек
-        private int cellSamples;
-
-        private static boolean allPresent(boolean[] present)
-        {
-            for (boolean value : present)
-                if (!value)
-                    return false;
-            return true;
-        }
-
-        /** Служебные разделители сравниваемого значения — видимыми знаками. */
-        private static String visible(String value)
-        {
-            return value == null ? "null" : value.replace('\u0002', '¦').replace('\u0003', '§').replace('\u0004', '‖') //$NON-NLS-1$
-                .replace('\n', '↵');
-        }
-        // #endregion
 
         private void addGroups(boolean[] differs, boolean[] conflicts, boolean byColumns)
         {
@@ -1984,7 +1873,6 @@ public final class SpreadsheetMergeWindow
             Pane main = panes.get(0);
             int previousEnd = -1;
             int previousColumnEnd = -1;
-            StringBuilder log = new StringBuilder("targets:"); //$NON-NLS-1$
             for (int g = 0; g < count; g++)
             {
                 Group group = groups.get(g);
@@ -2078,14 +1966,7 @@ public final class SpreadsheetMergeWindow
                     mainChanged[g] = true;
                     otherChanged[g] = true;
                 }
-                // #region agent log — временный, #1015: диапазоны групп в правимой стороне
-                log.append(" #").append(g).append(byColumns ? "C[" : "[").append(group.first()).append("..") //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    .append(group.last()).append(group.conflict() ? " K" : "").append(" -> ").append(start) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    .append("..").append(end).append(" w=").append(winners[g]).append(" mc=").append(mainChanged[g]) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    .append(" oc=").append(otherChanged[g]).append(']'); //$NON-NLS-1$
-                // #endregion
             }
-            tempLog(log.toString());
         }
 
         /**
@@ -2125,16 +2006,6 @@ public final class SpreadsheetMergeWindow
                     result.add(group.columns() ? panes.get(p).columnSignature(value) : rowOn(panes.get(p), value, common));
             }
             return result;
-        }
-
-        private String describeFixation()
-        {
-            StringBuilder builder = new StringBuilder();
-            for (Pane pane : panes)
-                builder.append(" [").append(pane.label).append(": rows=").append(pane.rowCount) //$NON-NLS-1$ //$NON-NLS-2$
-                    .append(" cols=").append(pane.columnCount).append(" fixedRow=").append(pane.fixedRow) //$NON-NLS-1$ //$NON-NLS-2$
-                    .append(" fixedColumn=").append(pane.fixedColumn).append(']'); //$NON-NLS-1$
-            return builder.toString();
         }
 
         private int nextPresent(int pane, int u, int fallback)
@@ -2272,7 +2143,6 @@ public final class SpreadsheetMergeWindow
             }
             catch (ReflectiveOperationException | RuntimeException | LinkageError e)
             {
-                tempLog("copy: исключение " + stackTrace(e)); //$NON-NLS-1$
                 updateStatus("Не удалось перенести изменение: " + rootMessage(e)); //$NON-NLS-1$
                 return;
             }
@@ -2320,18 +2190,6 @@ public final class SpreadsheetMergeWindow
                     ? copyPieces(source, byColumns, first, last, byColumns ? wholeColumns : wholeRows,
                         byColumns ? rowMap : columnMap)
                     : List.of();
-                // #region agent log — временный, #1015: перенос группы
-                StringBuilder log = new StringBuilder("copy: ").append(operationName).append(" group=").append(g) //$NON-NLS-1$ //$NON-NLS-2$
-                    .append(byColumns ? " колонки" : " строки").append(" source=[").append(source.label).append("] ") //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
-                    .append(first).append("..").append(last).append(" target=[").append(target.label).append("] ") //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    .append(targetStart[g]).append("..").append(targetEnd[g]).append(" целиком=") //$NON-NLS-1$ //$NON-NLS-2$
-                    .append(byColumns ? wholeColumns : wholeRows).append(" куски="); //$NON-NLS-1$
-                for (Piece piece : pieces)
-                    log.append('[').append(piece.kind()).append(" col=").append(piece.targetColumn()).append(" row=") //$NON-NLS-1$ //$NON-NLS-2$
-                        .append(piece.targetRow()).append(' ').append(piece.width()).append('x').append(piece.height())
-                        .append(" h=").append(piece.copy() != null ? piece.copy().getHeight() : -1).append(']'); //$NON-NLS-1$
-                tempLog(log.toString());
-                // #endregion
                 if (count > 0 || targetCount > 0)
                     fragments.add(new Fragment(g, byColumns, targetStart[g], targetCount, count, pieces));
             }
@@ -2339,36 +2197,6 @@ public final class SpreadsheetMergeWindow
                 return;
             executeReplace(operationName, fragments);
             changed = true;
-            tempLog("copy: выполнено, фрагментов=" + fragments.size() + ", contextDirty=" + target.context.isDirty()); //$NON-NLS-1$ //$NON-NLS-2$
-            // #region agent log — временный, #1015: вставка только формата колонок не должна переносить ячейки
-            if (!wholeColumns && fragments.stream().anyMatch(Fragment::columns))
-            {
-                target.readContent();
-                Set<Integer> mapped = new HashSet<>();
-                for (int value : rowMap)
-                    if (value >= 0)
-                        mapped.add(value);
-                StringBuilder check = new StringBuilder("copy: проверка колонок —"); //$NON-NLS-1$
-                for (Fragment fragment : fragments)
-                {
-                    if (!fragment.columns())
-                        continue;
-                    int filled = 0;
-                    int unmappedFilled = 0;
-                    for (int row = 0; row < target.rowCount; row++)
-                        for (int column = fragment.targetStart(); column < fragment.targetStart() + fragment.count(); column++)
-                            if (!isEmpty(target.keyCell(row, column)))
-                            {
-                                filled++;
-                                if (!mapped.contains(row))
-                                    unmappedFilled++;
-                            }
-                    check.append(" колонки ").append(fragment.targetStart()).append('+').append(fragment.count())
-                        .append(": непустых=").append(filled).append(", в строках без источника=").append(unmappedFilled); //$NON-NLS-1$ //$NON-NLS-2$
-                }
-                tempLog(check.toString());
-            }
-            // #endregion
         }
 
         /**
@@ -2596,7 +2424,6 @@ public final class SpreadsheetMergeWindow
                 target.control.finishInplaceEdit(false);
             if (changed && writer == null)
             {
-                tempLog("write: изменения есть, а записать некуда"); //$NON-NLS-1$
                 if (!MessageDialog.openQuestion(shell, Global.withPluginWindowTitle(MENU_LABEL),
                     threeWay ? "Штатный результат объединения не правится — изменения перенести некуда. Закрыть окно?" //$NON-NLS-1$
                         : "Не найден узел плана объединения для этого макета — изменения перенести некуда. Закрыть окно?")) //$NON-NLS-1$
@@ -2608,19 +2435,15 @@ public final class SpreadsheetMergeWindow
                 {
                     String xml = serialize(target);
                     writer.accept(xml);
-                    tempLog("write: [" + target.label + "] length=" + xml.length()); //$NON-NLS-1$ //$NON-NLS-2$
                 }
                 catch (RuntimeException | LinkageError e)
                 {
-                    tempLog("write: исключение " + stackTrace(e)); //$NON-NLS-1$
                     MessageDialog.openError(shell, Global.withPluginWindowTitle(MENU_LABEL),
                         "Не удалось записать табличный документ: " + rootMessage(e)); //$NON-NLS-1$
                     return;
                 }
             }
             else
-                tempLog("write: пропуск, changed=" + changed + ", target=" + (target != null) + ", writer=" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    + (writer != null));
             closeConfirmed = true;
             shell.close();
         }
@@ -2764,8 +2587,6 @@ public final class SpreadsheetMergeWindow
             }
             catch (RuntimeException e)
             {
-                tempLog("select: [" + pane.label + "] row=" + safeRow + " column=" + safeColumn //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    + " исключение " + stackTrace(e)); //$NON-NLS-1$
             }
             control.redraw();
         }
@@ -2787,9 +2608,6 @@ public final class SpreadsheetMergeWindow
             MoxelControl to = pane.control;
             if (from.isDisposed() || to.isDisposed() || row < 0 || column < 0)
                 return;
-            StringBuilder log = new StringBuilder("align: [").append(source.label).append("] ") //$NON-NLS-1$ //$NON-NLS-2$
-                .append(sourceRow).append(':').append(sourceColumn).append(" -> [").append(pane.label).append("] ") //$NON-NLS-1$ //$NON-NLS-2$
-                .append(row).append(':').append(column);
             try
             {
                 ViewPort fromView = from.getMainScrollableViewPort();
@@ -2815,10 +2633,7 @@ public final class SpreadsheetMergeWindow
                         top--;
                     }
                     scrollMethod("scrollToRow").invoke(to, top); //$NON-NLS-1$
-                    log.append(" offsetY=").append(offset).append(" topRow=").append(top).append(" above=").append(above); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 }
-                else
-                    log.append(" вертикаль: закреплено (").append(fromTop.y).append('/').append(toTop.y).append(')'); //$NON-NLS-1$
                 if (sourceColumn >= fromTop.x && column >= toTop.x)
                 {
                     Rectangle cell = fromView.getCellPositionPixel(sourceRow, sourceColumn);
@@ -2827,19 +2642,12 @@ public final class SpreadsheetMergeWindow
                     int unit = holder.getColLeftPositionUnit(rowColumns, column)
                         - holder.getUnitsConverter().XPixelToUnit(offset);
                     scrollMethod("scrollToColumnUnit").invoke(to, Math.max(unit, 0)); //$NON-NLS-1$
-                    log.append(" offsetX=").append(offset).append(" leftUnit=").append(unit); //$NON-NLS-1$ //$NON-NLS-2$
                 }
-                else
-                    log.append(" горизонталь: закреплено (").append(fromTop.x).append('/').append(toTop.x).append(')'); //$NON-NLS-1$
                 to.redraw();
             }
             catch (ReflectiveOperationException | RuntimeException | LinkageError e)
             {
-                log.append(" исключение ").append(stackTrace(e)); //$NON-NLS-1$
             }
-            // #region agent log — временный, #1015: выравнивание прокрутки сторон
-            tempLog(log.toString());
-            // #endregion
         }
 
         private static Method scrollMethod(String name) throws NoSuchMethodException
@@ -3320,52 +3128,6 @@ public final class SpreadsheetMergeWindow
     /** Последняя ошибка отрисовки отметок — выводится в журнал вне пути отрисовки. */
     private static volatile Throwable lastPaintError;
 
-    // #region agent log — временный, #1015
-    private static void dumpControls(Composite root, String stage)
-    {
-        if (root.isDisposed())
-            return;
-        Throwable paintError = lastPaintError;
-        if (paintError != null)
-            tempLog("dump[" + stage + "] ошибка отрисовки отметок " + stackTrace(paintError)); //$NON-NLS-1$ //$NON-NLS-2$
-        for (Control child : root.getChildren())
-        {
-            if (child instanceof MoxelControl control)
-            {
-                try
-                {
-                    StringBuilder text = new StringBuilder("dump[" + stage + "] control=" //$NON-NLS-1$ //$NON-NLS-2$
-                        + System.identityHashCode(control) + " clientArea=" + control.getClientArea() //$NON-NLS-1$
-                        + " bufferImage=" + (Global.getField(control, "bufferImage") != null) //$NON-NLS-1$ //$NON-NLS-2$
-                        + " activeCell=" + control.getActiveCell()); //$NON-NLS-1$
-                    int index = 0;
-                    for (ViewPort viewPort : control.getListOfViewPorts())
-                    {
-                        SpreadsheetRect sheet = viewPort.getSheetPosition();
-                        text.append("\n  viewPort#").append(index++).append(" device=") //$NON-NLS-1$ //$NON-NLS-2$
-                            .append(viewPort.getDevicePosition());
-                        if (sheet != null)
-                        {
-                            int row = sheet.getBegin().getCell().getY();
-                            int column = sheet.getBegin().getCell().getX();
-                            text.append(" sheet=").append(column).append(':').append(row).append(" .. ") //$NON-NLS-1$ //$NON-NLS-2$
-                                .append(sheet.getEnd().getCell().getX()).append(':').append(sheet.getEnd().getCell().getY())
-                                .append(" firstCellPixel=").append(viewPort.getCellPositionPixel(row, column)) //$NON-NLS-1$
-                                .append(" firstRowPixel=").append(viewPort.getRowPositionPixel(row)); //$NON-NLS-1$
-                        }
-                    }
-                    tempLog(text.toString());
-                }
-                catch (RuntimeException | LinkageError e)
-                {
-                    tempLog("dump[" + stage + "] исключение " + stackTrace(e)); //$NON-NLS-1$ //$NON-NLS-2$
-                }
-            }
-            else if (child instanceof Composite composite)
-                dumpControls(composite, stage);
-        }
-    }
-    // #endregion
 
     /** Отрисовщик отметок поверх области просмотра. */
     private interface ViewPortPainter
@@ -3459,13 +3221,10 @@ public final class SpreadsheetMergeWindow
                 control.setReadOnlyMode(!editable);
                 return null;
             }, new NullProgressMonitor());
-            tempLog("[" + labelText + "] context=" + context + ", fqn=" + fqn + ", editable=" + editable //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
-                + ", isReadOnlyMode=" + control.isReadOnlyMode()); //$NON-NLS-1$
             return new Pane(labelText, attached, control, context, fqn, editable, header);
         }
         catch (RuntimeException | LinkageError | ReflectiveOperationException e)
         {
-            tempLog("[" + labelText + "] MoxelControl: исключение " + stackTrace(e)); //$NON-NLS-1$ //$NON-NLS-2$
             if (context != null && !context.isDisposed())
                 context.dispose();
             Label error = new Label(panel, SWT.WRAP);
@@ -3498,7 +3257,6 @@ public final class SpreadsheetMergeWindow
     {
         if (!(element instanceof IStreamContentAccessor accessor))
         {
-            tempLog("[" + tag + "] load: нет содержимого, element=" + element); //$NON-NLS-1$ //$NON-NLS-2$
             return null;
         }
         byte[] content;
@@ -3508,12 +3266,10 @@ public final class SpreadsheetMergeWindow
         }
         catch (Exception e)
         {
-            tempLog("[" + tag + "] load: чтение содержимого, исключение " + stackTrace(e)); //$NON-NLS-1$ //$NON-NLS-2$
             return null;
         }
         if (content == null || content.length == 0)
         {
-            tempLog("[" + tag + "] load: содержимое пусто"); //$NON-NLS-1$ //$NON-NLS-2$
             return null;
         }
         try
@@ -3526,13 +3282,10 @@ public final class SpreadsheetMergeWindow
             EObject root = contents.isEmpty() ? null : contents.get(0);
             if (root instanceof SpreadsheetDocument document)
                 return document;
-            tempLog("[" + tag + "] load: root=" + (root != null ? root.eClass().getName() : null) //$NON-NLS-1$ //$NON-NLS-2$
-                + ", errors=" + resource.getErrors()); //$NON-NLS-1$
             return null;
         }
         catch (Exception | LinkageError e)
         {
-            tempLog("[" + tag + "] load: исключение " + stackTrace(e)); //$NON-NLS-1$ //$NON-NLS-2$
             return null;
         }
     }
@@ -3547,15 +3300,5 @@ public final class SpreadsheetMergeWindow
             : "без элемента"); //$NON-NLS-1$
     }
 
-    private static String stackTrace(Throwable e)
-    {
-        StringWriter writer = new StringWriter();
-        e.printStackTrace(new PrintWriter(writer));
-        return writer.toString();
-    }
 
-    private static void tempLog(String text)
-    {
-        Global.tempLog(TEMP_LOG, text);
-    }
 }

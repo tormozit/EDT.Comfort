@@ -79,7 +79,6 @@ import com._1c.g5.v8.dt.compare.ui.partialmodel.node.IPartialModelNode;
  */
 public final class SpreadsheetMergePlan
 {
-    private static final String TOPIC = "spreadsheet-merge-1015"; //$NON-NLS-1$
     private static final String SPREADSHEET = "SpreadsheetDocument"; //$NON-NLS-1$
     /** Ключ настроек узла в сохранённом плане объединения. */
     private static final String SETTINGS_KEY = "TormozitSpreadsheetCustomMergeSettings"; //$NON-NLS-1$
@@ -113,7 +112,6 @@ public final class SpreadsheetMergePlan
             if (reference == null)
             {
                 listenForManager(context);
-                tempLog("plan.install[" + reason + "]: менеджера сравнения ещё нет"); //$NON-NLS-1$ //$NON-NLS-2$
                 return;
             }
             IComparisonManager manager = context.getService(reference);
@@ -140,7 +138,6 @@ public final class SpreadsheetMergePlan
         }
         catch (ReflectiveOperationException | RuntimeException | LinkageError e)
         {
-            tempLog("plan.install[" + reason + "]: исключение " + e); //$NON-NLS-1$ //$NON-NLS-2$
             Global.logError("SpreadsheetMerge", "не удалось включить табличное объединение в плане", e); //$NON-NLS-1$ //$NON-NLS-2$
         }
     }
@@ -150,7 +147,6 @@ public final class SpreadsheetMergePlan
         Field field = findField(manager.getClass(), "participants"); //$NON-NLS-1$
         if (field == null)
         {
-            tempLog("plan.install[" + reason + "]: нет поля participants у " + manager.getClass().getName()); //$NON-NLS-1$ //$NON-NLS-2$
             return;
         }
         field.setAccessible(true);
@@ -168,8 +164,6 @@ public final class SpreadsheetMergePlan
             replaced++;
         }
         installed = replaced > 0;
-        tempLog("plan.install[" + reason + "]: участников=" + participants.size() + ", заменено=" + replaced //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            + ", идёт сравнение=" + manager.hasActiveComparison()); //$NON-NLS-1$
     }
 
     private static void listenForManager(BundleContext context)
@@ -186,7 +180,6 @@ public final class SpreadsheetMergePlan
         }
         catch (Exception e)
         {
-            tempLog("plan.install: слушатель службы не поставлен " + e); //$NON-NLS-1$
         }
     }
 
@@ -219,7 +212,6 @@ public final class SpreadsheetMergePlan
                 byte[] bytes = xml.getBytes(StandardCharsets.UTF_8);
                 MergeUtils.addPostponedMergeOperation(context, node, node.getMainQualifyingType(),
                     (id, converter) -> session -> new ByteArrayInputStream(bytes), converter(original));
-                tempLog("plan.merge: узел=" + node.bmGetId() + ", байт=" + bytes.length); //$NON-NLS-1$ //$NON-NLS-2$
                 return Status.OK_STATUS;
             }
         }
@@ -280,9 +272,6 @@ public final class SpreadsheetMergePlan
         IComparisonSession session = partial != null ? partial.getComparisonSession() : null;
         ComparisonNode node = partial != null ? partial.retrieveComparisonNode() : null;
         boolean spreadsheet = isSpreadsheet(node);
-        tempLog("plan.writer[" + tag + "]: узел=" + (partial != null ? partial.getNodeId() : null) //$NON-NLS-1$ //$NON-NLS-2$
-            + ", тип=" + (node != null ? node.eClass().getName() : null) + ", табличный=" + spreadsheet //$NON-NLS-1$ //$NON-NLS-2$
-            + ", сессия=" + (session != null)); //$NON-NLS-1$
         if (session == null || !spreadsheet)
             return null;
         long id = partial.getNodeId();
@@ -322,10 +311,7 @@ public final class SpreadsheetMergePlan
         }
         catch (RuntimeException | LinkageError e)
         {
-            tempLog("plan.refresh: исключение " + e); //$NON-NLS-1$
         }
-        tempLog("plan.refresh: узел=" + partial.getNodeId() + ", представлений=" + refreshed //$NON-NLS-1$ //$NON-NLS-2$
-            + ", состояние=" + partial.getCustomMergeSettingsStatus()); //$NON-NLS-1$
     }
 
     /**
@@ -343,8 +329,6 @@ public final class SpreadsheetMergePlan
         Object first = selection instanceof IStructuredSelection structured ? structured.getFirstElement() : null;
         if (!(first instanceof IPartialModelNode selected))
         {
-            tempLog("plan.find: выделено " + (first != null ? first.getClass().getName() : null) //$NON-NLS-1$
-                + ", редактор=" + (editor != null ? editor.getClass().getName() : null)); //$NON-NLS-1$
             return null;
         }
         Set<Path> paths = new LinkedHashSet<>();
@@ -359,8 +343,6 @@ public final class SpreadsheetMergePlan
                     found = child;
                     break;
                 }
-        tempLog("plan.find: выделен=" + selected.getNodeId() + ", пути=" + paths + ", найден=" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            + (found != null ? found.getNodeId() : null));
         return found;
     }
 
@@ -489,11 +471,9 @@ public final class SpreadsheetMergePlan
         Global.invoke(manager, "runComparisonTreeBmModelTask", session, task); //$NON-NLS-1$
         if (failure[0] != null)
         {
-            tempLog("plan.commit: узел=" + id + ", отказ: " + failure[0]); //$NON-NLS-1$ //$NON-NLS-2$
             throw new IllegalStateException(failure[0]);
         }
         boolean marked = session.setMustBeMerged(id, true, false);
-        tempLog("plan.commit: узел=" + id + ", длина=" + xml.length() + ", отмечен=" + marked); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
     }
 
     private static boolean isSpreadsheet(Object object)
@@ -544,8 +524,4 @@ public final class SpreadsheetMergePlan
         return null;
     }
 
-    private static void tempLog(String text)
-    {
-        Global.tempLog(TOPIC, text);
-    }
 }

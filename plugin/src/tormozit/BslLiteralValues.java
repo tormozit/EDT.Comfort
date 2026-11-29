@@ -2072,19 +2072,9 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 return;
             FeatureAccess access = outerInvocation.getMethodAccess();
             String method = access.getName();
-            List<TypeItem> resultTypes = new ArrayList<>();
-            for (FeatureEntry entry : featureEntries(access))
-                if (entry != null && entry.getFeature() instanceof com._1c.g5.v8.dt.mcore.Method platformMethod
-                    && !platformMethod.eIsProxy())
-                    resultTypes.addAll(platformMethod.getRetValType());
-            List<String> names = typeNames(resultTypes);
-            // ЛиИмяМетодаВозвращающегоЗначениеТипаИзПараметра — без ограничения номера параметра.
-            if (in(method, "Добавить", "Add", "Вставить", "Insert", "НайтиОбъект", "FindObject", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$ //$NON-NLS-5$ //$NON-NLS-6$
-                "ПолучитьОбъект", "GetObject")) //$NON-NLS-1$ //$NON-NLS-2$
-            {
-                if (names.size() > 1)
-                    addAll(names);
-            }
+            List<String> names = typeNames(typeArgumentReturnTypes(access));
+            if (names.size() > 1)
+                addAll(names);
             else if (in(method, "УстановитьЭлементУправления", "SetControl")) //$NON-NLS-1$ //$NON-NLS-2$
             {
                 add(russian ? "ПолеВвода" : "TextBox"); //$NON-NLS-1$ //$NON-NLS-2$
@@ -4719,6 +4709,20 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         EObject container = expression.eContainer();
         return (container instanceof Invocation || container instanceof OperatorStyleCreator)
             && argumentsOf(container).contains(expression) ? container : null;
+    }
+
+    /** ИР: ЛиИмяМетодаВозвращающегоЗначениеТипаИзПараметра. */
+    static List<TypeItem> typeArgumentReturnTypes(FeatureAccess access)
+    {
+        if (access == null || !in(access.getName(), "Добавить", "Add", "Вставить", "Insert", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+            "НайтиОбъект", "FindObject", "ПолучитьОбъект", "GetObject")) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+            return List.of();
+        List<TypeItem> types = new ArrayList<>();
+        for (FeatureEntry entry : featureEntries(access))
+            if (entry != null && entry.getFeature() instanceof com._1c.g5.v8.dt.mcore.Method method
+                && !method.eIsProxy())
+                types.addAll(method.getRetValType());
+        return types;
     }
 
     private static List<FeatureEntry> featureEntries(FeatureAccess access)

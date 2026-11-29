@@ -4761,9 +4761,6 @@ ensureFilterPending(popup);
         else
             restoreSelection(popup, saved, list);
         Table table = getProposalTable(popup);
-        Global.tempLog("completion-selection", "refresh before=" + (saved == null ? -1 : saved.index) //$NON-NLS-1$ //$NON-NLS-2$
-            + " after=" + (table == null || table.isDisposed() ? -1 : table.getSelectionIndex()) //$NON-NLS-1$
-            + " resetToFirst=" + resetToFirst + " filter=" + SmartFilterTracker.getCurrentFilter()); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     private static void restoreSelection(Object popup, SavedSelection saved,

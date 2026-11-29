@@ -1,15 +1,23 @@
 // BslStructureInsertCommentTypes.java
 package tormozit;
 
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.runtime.IProgressMonitor;
@@ -103,6 +111,12 @@ import com._1c.g5.v8.dt.mcore.TypeContainer;
 import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.util.Environments;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
+import com._1c.g5.v8.dt.platform.IEObjectProvider;
+import com._1c.g5.v8.dt.platform.doc.PlatformDocPage;
+import com._1c.g5.v8.dt.platform.doc.PlatformDocProvider;
+import com._1c.g5.v8.dt.platform.doc.PlatformDocTreeNode;
+import com._1c.g5.v8.dt.platform.version.IRuntimeVersionSupport;
+import com._1c.g5.v8.dt.platform.version.Version;
 import com.e1c.g5.dt.core.api.naming.INamingService;
 import com.e1c.g5.dt.core.api.platform.BmOperationContext;
 
@@ -4157,9 +4171,8 @@ public final class BslStructureInsertCommentTypes
 
     /**
      * ИР: усечение расширений элемента формы по {@code Элемент.Вид = ВидПоляФормы.ПолеВвода} выше позиции.
-     * Обход с конца; другой вид в более раннем присваивании — остаётся базовый тип. Вид → расширение —
-     * таблица EDT form ({@code ExtInfoManagementService.create*ExtInfo} + {@code FormItemInformationService}),
-     * ключ — английское имя значения, оно же литерал {@code ManagedForm*Type}.
+     * Описание расширения в синтакс-помощнике ссылается на значение перечисления. Эти связи
+     * собираются в фоне отдельно для каждой версии платформы, с русскими и английскими именами.
      */
     private static final class FormItemKinds
     {
@@ -4169,51 +4182,166 @@ public final class BslStructureInsertCommentTypes
             "FormField", new String[] {"ВидПоляФормы", "FormFieldType"}, //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             "FormGroup", new String[] {"ВидГруппыФормы", "FormGroupType"}, //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             "FormDecoration", new String[] {"ВидДекорацииФормы", "FormDecorationType"}); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-        private static final java.util.Map<String, String> EXTENSIONS = java.util.Map.ofEntries(
-            java.util.Map.entry("FormField.InputField", "FormFieldExtensionForATextBox"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormField.LabelField", "FormFieldExtensionForALabelField"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormField.CheckBoxField", "FormFieldExtensionForACheckBoxField"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormField.PictureField", "FormFieldExtensionForAPictureField"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormField.RadioButtonField", "FormFieldExtensionForARadioButtonField"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormField.SpreadsheetDocumentField", "FormFieldExtensionForASpreadsheetDocumentField"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormField.TextDocumentField", "FormFieldExtensionForATextDocument"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormField.CalendarField", "FormFieldExtensionForACalendarField"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormField.ProgressBarField", "FormFieldExtensionForAProgressBarField"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormField.TrackBarField", "FormFieldExtensionForATrackBarField"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormField.ChartField", "FormFieldExtensionForAChartField"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormField.GanttChartField", "FormFieldExtensionForAGanttChartField"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormField.DendrogramField", "FormFieldExtensionForADendrogramField"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormField.GraphicalSchemaField", "FormFieldExtensionForAGraphicalSchemaField"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormField.HTMLDocumentField", "FormExtensionForAHTMLDocumentField"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormField.GeographicalSchemaField", "FormFieldExtensionForAGeographicalSchemaField"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormField.FormattedDocumentField", "FormFieldExtensionForAFormattedDocument"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormField.PDFDocumentField", "FormExtensionForAPDFDocumentField"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormField.PlannerField", "FormFieldExtensionForAPlanner"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormField.PeriodField", "FormFieldExtensionForAPeriodField"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormGroup.UsualGroup", "FormGroupExtensionForAUsualGroup"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormGroup.ColumnGroup", "FormGroupExtensionForAGroupOfColumns"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormGroup.CommandBar", "FormGroupExtensionForACommandBar"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormGroup.Popup", "FormGroupExtensionForAPopup"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormGroup.Page", "FormGroupExtensionForAPage"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormGroup.Pages", "FormGroupExtensionForPages"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormDecoration.Label", "FormDecorationExtensionForALabel"), //$NON-NLS-1$ //$NON-NLS-2$
-            java.util.Map.entry("FormDecoration.Picture", "FormDecorationExtensionForAPicture")); //$NON-NLS-1$ //$NON-NLS-2$
+        // Выгрузка ИР «ТаблицаРасширений»: эти три страницы не ссылаются на значение перечисления.
+        private static final Map<String, String> UNLINKED_EXTENSIONS = Map.of(
+            "FormField.PDFDocumentField", "FormExtensionForAPDFDocumentField", //$NON-NLS-1$ //$NON-NLS-2$
+            "FormDecoration.Label", "FormDecorationExtensionForALabel", //$NON-NLS-1$ //$NON-NLS-2$
+            "FormDecoration.Picture", "FormDecorationExtensionForAPicture"); //$NON-NLS-1$ //$NON-NLS-2$
+        private static final Pattern DOCUMENTATION_LINK = Pattern.compile(
+            "\\bhref\\s*=\\s*[\"'](?:[^\"']*/)?(SyntaxHelperContext/[^\"']+)[\"']"); //$NON-NLS-1$
+        private static final Map<Version, KindIndex> INDEXES = new ConcurrentHashMap<>();
+
+        private static final class KindIndex
+        {
+            volatile Map<KindKey, TypeItem> types;
+            volatile long retryAfter;
+        }
+
+        private record KindKey(String base, String name)
+        {
+            KindKey
+            {
+                name = name.toLowerCase(Locale.ROOT);
+            }
+        }
+
+        private static Map<KindKey, TypeItem> index(Version version)
+        {
+            KindIndex current = INDEXES.get(version);
+            if (current != null && (current.retryAfter == 0 || System.nanoTime() - current.retryAfter < 0))
+                return current.types;
+            KindIndex pending = new KindIndex();
+            boolean installed = current == null ? INDEXES.putIfAbsent(version, pending) == null
+                : INDEXES.replace(version, current, pending);
+            if (!installed)
+                return INDEXES.get(version).types;
+            Job.createSystem("Комфорт: расширения элементов формы", monitor -> //$NON-NLS-1$
+            {
+                try
+                {
+                    pending.types = loadIndex(version, monitor);
+                }
+                catch (RuntimeException | LinkageError failure)
+                {
+                    // Следующее обращение сможет запустить повторное чтение.
+                }
+                finally
+                {
+                    if (pending.types == null)
+                        pending.retryAfter = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                }
+            }).schedule();
+            return pending.types;
+        }
+
+        private static Map<KindKey, TypeItem> loadIndex(Version version, IProgressMonitor monitor)
+        {
+            Object injected = BslSyntaxAssist.injected(PlatformDocProvider.class.getName());
+            IEObjectProvider platform = IEObjectProvider.Registry.INSTANCE.get(McorePackage.Literals.TYPE_ITEM, version);
+            if (!(injected instanceof PlatformDocProvider docs) || platform == null)
+                return null;
+            var tree = docs.getTree(version);
+            Map<PlatformDocTreeNode, List<KindKey>> enumValues = new HashMap<>();
+            Map<KindKey, String> documented = new HashMap<>();
+            Set<KindKey> ambiguous = new HashSet<>();
+            List<PlatformDocTreeNode> extensionPages = new ArrayList<>();
+            Deque<PlatformDocTreeNode> nodes = new ArrayDeque<>();
+            nodes.add(tree.getRootNode());
+            while (!nodes.isEmpty() && !monitor.isCanceled())
+            {
+                PlatformDocTreeNode node = nodes.removeLast();
+                nodes.addAll(node.getChildren());
+                String name = node.getElementName(false);
+                if (name == null)
+                    continue;
+                for (var family : ENUMS.entrySet())
+                {
+                    String base = family.getKey();
+                    if (family.getValue()[1].equals(name))
+                    {
+                        for (PlatformDocTreeNode value : node.getChildren())
+                        {
+                            String english = value.getName("en"); //$NON-NLS-1$
+                            String russian = value.getName("ru"); //$NON-NLS-1$
+                            if (english == null || russian == null || value.getPath() == null)
+                                continue;
+                            enumValues.put(value, List.of(new KindKey(base, english), new KindKey(base, russian)));
+                        }
+                        break;
+                    }
+                    if (FormItemTypes.isExtensionOf(name, base) && node.getPath() != null)
+                    {
+                        extensionPages.add(node);
+                        break;
+                    }
+                }
+            }
+            if (enumValues.isEmpty())
+                return null;
+            for (PlatformDocTreeNode page : extensionPages)
+            {
+                if (monitor.isCanceled())
+                    return null;
+                String extension = page.getElementName(false);
+                if (platform.getEObjectDescription(extension) == null)
+                    continue;
+                try
+                {
+                    String description = docs.loadPage(page.getPath(), version, "ru").getValue(PlatformDocPage.DESCRIPTION); //$NON-NLS-1$
+                    if (description == null)
+                        continue;
+                    var links = DOCUMENTATION_LINK.matcher(description);
+                    while (links.find())
+                    {
+                        var aliases = enumValues.get(tree.getNode(links.group(1)));
+                        if (aliases == null || !FormItemTypes.isExtensionOf(extension, aliases.get(0).base()))
+                            continue;
+                        KindKey kind = aliases.get(0);
+                        String previous = documented.putIfAbsent(kind, extension);
+                        if (previous != null && !previous.equals(extension))
+                            ambiguous.add(kind);
+                    }
+                }
+                catch (IOException failure)
+                {
+                    // Продолжаем собирать связи из остальных страниц.
+                }
+            }
+            Map<KindKey, TypeItem> result = new HashMap<>();
+            for (var entry : enumValues.entrySet())
+            {
+                List<KindKey> aliases = entry.getValue();
+                KindKey kind = aliases.get(0);
+                String extension = documented.get(kind);
+                if (extension == null)
+                    extension = UNLINKED_EXTENSIONS.get(kind.base() + "." + entry.getKey().getName("en")); //$NON-NLS-1$ //$NON-NLS-2$
+                TypeItem type = extension != null && !ambiguous.contains(kind)
+                    && platform.getEObjectDescription(extension) != null ? platform.getProxy(extension) : null;
+                if (type != null)
+                    for (KindKey alias : aliases)
+                        result.put(alias, type);
+            }
+            return monitor.isCanceled() ? null : Map.copyOf(result);
+        }
 
         static List<TypeItem> infer(List<TypeItem> types, Variable variable, int offset, Environments environments)
         {
             try
             {
-                String base = null;
+                Set<String> bases = null;
                 for (TypeItem item : types)
                 {
                     String segment = FormItemTypes.segmentOf(item);
+                    if (segment == null)
+                        segment = McoreUtil.getTypeName(item);
                     if (segment != null && ENUMS.containsKey(segment))
                     {
-                        base = segment;
-                        break;
+                        if (bases == null)
+                            bases = new HashSet<>();
+                        bases.add(segment);
                     }
                 }
-                if (base == null)
+                if (bases == null)
                     return types;
                 Method method = EcoreUtil2.getContainerOfType(variable, Method.class);
                 Module module = EcoreUtil2.getContainerOfType(variable, Module.class);
@@ -4240,9 +4368,13 @@ public final class BslStructureInsertCommentTypes
                         from = Math.max(from, end(statement));
                 List<Kind> kinds = new ArrayList<>();
                 for (SimpleStatement statement : statements)
-                    if (end(statement) > from && end(statement) <= offset && sameEnvironment(statement, environments)
-                        && isKindOf(statement.getLeft(), variable))
-                        kinds.add(new Kind(end(statement), statement.getRight()));
+                    if (statement.getLeft() instanceof DynamicFeatureAccess property && isKindProperty(property))
+                    {
+                        int statementEnd = end(statement);
+                        if (statementEnd > from && statementEnd <= offset && sameEnvironment(statement, environments)
+                            && isKindOf(property, variable))
+                            kinds.add(new Kind(statementEnd, statement.getRight()));
+                    }
                 // ИР МожноПрименитьПрисвоениеТипаИзЕсли: «Если Поле.Вид = … Тогда» — внутри ветки и дальше по условию,
                 // если до него только «И»; как сужение по «Если ТипЗнч(Поле) = Тип(…) Тогда» в EDT
                 List<BinaryExpression> comparisons = PLANS.get(List.of(owner, BinaryExpression.class), resource,
@@ -4261,24 +4393,32 @@ public final class BslStructureInsertCommentTypes
                 }
                 if (kinds.isEmpty())
                     return types;
+                var versions = resource.getResourceServiceProvider().get(IRuntimeVersionSupport.class);
+                Version version = versions.getRuntimeVersionOrDefault(owner, Version.LATEST);
+                Map<KindKey, TypeItem> kindIndex = index(version);
+                if (kindIndex == null)
+                    return types;
                 kinds.sort(java.util.Comparator.comparingInt(Kind::end));
-                var computer = resource.getResourceServiceProvider()
-                    .get(com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer.class);
-                String current = base;
+                String base = null;
+                TypeItem chosen = null;
                 for (int index = kinds.size() - 1; index >= 0; index--)
                 {
-                    String extension = extensionName(base, kinds.get(index).value(), computer, environments);
+                    KindKey key = kindKey(kinds.get(index).value(), bases);
+                    TypeItem extension = key == null ? null : kindIndex.get(key);
                     if (extension == null)
                         continue;
-                    if (!current.equals(base) && !current.equals(extension))
+                    if (base == null)
+                        base = key.base();
+                    if (!base.equals(key.base()))
+                        continue;
+                    if (chosen != null && chosen != extension)
                     {
-                        current = base;
+                        chosen = null;
                         break;
                     }
-                    current = extension;
+                    chosen = extension;
                 }
-                TypeItem chosen = current.equals(base) ? null : FormItemTypes.platformType(current);
-                if (!current.equals(base) && chosen == null)
+                if (base == null)
                     return types;
                 List<TypeItem> result = new ArrayList<>(types.size());
                 for (TypeItem item : types)
@@ -4296,11 +4436,16 @@ public final class BslStructureInsertCommentTypes
 
         private static record Kind(int end, Expression value) {}
 
+        private static boolean isKindProperty(DynamicFeatureAccess property)
+        {
+            return "Вид".equalsIgnoreCase(property.getName()) || "Type".equalsIgnoreCase(property.getName()); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+
         /** {@code Переменная.Вид}. */
         private static boolean isKindOf(Expression expression, Variable variable)
         {
             return expression instanceof DynamicFeatureAccess property
-                && ("Вид".equalsIgnoreCase(property.getName()) || "Type".equalsIgnoreCase(property.getName())) //$NON-NLS-1$ //$NON-NLS-2$
+                && isKindProperty(property)
                 && property.getSource() instanceof StaticFeatureAccess && sourceVariable(property.getSource()) == variable;
         }
 
@@ -4325,25 +4470,18 @@ public final class BslStructureInsertCommentTypes
             return null;
         }
 
-        /** {@code ВидПоляФормы.ПолеВвода} → {@code FormFieldExtensionForATextBox}; иначе {@code null}. */
-        private static String extensionName(String base, Expression value,
-            com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer computer, Environments environments)
+        private static KindKey kindKey(Expression value, Set<String> bases)
         {
-            String[] enumNames = ENUMS.get(base);
-            if (!(value instanceof DynamicFeatureAccess access) || !(access.getSource() instanceof StaticFeatureAccess source)
-                || !(enumNames[0].equalsIgnoreCase(source.getName()) || enumNames[1].equalsIgnoreCase(source.getName())))
+            if (!(value instanceof DynamicFeatureAccess access) || access.getName() == null
+                || !(access.getSource() instanceof StaticFeatureAccess source))
                 return null;
-            List<FeatureEntry> entries = access.getFeatureEntries();
-            if (entries.isEmpty() && computer != null)
-                entries = computer.resolveObject(access, environments);
-            String name = access.getName();
-            for (FeatureEntry entry : entries)
-                if (entry.getFeature() instanceof com._1c.g5.v8.dt.mcore.DuallyNamedElement named && named.getName() != null)
-                {
-                    name = named.getName();
-                    break;
-                }
-            return EXTENSIONS.get(base + "." + name); //$NON-NLS-1$
+            for (String base : bases)
+            {
+                String[] names = ENUMS.get(base);
+                if (names[0].equalsIgnoreCase(source.getName()) || names[1].equalsIgnoreCase(source.getName()))
+                    return new KindKey(base, access.getName());
+            }
+            return null;
         }
 
         private static int end(EObject object)
@@ -4656,6 +4794,12 @@ public final class BslStructureInsertCommentTypes
                 return nativeTypes(object, environments, provided);
             try
             {
+                if (object instanceof Invocation call)
+                {
+                    List<TypeItem> result = List.copyOf(invocation(call, environments, provided));
+                    expressions.put(key, result);
+                    return result;
+                }
                 List<TypeItem> inferred = List.of();
                 if (object instanceof StaticFeatureAccess access && sourceVariable(access) != null)
                     inferred = variable(sourceVariable(access), position(access), environments, provided);
@@ -4663,14 +4807,10 @@ public final class BslStructureInsertCommentTypes
                     inferred = indexed(index, environments);
                 else if (object instanceof DynamicFeatureAccess access)
                     inferred = members(expression(access.getSource(), environments, null), access.getName(), object, false, environments);
-                else if (object instanceof Invocation call)
-                    inferred = invocation(call, environments);
                 else if (object instanceof com._1c.g5.v8.dt.bsl.model.Function function)
                     inferred = methodReturns(function, environments);
-                // Свойство, вызов и индекс имеют специальные правила EDT. Наш
-                // расчёт дополняет их результат, сохраняя контекст и типы аргументов.
-                boolean preserveNative = object instanceof DynamicFeatureAccess
-                    || object instanceof Invocation || object instanceof IndexAccess;
+                // Свойство и индекс имеют специальные правила EDT; сохраняем их результат.
+                boolean preserveNative = object instanceof DynamicFeatureAccess || object instanceof IndexAccess;
                 List<TypeItem> nativeResult = preserveNative || inferred.isEmpty()
                     ? nativeTypes(object, environments, provided) : List.of();
                 List<TypeItem> result = preserveNative ? merge(nativeResult, inferred)
@@ -4957,14 +5097,14 @@ public final class BslStructureInsertCommentTypes
             }
         }
 
-        private List<TypeItem> invocation(Invocation call, Environments environments)
+        private List<TypeItem> invocation(Invocation call, Environments environments, List<TypeItem> provided)
         {
             List<FeatureEntry> entries = List.of();
             if (call.getMethodAccess() instanceof StaticFeatureAccess access)
                 entries = access.getFeatureEntries();
             else if (call.getMethodAccess() instanceof DynamicFeatureAccess access)
                 entries = access.getFeatureEntries();
-            List<TypeItem> result = new ArrayList<>();
+            List<TypeItem> inferred = new ArrayList<>();
             for (FeatureEntry entry : entries)
                 if (entry.getFeature() instanceof com._1c.g5.v8.dt.bsl.model.Function function && ready(function)
                     && !activeMethods.contains(function))
@@ -4988,11 +5128,18 @@ public final class BslStructureInsertCommentTypes
                         finally { frame = previous; }
                         returns.put(key, types);
                     }
-                    add(result, types);
+                    add(inferred, types);
                 }
-            if (result.isEmpty() && call.getMethodAccess() instanceof DynamicFeatureAccess access)
-                add(result, members(expression(access.getSource(), environments, null), access.getName(), call, true, environments));
-            return result;
+            List<TypeItem> owners = List.of();
+            if (inferred.isEmpty() && call.getMethodAccess() instanceof DynamicFeatureAccess access)
+            {
+                owners = expression(access.getSource(), environments, null);
+                add(inferred, members(owners, access.getName(), call, true, environments));
+            }
+            List<TypeItem> nativeResult = nativeTypes(call, environments, provided);
+            List<TypeItem> computed = owners.isEmpty() ? null
+                : BslInvocationTypeRules.interactiveCollectionAdd(call, owners, inferred, nativeResult);
+            return computed != null ? computed : merge(nativeResult, inferred);
         }
 
         private List<TypeItem> methodReturns(com._1c.g5.v8.dt.bsl.model.Function function, Environments environments)

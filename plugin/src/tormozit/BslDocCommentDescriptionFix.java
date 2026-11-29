@@ -72,11 +72,6 @@ public final class BslDocCommentDescriptionFix
 
         System.getProperties().put(PROP_AFTER_PARSE,
             (Consumer<Object>) BslDocCommentDescriptionFix::afterParse);
-        for (String target : List.of(TARGET_COMMENT, TARGET_UTILS))
-        {
-            Global.tempLog("bsl-doc-comment-weaving", target + " при старте основного бандла: "
-                + System.getProperty(PROP_AFTER_PARSE + ".weaving." + target, "ещё не обработан"));
-        }
     }
 
     public static void afterParse(Object commentObj)
@@ -750,7 +745,6 @@ public final class BslDocCommentDescriptionFix
                     && "Can not attach to current VM".equals(cause.getMessage())) //$NON-NLS-1$
                 {
                     instrumentationUnavailable = true;
-                    Global.tempLog("bsl-doc-comment-attach", "JVM запретила подключение агента к своему процессу");
                     return null;
                 }
                 throw e;

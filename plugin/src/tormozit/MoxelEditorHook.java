@@ -1101,7 +1101,6 @@ public class MoxelEditorHook implements IStartup
             "(Lorg/eclipse/emf/ecore/EObject;)Lcom/_1c/g5/v8/dt/core/platform/IV8Project;"; //$NON-NLS-1$
         private static final String STOCK = "comfort$getV8ProjectStock"; //$NON-NLS-1$
         private static final String PROP_RESOLVE = "tormozit.moxel.detachedSheetProject"; //$NON-NLS-1$
-        private static final String TEMP_LOG = "spreadsheet-merge-1015"; //$NON-NLS-1$
         private static final AtomicBoolean installed = new AtomicBoolean();
         private static final Map<EObject, IDtProject> PROJECTS =
             java.util.Collections.synchronizedMap(new WeakHashMap<>());
@@ -1124,9 +1123,6 @@ public class MoxelEditorHook implements IStartup
         {
             if (document != null && dtProject != null)
                 PROJECTS.put(document, dtProject);
-            Global.tempLog(TEMP_LOG, "weave: register document=" + System.identityHashCode(document) //$NON-NLS-1$
-                + ", project=" + (dtProject != null ? dtProject.getName() : null) //$NON-NLS-1$
-                + ", hookInstalled=" + installed.get()); //$NON-NLS-1$
         }
 
         /** Вызывается вплетённым кодом: {@code stock} — результат штатного метода. */
@@ -1145,11 +1141,8 @@ public class MoxelEditorHook implements IStartup
                 }
                 catch (RuntimeException | LinkageError e)
                 {
-                    Global.tempLog(TEMP_LOG, "weave: resolve исключение " + e); //$NON-NLS-1$
                 }
             }
-            Global.tempLog(TEMP_LOG, "weave: resolve document=" + System.identityHashCode(object) //$NON-NLS-1$
-                + ", stock=" + stock + ", result=" + result); //$NON-NLS-1$ //$NON-NLS-2$
             return result;
         }
 

@@ -501,12 +501,6 @@ public final class CompareDialogCurrentLinesHook
                 return;
             Control focus = display.getFocusControl();
             boolean toolbarFocused = focus instanceof org.eclipse.swt.widgets.ToolBar && isDescendant(focus, pane);
-            // #region agent log — временный, #1015: кому достался фокус при открытии
-            Global.tempLog("spreadsheet-merge-1015", "focus at open: " //$NON-NLS-1$ //$NON-NLS-2$
-                + (focus != null ? focus.getClass().getName() + " parent=" //$NON-NLS-1$
-                    + (focus.getParent() != null ? focus.getParent().getClass().getName() : null) : null)
-                + ", toolbarInPane=" + toolbarFocused); //$NON-NLS-1$
-            // #endregion
             if (toolbarFocused && leftText != null && !leftText.isDisposed())
                 leftText.setFocus();
         });

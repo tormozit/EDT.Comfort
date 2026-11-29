@@ -677,9 +677,8 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                     job.pending.clear();
                 }
             }
-            Global.tempLog("editor-validation-close", "cancel query refresh document="
-                + System.identityHashCode(document) + " job=" + job
-                + " accepted=" + (job != null && job.cancel()));
+            if (job != null)
+                job.cancel();
         });
         // Модуль только открыт: разбор уже прошёл, своего события до первой правки не будет
         refresh.modelChanged(null);

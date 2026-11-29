@@ -3547,8 +3547,6 @@ boolean inLiteral = endCaret >= 0
         CLOSED_EDITOR_DOCUMENTS.remove(doc);
         Object job = Global.invoke(doc, "getValidationJob"); //$NON-NLS-1$
         CLOSED_EDITOR_VALIDATIONS.remove(job);
-        Global.tempLog("editor-validation-close", "opened document=" + System.identityHashCode(doc)
-            + " validation=" + job);
     }
 
     /** Отмена только задания редактора; проектные проверки производных данных сюда не входят. */
@@ -3557,13 +3555,10 @@ boolean inLiteral = endCaret >= 0
         CLOSED_EDITOR_DOCUMENTS.put(doc, Boolean.TRUE);
         VALIDATION_WATCHES.remove(doc);
         Object candidate = Global.invoke(doc, "getValidationJob"); //$NON-NLS-1$
-        Global.tempLog("editor-validation-close", "closed document=" + System.identityHashCode(doc)
-            + " validation=" + candidate);
         if (candidate instanceof org.eclipse.core.runtime.jobs.Job job)
         {
             CLOSED_EDITOR_VALIDATIONS.put(job, Boolean.TRUE);
-            Global.tempLog("editor-validation-close", "cancel validation state=" + job.getState()
-                + " accepted=" + job.cancel());
+            job.cancel();
         }
     }
 
@@ -3576,7 +3571,6 @@ boolean inLiteral = endCaret >= 0
     {
         if (isEditorValidationClosed(doc))
         {
-            Global.tempLog("editor-validation-close", "restart skipped document=" + System.identityHashCode(doc));
             return;
         }
         Global.invokeVoid(doc, "checkAndUpdateAnnotations"); //$NON-NLS-1$
@@ -3934,9 +3928,6 @@ boolean inLiteral = endCaret >= 0
                 @Override
                 public void done(org.eclipse.core.runtime.jobs.IJobChangeEvent event)
                 {
-                    if (CLOSED_EDITOR_VALIDATIONS.containsKey(event.getJob()))
-                        Global.tempLog("editor-validation-close", "validation done after close job="
-                            + event.getJob() + " result=" + event.getResult());
                     if (event.getJob().belongsTo(ASSIST_SYNC_JOB_FAMILY))
                         restartMissedValidations();
                 }
@@ -3946,8 +3937,7 @@ boolean inLiteral = endCaret >= 0
     private static void cancelClosedValidation(org.eclipse.core.runtime.jobs.Job job)
     {
         if (CLOSED_EDITOR_VALIDATIONS.containsKey(job))
-            Global.tempLog("editor-validation-close", "cancel rescheduled validation job=" + job
-                + " state=" + job.getState() + " accepted=" + job.cancel());
+            job.cancel();
     }
 
     private static void noteDocumentChangedForValidation(DocumentEvent event)

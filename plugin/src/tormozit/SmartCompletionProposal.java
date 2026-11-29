@@ -2339,9 +2339,6 @@ public class SmartCompletionProposal implements
     static boolean isEdtDocumentationObjectReady(EObject object)
     {
         String problem = edtDocumentationObjectProblem(object);
-        Global.tempLog("documentation-object-readiness", "object=" //$NON-NLS-1$ //$NON-NLS-2$
-            + (object == null ? "null" : object.getClass().getName()) //$NON-NLS-1$
-            + "; identity=" + System.identityHashCode(object) + "; problem=" + problem); //$NON-NLS-1$ //$NON-NLS-2$
         return problem == null;
     }
 

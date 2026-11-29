@@ -146,8 +146,6 @@ public final class BslReferenceSearchTableHook implements IStartup
         String prefix = org.eclipse.xtext.ui.editor.findrefs.Messages.FindReferencesHandler_labelPrefix;
         if (prefix != null && !prefix.isEmpty() && !Character.isWhitespace(prefix.charAt(prefix.length() - 1)))
             org.eclipse.xtext.ui.editor.findrefs.Messages.FindReferencesHandler_labelPrefix = prefix + " "; //$NON-NLS-1$
-        Global.tempLog("reference-search-label", "prefixBefore=[" + prefix + "] prefixAfter=[" //$NON-NLS-1$ //$NON-NLS-2$
-            + org.eclipse.xtext.ui.editor.findrefs.Messages.FindReferencesHandler_labelPrefix + "]"); //$NON-NLS-1$
         // earlyStartup идёт НЕ в UI-потоке — вся работа с Display только через asyncExec.
         Display display = Display.getDefault();
         if (display == null || display.isDisposed())

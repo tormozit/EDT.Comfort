@@ -185,13 +185,11 @@ public final class InfobaseSyncQuestionDialogHook implements IStartup
                 if (Global.setFieldForce(registry, "applicationBehaviourDelegates", wrapped)) //$NON-NLS-1$
                 {
                     trackedRegistry = registry;
-                    Global.tempLog("infobase-sync-context", "application delegate tracking installed types=" + wrapped.size()); //$NON-NLS-1$ //$NON-NLS-2$
                 }
             }
         }
         catch (Exception e)
         {
-            Global.tempLog("infobase-sync-context", "tracking installation failed: " + e); //$NON-NLS-1$ //$NON-NLS-2$
         }
     }
 
@@ -214,8 +212,6 @@ public final class InfobaseSyncQuestionDialogHook implements IStartup
             if (application != null)
             {
                 previous = UPDATING_APPLICATIONS.put(thread, application);
-                Global.tempLog("infobase-sync-context", "enter thread=" + thread.getId() + " method=" + method.getName() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    + " application=" + application.getName() + " base=" + ((IInfobaseApplication)application).getInfobase().getUuid()); //$NON-NLS-1$ //$NON-NLS-2$
             }
             Consumer<Boolean> updateCompletion = application != null && "update".equals(method.getName()) //$NON-NLS-1$
                 ? LongOperationNotifyHook.trackInfobaseUpdate(application.getName()) : null;
@@ -250,7 +246,6 @@ public final class InfobaseSyncQuestionDialogHook implements IStartup
                         UPDATING_APPLICATIONS.remove(thread);
                     else
                         UPDATING_APPLICATIONS.put(thread, previous);
-                    Global.tempLog("infobase-sync-context", "leave thread=" + thread.getId() + " method=" + method.getName()); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 }
                 if (updateCompletion != null)
                 {
@@ -418,9 +413,6 @@ public final class InfobaseSyncQuestionDialogHook implements IStartup
             return;
         Thread caller = dialogCaller(display);
         IApplication application = UPDATING_APPLICATIONS.get(caller);
-        Global.tempLog("infobase-sync-context", "bind dialog caller=" + caller.getId() //$NON-NLS-1$ //$NON-NLS-2$
-            + " application=" + (application != null ? application.getName() : "unresolved")); //$NON-NLS-1$ //$NON-NLS-2$
-        logBindingContext(display, shell);
         if (application != null)
         {
             shell.setData(APPLICATION_KEY, application);
@@ -447,48 +439,15 @@ public final class InfobaseSyncQuestionDialogHook implements IStartup
         Object lockListener = Global.getField(synchronizer, "lockListener"); //$NON-NLS-1$
         Object currentWork = Global.getField(lockListener, "currentWork"); //$NON-NLS-1$
         Object operation = Global.getField(currentWork, "operation"); //$NON-NLS-1$
-        Global.tempLog("infobase-sync-context", "workbench caller synchronizer=" + synchronizer.getClass().getName() //$NON-NLS-1$ //$NON-NLS-2$
-            + " operationThread=" + (operation instanceof Thread thread ? thread.getId() : "null")); //$NON-NLS-1$ //$NON-NLS-2$
         return operation instanceof Thread thread && UPDATING_APPLICATIONS.containsKey(thread) ? thread : caller;
     }
 
-    /** Временная диагностика фактического перехода от обновления к UI вопроса. */
-    private static void logBindingContext(Display display, Shell shell)
-    {
-        Thread uiThread = Thread.currentThread();
-        Thread syncThread = display.getSyncThread();
-        Global.tempLog("infobase-sync-context", "binding detail shell=" + System.identityHashCode(shell) //$NON-NLS-1$ //$NON-NLS-2$
-            + " uiThread=" + uiThread.getId() + " syncThread=" + (syncThread == null ? "null" : syncThread.getId()) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            + " activeUpdates=" + UPDATING_APPLICATIONS.size()); //$NON-NLS-1$
-        logBindingThread("ui", uiThread); //$NON-NLS-1$
-        for (Map.Entry<Thread, IApplication> entry : UPDATING_APPLICATIONS.entrySet())
-        {
-            Global.tempLog("infobase-sync-context", "active update thread=" + entry.getKey().getId() //$NON-NLS-1$ //$NON-NLS-2$
-                + " application=" + entry.getValue().getName()); //$NON-NLS-1$
-            logBindingThread("update", entry.getKey()); //$NON-NLS-1$
-        }
-    }
-
-    private static void resizeForAdditionalButton(Shell shell, Composite bar)
+    private static void resizeForAdditionalButton(Shell shell)
     {
         Point before = shell.getSize();
         Point required = shell.computeSize(SWT.DEFAULT, SWT.DEFAULT, true);
         shell.setSize(Math.max(before.x, required.x), Math.max(before.y, required.y));
         shell.layout(true, true);
-        Global.tempLog("infobase-sync-context", "button layout shellBefore=" + before //$NON-NLS-1$ //$NON-NLS-2$
-            + " required=" + required + " shellAfter=" + shell.getSize() + " bar=" + bar.getClientArea()); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-        for (Control control : bar.getChildren())
-            if (control instanceof Button button)
-                Global.tempLog("infobase-sync-context", "button layout text=" + button.getText() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " bounds=" + button.getBounds()); //$NON-NLS-1$
-    }
-
-    private static void logBindingThread(String role, Thread thread)
-    {
-        Global.tempLog("infobase-sync-context", "thread role=" + role + " id=" + thread.getId() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            + " name=" + thread.getName() + " state=" + thread.getState()); //$NON-NLS-1$ //$NON-NLS-2$
-        for (StackTraceElement frame : thread.getStackTrace())
-            Global.tempLog("infobase-sync-context", "stack role=" + role + " thread=" + thread.getId() + " at " + frame); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
     }
 
     private static InfobaseReference dialogInfobase(Shell shell)
@@ -561,7 +520,6 @@ public final class InfobaseSyncQuestionDialogHook implements IStartup
         if (dynamic == null && !hasExclusiveLockText(shell, dialog))
             return;
         shell.setData(PATCHED_KEY, Boolean.TRUE);
-        Global.tempLog("infobase-sync-context", "patch before show visible=" + shell.getVisible()); //$NON-NLS-1$ //$NON-NLS-2$
         if (dynamic != null)
             patchDialog(display, shell, dialog, dynamic);
         else
@@ -654,7 +612,7 @@ public final class InfobaseSyncQuestionDialogHook implements IStartup
                 + Global.pluginSignForTooltip()));
         layout.numColumns++;
         terminate.moveAbove(retry);
-        resizeForAdditionalButton(shell, bar);
+        resizeForAdditionalButton(shell);
         terminate.addListener(SWT.Selection, event ->
         {
             try
@@ -791,7 +749,6 @@ public final class InfobaseSyncQuestionDialogHook implements IStartup
         {
             for (Shell shell : shells)
             {
-                Global.tempLog("infobase-sync-context", "background hide shell=" + shell.getText()); //$NON-NLS-1$ //$NON-NLS-2$
                 shell.setVisible(false);
             }
             for (Shell shell : busyCursorShells)
@@ -806,7 +763,6 @@ public final class InfobaseSyncQuestionDialogHook implements IStartup
                 Shell shell = shells.get(i);
                 if (!shell.isDisposed())
                 {
-                    Global.tempLog("infobase-sync-context", "background restore shell=" + shell.getText()); //$NON-NLS-1$ //$NON-NLS-2$
                     shell.setVisible(true);
                 }
             }

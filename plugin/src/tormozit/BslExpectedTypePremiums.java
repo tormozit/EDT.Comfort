@@ -459,7 +459,8 @@ final class BslExpectedTypePremiums
      * @param parentIndexed        у главного типа родителя числовой индекс ({@code ЕстьЧисловойИндекс})
      * @param parentSystemEnum     родитель — системное перечисление
      * @param constructorTypes     ожидаемые типы с конструктором {@code Новый} (в нижнем регистре)
-     * @param nestedTypes          {@code ИменаВложенныхТипов}: типы {@code Х} у {@code ТипЗнч(Х) =}
+     * @param nestedTypes          {@code ИменаВложенныхТипов}: типы {@code Х} у {@code ТипЗнч(Х) =} либо
+     *                             типы результата вызова для параметра типа {@code Тип}
      * @param objectPropertyEnums  перечисления {@code Метаданные.СвойстваОбъектов} (в нижнем регистре)
      * @param formClient           модуль формы, метод на клиенте ({@code КлиентУправляемоеПриложение})
      * @param structureConstructor аргумент {@code Новый Структура(…)}
@@ -1133,8 +1134,6 @@ final class BslExpectedTypePremiums
         Snapshot snapshot = active;
         ICompletionProposal[] result = snapshot != null && snapshot.context().sameAs(requested)
             ? snapshot.added().toArray(new ICompletionProposal[0]) : new ICompletionProposal[0];
-        Global.tempLog("selection-completion", "offset=" + selection.offset() //$NON-NLS-1$ //$NON-NLS-2$
-            + " length=" + selection.text().length() + " proposals=" + result.length); //$NON-NLS-1$ //$NON-NLS-2$
         return result;
     }
 
@@ -2592,6 +2591,16 @@ final class BslExpectedTypePremiums
             int end = start + typeOf.group(1).length();
             nestedTypes.addAll(typeNames(detailed ? expressionTypeItems(resource, start, end, typeOf.group(1))
                 : readyExpressionTypes(findExpression(resource, start, end))));
+        }
+        else if (context.parent().isEmpty()
+            && !SmartContentAssistProcessor.isStringLiteralAssistContext(document, context.caret()))
+        {
+            // ИР: РассчитатьОжидаемыйТипВыражения берёт типы результата вызова, если параметр принимает Тип.
+            FeatureAccess access = site != null && site.owner instanceof Invocation invocation
+                ? invocation.getMethodAccess() : null;
+            List<String> expected = expectation != null ? expectation.types() : List.of();
+            if (expectation != null && expectation.formalParameter() && containsIgnoreCase(expected, "Тип")) //$NON-NLS-1$
+                nestedTypes.addAll(typeNames(BslLiteralValues.typeArgumentReturnTypes(access)));
         }
         boolean formClient = module != null && module.getModuleType() == ModuleType.FORM_MODULE
             && method != null && environments != null && environments.contains(Environment.MNG_CLIENT);
@@ -4893,9 +4902,6 @@ final class BslExpectedTypePremiums
             else
                 base = base.replace("(", "").replace(")", ""); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
             String name = newVariableName(base);
-            Global.tempLog("create-variable", "selected=" + selected + " receiver=" + receiver //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " fullArgument=" + fullArgument + " expectedTypes=" + types //$NON-NLS-1$ //$NON-NLS-2$
-                + " selectionTypes=" + facts.selectionTypes() + " base=" + base + " name=" + name); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             return name;
         }
 
@@ -5840,7 +5846,6 @@ final class BslExpectedTypePremiums
                 if (SmartContentAssistProcessor.isCommentAssistContext(snapshot.context().document(),
                     snapshot.context().caret()))
                 {
-                    Global.tempLog("choice-context", "skip comment scene=" + snapshot.scene().statisticsContext()); //$NON-NLS-1$ //$NON-NLS-2$
                     return;
                 }
                 // Новые слова: копии строк и <СоздатьПеременную> в статистику не идут, прочие — конструкции
@@ -5874,11 +5879,6 @@ final class BslExpectedTypePremiums
                 boolean projectWord = isProjectChoice(context, word, method, members,
                     isKnownPlatformChoice(context, word, method)
                         || isPlatformWord(proposal, statisticsFeature(info), snapshot.scene().predefinedTypes()));
-                // #region agent log — контекст статистики <ИмяТипа>
-                Global.tempLog("choice-context", "scene=" + snapshot.scene().statisticsContext() + " context=" + context //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    + " word=" + word + " method=" + method + " dynamic=" + dynamic + " project=" + projectWord //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
-                    + " noValue=" + types.isEmpty()); //$NON-NLS-1$
-                // #endregion
                 if (dynamic)
                     return;
                 // Без проекта слову проекта места нет: в таблицу рабочей области оно не пишется

@@ -2254,7 +2254,6 @@ public class CompareConfigMenuHook implements IStartup
     /** Уведомляет о неполной привязке при любом импорте пометок в процесс сравнения EDT. */
     private static final class MergeImportNotifications implements IComparisonManager.ICompareMergeStatusListener
     {
-        private static final String LOG = "compare-merge-import"; //$NON-NLS-1$
         private static final int MAX_REPORTED_OBJECTS = 10;
         private static MergeImportNotifications installed;
         private final IComparisonManager manager;
@@ -2294,7 +2293,6 @@ public class CompareConfigMenuHook implements IStartup
             }
             catch (Exception e)
             {
-                Global.tempLogException(LOG, "comparison manager registration", e);
             }
         }
 
@@ -2310,11 +2308,9 @@ public class CompareConfigMenuHook implements IStartup
                 if (installed != null)
                     installed.manager.removeStatusListener(installed);
                 installed = listener;
-                Global.tempLog(LOG, "installed: " + service.getClass().getName());
             }
             catch (RuntimeException e)
             {
-                Global.tempLogException(LOG, "install import notification", e);
             }
         }
 
@@ -2349,7 +2345,6 @@ public class CompareConfigMenuHook implements IStartup
                 if (!models.isEmpty())
                 {
                     imports.put(batch, models);
-                    Global.tempLog(LOG, "import started: sessions=" + models.size());
                 }
             }
             else if (status == CompareMergeProcessBatchStatus.COMPARISON_FINISHED)
@@ -2381,12 +2376,10 @@ public class CompareConfigMenuHook implements IStartup
                         // Передаём их штатному восстановителю, пока дерево отвязано от модели.
                         try
                         {
-                            boolean restored = Global.invokeVoid(session, "applyRestoredMergeSettings", result.unapplied(), model);
-                            Global.tempLog(LOG, "reapply import: session=" + session.getId() + " invoked=" + restored);
+                            Global.invokeVoid(session, "applyRestoredMergeSettings", result.unapplied(), model);
                         }
                         catch (RuntimeException e)
                         {
-                            Global.tempLogException(LOG, "reapply imported marks", e);
                         }
                         result = inspectImport(session, model);
                     }
@@ -2398,12 +2391,10 @@ public class CompareConfigMenuHook implements IStartup
                         {
                             try
                             {
-                                boolean applied = session.setMustBeMerged(nodeId, true, false);
-                                Global.tempLog(LOG, "restore imported mark: id=" + nodeId + " applied=" + applied);
+                                session.setMustBeMerged(nodeId, true, false);
                             }
                             catch (RuntimeException e)
                             {
-                                Global.tempLogException(LOG, "restore imported mark: id=" + nodeId, e);
                             }
                         }
                         result = inspectImport(session, model);
@@ -2413,7 +2404,6 @@ public class CompareConfigMenuHook implements IStartup
                 }
                 catch (RuntimeException e)
                 {
-                    Global.tempLogException(LOG, "count unmatched import entries", e);
                 }
             }
             if (count > 0 || reconnect != null)
@@ -2463,9 +2453,6 @@ public class CompareConfigMenuHook implements IStartup
             });
             if (!Boolean.TRUE.equals(compared))
                 throw new IllegalStateException("Unable to read comparison tree for import notification");
-            Global.tempLog(LOG, "import binding result: session=" + session.getId() + " rules=" + total
-                + " unmatched=" + pending.size() + " unapplied=" + unapplied.size()
-                + " uncheckedLeaves=" + uncheckedLeaves.size());
             pending.values().stream().filter(java.util.Objects::nonNull).forEach(objects::add);
             return new ImportResult(pending.size(), unapplied, uncheckedLeaves, objects);
         }
@@ -2540,10 +2527,6 @@ public class CompareConfigMenuHook implements IStartup
                     String name = owner != null ? owner : archivedName;
                     if (name != null)
                         objects.add(name);
-                    Global.tempLog(LOG, "import mark not applied: id=" + node.bmGetId() + " object=" + name + " expected=" + expected
-                        + " actual=" + (actual == null ? null : actual.getMergeRule())
-                        + " checked=" + (actual != null && actual.isMustBeMerged())
-                        + " leaf=" + leaf + " canBeMerged=" + canBeMerged + " type=" + node.eClass().getName());
                 }
             }
             for (ComparisonNode child : node.getChildren())
@@ -2610,7 +2593,6 @@ public class CompareConfigMenuHook implements IStartup
                 || !(Global.getField(editor, "comparisonManager") instanceof IComparisonManager manager)
                 || !(Global.getField(view, "context") instanceof DtComparisonViewContext context))
             {
-                Global.tempLog(LOG, "install: editor, tree, toolbar or comparison context unavailable");
                 return;
             }
             ComparisonRefresh support = new ComparisonRefresh(editor, viewer, view, toolbar, manager);
@@ -2655,7 +2637,6 @@ public class CompareConfigMenuHook implements IStartup
                 });
             if (!Global.setFieldForce(context, "listener", guarded))
             {
-                Global.tempLog(LOG, "install: comparison listener could not be replaced");
                 return;
             }
             tree.setData(KEY, support);
@@ -2675,7 +2656,6 @@ public class CompareConfigMenuHook implements IStartup
             });
             ResourcesPlugin.getWorkspace().addResourceChangeListener(support, IResourceChangeEvent.POST_CHANGE);
             manager.addStatusListener(support);
-            Global.tempLog(LOG, "install: " + editor.getTitle());
         }
 
         static void installWhenReady(IEditorPart editor)
@@ -2684,7 +2664,6 @@ public class CompareConfigMenuHook implements IStartup
                 || form.getData(WAIT_KEY) != null)
                 return;
             form.setData(WAIT_KEY, Boolean.TRUE);
-            Global.tempLog(LOG, "install: waiting for the comparison tree");
             Display display = form.getDisplay();
             display.asyncExec(new Runnable()
             {
@@ -2705,7 +2684,6 @@ public class CompareConfigMenuHook implements IStartup
                     else
                     {
                         form.setData(WAIT_KEY, null);
-                        Global.tempLog(LOG, "install: comparison tree did not become ready");
                     }
                 }
             });
@@ -2744,7 +2722,6 @@ public class CompareConfigMenuHook implements IStartup
 
         private void notifyMarkBlocked()
         {
-            Global.tempLog(LOG, "mark blocked: updating=" + updating + " changedFiles=" + changes.size());
             ToastNotification.show(TITLE, updating ? "Дождитесь окончания пересчёта сравнения."
                 : "Сравнение устарело. Чтобы изменить эти пометки, нажмите «Обновить» в командной панели.");
         }
@@ -2795,7 +2772,6 @@ public class CompareConfigMenuHook implements IStartup
             }
             catch (CoreException e)
             {
-                Global.tempLogException(LOG, "workspace delta", e);
             }
             if (!files.isEmpty() && !display.isDisposed())
                 display.asyncExec(() -> registerChanges(files));
@@ -2819,12 +2795,9 @@ public class CompareConfigMenuHook implements IStartup
                 }
                 catch (RuntimeException | AssertionError e)
                 {
-                    Global.tempLogException(LOG, "file name: " + file.path(), e);
                 }
                 ChangedFile resolved = new ChangedFile(file.project(), file.path(), name == null ? null : name.toString());
                 boolean relevant = sessions.stream().anyMatch(session -> affects(session, null, resolved));
-                Global.tempLog(LOG, "delta: " + file.project().getName() + '/' + file.path()
-                    + " fqn=" + resolved.fqn() + " displayName=" + resolved.displayName() + " inScope=" + relevant);
                 if (relevant)
                     changes.put(resolved, ++revision);
             }
@@ -2883,14 +2856,11 @@ public class CompareConfigMenuHook implements IStartup
                                 return affectsMergeInput(session, file);
                             }
                         });
-                        Global.tempLog(LOG, "merge input: " + file.path() + " session=" + session.getId()
-                            + " checked=" + selected);
                         if (!Boolean.FALSE.equals(selected))
                             return file;
                     }
                     catch (RuntimeException e)
                     {
-                        Global.tempLogException(LOG, "merge input: " + file.path(), e);
                         return file;
                     }
                 }
@@ -2915,8 +2885,6 @@ public class CompareConfigMenuHook implements IStartup
                     if (top != null)
                     {
                         boolean selected = needsMerge(session, top);
-                        Global.tempLog(LOG, "merge match: " + file.path() + " side=" + side + " node=" + fqn
-                            + " exact=" + fqn.equals(file.fqn()) + " checked=" + selected);
                         if (selected)
                             return true;
                         break;
@@ -2973,7 +2941,6 @@ public class CompareConfigMenuHook implements IStartup
             stale = !changes.isEmpty();
             ToolBar bar = toolbar.getControl();
             boolean hasAction = toolbar.find(KEY) != null;
-            int previousHeight = hasAction != stale && bar != null ? bar.getClientArea().height : -1;
             if (stale)
             {
                 ChangedFile first = changes.keySet().iterator().next();
@@ -3015,10 +2982,6 @@ public class CompareConfigMenuHook implements IStartup
                 ToolBar rendered = toolbar.getControl();
                 ToolItem item = rendered == null ? null : Arrays.stream(rendered.getItems())
                     .filter(candidate -> candidate.getData() == refreshContribution).findFirst().orElse(null);
-                Global.tempLog(LOG, "refresh toolbar: visible=" + stale + " previousHeight=" + previousHeight + " widget="
-                    + (item == null ? "none" : "index=" + rendered.indexOf(item) + " bounds=" + item.getBounds()
-                        + " toolbar=" + rendered.getClientArea() + " right=" + ((rendered.getStyle() & SWT.RIGHT) != 0)
-                        + " text=" + item.getText() + " image=" + (item.getImage() != null)));
             }
         }
 
@@ -3079,7 +3042,6 @@ public class CompareConfigMenuHook implements IStartup
                 // Над отключённой кнопкой Windows направляет события мыши родителю.
                 addMouseListeners(parent);
                 addMouseListeners(button);
-                Global.tempLog(LOG, "merge tooltip: attached bounds=" + button.getBounds());
             }
 
             private void addMouseListeners(Control control)
@@ -3102,8 +3064,6 @@ public class CompareConfigMenuHook implements IStartup
                 {
                     tooltip.setLocation(cursor.x, cursor.y + 16);
                     tooltip.setVisible(true);
-                    Global.tempLog(LOG, "merge tooltip: hover on " + event.widget.getClass().getSimpleName()
-                        + " visible=" + tooltip.getVisible());
                 }
             }
 
@@ -3151,7 +3111,6 @@ public class CompareConfigMenuHook implements IStartup
             }
             if (sessions.isEmpty())
             {
-                Global.tempLog(LOG, "start: no comparison sessions, editor artifacts=" + previous.size());
                 fail("Не удалось получить настройки объединения.", null);
                 return;
             }
@@ -3177,7 +3136,6 @@ public class CompareConfigMenuHook implements IStartup
                 }
             }
             updateControls();
-            Global.tempLog(LOG, "start: revision=" + requestedRevision + " sessions=" + sessions.size() + " overlay=" + inPlace);
             Job.create(TITLE, monitor ->
             {
                 Path archive = null;
@@ -3197,14 +3155,10 @@ public class CompareConfigMenuHook implements IStartup
                         ComparisonProcessHandle old = session.getHandle();
                         if (inPlace && updates.get(session).isEmpty())
                             continue;
-                        Global.tempLog(LOG, "export begin: session=" + session.getId() + " manager="
-                            + manager.getClass().getName() + " handle=" + old.hashCode());
                         manager.serializeMergeSettings(List.of(old), archive.toString());
-                        Global.tempLog(LOG, "import begin: session=" + session.getId() + " bytes=" + Files.size(archive));
                         var restored = manager.deserializeMergeSettings(old, archive.toString());
                         if (restored == null)
                             throw new IOException("EDT returned no merge settings for comparison " + session.getId());
-                        Global.tempLog(LOG, "import done: session=" + session.getId() + " global=" + session.isGlobalScope());
                         if (inPlace)
                         {
                             if (disposed || session.getStatus() != ComparisonProcessStatus.COMPARISON_PROCESS_FINISHED)
@@ -3215,8 +3169,6 @@ public class CompareConfigMenuHook implements IStartup
                             for (var entry : updates.get(session).entrySet())
                             {
                                 boolean scheduled = Global.invokeVoid(session, "mainTopObjectUpdated", entry.getKey(), entry.getValue());
-                                Global.tempLog(LOG, "overlay update: session=" + session.getId() + " owner=" + entry.getKey()
-                                    + " eClass=" + entry.getValue().getName() + " scheduled=" + scheduled);
                                 if (!scheduled)
                                     throw new IllegalStateException("Unable to schedule EDT comparison for " + entry.getKey());
                             }
@@ -3255,8 +3207,6 @@ public class CompareConfigMenuHook implements IStartup
                 {
                     if (!display.isDisposed())
                         display.asyncExec(() -> fail("Не удалось перенести настройки объединения.", e));
-                    else
-                        Global.tempLogException(LOG, "merge settings transfer", e);
                 }
                 finally
                 {
@@ -3268,7 +3218,6 @@ public class CompareConfigMenuHook implements IStartup
                         }
                         catch (IOException e)
                         {
-                            Global.tempLogException(LOG, "merge settings archive cleanup", e);
                         }
                     }
                 }
@@ -3284,8 +3233,6 @@ public class CompareConfigMenuHook implements IStartup
             boolean overlay = sources.stream().anyMatch(source -> source.getClass().getName()
                 .equals("com._1c.g5.v8.dt.internal.compare.datasource.OverlayComparisonDataSource") //$NON-NLS-1$
                 || sources.stream().anyMatch(base -> base != source && source.isOverlayOf(base)));
-            Global.tempLog(LOG, "comparison sources: session=" + session.getId() + " overlay=" + overlay
-                + " types=" + sources.stream().map(source -> source.getClass().getName()).toList());
             return overlay;
         }
 
@@ -3317,8 +3264,6 @@ public class CompareConfigMenuHook implements IStartup
                                     if (type == null || !MdClassPackage.Literals.MD_OBJECT.isSuperTypeOf(type))
                                         continue;
                                     result.put(top.getMainSymlink(), type);
-                                    Global.tempLog(LOG, "overlay target: " + file.path() + " side=" + side
-                                        + " owner=" + top.getMainSymlink() + " type=" + type.getName());
                                     found = true;
                                     break;
                                 }
@@ -3347,7 +3292,6 @@ public class CompareConfigMenuHook implements IStartup
                         events.clear();
                     }
             }
-            Global.tempLog(LOG, "overlay tree detached: artifacts=" + artifacts.size() + " input=" + viewer.getInput());
         }
 
         private void restoreOverlayTree()
@@ -3375,9 +3319,6 @@ public class CompareConfigMenuHook implements IStartup
             // refresh() также обновляет StackLayout панели и убирает заглушку пустого дерева.
             view.refresh();
             state.position().restore(viewer);
-            Global.tempLog(LOG, "overlay tree reattached: artifacts=" + state.artifacts().size()
-                + " roots=" + tree.getItemCount() + " treeVisible=" + visibleBeforeRefresh + "->" + tree.isVisible()
-                + " selected=" + viewer.getSelection());
             suspendedTree = null;
         }
 
@@ -3401,8 +3342,6 @@ public class CompareConfigMenuHook implements IStartup
                             path.addFirst(ancestor);
                         for (ComparisonNode ancestor : path)
                             model.hasSettingsUnderTree(ancestor, session);
-                        Global.tempLog(LOG, "import binding: session=" + session.getId() + " owner=" + owner
-                            + " depth=" + path.size() + " hasSettings=" + (node != null && model.hasSettingsUnderTree(node, session)));
                     }
                     return Boolean.TRUE;
                 }
@@ -3429,8 +3368,6 @@ public class CompareConfigMenuHook implements IStartup
             {
                 CompareConfigUndoSupport.markedNodes(session).removeAll(removed);
             }
-            Global.tempLog(LOG, "overlay marks: session=" + session.getId() + " tracked=" + tracked.size()
-                + " removed=" + removed.size());
         }
 
         private record OverlayTreeState(Object input, TreePosition position, List<?> artifacts) {}
@@ -3451,7 +3388,6 @@ public class CompareConfigMenuHook implements IStartup
                 CompareConfigUndoSupport undo = CompareConfigUndoSupport.get(viewer);
                 if (undo != null)
                     undo.failed();
-                Global.tempLog(LOG, "overlay update done: selection=" + viewer.getSelection());
                 changes.values().removeIf(value -> value <= requestedRevision);
                 updating = false;
                 updateControls();
@@ -3491,8 +3427,6 @@ public class CompareConfigMenuHook implements IStartup
                 @Override
                 public void statusChanged(ComparisonProcessHandle handle, ComparisonProcessStatus status)
                 {
-                    if (descriptors.stream().anyMatch(descriptor -> descriptor.getHandle().equals(handle)))
-                        Global.tempLog(LOG, "status: " + handle.hashCode() + ' ' + status);
                 }
 
                 @Override
@@ -3500,7 +3434,6 @@ public class CompareConfigMenuHook implements IStartup
                 {
                     if (candidate != batch)
                         return;
-                    Global.tempLog(LOG, "batch: " + status);
                     if (status == CompareMergeProcessBatchStatus.COMPARISON_FINISHED)
                     {
                         manager.removeStatusListener(this);
@@ -3595,8 +3528,6 @@ public class CompareConfigMenuHook implements IStartup
                 CompareConfigMultiMarkSupport multiMark = CompareConfigMultiMarkSupport.get(tree);
                 if (multiMark != null)
                     multiMark.clearSelectionHighlight();
-                Global.tempLog(LOG, "publish: sessions=" + sessions.stream().map(IComparisonSession::getId).toList()
-                    + " selected=" + viewer.getSelection() + " expanded=" + position.expanded().size());
             }
             catch (ReflectiveOperationException | RuntimeException e)
             {
@@ -3663,7 +3594,6 @@ public class CompareConfigMenuHook implements IStartup
                     }
                     catch (RuntimeException e)
                     {
-                        Global.tempLogException(LOG, "retire comparison " + handle.hashCode(), e);
                     }
                 }
                 return Status.OK_STATUS;
@@ -3672,10 +3602,6 @@ public class CompareConfigMenuHook implements IStartup
 
         private void fail(String message, Throwable error)
         {
-            if (error == null)
-                Global.tempLog(LOG, message);
-            else
-                Global.tempLogException(LOG, message, error);
             if (disposed)
                 return;
             if (suspendedTree != null)
@@ -3686,7 +3612,6 @@ public class CompareConfigMenuHook implements IStartup
                 }
                 catch (RuntimeException restoreError)
                 {
-                    Global.tempLogException(LOG, "overlay tree restoration after failure", restoreError);
                 }
             }
             updating = false;
@@ -8270,8 +8195,6 @@ public class CompareConfigMenuHook implements IStartup
 
     private static void openSpreadsheetComparison(IEditorPart editor, Shell shell, ExternalPropertyPartialModelNode node)
     {
-        String topic = "spreadsheet-merge-1015"; //$NON-NLS-1$
-        Global.tempLog(topic, "tree.open: узел=" + node.getNodeId()); //$NON-NLS-1$
         try
         {
             IComparisonSession session = node.getComparisonSession();
@@ -8282,8 +8205,6 @@ public class CompareConfigMenuHook implements IStartup
             {
                 ITypedElement main = spreadsheetSideElement(session, resource, ComparisonSide.MAIN, converter);
                 ITypedElement other = spreadsheetSideElement(session, resource, ComparisonSide.OTHER, converter);
-                Global.tempLog(topic, "tree.sides: сессия=" + session.getId() + ", основная=" //$NON-NLS-1$ //$NON-NLS-2$
-                    + (main != null) + ", другая=" + (other != null)); //$NON-NLS-1$
                 if (main != null || other != null)
                 {
                     IComparisonDataSource source = session.getDataSource(ComparisonSide.MAIN);
@@ -8299,12 +8220,9 @@ public class CompareConfigMenuHook implements IStartup
                     return;
                 }
             }
-            Global.tempLog(topic, "tree.open: не удалось получить стороны макета, сессия=" + (session != null) //$NON-NLS-1$
-                + ", преобразователь путей=" + (converter != null)); //$NON-NLS-1$
         }
         catch (RuntimeException | LinkageError e)
         {
-            Global.tempLogException(topic, "tree.open", e); //$NON-NLS-1$
         }
         ToastNotification.show(SpreadsheetMergeWindow.MENU_LABEL, "Не удалось открыть макет для сравнения"); //$NON-NLS-1$
     }

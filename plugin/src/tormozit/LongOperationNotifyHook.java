@@ -549,8 +549,6 @@ public final class LongOperationNotifyHook implements IStartup
         ensureJobListener();
         ensureErrorLogListener();
         Job job = Job.getJobManager().currentJob();
-        Global.tempLog("infobase-sync-context", "notification update start application=" + applicationName //$NON-NLS-1$ //$NON-NLS-2$
-            + " job=" + (job == null ? "none" : job.getName())); //$NON-NLS-1$ //$NON-NLS-2$
         if (job != null)
         {
             rememberJobStart(job);
@@ -565,8 +563,6 @@ public final class LongOperationNotifyHook implements IStartup
             {
                 if (!successful)
                     update.successful = false;
-                Global.tempLog("infobase-sync-context", "notification update returned application=" + applicationName //$NON-NLS-1$ //$NON-NLS-2$
-                    + " updated=" + successful + " waitingForJob=true"); //$NON-NLS-1$ //$NON-NLS-2$
             };
         }
         JobTrack track = new JobTrack(System.currentTimeMillis(), applicationName, isEdtProcessForeground());
@@ -576,8 +572,6 @@ public final class LongOperationNotifyHook implements IStartup
         {
             if (previous != null)
                 tracksByThread.replace(thread, track, previous);
-            Global.tempLog("infobase-sync-context", "notification update returned application=" + applicationName //$NON-NLS-1$ //$NON-NLS-2$
-                + " updated=" + successful + " waitingForJob=false"); //$NON-NLS-1$ //$NON-NLS-2$
             scheduleCompletion(TITLE_UPDATE, applicationName, track, successful, false);
         };
     }

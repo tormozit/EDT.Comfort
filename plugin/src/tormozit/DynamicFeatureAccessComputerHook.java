@@ -1164,7 +1164,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 output.add(kept.size() == properties.size() ? raw
                     : org.eclipse.xtext.util.Tuples.create(triple.getFirst(), kept, triple.getThird()));
             }
-            Global.tempLog("metadata-completion-template", "groups=" + triples.size() + " removed=" + removed);
             return removed == 0 ? result : output;
         }
 
