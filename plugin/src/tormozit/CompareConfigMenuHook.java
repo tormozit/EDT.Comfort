@@ -126,6 +126,7 @@ import org.eclipse.jface.text.IDocument;
 import com._1c.g5.v8.dt.compare.model.MatchedObjectsComparisonNode;
 import com._1c.g5.v8.dt.compare.model.TopComparisonNode;
 import com._1c.g5.v8.dt.compare.ui.editor.ISelectionProviderDelegate;
+import com._1c.g5.v8.dt.compare.ui.editor.IDtComparisonEditorInput;
 import com._1c.g5.v8.dt.compare.ui.partialmodel.CustomMergeSettingsStatus;
 import com._1c.g5.v8.dt.compare.ui.partialmodel.IPartialModel;
 import com._1c.g5.v8.dt.compare.ui.partialmodel.PartialModelController;
@@ -2138,6 +2139,16 @@ public class CompareConfigMenuHook implements IStartup
                         ? ((IStructuredSelection) selection).getFirstElement() : null;
                     if (CompareConfigCompareInIRHandler.isMxlxNode(editor, selectedElement))
                     {
+                        if (selectedElement instanceof ExternalPropertyPartialModelNode node)
+                        {
+                            MenuItem spreadsheetItem = new MenuItem(menu, SWT.PUSH);
+                            spreadsheetItem.setText(SpreadsheetMergeWindow.MENU_LABEL);
+                            ComfortSubmenuHelper.setMenuItemTooltip(spreadsheetItem, SpreadsheetMergeWindow.TOOLTIP);
+                            spreadsheetItem.addListener(SWT.Selection, event ->
+                                openSpreadsheetComparison(editor, tree.getShell(), node));
+                            addedItems.add(spreadsheetItem);
+                        }
+
                         MenuItem item3 = new MenuItem(menu, SWT.PUSH);
                         item3.setText(ITEM_TEXT_compareInIR);
                         item3.addSelectionListener(new SelectionAdapter()
@@ -6648,6 +6659,69 @@ public class CompareConfigMenuHook implements IStartup
         }
     }
 
+    private static void openSpreadsheetComparison(IEditorPart editor, Shell shell, ExternalPropertyPartialModelNode node)
+    {
+        String topic = "spreadsheet-merge-1015"; //$NON-NLS-1$
+        Global.tempLog(topic, "tree.open: узел=" + node.getNodeId()); //$NON-NLS-1$
+        try
+        {
+            IComparisonSession session = node.getComparisonSession();
+            IQualifiedNameFilePathConverter converter = comparisonFilePathConverter();
+            if (session != null && converter != null
+                && node.retrieveComparisonNode() instanceof SolidResourceComparisonNode resource
+                && editor.getEditorInput() instanceof IDtComparisonEditorInput input)
+            {
+                ITypedElement main = spreadsheetSideElement(session, resource, ComparisonSide.MAIN, converter);
+                ITypedElement other = spreadsheetSideElement(session, resource, ComparisonSide.OTHER, converter);
+                Global.tempLog(topic, "tree.sides: сессия=" + session.getId() + ", основная=" //$NON-NLS-1$ //$NON-NLS-2$
+                    + (main != null) + ", другая=" + (other != null)); //$NON-NLS-1$
+                if (main != null || other != null)
+                {
+                    IComparisonDataSource source = session.getDataSource(ComparisonSide.MAIN);
+                    IDtProject project = source != null ? source.getDtProject() : null;
+                    if (project == null)
+                        project = IrCompareValuesHandler.resolveDtProjectForCompare(
+                            CompareTabularDocumentsInIr.resolveWorkspaceFile(main),
+                            CompareTabularDocumentsInIr.resolveWorkspaceFile(other));
+                    SpreadsheetMergeWindow.openTwoSide(shell, project,
+                        new SpreadsheetMergeWindow.Side(input.getMainComparisonSideName(), main),
+                        new SpreadsheetMergeWindow.Side(input.getOtherComparisonSideName(), other), false,
+                        SpreadsheetMergePlan.savedResult(node), SpreadsheetMergePlan.writer(node, "tree"), node); //$NON-NLS-1$
+                    return;
+                }
+            }
+            Global.tempLog(topic, "tree.open: не удалось получить стороны макета, сессия=" + (session != null) //$NON-NLS-1$
+                + ", преобразователь путей=" + (converter != null)); //$NON-NLS-1$
+        }
+        catch (RuntimeException | LinkageError e)
+        {
+            Global.tempLogException(topic, "tree.open", e); //$NON-NLS-1$
+        }
+        ToastNotification.show(SpreadsheetMergeWindow.MENU_LABEL, "Не удалось открыть макет для сравнения"); //$NON-NLS-1$
+    }
+
+    private static ITypedElement spreadsheetSideElement(IComparisonSession session, SolidResourceComparisonNode resource,
+        ComparisonSide side, IQualifiedNameFilePathConverter converter)
+    {
+        String link = resource.getSymlink(side);
+        if (link == null)
+            return null;
+        Path path = ComparisonUtils.getFilePathBySymlink(link, resource.getQualifyingType(side), converter);
+        IComparisonDataSource source = session.getDataSource(side);
+        return path != null && path.getFileName() != null && source != null
+            && CompareTabularDocumentsInIr.isMxlxFileName(path.getFileName().toString())
+                ? MergeUiUtils.TEMPLATE_TYPED_CREATOR.createTypedElement(path, source) : null;
+    }
+
+    private static IQualifiedNameFilePathConverter comparisonFilePathConverter()
+    {
+        BundleContext context = Global.ourContext();
+        ServiceReference<?> reference = context.getServiceReference(IComparisonManager.class);
+        Object manager = reference != null ? context.getService(reference) : null;
+        Object converter = Global.getField(manager, "qualifiedNameFilePathConverter"); //$NON-NLS-1$
+        return converter instanceof IQualifiedNameFilePathConverter c ? c : null;
+    }
+
     private static class CompareConfigCompareInIRHandler extends AbstractHandler {
         @Override
         public Object execute(ExecutionEvent event) throws ExecutionException {
@@ -6866,7 +6940,7 @@ public class CompareConfigMenuHook implements IStartup
             IComparisonSession session = CompareConfigSelectionListener.getSession(editor);
             if (module == null || session == null)
                 return;
-            IQualifiedNameFilePathConverter converter = filePathConverter();
+            IQualifiedNameFilePathConverter converter = comparisonFilePathConverter();
             if (converter == null)
             {
                 ToastNotification.show(TOAST_TITLE, "Не удалось получить доступ к файлам модуля", 5000); //$NON-NLS-1$
@@ -6910,14 +6984,6 @@ public class CompareConfigMenuHook implements IStartup
             return name + ".bsl"; //$NON-NLS-1$
         }
 
-        private static IQualifiedNameFilePathConverter filePathConverter()
-        {
-            BundleContext context = Global.ourContext();
-            ServiceReference<?> reference = context.getServiceReference(IComparisonManager.class);
-            Object manager = reference != null ? context.getService(reference) : null;
-            Object converter = Global.getField(manager, "qualifiedNameFilePathConverter"); //$NON-NLS-1$
-            return converter instanceof IQualifiedNameFilePathConverter c ? c : null;
-        }
     }
 
     /**
@@ -7220,7 +7286,7 @@ public class CompareConfigMenuHook implements IStartup
                                     if (monitor.isCanceled()
                                         || !(current.getNode(moduleId) instanceof BslModuleComparisonNode module))
                                         return null;
-                                    IQualifiedNameFilePathConverter converter = BslModuleTextCompareHandler.filePathConverter();
+                                    IQualifiedNameFilePathConverter converter = comparisonFilePathConverter();
                                     if (converter == null)
                                         return null;
                                     BslModuleContentInfo main = BslCompareUtils.readBslModuleContentInfo(

@@ -47,7 +47,6 @@ public final class CompareDialogCurrentLinesHook
     private static final String ATTACH_LOG_TOPIC = "tormozit.compareDialogAttachLogTopic"; //$NON-NLS-1$
     /** Сохранённый результат ручного табличного объединения: окно сразу заменяется табличным. */
     private static final String SPREADSHEET_AUTO_KEY = "tormozit.compareDialogSpreadsheetAuto"; //$NON-NLS-1$
-    private static final String SAVED_RESULT_SUFFIX = " — результат объединения"; //$NON-NLS-1$
     /** FQCN-суффикс {@code com._1c.g5.v8.dt.compare.ui.DtCompareEditorInput}. */
     private static final String DT_COMPARE_INPUT_SUFFIX = ".DtCompareEditorInput"; //$NON-NLS-1$
 
@@ -111,7 +110,7 @@ public final class CompareDialogCurrentLinesHook
     }
 
     /**
-     * Табличное объединение двух сторон сравнения. «ОК» пишет результат в узел плана объединения и
+     * Табличное сравнение двух сторон. «ОК» пишет результат в узел плана объединения и
      * закрывает окно «Сравнение текста» {@code dialogShell}: после ручной настройки оно не нужно.
      *
      * @param savedXml сохранённый в плане результат — показывается на месте основной стороны
@@ -128,32 +127,18 @@ public final class CompareDialogCurrentLinesHook
                         dialogShell.close();
                 });
         });
-        // Основная сторона плана — левая сторона сравнения
-        ITypedElement main = savedXml != null ? SpreadsheetMergePlan.textElement(left, savedXml) : left;
         boolean mirrored = config != null && config.isMirrored();
-        ITypedElement uiLeft = mirrored ? right : main;
-        ITypedElement uiRight = mirrored ? main : right;
-        String leftLabel = TwoSideCurrentLinesSync.visualSideLabel(semanticLeft, semanticRight, mirrored, true);
-        String rightLabel = TwoSideCurrentLinesSync.visualSideLabel(semanticLeft, semanticRight, mirrored, false);
-        if (savedXml != null)
-        {
-            if (mirrored)
-                rightLabel += SAVED_RESULT_SUFFIX;
-            else
-                leftLabel += SAVED_RESULT_SUFFIX;
-        }
         // Окно «Сравнение текста» закрывается сразу после открытия окна объединения, поэтому владелец —
         // главное окно: дочерние окна закрываются вместе с владельцем
         Shell owner = parent;
         if (dialogShell != null && PlatformUI.getWorkbench().getActiveWorkbenchWindow() != null)
             owner = PlatformUI.getWorkbench().getActiveWorkbenchWindow().getShell();
-        SpreadsheetMergeWindow.open(owner,
+        SpreadsheetMergeWindow.openTwoSide(owner,
             IrCompareValuesHandler.resolveDtProjectForCompare(
                 CompareTabularDocumentsInIr.resolveWorkspaceFile(left),
                 CompareTabularDocumentsInIr.resolveWorkspaceFile(right)),
-            new SpreadsheetMergeWindow.Side(leftLabel, uiLeft),
-            new SpreadsheetMergeWindow.Side(rightLabel, uiRight),
-            null, null, writer, node);
+            new SpreadsheetMergeWindow.Side(semanticLeft, left),
+            new SpreadsheetMergeWindow.Side(semanticRight, right), mirrored, savedXml, writer, node);
         if (dialogShell != null && !dialogShell.isDisposed())
             dialogShell.getDisplay().asyncExec(() -> {
                 if (!dialogShell.isDisposed())
@@ -503,7 +488,7 @@ public final class CompareDialogCurrentLinesHook
 
     /**
      * При открытии окна фокус может достаться панели инструментов сравнения: Windows рисует её
-     * первую кнопку (теперь «Табличное объединение») выделенной, как нажатую (#1015). Если так —
+     * первую кнопку (теперь «Сравнить таблично») выделенной, как нажатую (#1015). Если так —
      * переводим фокус в левое поле текста. Только один раз при открытии; дальнейший обход
      * клавиатурой до панели не трогаем.
      */

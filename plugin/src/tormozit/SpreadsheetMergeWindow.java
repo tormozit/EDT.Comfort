@@ -139,7 +139,7 @@ public final class SpreadsheetMergeWindow
     /** Тема временного лога. */
     private static final String TEMP_LOG = "spreadsheet-merge-1015"; //$NON-NLS-1$
 
-    public static final String MENU_LABEL = "Табличное объединение"; //$NON-NLS-1$
+    public static final String MENU_LABEL = "Сравнить таблично"; //$NON-NLS-1$
 
     public static final String TOOLTIP =
         "Сравнить стороны макета табличного документа в табличном виде"; //$NON-NLS-1$
@@ -209,6 +209,15 @@ public final class SpreadsheetMergeWindow
                 + document.getLength() + ", совпадает=" + before.equals(xml)); //$NON-NLS-1$
             // #endregion
         };
+    }
+
+    static void openTwoSide(Shell parent, IDtProject dtProject, Side main, Side other, boolean mirrored,
+        String savedXml, Consumer<String> writer, Object key)
+    {
+        if (savedXml != null)
+            main = new Side(main.label() + " — результат объединения", //$NON-NLS-1$
+                SpreadsheetMergePlan.textElement(main.element(), savedXml));
+        open(parent, dtProject, mirrored ? other : main, mirrored ? main : other, null, null, writer, key);
     }
 
     /**

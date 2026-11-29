@@ -649,7 +649,7 @@ public final class TextMergeEditorHook
         CompareTabularDocumentsInIr.runCompare(dtProject, pathMain, pathOther, pathAncestor, true);
     }
 
-    /** «Табличное объединение» (#1015): стороны и результат диалога — в окне {@link SpreadsheetMergeWindow}. */
+    /** «Сравнить таблично» (#1015): стороны и результат диалога — в окне {@link SpreadsheetMergeWindow}. */
     private static void openSpreadsheetMerge(IThreeSideTextMergeViewerProvider provider,
         ThreeSideTextMergeViewer viewer)
     {
