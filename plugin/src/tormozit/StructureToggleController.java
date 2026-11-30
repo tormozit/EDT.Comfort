@@ -1,6 +1,7 @@
 package tormozit;
 
 import org.eclipse.compare.ITypedElement;
+import org.eclipse.compare.contentmergeviewer.TextMergeViewer;
 import org.eclipse.jface.action.Action;
 import org.eclipse.jface.action.IAction;
 import org.eclipse.jface.action.ToolBarManager;
@@ -42,6 +43,7 @@ import org.eclipse.swt.widgets.ToolBar;
  */
 final class StructureToggleController
 {
+    private static final String INSTANCE_KEY = "tormozit.structureToggleController"; //$NON-NLS-1$
     /** Запасной вариант высоты, если по какой-то причине не удалось вычислить по 6 строкам дерева. */
     private static final int FALLBACK_PANEL_HEIGHT = 160;
     private static final int DEFAULT_VISIBLE_ROWS = 6;
@@ -60,6 +62,7 @@ final class StructureToggleController
     private CompareDialogStructurePanel panel;
     private Sash sash;
     private GridData panelLayoutData;
+    private boolean mirrored;
     private boolean lineHighlightPrimed;
     /** Не вызывать навигацию по тексту при программном выборе строки дерева (раскрытие панели). */
     private boolean suppressNodeNavigation;
@@ -81,6 +84,25 @@ final class StructureToggleController
         this.leftLabel = leftLabel;
         this.rightLabel = rightLabel;
         this.contextId = contextId;
+        if (viewerControl != null && !viewerControl.isDisposed())
+            viewerControl.setData(INSTANCE_KEY, this);
+    }
+
+    static void applyMirrored(TextMergeViewer viewer, boolean mirrored)
+    {
+        Control control = viewer != null ? viewer.getControl() : null;
+        if (control != null && !control.isDisposed()
+            && control.getData(INSTANCE_KEY) instanceof StructureToggleController controller)
+            controller.setMirrored(mirrored);
+    }
+
+    void setMirrored(boolean mirrored)
+    {
+        if (this.mirrored == mirrored)
+            return;
+        this.mirrored = mirrored;
+        if (panel != null && !panel.getControl().isDisposed())
+            panel.mirrorSides();
     }
 
     /**
@@ -227,8 +249,10 @@ final class StructureToggleController
             primeLineHighlightOnce();
             String leftContent = leftText.getText();
             String rightContent = rightText.getText();
+            String visualLeftLabel = TwoSideCurrentLinesSync.visualSideLabel(leftLabel, rightLabel, mirrored, true);
+            String visualRightLabel = TwoSideCurrentLinesSync.visualSideLabel(leftLabel, rightLabel, mirrored, false);
             panel = CompareDialogStructurePanel.create(wrapper, leftContent, rightContent,
-                labelOrDefault(leftLabel, "Слева"), labelOrDefault(rightLabel, "Справа"), //$NON-NLS-1$ //$NON-NLS-2$
+                labelOrDefault(visualLeftLabel, "Слева"), labelOrDefault(visualRightLabel, "Справа"), //$NON-NLS-1$ //$NON-NLS-2$
                 this::onNodeSelected, this::onNodeDoubleClicked);
             panel.getControl().moveAbove(viewerControl);
             panelLayoutData = new GridData(SWT.FILL, SWT.FILL, true, false);

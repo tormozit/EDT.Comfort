@@ -1,0 +1,198 @@
+!SESSION 2026-11-30 09:28:21.257 -----------------------------------------------
+eclipse.buildId=unknown
+java.version=21.0.9
+java.vendor=Microsoft
+BootLoader constants: OS=win32, ARCH=x86_64, WS=win32, NL=ru_RU
+Framework arguments:  -application org.eclipse.mat.api.parse C:\TerminalDisk\temp-logs\heap-PID16512-20261130-084716.hprof org.eclipse.mat.api:suspects
+Command-line arguments:  -consoleLog -application org.eclipse.mat.api.parse C:\TerminalDisk\temp-logs\heap-PID16512-20261130-084716.hprof org.eclipse.mat.api:suspects
+
+!ENTRY org.eclipse.osgi 4 0 2026-11-30 09:28:22.399
+!MESSAGE Application error
+!STACK 1
+org.eclipse.mat.SnapshotException: java.nio.file.AccessDeniedException: C:\TerminalDisk\temp-logs\heap-PID16512-20261130-084716.lock.index
+	at org.eclipse.mat.parser.internal.SnapshotFactoryImpl.lockParse(SnapshotFactoryImpl.java:330)
+	at org.eclipse.mat.parser.internal.SnapshotFactoryImpl.openSnapshot(SnapshotFactoryImpl.java:241)
+	at org.eclipse.mat.snapshot.SnapshotFactory.openSnapshot(SnapshotFactory.java:149)
+	at org.eclipse.mat.internal.apps.ParseSnapshotApp.parse(ParseSnapshotApp.java:145)
+	at org.eclipse.mat.internal.apps.ParseSnapshotApp.start(ParseSnapshotApp.java:112)
+	at org.eclipse.equinox.internal.app.EclipseAppHandle.run(EclipseAppHandle.java:219)
+	at org.eclipse.core.runtime.internal.adaptor.EclipseAppLauncher.runApplication(EclipseAppLauncher.java:149)
+	at org.eclipse.core.runtime.internal.adaptor.EclipseAppLauncher.start(EclipseAppLauncher.java:115)
+	at org.eclipse.core.runtime.adaptor.EclipseStarter.run(EclipseStarter.java:467)
+	at org.eclipse.core.runtime.adaptor.EclipseStarter.run(EclipseStarter.java:298)
+	at java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:103)
+	at java.base/java.lang.reflect.Method.invoke(Method.java:580)
+	at org.eclipse.equinox.launcher.Main.invokeFramework(Main.java:615)
+	at org.eclipse.equinox.launcher.Main.basicRun(Main.java:563)
+	at org.eclipse.equinox.launcher.Main.run(Main.java:1415)
+	at org.eclipse.equinox.launcher.Main.main(Main.java:1387)
+Caused by: java.nio.file.AccessDeniedException: C:\TerminalDisk\temp-logs\heap-PID16512-20261130-084716.lock.index
+	at java.base/sun.nio.fs.WindowsException.translateToIOException(WindowsException.java:89)
+	at java.base/sun.nio.fs.WindowsException.rethrowAsIOException(WindowsException.java:103)
+	at java.base/sun.nio.fs.WindowsException.rethrowAsIOException(WindowsException.java:108)
+	at java.base/sun.nio.fs.WindowsFileSystemProvider.newFileChannel(WindowsFileSystemProvider.java:119)
+	at java.base/java.nio.channels.FileChannel.open(FileChannel.java:309)
+	at java.base/java.nio.channels.FileChannel.open(FileChannel.java:369)
+	at org.eclipse.mat.parser.internal.SnapshotFactoryImpl.lockParse(SnapshotFactoryImpl.java:290)
+	... 15 more
+!SESSION 2026-11-30 09:28:59.885 -----------------------------------------------
+eclipse.buildId=unknown
+java.version=21.0.9
+java.vendor=Microsoft
+BootLoader constants: OS=win32, ARCH=x86_64, WS=win32, NL=ru_RU
+Framework arguments:  -application org.eclipse.mat.api.parse C:\VC\EDT.Comfort\.tmp\mat\dump\heap.hprof org.eclipse.mat.api:suspects
+Command-line arguments:  -consoleLog -application org.eclipse.mat.api.parse C:\VC\EDT.Comfort\.tmp\mat\dump\heap.hprof org.eclipse.mat.api:suspects
+
+!ENTRY org.eclipse.mat.api 4 0 2026-11-30 09:32:19.369
+!MESSAGE Internal Error
+!STACK 0
+java.io.IOException: Отказано в доступе
+	at java.base/java.io.WinNTFileSystem.createFileExclusively0(Native Method)
+	at java.base/java.io.WinNTFileSystem.createFileExclusively(WinNTFileSystem.java:536)
+	at java.base/java.io.File.createTempFile(File.java:2184)
+	at org.eclipse.mat.util.FileUtils.createTempDirectory(FileUtils.java:89)
+	at org.eclipse.mat.report.internal.ResultRenderer.prepareTempDirectory(ResultRenderer.java:440)
+	at org.eclipse.mat.report.internal.ResultRenderer.beginSuite(ResultRenderer.java:172)
+	at org.eclipse.mat.report.TestSuite.execute(TestSuite.java:133)
+	at org.eclipse.mat.internal.apps.ParseSnapshotApp.runReport(ParseSnapshotApp.java:201)
+	at org.eclipse.mat.internal.apps.ParseSnapshotApp.parse(ParseSnapshotApp.java:177)
+	at org.eclipse.mat.internal.apps.ParseSnapshotApp.start(ParseSnapshotApp.java:112)
+	at org.eclipse.equinox.internal.app.EclipseAppHandle.run(EclipseAppHandle.java:219)
+	at org.eclipse.core.runtime.internal.adaptor.EclipseAppLauncher.runApplication(EclipseAppLauncher.java:149)
+	at org.eclipse.core.runtime.internal.adaptor.EclipseAppLauncher.start(EclipseAppLauncher.java:115)
+	at org.eclipse.core.runtime.adaptor.EclipseStarter.run(EclipseStarter.java:467)
+	at org.eclipse.core.runtime.adaptor.EclipseStarter.run(EclipseStarter.java:298)
+	at java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:103)
+	at java.base/java.lang.reflect.Method.invoke(Method.java:580)
+	at org.eclipse.equinox.launcher.Main.invokeFramework(Main.java:615)
+	at org.eclipse.equinox.launcher.Main.basicRun(Main.java:563)
+	at org.eclipse.equinox.launcher.Main.run(Main.java:1415)
+	at org.eclipse.equinox.launcher.Main.main(Main.java:1387)
+!SESSION 2026-11-30 09:46:18.859 -----------------------------------------------
+eclipse.buildId=unknown
+java.version=21.0.9
+java.vendor=Microsoft
+BootLoader constants: OS=win32, ARCH=x86_64, WS=win32, NL=ru_RU
+Framework arguments:  -application org.eclipse.mat.api.parse C:\VC\EDT.Comfort\.tmp\mat\dump\heap.hprof org.eclipse.mat.api:query -command=select * from java.util.concurrent.ConcurrentHashMap where @retainedHeapSize > 10000000
+Command-line arguments:  -consoleLog -application org.eclipse.mat.api.parse C:\VC\EDT.Comfort\.tmp\mat\dump\heap.hprof org.eclipse.mat.api:query -command=select * from java.util.concurrent.ConcurrentHashMap where @retainedHeapSize > 10000000
+
+!ENTRY org.eclipse.mat.report 4 0 2026-11-30 09:46:20.486
+!MESSAGE Ignoring result of 'Query Command' due to Invalid command line: 
+!STACK 0
+org.eclipse.mat.SnapshotException: Invalid command line: 
+	at org.eclipse.mat.query.registry.CommandLine.parse(CommandLine.java:105)
+	at org.eclipse.mat.query.registry.CommandLine.execute(CommandLine.java:93)
+	at org.eclipse.mat.report.internal.QueryPart.execute(QueryPart.java:108)
+	at org.eclipse.mat.report.internal.SectionPart.execute(SectionPart.java:70)
+	at org.eclipse.mat.report.TestSuite.execute(TestSuite.java:134)
+	at org.eclipse.mat.internal.apps.ParseSnapshotApp.runReport(ParseSnapshotApp.java:201)
+	at org.eclipse.mat.internal.apps.ParseSnapshotApp.parse(ParseSnapshotApp.java:177)
+	at org.eclipse.mat.internal.apps.ParseSnapshotApp.start(ParseSnapshotApp.java:112)
+	at org.eclipse.equinox.internal.app.EclipseAppHandle.run(EclipseAppHandle.java:219)
+	at org.eclipse.core.runtime.internal.adaptor.EclipseAppLauncher.runApplication(EclipseAppLauncher.java:149)
+	at org.eclipse.core.runtime.internal.adaptor.EclipseAppLauncher.start(EclipseAppLauncher.java:115)
+	at org.eclipse.core.runtime.adaptor.EclipseStarter.run(EclipseStarter.java:467)
+	at org.eclipse.core.runtime.adaptor.EclipseStarter.run(EclipseStarter.java:298)
+	at java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:103)
+	at java.base/java.lang.reflect.Method.invoke(Method.java:580)
+	at org.eclipse.equinox.launcher.Main.invokeFramework(Main.java:615)
+	at org.eclipse.equinox.launcher.Main.basicRun(Main.java:563)
+	at org.eclipse.equinox.launcher.Main.run(Main.java:1415)
+	at org.eclipse.equinox.launcher.Main.main(Main.java:1387)
+!SESSION 2026-11-30 09:46:30.281 -----------------------------------------------
+eclipse.buildId=unknown
+java.version=21.0.9
+java.vendor=Microsoft
+BootLoader constants: OS=win32, ARCH=x86_64, WS=win32, NL=ru_RU
+Framework arguments:  -application org.eclipse.mat.api.parse C:\VC\EDT.Comfort\.tmp\mat\dump\heap.hprof org.eclipse.mat.api:query -command=SELECT * FROM OBJECTS (select * from java.util.concurrent.ConcurrentHashMap)
+Command-line arguments:  -consoleLog -application org.eclipse.mat.api.parse C:\VC\EDT.Comfort\.tmp\mat\dump\heap.hprof org.eclipse.mat.api:query -command=SELECT * FROM OBJECTS (select * from java.util.concurrent.ConcurrentHashMap)
+
+!ENTRY org.eclipse.mat.report 4 0 2026-11-30 09:46:31.526
+!MESSAGE Ignoring result of 'Query Command' due to Invalid command line: 
+!STACK 0
+org.eclipse.mat.SnapshotException: Invalid command line: 
+	at org.eclipse.mat.query.registry.CommandLine.parse(CommandLine.java:105)
+	at org.eclipse.mat.query.registry.CommandLine.execute(CommandLine.java:93)
+	at org.eclipse.mat.report.internal.QueryPart.execute(QueryPart.java:108)
+	at org.eclipse.mat.report.internal.SectionPart.execute(SectionPart.java:70)
+	at org.eclipse.mat.report.TestSuite.execute(TestSuite.java:134)
+	at org.eclipse.mat.internal.apps.ParseSnapshotApp.runReport(ParseSnapshotApp.java:201)
+	at org.eclipse.mat.internal.apps.ParseSnapshotApp.parse(ParseSnapshotApp.java:177)
+	at org.eclipse.mat.internal.apps.ParseSnapshotApp.start(ParseSnapshotApp.java:112)
+	at org.eclipse.equinox.internal.app.EclipseAppHandle.run(EclipseAppHandle.java:219)
+	at org.eclipse.core.runtime.internal.adaptor.EclipseAppLauncher.runApplication(EclipseAppLauncher.java:149)
+	at org.eclipse.core.runtime.internal.adaptor.EclipseAppLauncher.start(EclipseAppLauncher.java:115)
+	at org.eclipse.core.runtime.adaptor.EclipseStarter.run(EclipseStarter.java:467)
+	at org.eclipse.core.runtime.adaptor.EclipseStarter.run(EclipseStarter.java:298)
+	at java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:103)
+	at java.base/java.lang.reflect.Method.invoke(Method.java:580)
+	at org.eclipse.equinox.launcher.Main.invokeFramework(Main.java:615)
+	at org.eclipse.equinox.launcher.Main.basicRun(Main.java:563)
+	at org.eclipse.equinox.launcher.Main.run(Main.java:1415)
+	at org.eclipse.equinox.launcher.Main.main(Main.java:1387)
+!SESSION 2026-11-30 13:06:06.962 -----------------------------------------------
+eclipse.buildId=unknown
+java.version=21.0.9
+java.vendor=Microsoft
+BootLoader constants: OS=win32, ARCH=x86_64, WS=win32, NL=ru_RU
+Framework arguments:  -application org.eclipse.mat.api.parse C:\VC\EDT.Comfort\.tmp\mat\new\heap.hprof org.eclipse.mat.api:suspects -output C:\VC\EDT.Comfort\.tmp\mat\new\heap_Leak_Suspects.zip
+Command-line arguments:  -application org.eclipse.mat.api.parse C:\VC\EDT.Comfort\.tmp\mat\new\heap.hprof org.eclipse.mat.api:suspects -output C:\VC\EDT.Comfort\.tmp\mat\new\heap_Leak_Suspects.zip
+
+!ENTRY org.eclipse.mat.api 4 0 2026-11-30 13:08:45.880
+!MESSAGE Internal Error
+!STACK 0
+java.io.IOException: Отказано в доступе
+	at java.base/java.io.WinNTFileSystem.createFileExclusively0(Native Method)
+	at java.base/java.io.WinNTFileSystem.createFileExclusively(WinNTFileSystem.java:536)
+	at java.base/java.io.File.createTempFile(File.java:2184)
+	at org.eclipse.mat.util.FileUtils.createTempDirectory(FileUtils.java:89)
+	at org.eclipse.mat.report.internal.ResultRenderer.prepareTempDirectory(ResultRenderer.java:440)
+	at org.eclipse.mat.report.internal.ResultRenderer.beginSuite(ResultRenderer.java:172)
+	at org.eclipse.mat.report.TestSuite.execute(TestSuite.java:133)
+	at org.eclipse.mat.internal.apps.ParseSnapshotApp.runReport(ParseSnapshotApp.java:201)
+	at org.eclipse.mat.internal.apps.ParseSnapshotApp.parse(ParseSnapshotApp.java:177)
+	at org.eclipse.mat.internal.apps.ParseSnapshotApp.start(ParseSnapshotApp.java:112)
+	at org.eclipse.equinox.internal.app.EclipseAppHandle.run(EclipseAppHandle.java:219)
+	at org.eclipse.core.runtime.internal.adaptor.EclipseAppLauncher.runApplication(EclipseAppLauncher.java:149)
+	at org.eclipse.core.runtime.internal.adaptor.EclipseAppLauncher.start(EclipseAppLauncher.java:115)
+	at org.eclipse.core.runtime.adaptor.EclipseStarter.run(EclipseStarter.java:467)
+	at org.eclipse.core.runtime.adaptor.EclipseStarter.run(EclipseStarter.java:298)
+	at java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:103)
+	at java.base/java.lang.reflect.Method.invoke(Method.java:580)
+	at org.eclipse.equinox.launcher.Main.invokeFramework(Main.java:615)
+	at org.eclipse.equinox.launcher.Main.basicRun(Main.java:563)
+	at org.eclipse.equinox.launcher.Main.run(Main.java:1415)
+	at org.eclipse.equinox.launcher.Main.main(Main.java:1387)
+!SESSION 2026-11-30 13:09:09.523 -----------------------------------------------
+eclipse.buildId=unknown
+java.version=21.0.9
+java.vendor=Microsoft
+BootLoader constants: OS=win32, ARCH=x86_64, WS=win32, NL=ru_RU
+Framework arguments:  -application org.eclipse.mat.api.parse C:\VC\EDT.Comfort\.tmp\mat\new\heap.hprof org.eclipse.mat.api:suspects -output=C:\VC\EDT.Comfort\.tmp\mat\new\heap_Leak_Suspects.zip
+Command-line arguments:  -application org.eclipse.mat.api.parse C:\VC\EDT.Comfort\.tmp\mat\new\heap.hprof org.eclipse.mat.api:suspects -output=C:\VC\EDT.Comfort\.tmp\mat\new\heap_Leak_Suspects.zip
+
+!ENTRY org.eclipse.mat.api 4 0 2026-11-30 13:09:10.770
+!MESSAGE Internal Error
+!STACK 0
+java.io.IOException: Отказано в доступе
+	at java.base/java.io.WinNTFileSystem.createFileExclusively0(Native Method)
+	at java.base/java.io.WinNTFileSystem.createFileExclusively(WinNTFileSystem.java:536)
+	at java.base/java.io.File.createTempFile(File.java:2184)
+	at org.eclipse.mat.util.FileUtils.createTempDirectory(FileUtils.java:89)
+	at org.eclipse.mat.report.internal.ResultRenderer.prepareTempDirectory(ResultRenderer.java:440)
+	at org.eclipse.mat.report.internal.ResultRenderer.beginSuite(ResultRenderer.java:172)
+	at org.eclipse.mat.report.TestSuite.execute(TestSuite.java:133)
+	at org.eclipse.mat.internal.apps.ParseSnapshotApp.runReport(ParseSnapshotApp.java:201)
+	at org.eclipse.mat.internal.apps.ParseSnapshotApp.parse(ParseSnapshotApp.java:177)
+	at org.eclipse.mat.internal.apps.ParseSnapshotApp.start(ParseSnapshotApp.java:112)
+	at org.eclipse.equinox.internal.app.EclipseAppHandle.run(EclipseAppHandle.java:219)
+	at org.eclipse.core.runtime.internal.adaptor.EclipseAppLauncher.runApplication(EclipseAppLauncher.java:149)
+	at org.eclipse.core.runtime.internal.adaptor.EclipseAppLauncher.start(EclipseAppLauncher.java:115)
+	at org.eclipse.core.runtime.adaptor.EclipseStarter.run(EclipseStarter.java:467)
+	at org.eclipse.core.runtime.adaptor.EclipseStarter.run(EclipseStarter.java:298)
+	at java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:103)
+	at java.base/java.lang.reflect.Method.invoke(Method.java:580)
+	at org.eclipse.equinox.launcher.Main.invokeFramework(Main.java:615)
+	at org.eclipse.equinox.launcher.Main.basicRun(Main.java:563)
+	at org.eclipse.equinox.launcher.Main.run(Main.java:1415)
+	at org.eclipse.equinox.launcher.Main.main(Main.java:1387)

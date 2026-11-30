@@ -56,6 +56,12 @@ import tormozit.BslModuleStructureDiff.Result;
  */
 final class CompareDialogStructurePanel
 {
+    private static final String KIND_COMBO_DATA = "comfort.compareStructure.kindCombo"; //$NON-NLS-1$
+    private static final String KIND_FILTER_DATA = "comfort.compareStructure.kindFilter"; //$NON-NLS-1$
+    private static final String KIND_LIST_DATA = "comfort.compareStructure.kindList"; //$NON-NLS-1$
+    private static final String LEFT_LABEL_DATA = "comfort.compareStructure.leftLabel"; //$NON-NLS-1$
+    private static final String RIGHT_LABEL_DATA = "comfort.compareStructure.rightLabel"; //$NON-NLS-1$
+
     private final Composite control;
     private final Tree tree; // null, если показана область с текстом ошибки вместо дерева
     private final TreeViewer viewer; // null вместе с tree
@@ -70,6 +76,47 @@ final class CompareDialogStructurePanel
     Composite getControl()
     {
         return control;
+    }
+
+    /** Зеркалит модель и подписи, сохраняя выделение, раскрытие и текстовый фильтр дерева. */
+    void mirrorSides()
+    {
+        if (tree == null || tree.isDisposed() || viewer == null
+            || !(viewer.getInput() instanceof DiffNode root))
+            return;
+        String oldLeft = tree.getData(LEFT_LABEL_DATA) instanceof String label ? label : null;
+        String oldRight = tree.getData(RIGHT_LABEL_DATA) instanceof String label ? label : null;
+        root.mirrorSides(oldLeft, oldRight);
+        String newLeft = oldRight;
+        String newRight = oldLeft;
+        tree.setData(LEFT_LABEL_DATA, newLeft);
+        tree.setData(RIGHT_LABEL_DATA, newRight);
+
+        /*
+         * Фильтр стороны остаётся визуальным: после обмена «только левая» по-прежнему
+         * означает левую видимую сторону, поэтому Kind (REMOVED/ADDED) не зеркалим.
+         */
+        Kind onlyKind = tree.getData(KIND_FILTER_DATA) instanceof KindFilter kindFilter
+            ? kindFilter.onlyKind : null;
+        if (tree.getData(KIND_COMBO_DATA) instanceof Combo kindCombo && !kindCombo.isDisposed())
+        {
+            List<Kind> updatedKinds = populateKindCombo(kindCombo, root, newLeft, newRight);
+            if (tree.getData(KIND_LIST_DATA) instanceof List<?> currentKinds
+                && currentKinds.size() == updatedKinds.size())
+            {
+                @SuppressWarnings("unchecked")
+                List<Kind> kinds = (List<Kind>) currentKinds;
+                kinds.clear();
+                kinds.addAll(updatedKinds);
+            }
+            int selected = onlyKind != null ? updatedKinds.indexOf(onlyKind) : 0;
+            kindCombo.select(Math.max(0, selected));
+        }
+        viewer.refresh();
+        // #region agent log — визуальные стороны и фильтр после зеркаления структуры
+        Global.tempLog("compare-colors", "structure mirror left=" + newLeft + " right=" + newRight //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            + " filter=" + onlyKind); //$NON-NLS-1$
+        // #endregion
     }
 
     /**
@@ -291,6 +338,11 @@ final class CompareDialogStructurePanel
             viewer.refresh();
             FilterInputBoxListNavigation.selectFirstRowIfSelectionLost(tree);
         });
+        tree.setData(KIND_COMBO_DATA, kindCombo);
+        tree.setData(KIND_FILTER_DATA, kindFilter);
+        tree.setData(KIND_LIST_DATA, comboKinds);
+        tree.setData(LEFT_LABEL_DATA, leftLabel);
+        tree.setData(RIGHT_LABEL_DATA, rightLabel);
 
         return container;
     }
@@ -317,6 +369,7 @@ final class CompareDialogStructurePanel
      */
     private static List<Kind> populateKindCombo(Combo combo, DiffNode root, String leftLabel, String rightLabel)
     {
+        combo.removeAll();
         int[] counts = new int[Kind.values().length];
         countKinds(root, counts);
 

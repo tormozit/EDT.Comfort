@@ -28,12 +28,22 @@ final class BslModuleStructureDiff
         ROOT, CHANGED, ADDED, REMOVED, SYNTAX_ERROR
     }
 
+    static Kind mirrorKind(Kind kind)
+    {
+        return switch (kind)
+        {
+            case ADDED -> Kind.REMOVED;
+            case REMOVED -> Kind.ADDED;
+            default -> kind;
+        };
+    }
+
     static final class DiffNode
     {
-        final String label;
-        final Kind kind;
-        final int leftOffset, leftLength; // -1 при отсутствии слева
-        final int rightOffset, rightLength; // -1 при отсутствии справа
+        String label;
+        Kind kind;
+        int leftOffset, leftLength; // -1 при отсутствии слева
+        int rightOffset, rightLength; // -1 при отсутствии справа
         final List<DiffNode> children = new ArrayList<>();
         /** {@code null} у корня — нужен {@code ITreeContentProvider.getParent} (см. CompareDialogStructurePanel). */
         DiffNode parent;
@@ -62,6 +72,32 @@ final class BslModuleStructureDiff
         boolean hasRight()
         {
             return rightOffset >= 0;
+        }
+
+        /** Зеркалит стороны, сохраняя identity узла для выделения и раскрытия в TreeViewer. */
+        void mirrorSides(String currentLeftLabel, String currentRightLabel)
+        {
+            if (kind == Kind.SYNTAX_ERROR)
+                mirrorSyntaxErrorLabel(currentLeftLabel, currentRightLabel);
+            kind = mirrorKind(kind);
+            int oldLeftOffset = leftOffset;
+            int oldLeftLength = leftLength;
+            leftOffset = rightOffset;
+            leftLength = rightLength;
+            rightOffset = oldLeftOffset;
+            rightLength = oldLeftLength;
+            for (DiffNode child : children)
+                child.mirrorSides(currentLeftLabel, currentRightLabel);
+        }
+
+        private void mirrorSyntaxErrorLabel(String currentLeftLabel, String currentRightLabel)
+        {
+            String leftPrefix = "Неполная структура " + labelOrDefault(currentLeftLabel, "слева") + ": "; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            String rightPrefix = "Неполная структура " + labelOrDefault(currentRightLabel, "справа") + ": "; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            if (label.startsWith(leftPrefix))
+                label = rightPrefix + label.substring(leftPrefix.length());
+            else if (label.startsWith(rightPrefix))
+                label = leftPrefix + label.substring(rightPrefix.length());
         }
     }
 

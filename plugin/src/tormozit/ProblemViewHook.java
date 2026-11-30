@@ -875,8 +875,23 @@ public final class ProblemViewHook implements IStartup
          * приходят в отборе вместе, а в следующем снимке путь часто пропадает.
          * Коммиттер при этом помечает uncommitted именно путь — без этой связи
          * {@code isUncommitted(Long)} даёт false и панель пропускает обновление.
+         *
+         * <p>Связи «числовой id ↔ путь модуля» из последних снимков отбора. Без ограничения эта карта
+         * росла весь сеанс: по дампу 30.11.2026 под {@code MarkerChangeTap} — 190 МБ. Отбор панели
+         * ограничен {@link #MAX_SCOPE_IDS}, так что последних 1024 пар с запасом хватает для связи
+         * id и пути в соседних снимках. Доступ — только под {@code scopeHistory}.
          */
-        private final java.util.Map<Object, java.util.Set<Object>> relatedIds = new java.util.HashMap<>();
+        private static final int RELATED_IDS_MAX = 1024;
+
+        private final java.util.Map<Object, java.util.Set<Object>> relatedIds =
+            new java.util.LinkedHashMap<>(256, 0.75f, true)
+            {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<Object, java.util.Set<Object>> eldest)
+                {
+                    return size() > RELATED_IDS_MAX;
+                }
+            };
 
         private static final MarkerChangeTap INSTANCE = new MarkerChangeTap();
 

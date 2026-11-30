@@ -183,25 +183,35 @@ public final class BslFormTypeContextEnrichment
 
     /**
      * {@code Структура[Ключ]}: у типа нет метода {@code Получить}, и EDT берёт тип элемента коллекции —
-     * {@code КлючИЗначение} (элемент обхода), хотя по ключу читается значение. Результат заменяется на Произвольный,
-     * только когда все типы источника — структуры, а результат состоит из одного {@code КлючИЗначение}.
+     * {@code КлючИЗначение} (элемент обхода), хотя по ключу читается значение.
+     * Для полного индексного обращения без вычисленного типа результат — Произвольный (#1115).
      */
     private static Object afterIndexAccessTypes(Object[] args)
     {
-        if (!(args[0] instanceof List<?> result) || result.isEmpty()
-            || !(args[1] instanceof com._1c.g5.v8.dt.bsl.model.IndexAccess access) || access.getSource() == null)
+        if (!(args[0] instanceof List<?> result)
+            || !(args[1] instanceof com._1c.g5.v8.dt.bsl.model.IndexAccess access)
+            || access.getSource() == null || access.getIndex() == null)
             return args[0];
-        for (Object item : result)
-            if (!(item instanceof TypeItem type) || !"KeyAndValue".equals(McoreUtil.getTypeName(type))) //$NON-NLS-1$
-                return args[0];
-        List<TypeItem> source = ((TypesComputer)args[3]).computeTypes(access.getSource(), (Environments)args[4]);
-        if (source.isEmpty())
-            return args[0];
-        for (TypeItem item : source)
+        if (!result.isEmpty())
         {
-            String name = McoreUtil.getTypeName(item);
-            if (!"Structure".equals(name) && !"FixedStructure".equals(name)) //$NON-NLS-1$ //$NON-NLS-2$
+            for (Object item : result)
+                if (!(item instanceof TypeItem type) || !"KeyAndValue".equals(McoreUtil.getTypeName(type))) //$NON-NLS-1$
+                    return args[0];
+            List<TypeItem> source = ((TypesComputer)args[3]).computeTypes(access.getSource(), (Environments)args[4]);
+            if (source.isEmpty())
                 return args[0];
+            for (TypeItem item : source)
+            {
+                String name = McoreUtil.getTypeName(item);
+                if (!"Structure".equals(name) && !"FixedStructure".equals(name)) //$NON-NLS-1$ //$NON-NLS-2$
+                    return args[0];
+            }
+        }
+        else
+        {
+            var node = org.eclipse.xtext.nodemodel.util.NodeModelUtils.findActualNodeFor(access);
+            Global.tempLog("bsl-branch-types", "index=" + (node == null ? -1 : node.getOffset())
+                + " resource=" + access.eResource() + " native=[] result=Arbitrary");
         }
         IRuntimeVersionSupport versions = (IRuntimeVersionSupport)args[2];
         Version version = versions.getRuntimeVersionOrDefault(access, Version.LATEST);

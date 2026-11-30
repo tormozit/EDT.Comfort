@@ -19,8 +19,12 @@ import org.eclipse.jface.action.IToolBarManager;
 import org.eclipse.jface.action.Separator;
 import org.eclipse.jface.resource.ImageDescriptor;
 import org.eclipse.jface.text.IDocument;
+import org.eclipse.jface.text.ISynchronizable;
 import org.eclipse.jface.text.ITextInputListener;
+import org.eclipse.jface.text.source.AnnotationModel;
+import org.eclipse.jface.text.source.IAnnotationModel;
 import org.eclipse.jface.text.source.SourceViewer;
+import org.eclipse.jface.util.IPropertyChangeListener;
 import org.eclipse.jface.viewers.Viewer;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.custom.StyledText;
@@ -699,7 +703,10 @@ public final class CompareEditorCurrentLinesHook
         StyledText rightText = MergeViewerReflection.extractStyledText(viewer, "fRight"); //$NON-NLS-1$
         if (!restoreSavedPosition(pane, viewer) && !isNaparnikPreview(editorInput))
             applyPendingLineRevealIfAny(leftText, rightText, config != null && config.isMirrored());
-        trackPosition(pane, MergeViewerReflection.extractSourceViewer(viewer, "fLeft"), leftText, rightText); //$NON-NLS-1$
+        SourceViewer leftViewer = MergeViewerReflection.extractSourceViewer(viewer, "fLeft"); //$NON-NLS-1$
+        SourceViewer rightViewer = MergeViewerReflection.extractSourceViewer(viewer, "fRight"); //$NON-NLS-1$
+        trackPosition(pane, leftViewer, leftText, rightText);
+        trackSwapPosition(pane, viewer, config, leftViewer, rightViewer);
         registerModuleLineRefSides(editorInput, leftText, rightText);
 
         String irSyntaxVariant = IrCompareValuesHandler.syntaxVariantFor(resolveCompareType(editorInput));
@@ -757,8 +764,10 @@ public final class CompareEditorCurrentLinesHook
     }
 
     private static final String SAVED_POSITION_KEY = "tormozit.compareEditorSavedPosition"; //$NON-NLS-1$
+    private static final String SWAP_POSITION_KEY = "tormozit.compareEditorSwapPosition"; //$NON-NLS-1$
+    private static final String SWAP_POSITION_LISTENER_KEY = "tormozit.compareEditorSwapPositionListener"; //$NON-NLS-1$
 
-    /** Позиция в поле текста одной стороны на момент смены варианта сравнения. */
+    /** Позиция в поле текста одной стороны на момент смены варианта сравнения или сторон. */
     private record SidePosition(int line, int column, int topIndex, boolean focused)
     {
         static SidePosition capture(StyledText text)
@@ -783,6 +792,10 @@ public final class CompareEditorCurrentLinesHook
     {
     }
 
+    private record SwapPositionListener(CompareConfiguration configuration, IPropertyChangeListener listener)
+    {
+    }
+
     /**
      * Запоминает позицию обеих сторон перед тем, как вьюер лишится текста. При смене варианта
      * сравнения {@code CompareViewerSwitchingPane.setViewer} сначала зовёт
@@ -802,6 +815,13 @@ public final class CompareEditorCurrentLinesHook
             @Override
             public void inputDocumentAboutToBeChanged(IDocument oldInput, IDocument newInput)
             {
+                if (pane.getData(SWAP_POSITION_KEY) != null)
+                {
+                    // #region agent log — промежуточные документы обмена не должны заменить исходную позицию
+                    Global.tempLog("compare-position", "capture skipped: swap restore pending"); //$NON-NLS-1$ //$NON-NLS-2$
+                    // #endregion
+                    return;
+                }
                 SidePosition left = SidePosition.capture(leftText);
                 SidePosition right = SidePosition.capture(rightText);
                 // #region agent log — позиция сторон перед сменой документа вьюера
@@ -817,6 +837,177 @@ public final class CompareEditorCurrentLinesHook
             {
             }
         });
+    }
+
+    /**
+     * Сохраняет позиции при команде «Поменять местами». Слушатель {@code MIRRORED} вызывается
+     * до смены content provider, то есть до подмены документов. После обмена старая правая
+     * позиция относится уже к левому полю, а старая левая — к правому.
+     */
+    private static void trackSwapPosition(CompareViewerSwitchingPane pane, TextMergeViewer viewer,
+        CompareConfiguration config, SourceViewer leftViewer, SourceViewer rightViewer)
+    {
+        if (config == null || leftViewer == null || rightViewer == null)
+            return;
+        if (pane.getData(SWAP_POSITION_LISTENER_KEY) instanceof SwapPositionListener previous)
+            previous.configuration().removePropertyChangeListener(previous.listener());
+        pane.setData(SWAP_POSITION_KEY, null);
+
+        StyledText leftText = leftViewer.getTextWidget();
+        StyledText rightText = rightViewer.getTextWidget();
+        if (leftText == null || rightText == null || leftText.isDisposed() || rightText.isDisposed())
+            return;
+        IPropertyChangeListener listener = event ->
+        {
+            if (!CompareConfiguration.MIRRORED.equals(event.getProperty()) || pane.isDisposed()
+                || leftText.isDisposed() || rightText.isDisposed())
+                return;
+            SidePosition oldLeft = SidePosition.capture(leftText);
+            SidePosition oldRight = SidePosition.capture(rightText);
+            if (oldLeft == null && oldRight == null)
+                return;
+            SavedPosition swapped = new SavedPosition(oldRight, oldLeft);
+            pane.setData(SAVED_POSITION_KEY, null);
+            pane.setData(SWAP_POSITION_KEY, swapped);
+            // #region agent log — исходные стороны и ожидаемое отображение позиций после MIRRORED
+            Global.tempLog("compare-position", "swap capture mirrored=" + event.getNewValue() //$NON-NLS-1$ //$NON-NLS-2$
+                + " oldLeft=" + oldLeft + " oldRight=" + oldRight + " expected=" + swapped //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " leftLines=" + leftText.getLineCount() + " rightLines=" + rightText.getLineCount()); //$NON-NLS-1$ //$NON-NLS-2$
+            // #endregion
+            /*
+             * После MIRRORED ContentMergeViewer синхронно меняет provider и выбирает первое
+             * различие. Таймер пропускает также async-синхронизацию «Текущей строки», а проверка
+             * стека в restoreSwappedPosition не даёт применить позицию внутри вложенного цикла
+             * расчёта различий.
+             */
+            leftText.getDisplay().timerExec(PENDING_LINE_REVEAL_RETRY_DELAY_MS,
+                () -> restoreSwappedPosition(pane, viewer, leftViewer, rightViewer, swapped, 0));
+        };
+        config.addPropertyChangeListener(listener);
+        pane.setData(SWAP_POSITION_LISTENER_KEY, new SwapPositionListener(config, listener));
+        Control viewerControl = viewer.getControl();
+        if (viewerControl != null)
+            viewerControl.addDisposeListener(e -> config.removePropertyChangeListener(listener));
+    }
+
+    private static void restoreSwappedPosition(CompareViewerSwitchingPane pane, TextMergeViewer viewer,
+        SourceViewer leftViewer, SourceViewer rightViewer, SavedPosition saved, int attempt)
+    {
+        if (pane.isDisposed() || pane.getViewer() != viewer || pane.getData(SWAP_POSITION_KEY) != saved)
+        {
+            // #region agent log
+            Global.tempLog("compare-position", "swap restore skipped: viewer or request changed"); //$NON-NLS-1$ //$NON-NLS-2$
+            // #endregion
+            return;
+        }
+        StyledText leftText = leftViewer.getTextWidget();
+        StyledText rightText = rightViewer.getTextWidget();
+        if (leftText == null || leftText.isDisposed() || rightText == null || rightText.isDisposed())
+            return;
+        boolean inputBeingSet = isPaneInputBeingSet();
+        boolean contentRefreshing = isCompareContentBeingRefreshed();
+        boolean textMissing = !hasLine(leftText, saved.left()) || !hasLine(rightText, saved.right());
+        if (inputBeingSet || contentRefreshing || (textMissing && attempt < PENDING_LINE_REVEAL_MAX_ATTEMPTS))
+        {
+            int nextAttempt = inputBeingSet || contentRefreshing ? attempt : attempt + 1;
+            // #region agent log — безусловная диагностика ожидания окончания обмена документов
+            Global.tempLog("compare-position", "swap wait attempt=" + attempt //$NON-NLS-1$ //$NON-NLS-2$
+                + " inputBeingSet=" + inputBeingSet + " contentRefreshing=" + contentRefreshing //$NON-NLS-1$ //$NON-NLS-2$
+                + " textMissing=" + textMissing + " leftLines=" + leftText.getLineCount() //$NON-NLS-1$ //$NON-NLS-2$
+                + " rightLines=" + rightText.getLineCount()); //$NON-NLS-1$
+            // #endregion
+            leftText.getDisplay().timerExec(PENDING_LINE_REVEAL_RETRY_DELAY_MS,
+                () -> restoreSwappedPosition(pane, viewer, leftViewer, rightViewer, saved, nextAttempt));
+            return;
+        }
+        /*
+         * setDocument(document) при обмене оставляет BSL SourceViewer без annotation model.
+         * Возвращаем её до восстановления каретки: BslOccurrenceMarker реагирует на неё
+         * отложенным заданием и разыменовывает модель без проверки на null.
+         */
+        ensureSwapAnnotationModel(leftViewer, "left"); //$NON-NLS-1$
+        ensureSwapAnnotationModel(rightViewer, "right"); //$NON-NLS-1$
+        pane.setData(SWAP_POSITION_KEY, null);
+        // #region agent log
+        Global.tempLog("compare-position", "swap restore attempt=" + attempt + " expected=" + saved //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            + " leftLines=" + leftText.getLineCount() + " rightLines=" + rightText.getLineCount()); //$NON-NLS-1$ //$NON-NLS-2$
+        // #endregion
+        applySavedPosition(saved, leftViewer, rightViewer, attempt);
+    }
+
+    /**
+     * Восстанавливает только визуальную модель аннотаций по той же схеме, что
+     * {@code SourceViewer.setDocument(document, annotationModel)}, но без повторного
+     * {@code TextViewer.setDocument}: последний сбрасывает Xtext dirty-state и ломает
+     * последующие обмен и закрытие вложенного редактора сравнения.
+     */
+    private static void ensureSwapAnnotationModel(SourceViewer viewer, String side)
+    {
+        if (viewer == null)
+            return;
+        StyledText text = viewer.getTextWidget();
+        IDocument document = viewer.getDocument();
+        // #region agent log — безусловная диагностика модели до восстановления каретки
+        Global.tempLog("compare-position", "swap annotation before side=" + side //$NON-NLS-1$ //$NON-NLS-2$
+            + " " + annotationModelState(viewer)); //$NON-NLS-1$
+        // #endregion
+        if (text == null || text.isDisposed())
+            return;
+        text.getDisplay().timerExec(600, () ->
+        {
+            if (!text.isDisposed())
+                Global.tempLog("compare-position", "swap annotation +600ms side=" + side //$NON-NLS-1$ //$NON-NLS-2$
+                    + " " + annotationModelState(viewer)); //$NON-NLS-1$
+        });
+        if (document == null || viewer.getAnnotationModel() != null)
+            return;
+        try
+        {
+            if (!Global.invokeVoid(viewer, "disposeVisualAnnotationModel")) //$NON-NLS-1$
+            {
+                Global.tempLog("compare-position", "swap annotation dispose unavailable side=" + side); //$NON-NLS-1$ //$NON-NLS-2$
+                return;
+            }
+            IAnnotationModel annotationModel = new AnnotationModel();
+            if (!(Global.invoke(viewer, "createVisualAnnotationModel", annotationModel) //$NON-NLS-1$
+                instanceof IAnnotationModel visualModel))
+            {
+                Global.tempLog("compare-position", "swap annotation factory unavailable side=" + side); //$NON-NLS-1$ //$NON-NLS-2$
+                return;
+            }
+            if (annotationModel instanceof ISynchronizable modelSync
+                && visualModel instanceof ISynchronizable visualSync)
+                visualSync.setLockObject(modelSync.getLockObject());
+            if (!Global.setFieldForce(viewer, "fVisualAnnotationModel", visualModel)) //$NON-NLS-1$
+            {
+                Global.tempLog("compare-position", "swap annotation field unavailable side=" + side); //$NON-NLS-1$ //$NON-NLS-2$
+                return;
+            }
+            visualModel.connect(document);
+            Object verticalRuler = Global.getField(viewer, "fVerticalRuler"); //$NON-NLS-1$
+            if (verticalRuler != null)
+                Global.invoke(verticalRuler, "setModel", visualModel); //$NON-NLS-1$
+            Object overviewRuler = Global.getField(viewer, "fOverviewRuler"); //$NON-NLS-1$
+            if (overviewRuler != null)
+                Global.invoke(overviewRuler, "setModel", visualModel); //$NON-NLS-1$
+        }
+        catch (RuntimeException e)
+        {
+            Global.tempLogException("compare-position", "swap annotation attach failed side=" + side, e); //$NON-NLS-1$ //$NON-NLS-2$
+            return;
+        }
+        Global.tempLog("compare-position", "swap annotation attached side=" + side //$NON-NLS-1$ //$NON-NLS-2$
+            + " " + annotationModelState(viewer)); //$NON-NLS-1$
+    }
+
+    private static String annotationModelState(SourceViewer viewer)
+    {
+        var model = viewer.getAnnotationModel();
+        var visualModel = Global.getField(viewer, "fVisualAnnotationModel"); //$NON-NLS-1$
+        var document = viewer.getDocument();
+        return "model=" + (model == null ? "null" : model.getClass().getName()) //$NON-NLS-1$ //$NON-NLS-2$
+            + "/visual=" + (visualModel == null ? "null" : visualModel.getClass().getName()) //$NON-NLS-1$ //$NON-NLS-2$
+            + "/doc=" + (document == null ? "null" : Integer.toHexString(System.identityHashCode(document))); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     /**
@@ -905,6 +1096,22 @@ public final class CompareEditorCurrentLinesHook
         {
             if ("setInput".equals(frame.getMethodName()) //$NON-NLS-1$
                 && CompareViewerSwitchingPane.class.getName().equals(frame.getClassName()))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * Выполняется ли штатный refresh, в конце которого {@code TextMergeViewer.updateContent}
+     * выберет первое различие. При большом тексте расчёт различий крутит вложенный цикл событий,
+     * поэтому одного отложенного вызова недостаточно.
+     */
+    private static boolean isCompareContentBeingRefreshed()
+    {
+        for (StackTraceElement frame : Thread.currentThread().getStackTrace())
+        {
+            if ("internalRefresh".equals(frame.getMethodName()) //$NON-NLS-1$
+                && "org.eclipse.compare.contentmergeviewer.ContentMergeViewer".equals(frame.getClassName())) //$NON-NLS-1$
                 return true;
         }
         return false;

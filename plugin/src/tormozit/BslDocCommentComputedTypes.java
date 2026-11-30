@@ -205,9 +205,19 @@ public final class BslDocCommentComputedTypes
      * функции делит запись, разный — хранится отдельно: со штампом файла несохранённый текст
      * редактора и сохранённый у сборки перезаписывали друг друга, и редактор читал тип чужой
      * версии (лог 18.10: «Котушок» вместо «Кот»).
+     *
+     * <p>Кэш рассчитанных типов с жёстким общим бюджетом. Без него после полного пересчёта большой
+     * конфигурации накапливались записи для всех функций всех модулей: по дампу 30.11.2026 —
+     * 614 МБ только под этим классом. Ограничение {@link #VERSIONS_PER_FUNCTION} считает версии
+     * одной функции, но не ограничивает число функций.
+     *
+     * <p>Записи открытых модулей не вытесняются: их типы читаются подсказкой и автодополнением на
+     * каждом наведении, а пересчёт готового состояния модуля стоит дороже, чем память под запись.
      */
+    private static final int CACHE_MAX_ENTRIES = 5_000;
+
     private static final java.util.Map<String, CachedReturn> typeCacheByKey =
-        new java.util.concurrent.ConcurrentHashMap<>();
+        java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<>(1024, 0.75f, true));
 
     /**
      * Идёт {@link #rememberModuleReturnTypes} в этом потоке. Чтение типа функции разбирает её
@@ -225,17 +235,18 @@ public final class BslDocCommentComputedTypes
      * сборка всякий раз видела «изменились 47 функций» и делала полный второй проход (БСП, 18.10
      * 10:02–10:04, 11 с на сборку). Каждая сторона сравнивает только со своим отпечатком.
      */
-    private record CachedReturn(List<?> types, long buildHash, long editorHash)
+    private record CachedReturn(List<?> types, long buildHash, long editorHash, URI moduleUri)
     {
         long hash(boolean build)
         {
             return build ? buildHash : editorHash;
         }
 
-        static CachedReturn with(CachedReturn previous, List<?> types, boolean build, long hash)
+        static CachedReturn with(CachedReturn previous, List<?> types, boolean build, long hash, URI moduleUri)
         {
             long other = previous == null ? 0L : previous.hash(!build);
-            return build ? new CachedReturn(types, hash, other) : new CachedReturn(types, other, hash);
+            return build ? new CachedReturn(types, hash, other, moduleUri)
+                : new CachedReturn(types, other, hash, moduleUri);
         }
     }
 
@@ -271,7 +282,11 @@ public final class BslDocCommentComputedTypes
     /** Сколько версий текста одной функции держать (редактор, сборка, производные данные…). */
     private static final int VERSIONS_PER_FUNCTION = 4;
 
-    /** {@code имя@URI} → ключи его версий в {@link #typeCacheByKey}, старые первыми. */
+    /**
+     * {@code имя@URI} → ключи его версий в {@link #typeCacheByKey}, старые первыми. При
+     * вытеснении записи по общему бюджету ключ убирается отсюда в {@link #forgetVersion}; для
+     * уже вытесненной функции список создаётся заново при следующей записи.
+     */
     private static final java.util.Map<String, java.util.Deque<String>> versionsByLabel =
         new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -296,17 +311,66 @@ public final class BslDocCommentComputedTypes
 
     private static void putVersion(String label, String key, CachedReturn value)
     {
-        typeCacheByKey.put(key, value);
-        java.util.Deque<String> versions = versionsByLabel.computeIfAbsent(label,
-            ignored -> new java.util.concurrent.ConcurrentLinkedDeque<>());
-        versions.remove(key);
-        versions.addLast(key);
-        while (versions.size() > VERSIONS_PER_FUNCTION)
+        synchronized (typeCacheByKey)
         {
-            String oldest = versions.pollFirst();
-            if (oldest != null)
-                typeCacheByKey.remove(oldest);
+            typeCacheByKey.put(key, value);
+            java.util.Deque<String> versions = versionsByLabel.computeIfAbsent(label,
+                ignored -> new java.util.concurrent.ConcurrentLinkedDeque<>());
+            versions.remove(key);
+            versions.addLast(key);
+            while (versions.size() > VERSIONS_PER_FUNCTION)
+            {
+                String oldest = versions.pollFirst();
+                if (oldest != null)
+                    typeCacheByKey.remove(oldest);
+            }
+            evictOldEntries();
         }
+    }
+
+    /**
+     * Вытесняет самые давно не читавшиеся записи сверх общего бюджета. Открытые модули трогать
+     * нельзя: их типы нужны подсказке и автодополнению без повторного расчёта. Если все записи
+     * сверх бюджета приходятся на открытые модули, кэш временно превысит бюджет — это дешевле,
+     * чем пересчитывать тип при каждом наведении.
+     */
+    private static void evictOldEntries()
+    {
+        java.util.Iterator<java.util.Map.Entry<String, CachedReturn>> it =
+            typeCacheByKey.entrySet().iterator();
+        int skippedOpen = 0;
+        int evicted = 0;
+        while (typeCacheByKey.size() > CACHE_MAX_ENTRIES && it.hasNext())
+        {
+            java.util.Map.Entry<String, CachedReturn> entry = it.next();
+            CachedReturn cached = entry.getValue();
+            if (cached != null && MassiveChecksExemptionHook.isModuleOpen(cached.moduleUri()))
+            {
+                skippedOpen++;
+                continue;
+            }
+            it.remove();
+            forgetVersion(entry.getKey());
+            evicted++;
+        }
+        Global.tempLog("type-cache-lru",
+            "evict: size=" + typeCacheByKey.size() + " evicted=" + evicted
+            + " skippedOpen=" + skippedOpen);
+    }
+
+    /** Убирает вытесненный ключ из списка версий функции. */
+    private static void forgetVersion(String key)
+    {
+        int at = key == null ? -1 : key.indexOf('@');
+        if (at < 0)
+            return;
+        String label = key.substring(0, at);
+        java.util.Deque<String> versions = versionsByLabel.get(label);
+        if (versions == null)
+            return;
+        versions.remove(key);
+        if (versions.isEmpty())
+            versionsByLabel.remove(label);
     }
 
     /** Рассчитанные типы возврата функции из кэша (для текущего текста) или {@code null}. */
@@ -501,8 +565,12 @@ public final class BslDocCommentComputedTypes
     /** Типы из кэша для текущего текста функции; иначе {@code null}. */
     private static List<?> cachedReturnTypes(String cacheKey, EObject method)
     {
-        CachedReturn cached = typeCacheByKey.get(versionKey(cacheKey, method));
-        return cached == null ? null : cached.types();
+        String key = versionKey(cacheKey, method);
+        synchronized (typeCacheByKey)
+        {
+            CachedReturn cached = typeCacheByKey.get(key);
+            return cached == null ? null : cached.types();
+        }
     }
 
     /**
@@ -515,22 +583,25 @@ public final class BslDocCommentComputedTypes
         if (methodName == null || methodName.isEmpty())
             return List.of();
         String needle = methodName + "@"; //$NON-NLS-1$
-        for (java.util.Map.Entry<String, CachedReturn> entry : typeCacheByKey.entrySet())
+        synchronized (typeCacheByKey)
         {
-            String key = entry.getKey();
-            List<?> cached = entry.getValue() == null ? null : entry.getValue().types();
-            if (key == null || cached == null || cached.isEmpty())
-                continue;
-            if (!key.regionMatches(true, 0, needle, 0, needle.length()))
-                continue;
-            List<TypeItem> types = new ArrayList<>();
-            for (Object item : cached)
+            for (java.util.Map.Entry<String, CachedReturn> entry : typeCacheByKey.entrySet())
             {
-                if (item instanceof TypeItem typeItem)
-                    types.add(typeItem);
+                String key = entry.getKey();
+                List<?> cached = entry.getValue() == null ? null : entry.getValue().types();
+                if (key == null || cached == null || cached.isEmpty())
+                    continue;
+                if (!key.regionMatches(true, 0, needle, 0, needle.length()))
+                    continue;
+                List<TypeItem> types = new ArrayList<>();
+                for (Object item : cached)
+                {
+                    if (item instanceof TypeItem typeItem)
+                        types.add(typeItem);
+                }
+                if (!types.isEmpty())
+                    return types;
             }
-            if (!types.isEmpty())
-                return types;
         }
         return List.of();
     }
@@ -1140,6 +1211,22 @@ public final class BslDocCommentComputedTypes
         }
     }
 
+    /** Временная диагностика исходного расчёта веток для #1115. */
+    public static void probeBranchTypes(List<VariableTypeState> states, Variable variable, Object branch, Object range)
+    {
+        try
+        {
+            Global.tempLog("bsl-branch-types", "resource=" + variable.eResource().getURI()
+                + " variable=" + variable.getName() + " branch=" + branch.getClass().getSimpleName()
+                + " range=" + range + " states=" + states.stream()
+                    .map(state -> state.getOffset() + ":" + names(state.getTypes())).toList());
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+            Global.tempLog("bsl-branch-types", "probe failed: " + failure);
+        }
+    }
+
     /** Имена типов через запятую. */
     static String names(Iterable<?> types)
     {
@@ -1714,7 +1801,11 @@ public final class BslDocCommentComputedTypes
                     continue;
                 String label = methodLabel(method);
                 String key = versionKey(label, method);
-                CachedReturn previous = typeCacheByKey.get(key);
+                CachedReturn previous;
+                synchronized (typeCacheByKey)
+                {
+                    previous = typeCacheByKey.get(key);
+                }
                 List<?> types;
                 remembering.set(Boolean.TRUE);
                 try
@@ -1742,7 +1833,8 @@ public final class BslDocCommentComputedTypes
                     changed.add(method.getName().toLowerCase(java.util.Locale.ROOT));
                     changedSources.put(org.eclipse.emf.ecore.util.EcoreUtil.getURI(method), types);
                 }
-                putVersion(label, key, CachedReturn.with(previous, types, build, hash));
+                putVersion(label, key, CachedReturn.with(previous, types, build, hash,
+                    org.eclipse.emf.ecore.util.EcoreUtil.getURI(method)));
             }
             if (!changed.isEmpty())
             {
@@ -2836,6 +2928,30 @@ public final class BslDocCommentComputedTypes
                 String signature, String[] exceptions)
             {
                 MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                if (mv != null && "computeVariableStateInTreeStatement".equals(name)
+                    && ("(Lcom/_1c/g5/v8/dt/bsl/typesystem/util/TypeSystemUtil$TreeStatementPosition;"
+                        + "Ljava/util/Set;Lcom/_1c/g5/v8/dt/mcore/util/Environments;)V").equals(descriptor))
+                    return new MethodVisitor(Opcodes.ASM9, mv)
+                    {
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String method,
+                            String desc, boolean isInterface)
+                        {
+                            super.visitMethodInsn(opcode, owner, method, desc, isInterface);
+                            if (opcode != Opcodes.INVOKEVIRTUAL || !"getLastStateBetween".equals(method)
+                                || !"com/_1c/g5/v8/dt/bsl/model/typesytem/VariableTypeStateProvider".equals(owner)
+                                || !"(Lcom/_1c/g5/v8/dt/mcore/util/Environments;II)Ljava/util/List;".equals(desc))
+                                return;
+                            visitInsn(Opcodes.DUP);
+                            visitVarInsn(Opcodes.ALOAD, 4); // Variable
+                            visitVarInsn(Opcodes.ALOAD, 1); // TreeStatementPosition
+                            visitVarInsn(Opcodes.ALOAD, 9); // Pair<Integer, Integer>
+                            super.visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL, "probeBranchTypes",
+                                "(Ljava/util/List;Lcom/_1c/g5/v8/dt/bsl/model/Variable;Ljava/lang/Object;Ljava/lang/Object;)V",
+                                false);
+                            touched.set(true);
+                        }
+                    };
                 if (mv != null && "getFeatureAccessFromTypeOfMethod".equals(name) //$NON-NLS-1$
                     && "(Lcom/_1c/g5/v8/dt/bsl/model/Expression;)Lcom/_1c/g5/v8/dt/bsl/model/StaticFeatureAccess;".equals(descriptor)) //$NON-NLS-1$
                     return new MethodVisitor(Opcodes.ASM9, mv)
