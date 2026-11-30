@@ -1,5 +1,7 @@
 package tormozit;
 
+import java.lang.reflect.Field;
+
 import org.eclipse.compare.CompareConfiguration;
 import org.eclipse.compare.contentmergeviewer.ContentMergeViewer;
 import org.eclipse.compare.contentmergeviewer.TextMergeViewer;
@@ -7,10 +9,12 @@ import org.eclipse.compare.internal.ComparePreferencePage;
 import org.eclipse.compare.internal.CompareUIPlugin;
 import org.eclipse.jface.preference.IPreferenceStore;
 import org.eclipse.jface.util.IPropertyChangeListener;
+import org.eclipse.jface.util.PropertyChangeEvent;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.custom.StyledText;
 import org.eclipse.swt.widgets.Control;
 import org.eclipse.swt.widgets.Display;
+import org.eclipse.swt.widgets.Listener;
 
 /**
  * Синхронизация панели «Текущая строка» ({@link CompareCurrentLinesPanel}, две строки —
@@ -37,7 +41,7 @@ public final class TwoSideCurrentLinesSync
     private static final String ADDITION_PALETTE_FIELD = "additionPalette"; //$NON-NLS-1$
     private static final String DELETION_PALETTE_FIELD = "deletionPalette"; //$NON-NLS-1$
     private static final int[] MIRROR_APPLY_DELAYS_MS = { 0, 50, 150, 400 };
-    private static volatile boolean swapDiagnosticInstalled;
+    private static volatile boolean swapGuardInstalled;
 
     private TwoSideCurrentLinesSync()
     {
@@ -65,7 +69,7 @@ public final class TwoSideCurrentLinesSync
         TextMergeViewer viewer, CompareConfiguration config, String semanticLeft, String semanticRight)
     {
         ThemeAwareColors.refreshCompareMarkerColors();
-        installSwapDiagnostic();
+        installSwapGuard();
         /*
          * Единая визуальная схема: блок только слева — удаление (красное), только справа —
          * добавление (зелёное), независимо от MIRRORED. В TextMergeViewer выбор addition/deletion
@@ -74,8 +78,6 @@ public final class TwoSideCurrentLinesSync
          */
         if (panel != null)
             panel.setSideAlignedDiffColors(false);
-        Global.tempLog("compare-colors", "hook sideAligned=false mirrored=" //$NON-NLS-1$ //$NON-NLS-2$
-            + (config != null && config.isMirrored())); //$NON-NLS-1$
         hook(panel, leftText, rightText);
         hookMirroredLabelRefresh(panel, leftText, rightText, viewer, config, semanticLeft, semanticRight);
         if (panel != null)
@@ -147,12 +149,6 @@ public final class TwoSideCurrentLinesSync
             StructureToggleController.applyMirrored(viewer, mirrored);
             applySideAlignedTextPalette(viewer, mirrored);
             applyMirroredLabels(panel, viewer, semLeft, semRight, mirrored);
-            // #region agent log — применение визуальной схемы после смены сторон
-            Global.tempLog("compare-colors", "apply mirrored=" + mirrored //$NON-NLS-1$ //$NON-NLS-2$
-                + " left=" + visualSideLabel(semLeft, semRight, mirrored, true) //$NON-NLS-1$
-                + " right=" + visualSideLabel(semLeft, semRight, mirrored, false) //$NON-NLS-1$
-                + " viewer=" + (viewer != null ? viewer.getClass().getName() : "-")); //$NON-NLS-1$ //$NON-NLS-2$
-            // #endregion
             StyledText source = leftText != null && !leftText.isDisposed() ? leftText
                 : rightText != null && !rightText.isDisposed() ? rightText : null;
             if (source != null)
@@ -185,53 +181,127 @@ public final class TwoSideCurrentLinesSync
     }
 
     /**
-     * Временная диагностика: штатная команда «Поменять местами…» пишет {@code SWAPPED} в общий
-     * preference store, и уведомление получают ВСЕ compare-вьюеры, включая ещё не до конца
-     * созданные. Лог безусловно перечисляет слушателей и состояние их текстовых виджетов.
+     * «Поменять местами…» пишет {@code SWAPPED} в общий preference store. Уведомление получают
+     * все {@code ContentMergeViewer}, в том числе уже уничтоженные: у них
+     * {@code SourceViewer.getTextWidget()} равен {@code null}, и штатный
+     * {@code ContributorInfo.setDocument} падает. Оборачиваем такие слушатели до выполнения
+     * команды и не даём им обновлять содержимое.
      */
-    private static void installSwapDiagnostic()
+    static void installSwapGuard()
     {
-        if (swapDiagnosticInstalled)
+        Display display = Display.getDefault();
+        if (display == null || display.isDisposed())
             return;
+        if (Display.getCurrent() != display)
+        {
+            display.asyncExec(TwoSideCurrentLinesSync::installSwapGuard);
+            return;
+        }
+        if (!swapGuardInstalled)
+        {
+            swapGuardInstalled = true;
+            Listener beforeCommand = event -> guardSwapListeners();
+            display.addFilter(SWT.MouseDown, beforeCommand);
+            display.addFilter(SWT.KeyDown, beforeCommand);
+            display.addFilter(SWT.Selection, beforeCommand);
+        }
+        guardSwapListeners();
+    }
+
+    private static void guardSwapListeners()
+    {
         CompareUIPlugin plugin = CompareUIPlugin.getDefault();
         if (plugin == null)
             return;
         IPreferenceStore store = plugin.getPreferenceStore();
         if (store == null)
             return;
-        swapDiagnosticInstalled = true;
-        store.addPropertyChangeListener(event ->
+        Object raw = Global.invoke(store, "getListeners"); //$NON-NLS-1$
+        if (!(raw instanceof Object[] listeners))
+            return;
+        for (Object listener : listeners)
         {
-            if (!ComparePreferencePage.SWAPPED.equals(event.getProperty()))
-                return;
-            Object raw = Global.invoke(store, "getListeners"); //$NON-NLS-1$
-            if (!(raw instanceof Object[] listeners))
+            if (!(listener instanceof IPropertyChangeListener preferenceListener)
+                || listener instanceof GuardedSwapListener)
+                continue;
+            ContentMergeViewer viewer = capturedViewer(listener);
+            if (viewer == null)
+                continue;
+            store.removePropertyChangeListener(preferenceListener);
+            store.addPropertyChangeListener(new GuardedSwapListener(viewer, preferenceListener));
+        }
+    }
+
+    private static ContentMergeViewer capturedViewer(Object listener)
+    {
+        for (Class<?> type = listener.getClass(); type != null && type != Object.class; type = type.getSuperclass())
+        {
+            Field[] fields;
+            try
             {
-                Global.tempLog("compare-colors", "SWAPPED value=" + event.getNewValue() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " listeners=-"); //$NON-NLS-1$
-                return;
+                fields = type.getDeclaredFields();
             }
-            Global.tempLog("compare-colors", "SWAPPED value=" + event.getNewValue() //$NON-NLS-1$ //$NON-NLS-2$
-                + " listeners=" + listeners.length); //$NON-NLS-1$
-            for (int i = 0; i < listeners.length; i++)
+            catch (Throwable ignored)
             {
-                Object listener = listeners[i];
-                Object viewer = Global.getField(listener, "this$0"); //$NON-NLS-1$
-                if (viewer == null)
+                continue;
+            }
+            for (Field field : fields)
+            {
+                if (!ContentMergeViewer.class.isAssignableFrom(field.getType()))
                     continue;
-                Control control = viewer instanceof ContentMergeViewer merge && merge.getControl() != null
-                    ? merge.getControl() : null;
-                Object leftWidget = Global.invoke(
-                    MergeViewerReflection.extractSourceViewer(viewer, "fLeft"), "getTextWidget"); //$NON-NLS-1$ //$NON-NLS-2$
-                Object rightWidget = Global.invoke(
-                    MergeViewerReflection.extractSourceViewer(viewer, "fRight"), "getTextWidget"); //$NON-NLS-1$ //$NON-NLS-2$
-                Global.tempLog("compare-colors", "listener " + i + "=" + listener.getClass().getName() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " viewer=" + viewer.getClass().getName() //$NON-NLS-1$
-                    + " control=" + (control == null ? "-" : Boolean.toString(control.isDisposed())) //$NON-NLS-1$ //$NON-NLS-2$
-                    + " leftWidget=" + (leftWidget != null) //$NON-NLS-1$
-                    + " rightWidget=" + (rightWidget != null)); //$NON-NLS-1$
+                try
+                {
+                    field.setAccessible(true);
+                    if (field.get(listener) instanceof ContentMergeViewer viewer)
+                        return viewer;
+                }
+                catch (Throwable ignored)
+                {
+                    // другое синтетическое поле лямбды
+                }
             }
-        });
+        }
+        return null;
+    }
+
+    private static boolean canApplySwap(ContentMergeViewer viewer)
+    {
+        Control control = viewer.getControl();
+        if (control == null || control.isDisposed())
+            return false;
+        return sideReady(viewer, "fLeft") && sideReady(viewer, "fRight"); //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
+    private static boolean sideReady(ContentMergeViewer viewer, String field)
+    {
+        if (Global.getField(viewer, field) == null)
+            return false;
+        Object widget = Global.invoke(MergeViewerReflection.extractSourceViewer(viewer, field), "getTextWidget"); //$NON-NLS-1$
+        return widget instanceof StyledText text && !text.isDisposed();
+    }
+
+    private static final class GuardedSwapListener implements IPropertyChangeListener
+    {
+        private final ContentMergeViewer viewer;
+        private final IPropertyChangeListener delegate;
+
+        private GuardedSwapListener(ContentMergeViewer viewer, IPropertyChangeListener delegate)
+        {
+            this.viewer = viewer;
+            this.delegate = delegate;
+        }
+
+        @Override
+        public void propertyChange(PropertyChangeEvent event)
+        {
+            if (ComparePreferencePage.SWAPPED.equals(event.getProperty()) && !canApplySwap(viewer))
+            {
+                if (Global.invoke(viewer, "getCompareConfiguration") instanceof CompareConfiguration config) //$NON-NLS-1$
+                    config.setProperty(CompareConfiguration.MIRRORED, event.getNewValue());
+                return;
+            }
+            delegate.propertyChange(event);
+        }
     }
 
     /**
@@ -270,12 +340,6 @@ public final class TwoSideCurrentLinesSync
             Global.setField(viewer, ADDITION_PALETTE_FIELD, targetAddition);
             Global.setField(viewer, DELETION_PALETTE_FIELD, targetDeletion);
         }
-        // #region agent log — реальные палитры вьюера и результат выравнивания по видимым сторонам
-        Global.tempLog("compare-colors", "palette mirrored=" + mirrored //$NON-NLS-1$ //$NON-NLS-2$
-            + " changed=" + changed //$NON-NLS-1$
-            + " ADD=" + paletteInfo(targetAddition) //$NON-NLS-1$
-            + " DEL=" + paletteInfo(targetDeletion)); //$NON-NLS-1$
-        // #endregion
 
         StyledText leftText = MergeViewerReflection.extractStyledText(viewer, "fLeft"); //$NON-NLS-1$
         StyledText rightText = MergeViewerReflection.extractStyledText(viewer, "fRight"); //$NON-NLS-1$
@@ -286,15 +350,6 @@ public final class TwoSideCurrentLinesSync
         Global.invokeVoid(viewer, "refreshBirdsEyeView"); //$NON-NLS-1$
         leftText.redraw();
         rightText.redraw();
-    }
-
-    private static String paletteInfo(Object palette)
-    {
-        if (palette == null)
-            return "null"; //$NON-NLS-1$
-        return "selected=" + Global.getField(palette, "selected") //$NON-NLS-1$ //$NON-NLS-2$
-            + " fill=" + Global.getField(palette, "fill") //$NON-NLS-1$ //$NON-NLS-2$
-            + " textFill=" + Global.getField(palette, "textFill"); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     private static void scheduleMirrorApplies(Control panelControl, Runnable applyNow)

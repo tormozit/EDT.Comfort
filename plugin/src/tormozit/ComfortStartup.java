@@ -30,7 +30,11 @@ public final class ComfortStartup implements IStartup
     {
         Bundle bundle = FrameworkUtil.getBundle(ComfortStartup.class);
         IWorkbench workbench = PlatformUI.getWorkbench();
-        workbench.getDisplay().asyncExec(() -> removeObsoleteCollectionCommand(workbench, bundle));
+        workbench.getDisplay().asyncExec(() ->
+        {
+            removeObsoleteCollectionCommand(workbench, bundle);
+            TwoSideCurrentLinesSync.installSwapGuard();
+        });
         String pointId = bundle.getSymbolicName() + ".startup"; //$NON-NLS-1$
         IConfigurationElement[] hooks;
         try

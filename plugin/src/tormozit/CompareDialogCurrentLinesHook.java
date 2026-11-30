@@ -310,6 +310,7 @@ public final class CompareDialogCurrentLinesHook
                 "2way"); //$NON-NLS-1$
         structureController.setSourceViewers(MergeViewerReflection.extractSourceViewer(viewer, "fLeft"), //$NON-NLS-1$
             MergeViewerReflection.extractSourceViewer(viewer, "fRight")); //$NON-NLS-1$
+        structureController.setMirrored(config != null && config.isMirrored());
         addToolbarActions(pane, panel, editorInput, viewer, semanticLeft, semanticRight, structureController);
         // Переключатель маркеров вхождений — рядом с «Текущие строки» (добавлен в
         // addToolbarActions); шелл обслужен, универсальный скан своё не добавит

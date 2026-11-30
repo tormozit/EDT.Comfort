@@ -741,6 +741,7 @@ public final class CompareEditorCurrentLinesHook
                 "git"); //$NON-NLS-1$
         structureController.setSourceViewers(MergeViewerReflection.extractSourceViewer(viewer, "fLeft"), //$NON-NLS-1$
             MergeViewerReflection.extractSourceViewer(viewer, "fRight")); //$NON-NLS-1$
+        structureController.setMirrored(config != null && config.isMirrored());
         addCompareInIrToolbarAction(pane, panel, editorInput, workingCopyFile, workingCopyText, editor,
             viewer, config, rawLeftLabel, leftLabel, rightLabel, structureController);
 
@@ -816,18 +817,9 @@ public final class CompareEditorCurrentLinesHook
             public void inputDocumentAboutToBeChanged(IDocument oldInput, IDocument newInput)
             {
                 if (pane.getData(SWAP_POSITION_KEY) != null)
-                {
-                    // #region agent log — промежуточные документы обмена не должны заменить исходную позицию
-                    Global.tempLog("compare-position", "capture skipped: swap restore pending"); //$NON-NLS-1$ //$NON-NLS-2$
-                    // #endregion
                     return;
-                }
                 SidePosition left = SidePosition.capture(leftText);
                 SidePosition right = SidePosition.capture(rightText);
-                // #region agent log — позиция сторон перед сменой документа вьюера
-                Global.tempLog("compare-position", "capture left=" + left + " right=" + right //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    + " newInput=" + (newInput != null)); //$NON-NLS-1$
-                // #endregion
                 if ((left != null || right != null) && !pane.isDisposed())
                     pane.setData(SAVED_POSITION_KEY, new SavedPosition(left, right));
             }
@@ -869,11 +861,6 @@ public final class CompareEditorCurrentLinesHook
             SavedPosition swapped = new SavedPosition(oldRight, oldLeft);
             pane.setData(SAVED_POSITION_KEY, null);
             pane.setData(SWAP_POSITION_KEY, swapped);
-            // #region agent log — исходные стороны и ожидаемое отображение позиций после MIRRORED
-            Global.tempLog("compare-position", "swap capture mirrored=" + event.getNewValue() //$NON-NLS-1$ //$NON-NLS-2$
-                + " oldLeft=" + oldLeft + " oldRight=" + oldRight + " expected=" + swapped //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " leftLines=" + leftText.getLineCount() + " rightLines=" + rightText.getLineCount()); //$NON-NLS-1$ //$NON-NLS-2$
-            // #endregion
             /*
              * После MIRRORED ContentMergeViewer синхронно меняет provider и выбирает первое
              * различие. Таймер пропускает также async-синхронизацию «Текущей строки», а проверка
@@ -894,12 +881,7 @@ public final class CompareEditorCurrentLinesHook
         SourceViewer leftViewer, SourceViewer rightViewer, SavedPosition saved, int attempt)
     {
         if (pane.isDisposed() || pane.getViewer() != viewer || pane.getData(SWAP_POSITION_KEY) != saved)
-        {
-            // #region agent log
-            Global.tempLog("compare-position", "swap restore skipped: viewer or request changed"); //$NON-NLS-1$ //$NON-NLS-2$
-            // #endregion
             return;
-        }
         StyledText leftText = leftViewer.getTextWidget();
         StyledText rightText = rightViewer.getTextWidget();
         if (leftText == null || leftText.isDisposed() || rightText == null || rightText.isDisposed())
@@ -910,12 +892,6 @@ public final class CompareEditorCurrentLinesHook
         if (inputBeingSet || contentRefreshing || (textMissing && attempt < PENDING_LINE_REVEAL_MAX_ATTEMPTS))
         {
             int nextAttempt = inputBeingSet || contentRefreshing ? attempt : attempt + 1;
-            // #region agent log — безусловная диагностика ожидания окончания обмена документов
-            Global.tempLog("compare-position", "swap wait attempt=" + attempt //$NON-NLS-1$ //$NON-NLS-2$
-                + " inputBeingSet=" + inputBeingSet + " contentRefreshing=" + contentRefreshing //$NON-NLS-1$ //$NON-NLS-2$
-                + " textMissing=" + textMissing + " leftLines=" + leftText.getLineCount() //$NON-NLS-1$ //$NON-NLS-2$
-                + " rightLines=" + rightText.getLineCount()); //$NON-NLS-1$
-            // #endregion
             leftText.getDisplay().timerExec(PENDING_LINE_REVEAL_RETRY_DELAY_MS,
                 () -> restoreSwappedPosition(pane, viewer, leftViewer, rightViewer, saved, nextAttempt));
             return;
@@ -928,10 +904,6 @@ public final class CompareEditorCurrentLinesHook
         ensureSwapAnnotationModel(leftViewer, "left"); //$NON-NLS-1$
         ensureSwapAnnotationModel(rightViewer, "right"); //$NON-NLS-1$
         pane.setData(SWAP_POSITION_KEY, null);
-        // #region agent log
-        Global.tempLog("compare-position", "swap restore attempt=" + attempt + " expected=" + saved //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            + " leftLines=" + leftText.getLineCount() + " rightLines=" + rightText.getLineCount()); //$NON-NLS-1$ //$NON-NLS-2$
-        // #endregion
         applySavedPosition(saved, leftViewer, rightViewer, attempt);
     }
 
@@ -947,42 +919,23 @@ public final class CompareEditorCurrentLinesHook
             return;
         StyledText text = viewer.getTextWidget();
         IDocument document = viewer.getDocument();
-        // #region agent log — безусловная диагностика модели до восстановления каретки
-        Global.tempLog("compare-position", "swap annotation before side=" + side //$NON-NLS-1$ //$NON-NLS-2$
-            + " " + annotationModelState(viewer)); //$NON-NLS-1$
-        // #endregion
         if (text == null || text.isDisposed())
             return;
-        text.getDisplay().timerExec(600, () ->
-        {
-            if (!text.isDisposed())
-                Global.tempLog("compare-position", "swap annotation +600ms side=" + side //$NON-NLS-1$ //$NON-NLS-2$
-                    + " " + annotationModelState(viewer)); //$NON-NLS-1$
-        });
         if (document == null || viewer.getAnnotationModel() != null)
             return;
         try
         {
             if (!Global.invokeVoid(viewer, "disposeVisualAnnotationModel")) //$NON-NLS-1$
-            {
-                Global.tempLog("compare-position", "swap annotation dispose unavailable side=" + side); //$NON-NLS-1$ //$NON-NLS-2$
                 return;
-            }
             IAnnotationModel annotationModel = new AnnotationModel();
             if (!(Global.invoke(viewer, "createVisualAnnotationModel", annotationModel) //$NON-NLS-1$
                 instanceof IAnnotationModel visualModel))
-            {
-                Global.tempLog("compare-position", "swap annotation factory unavailable side=" + side); //$NON-NLS-1$ //$NON-NLS-2$
                 return;
-            }
             if (annotationModel instanceof ISynchronizable modelSync
                 && visualModel instanceof ISynchronizable visualSync)
                 visualSync.setLockObject(modelSync.getLockObject());
             if (!Global.setFieldForce(viewer, "fVisualAnnotationModel", visualModel)) //$NON-NLS-1$
-            {
-                Global.tempLog("compare-position", "swap annotation field unavailable side=" + side); //$NON-NLS-1$ //$NON-NLS-2$
                 return;
-            }
             visualModel.connect(document);
             Object verticalRuler = Global.getField(viewer, "fVerticalRuler"); //$NON-NLS-1$
             if (verticalRuler != null)
@@ -991,23 +944,10 @@ public final class CompareEditorCurrentLinesHook
             if (overviewRuler != null)
                 Global.invoke(overviewRuler, "setModel", visualModel); //$NON-NLS-1$
         }
-        catch (RuntimeException e)
+        catch (RuntimeException ignored)
         {
-            Global.tempLogException("compare-position", "swap annotation attach failed side=" + side, e); //$NON-NLS-1$ //$NON-NLS-2$
             return;
         }
-        Global.tempLog("compare-position", "swap annotation attached side=" + side //$NON-NLS-1$ //$NON-NLS-2$
-            + " " + annotationModelState(viewer)); //$NON-NLS-1$
-    }
-
-    private static String annotationModelState(SourceViewer viewer)
-    {
-        var model = viewer.getAnnotationModel();
-        var visualModel = Global.getField(viewer, "fVisualAnnotationModel"); //$NON-NLS-1$
-        var document = viewer.getDocument();
-        return "model=" + (model == null ? "null" : model.getClass().getName()) //$NON-NLS-1$ //$NON-NLS-2$
-            + "/visual=" + (visualModel == null ? "null" : visualModel.getClass().getName()) //$NON-NLS-1$ //$NON-NLS-2$
-            + "/doc=" + (document == null ? "null" : Integer.toHexString(System.identityHashCode(document))); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     /**
@@ -1021,9 +961,6 @@ public final class CompareEditorCurrentLinesHook
         if (!(pane.getData(SAVED_POSITION_KEY) instanceof SavedPosition saved))
             return false;
         pane.setData(SAVED_POSITION_KEY, null);
-        // #region agent log
-        Global.tempLog("compare-position", "restore " + saved); //$NON-NLS-1$ //$NON-NLS-2$
-        // #endregion
         applySavedPosition(saved, MergeViewerReflection.extractSourceViewer(viewer, "fLeft"), //$NON-NLS-1$
             MergeViewerReflection.extractSourceViewer(viewer, "fRight"), 0); //$NON-NLS-1$
         return true;
@@ -1068,13 +1005,6 @@ public final class CompareEditorCurrentLinesHook
         primary.setTopIndex(primaryPosition.topIndex());
         if (primaryPosition.focused())
             primary.getTextWidget().setFocus();
-        // #region agent log
-        Global.tempLog("compare-position", "applied attempt=" + attempt //$NON-NLS-1$ //$NON-NLS-2$
-            + " left caret=" + leftText.getCaretOffset() + " top=" + leftText.getTopIndex() //$NON-NLS-1$ //$NON-NLS-2$
-            + " right caret=" + rightText.getCaretOffset() + " top=" + rightText.getTopIndex()); //$NON-NLS-1$ //$NON-NLS-2$
-        logPositionAfterRestore(leftText, "left"); //$NON-NLS-1$
-        logPositionAfterRestore(rightText, "right"); //$NON-NLS-1$
-        // #endregion
     }
 
     private static boolean hasLine(StyledText text, SidePosition position)
@@ -1116,41 +1046,6 @@ public final class CompareEditorCurrentLinesHook
         }
         return false;
     }
-
-    // #region agent log
-    /** Временная диагностика: кто и когда сбивает каретку/прокрутку стороны после восстановления позиции. */
-    private static void logPositionAfterRestore(StyledText text, String side)
-    {
-        String topic = "compare-position"; //$NON-NLS-1$
-        org.eclipse.swt.custom.CaretListener caretListener = event ->
-        {
-            StringBuilder stack = new StringBuilder();
-            StackTraceElement[] frames = Thread.currentThread().getStackTrace();
-            for (int i = 2; i < Math.min(frames.length, 26); i++)
-                stack.append(" <- ").append(frames[i].getClassName()).append('.') //$NON-NLS-1$
-                    .append(frames[i].getMethodName()).append(':').append(frames[i].getLineNumber());
-            Global.tempLog(topic, side + " caretMoved=" + event.caretOffset + " top=" + text.getTopIndex() + stack); //$NON-NLS-1$ //$NON-NLS-2$
-        };
-        text.addCaretListener(caretListener);
-        for (int delayMs : new int[] { 0, 50, 150, 400, 1000, 2000, 3000 })
-        {
-            text.getDisplay().timerExec(delayMs, () ->
-            {
-                if (text.isDisposed())
-                {
-                    Global.tempLog(topic, side + " +" + delayMs + "ms disposed"); //$NON-NLS-1$ //$NON-NLS-2$
-                    return;
-                }
-                Global.tempLog(topic, side + " +" + delayMs + "ms caret=" + text.getCaretOffset() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " line=" + text.getLineAtOffset(text.getCaretOffset()) + " top=" + text.getTopIndex() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " lines=" + text.getLineCount() + " focus=" + text.isFocusControl() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " visible=" + text.isVisible() + " size=" + text.getSize()); //$NON-NLS-1$ //$NON-NLS-2$
-                if (delayMs == 3000)
-                    text.removeCaretListener(caretListener);
-            });
-        }
-    }
-    // #endregion
 
     /**
      * Семантическая подпись стороны (левый/правый input), без учёта визуального

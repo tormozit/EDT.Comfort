@@ -96,6 +96,11 @@ final class StructureToggleController
             controller.setMirrored(mirrored);
     }
 
+    /**
+     * {@code fLeft}/{@code fRight} уже показывают видимые стороны. Флаг нужно выставить
+     * до первого построения дерева: иначе дерево соберётся как незеркальное, а следующий
+     * {@code applyMirrored(true)} перевернёт уже правильные цвета.
+     */
     void setMirrored(boolean mirrored)
     {
         if (this.mirrored == mirrored)

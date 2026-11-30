@@ -113,10 +113,6 @@ final class CompareDialogStructurePanel
             kindCombo.select(Math.max(0, selected));
         }
         viewer.refresh();
-        // #region agent log — визуальные стороны и фильтр после зеркаления структуры
-        Global.tempLog("compare-colors", "structure mirror left=" + newLeft + " right=" + newRight //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            + " filter=" + onlyKind); //$NON-NLS-1$
-        // #endregion
     }
 
     /**

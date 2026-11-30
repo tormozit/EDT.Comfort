@@ -472,6 +472,7 @@ public final class PasteWithCompareActions
                 getCompareConfiguration().getLeftLabel(null), getCompareConfiguration().getRightLabel(null),
                 "paste"); //$NON-NLS-1$
             structureController.setSourceViewers(leftSourceViewer, rightSourceViewer);
+            structureController.setMirrored(getCompareConfiguration().isMirrored());
             ((ToolBarManager) toolBarManager).insert(0,
                 new ActionContributionItem(structureController.createToggleAction()));
             toolBarManager.update(true);
