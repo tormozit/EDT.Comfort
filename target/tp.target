@@ -88,5 +88,8 @@
 <!-- 1С:Напарник из установленной EDT 2026.1.3. -->
 <location path="${workspace_loc}/.metadata/.plugins/org.eclipse.pde.core/.bundle_pool/naparnik-2026.1.3/plugins" type="Directory"/>
 
+<!-- 1C:SSL support for 1C:EDT 0.7.0 -->
+<location path="${workspace_loc}/.metadata/.plugins/org.eclipse.pde.core/.bundle_pool/com.e1c.ssl.feature/plugins" type="Directory"/>
+
 </locations>
 </target>

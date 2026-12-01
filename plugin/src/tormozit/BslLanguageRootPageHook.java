@@ -3,6 +3,8 @@ package tormozit;
 import java.util.WeakHashMap;
 
 import org.eclipse.core.resources.IProject;
+import org.eclipse.core.resources.ProjectScope;
+import org.eclipse.core.runtime.preferences.IEclipsePreferences;
 import org.eclipse.jface.preference.IPreferencePage;
 import org.eclipse.jface.preference.PreferenceDialog;
 import org.eclipse.swt.SWT;
@@ -13,6 +15,7 @@ import org.eclipse.swt.widgets.Button;
 import org.eclipse.swt.widgets.Composite;
 import org.eclipse.swt.widgets.Control;
 import org.eclipse.swt.widgets.Display;
+import org.eclipse.swt.widgets.Event;
 import org.eclipse.swt.widgets.Label;
 import org.eclipse.swt.widgets.Listener;
 import org.eclipse.swt.widgets.Shell;
@@ -48,6 +51,11 @@ public final class BslLanguageRootPageHook
         "BslLanguageRootPreferencePage_Replace_types_by_documentation_comment"; //$NON-NLS-1$
 
     private static final String PATCHED_KEY = "tormozit.bslLanguageRootPagePatched"; //$NON-NLS-1$
+
+    /** Узел проектных параметров EDT со штатным флажком замещения типов. */
+    private static final String EDT_BSL_NODE = "com._1c.g5.v8.dt.bsl"; //$NON-NLS-1$
+    /** Штатный флажок «Перезаписывать типы документирующим комментарием». */
+    private static final String EDT_REPLACE_KEY = "replaceTypesByDocumentationComment"; //$NON-NLS-1$
 
     private static final String REASON_FORCED =
         "Удерживается включённым, пока в параметрах «Комфорт» проекта установлен «Расширенный"
@@ -148,20 +156,60 @@ public final class BslLanguageRootPageHook
         if (check == null)
             return false;
         Object project = Global.invoke(page, "getProject"); //$NON-NLS-1$
-        boolean forced = project instanceof IProject iProject
+        IProject iProject = project instanceof IProject p ? p : null;
+        boolean forced = iProject != null
             && BslDocCommentComputedTypes.isExtendedTypesEnabled(iProject);
-        if (Boolean.valueOf(forced).equals(check.getData(PATCHED_KEY)))
-            return true;
-        check.setData(PATCHED_KEY, Boolean.valueOf(forced));
 
         // Состояние пересчитывается при каждом заходе на страницу: нашу пометку могли снять,
         // и тогда штатный флажок обязан снова стать доступным, а пояснение — исчезнуть.
         check.setEnabled(!forced);
         if (forced)
+        {
+            // Не только делаем флажок недоступным, но и устанавливаем значение «Включено»:
+            // и в виджете, и в штатной модели EDT, и в предпочтении проекта —
+            // иначе при изначально снятом штатном флажке значение применяется не везде.
+            forceStockCheckEnabled(check);
+            forceReplaceTypesPreference(iProject);
+            check.setData(PATCHED_KEY, Boolean.TRUE);
             showReason(check);
-        else
-            hideReason(check);
+            return true;
+        }
+
+        // Форсирование снято — штатный флажок снова доступен; своё значение не трогаем.
+        if (Boolean.FALSE.equals(check.getData(PATCHED_KEY)))
+            return true;
+        check.setData(PATCHED_KEY, Boolean.FALSE);
+        hideReason(check);
         return true;
+    }
+
+    /** Выставить отметку «Включено» и уведомить штатную модель EDT (databinding на SWT.Selection). */
+    private static void forceStockCheckEnabled(Button check)
+    {
+        if (!check.getSelection())
+            check.setSelection(true);
+        // Программно выставленная отметка не порождает SWT-события: без него штатная
+        // модель EDT осталась бы «выключено» и при «ОК» сняла бы ключ предпочтения.
+        Event event = new Event();
+        event.widget = check;
+        check.notifyListeners(SWT.Selection, event);
+    }
+
+    /** Явно записать штатное предпочтение EDT {@code replaceTypesByDocumentationComment=true}. */
+    private static void forceReplaceTypesPreference(IProject project)
+    {
+        if (project == null || !project.isAccessible())
+            return;
+        try
+        {
+            IEclipsePreferences edt = new ProjectScope(project).getNode(EDT_BSL_NODE);
+            edt.putBoolean(EDT_REPLACE_KEY, true);
+            edt.flush();
+        }
+        catch (Throwable ignored)
+        {
+            // предпочтение можно переустановить повторным заходом на страницу
+        }
     }
 
     /**
