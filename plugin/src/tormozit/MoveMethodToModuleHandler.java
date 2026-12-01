@@ -33,7 +33,10 @@ import org.eclipse.jface.dialogs.Dialog;
 import org.eclipse.jface.dialogs.DialogSettings;
 import org.eclipse.jface.dialogs.IDialogSettings;
 import org.eclipse.jface.dialogs.MessageDialog;
+import org.eclipse.jface.text.BadLocationException;
 import org.eclipse.jface.text.Document;
+import org.eclipse.jface.text.IDocument;
+import org.eclipse.jface.text.IRegion;
 import org.eclipse.jface.text.ITextSelection;
 import org.eclipse.jface.text.TextSelection;
 import org.eclipse.jface.layout.TableColumnLayout;
@@ -67,6 +70,7 @@ import org.eclipse.swt.layout.GridData;
 import org.eclipse.swt.layout.GridLayout;
 import org.eclipse.swt.widgets.Composite;
 import org.eclipse.swt.widgets.Control;
+import org.eclipse.swt.widgets.Display;
 import org.eclipse.swt.widgets.Shell;
 import org.eclipse.swt.widgets.Table;
 import org.eclipse.swt.widgets.TableColumn;
@@ -77,6 +81,7 @@ import org.eclipse.text.edits.MultiTextEdit;
 import org.eclipse.text.edits.ReplaceEdit;
 import org.eclipse.text.edits.TextEdit;
 import org.eclipse.ui.IEditorPart;
+import org.eclipse.ui.IWorkbenchPage;
 import org.eclipse.ui.handlers.HandlerUtil;
 import org.eclipse.ui.handlers.IHandlerService;
 import org.eclipse.ui.ide.ResourceUtil;
@@ -122,6 +127,7 @@ import com._1c.g5.v8.dt.mcore.Event;
 import com._1c.g5.v8.dt.mcore.NamedElement;
 import com._1c.g5.v8.dt.mcore.util.Environment;
 import com._1c.g5.v8.dt.mcore.util.Environments;
+import com._1c.g5.v8.dt.ui.util.OpenHelper;
 import com._1c.g5.v8.dt.metadata.mdclass.Configuration;
 import com._1c.g5.v8.dt.metadata.mdclass.EventSubscription;
 import com._1c.g5.v8.dt.metadata.mdclass.MdClassPackage;
@@ -217,16 +223,68 @@ public class MoveMethodToModuleHandler extends AbstractHandler
         String prefix = target.global ? "" : target.prefix;
 
         MoveRefactoring refactoring = new MoveRefactoring(source, target, prefix);
+        MoveWizard wizard = new MoveWizard(refactoring);
+        IWorkbenchPage page = editor.getSite().getPage();
+        Display display = Display.getDefault();
         try
         {
-            new RefactoringWizardOpenOperation(new MoveWizard(refactoring))
+            new RefactoringWizardOpenOperation(wizard)
                 .run(shell, Global.withPluginWindowTitle(TITLE));
         }
         catch (InterruptedException e)
         {
             // отмена во время проверки начальных условий — окно не открывалось
         }
+        if (wizard.applied && display != null && !display.isDisposed())
+        {
+            String methodName = source.name;
+            display.asyncExec(() -> openMovedMethod(page, editor, target.file, methodName));
+        }
         return null;
+    }
+
+    /** Открывает целевой модуль и выделяет имя перемещённого метода, запоминая текущую позицию. */
+    private static void openMovedMethod(IWorkbenchPage page, IEditorPart sourceEditor, IFile targetFile, String methodName)
+    {
+        try (NavigationHistoryScope history = new NavigationHistoryScope(page, sourceEditor))
+        {
+            // Запомнить текущую позицию и добавить только итоговое место; автозаписи при открытии не засоряют историю.
+            IEditorPart part = new OpenHelper(page).openEditor(targetFile, TextSelection.emptySelection());
+            BslXtextEditor editor = GetRef.getActiveBslEditor(part);
+            if (editor != null)
+            {
+                revealMovedMethod(editor, methodName);
+                history.markOpened();
+            }
+        }
+        catch (RuntimeException e)
+        {
+            ToastNotification.show(TITLE, "Не удалось открыть место нового метода.", 5_000);
+        }
+    }
+
+    private static void revealMovedMethod(BslXtextEditor editor, String methodName)
+    {
+        IDocument document = editor.getDocument();
+        if (document == null)
+            return;
+        int line = GetRef.findMethodDeclarationLine(document, methodName);
+        if (line < 0)
+            return;
+        try
+        {
+            int lineOffset = document.getLineOffset(line);
+            IRegion region = document.getLineInformation(line);
+            String lineText = document.get(lineOffset, region.getLength());
+            int nameInLine = lineText.indexOf(methodName);
+            int offset = nameInLine >= 0 ? lineOffset + nameInLine : lineOffset;
+            int length = nameInLine >= 0 ? methodName.length() : 0;
+            editor.selectAndReveal(offset, length);
+        }
+        catch (BadLocationException e)
+        {
+            // модуль открыт, но выделить имя не удалось
+        }
     }
 
     /**
@@ -1922,11 +1980,20 @@ public class MoveMethodToModuleHandler extends AbstractHandler
 
     private static final class MoveWizard extends RefactoringWizard
     {
+        boolean applied;
+
         MoveWizard(Refactoring refactoring)
         {
             super(refactoring, WIZARD_BASED_USER_INTERFACE | PREVIEW_EXPAND_FIRST_NODE);
             setWindowTitle(Global.withPluginWindowTitle(TITLE));
             setDefaultPageTitle(TITLE);
+        }
+
+        @Override
+        public boolean performFinish()
+        {
+            applied = super.performFinish();
+            return applied;
         }
 
         @Override
