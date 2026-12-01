@@ -1585,7 +1585,7 @@ public class MoveMethodToModuleHandler extends AbstractHandler
             StringBuilder builder = new StringBuilder(source.text.substring(source.blockStart, source.nodeEnd));
             for (Map.Entry<Integer, String> insert : inserts.descendingMap().entrySet())
                 builder.insert(insert.getKey().intValue() - source.blockStart, insert.getValue());
-            String moved = builder.toString();
+            String moved = withoutCompilationDirectives(builder.toString());
             int afterLastMethod = -1;
             for (int pos = 0; pos < targetText.length();)
             {
@@ -1878,6 +1878,42 @@ public class MoveMethodToModuleHandler extends AbstractHandler
                 line++;
         }
         return line;
+    }
+
+    /**
+     * Убирает из переносимого метода директивы компиляции ({@code &НаСервере}, {@code &НаКлиенте}
+     * и т.п.): в общем модуле и модуле менеджера контекст компиляции задают свойства модуля.
+     */
+    private static String withoutCompilationDirectives(String text)
+    {
+        StringBuilder result = new StringBuilder(text.length());
+        for (int pos = 0; pos < text.length();)
+        {
+            int end = lineEnd(text, pos);
+            int next = nextLineStart(text, end);
+            String line = text.substring(pos, end);
+            int start = 0;
+            while (start < line.length() && Character.isWhitespace(line.charAt(start)))
+                start++;
+            if (start < line.length() && line.charAt(start) == '&')
+            {
+                int wordEnd = identifierEnd(line, start + 1);
+                if (CompileContextStatusHook.isCompilationDirective(line.substring(start + 1, wordEnd)))
+                {
+                    String rest = line.substring(wordEnd).strip();
+                    if (rest.isEmpty() || rest.startsWith("//"))
+                    {
+                        pos = next;
+                        continue;
+                    }
+                    // директива в одной строке с заголовком — убрать только её
+                    line = line.substring(0, start) + line.substring(skipWhitespace(line, wordEnd));
+                }
+            }
+            result.append(line).append(text, end, next);
+            pos = next;
+        }
+        return result.toString();
     }
 
     // =========================================================================

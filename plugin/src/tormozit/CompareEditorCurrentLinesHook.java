@@ -489,6 +489,7 @@ public final class CompareEditorCurrentLinesHook
     static void setPendingLineReveal(int lineNo, boolean oldSide)
     {
         pendingLineReveal = new PendingLineReveal(lineNo, oldSide, System.currentTimeMillis(), null, 0, 0);
+        Global.tempLog("blame-compare-reveal", "setPendingLineReveal lineNo=" + lineNo + " oldSide=" + oldSide); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
     }
 
     /**
@@ -532,12 +533,15 @@ public final class CompareEditorCurrentLinesHook
     private static final int PENDING_LINE_REVEAL_MAX_ATTEMPTS = 40;
     private static final int PENDING_LINE_REVEAL_RETRY_DELAY_MS = 50;
 
-    private static void applyPendingLineRevealIfAny(StyledText leftText, StyledText rightText, boolean mirrored)
+    private static void applyPendingLineRevealIfAny(TextMergeViewer viewer, StyledText leftText, StyledText rightText,
+        boolean mirrored)
     {
+        Global.tempLog("blame-compare-reveal", "applyPendingLineRevealIfAny pending=" + pendingLineReveal //$NON-NLS-1$ //$NON-NLS-2$
+            + " mirrored=" + mirrored); //$NON-NLS-1$
         if (pendingLineReveal == null || leftText == null || leftText.isDisposed()
             || rightText == null || rightText.isDisposed())
             return;
-        scheduleApplyPendingLineReveal(leftText, rightText, mirrored, 0);
+        scheduleApplyPendingLineReveal(viewer, leftText, rightText, mirrored, 0);
     }
 
     /**
@@ -552,8 +556,8 @@ public final class CompareEditorCurrentLinesHook
      * {@link #applyHeaderLabels}) fLeft показывает модельно-правое содержимое и наоборот — без поправки
      * переход попадал не в рабочую копию, а в противоположную сторону.
      */
-    private static void scheduleApplyPendingLineReveal(StyledText leftText, StyledText rightText, boolean mirrored,
-        int attempt)
+    private static void scheduleApplyPendingLineReveal(TextMergeViewer viewer, StyledText leftText,
+        StyledText rightText, boolean mirrored, int attempt)
     {
         if (leftText.isDisposed() || rightText.isDisposed())
             return;
@@ -566,19 +570,48 @@ public final class CompareEditorCurrentLinesHook
         StyledText byText = reveal.lineText() != null ? sideWithLine(reveal, modelLeftText, modelRightText) : null;
         if (byText != null)
             knownText = byText;
-        if ((reveal.lineText() != null ? byText == null : knownText.getLineCount() <= reveal.lineNo())
-            && attempt < PENDING_LINE_REVEAL_MAX_ATTEMPTS)
+        boolean textMissing = reveal.lineText() != null ? byText == null : knownText.getLineCount() <= reveal.lineNo();
+        /*
+         * Та же гонка, что в applySavedPosition: attach() может попасть внутрь ещё не завершённого
+         * setInput/internalRefresh, а в конце TextMergeViewer.updateContent штатный selectFirstDiff
+         * ставит каретку на первое различие — поверх нашей. Подтверждено логом
+         * blame-compare-reveal: попытка 0 применялась при paneInputBeingSet=true,
+         * contentRefreshing=true, и сравнение открывалось на первом различии. Ждём выхода из
+         * стека setInput/refresh и только потом переходим.
+         */
+        boolean inputBeingSet = isPaneInputBeingSet();
+        boolean contentRefreshing = isCompareContentBeingRefreshed();
+        Global.tempLog("blame-compare-reveal", "scheduleApplyPendingLineReveal attempt=" + attempt //$NON-NLS-1$ //$NON-NLS-2$
+            + " reveal=" + reveal.lineNo() + " oldSide=" + reveal.oldSide() + " lineText=" + reveal.lineText() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            + " leftLines=" + leftText.getLineCount() + " rightLines=" + rightText.getLineCount() //$NON-NLS-1$ //$NON-NLS-2$
+            + " paneInputBeingSet=" + inputBeingSet + " contentRefreshing=" + contentRefreshing); //$NON-NLS-1$ //$NON-NLS-2$
+        if (inputBeingSet || contentRefreshing || (textMissing && attempt < PENDING_LINE_REVEAL_MAX_ATTEMPTS))
         {
             Display display = knownText.getDisplay();
             if (display == null || display.isDisposed())
                 return;
+            // Внутри setInput/refresh попытку не считаем — ждём, пока они уйдут из стека.
+            int nextAttempt = inputBeingSet || contentRefreshing ? attempt : attempt + 1;
+            Global.tempLog("blame-compare-reveal", "scheduleApplyPendingLineReveal DEFER attempt=" + attempt //$NON-NLS-1$ //$NON-NLS-2$
+                + " next=" + nextAttempt + " textMissing=" + textMissing //$NON-NLS-1$ //$NON-NLS-2$
+                + " paneInputBeingSet=" + inputBeingSet + " contentRefreshing=" + contentRefreshing); //$NON-NLS-1$ //$NON-NLS-2$
             display.timerExec(PENDING_LINE_REVEAL_RETRY_DELAY_MS,
-                () -> scheduleApplyPendingLineReveal(leftText, rightText, mirrored, attempt + 1));
+                () -> scheduleApplyPendingLineReveal(viewer, leftText, rightText, mirrored, nextAttempt));
+            return;
+        }
+        if (pendingLineReveal != reveal)
+        {
+            // Пока ждали setInput/refresh, ссылку переназначили на другое сравнение (или её уже
+            // применил параллельный attach) — к этим полям она не относится.
+            Global.tempLog("blame-compare-reveal", "scheduleApplyPendingLineReveal ABANDON reveal=" + reveal.lineNo() //$NON-NLS-1$ //$NON-NLS-2$
+                + " pending=" + pendingLineReveal); //$NON-NLS-1$
             return;
         }
         takePendingLineReveal();
         StyledText otherText = knownText == modelLeftText ? modelRightText : modelLeftText;
         int knownLine = Math.max(0, Math.min(reveal.lineNo(), Math.max(0, knownText.getLineCount() - 1)));
+        Global.tempLog("blame-compare-reveal", "scheduleApplyPendingLineReveal APPLY knownLine=" + knownLine //$NON-NLS-1$ //$NON-NLS-2$
+            + " knownSide=" + (knownText == modelLeftText ? "left" : "right") + " knownLines=" + knownText.getLineCount()); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         activateLine(knownText, knownLine);
         if (byText != null && reveal.length() > 0
             && reveal.column() + reveal.length() <= knownText.getLine(knownLine).length())
@@ -587,8 +620,23 @@ public final class CompareEditorCurrentLinesHook
             keepSelectionThroughFocus(knownText, knownText.getOffsetAtLine(knownLine) + reveal.column(), reveal.length());
         }
         int matchedLine = CompareLineRangeMatcher.findMatchedLine(knownText, knownLine, otherText);
+        Global.tempLog("blame-compare-reveal", "scheduleApplyPendingLineReveal matchedLine=" + matchedLine //$NON-NLS-1$ //$NON-NLS-2$
+            + " knownCaret=" + lineAtCaretSafe(knownText)); //$NON-NLS-1$
         if (matchedLine >= 0)
             activateLine(otherText, matchedLine);
+        syncCurrentDiff(viewer, knownText == leftText);
+    }
+
+    private static int lineAtCaretSafe(StyledText text)
+    {
+        try
+        {
+            return text.getLineAtOffset(text.getCaretOffset());
+        }
+        catch (Exception e)
+        {
+            return -1;
+        }
     }
 
     /**
@@ -637,6 +685,35 @@ public final class CompareEditorCurrentLinesHook
         text.setSelectionRange(offset, 0);
         int visibleLines = Math.max(1, text.getClientArea().height / Math.max(1, text.getLineHeight()));
         text.setTopIndex(Math.max(0, line - visibleLines / 3));
+    }
+
+    /**
+     * Подсветка маркера текущего различия на вертикальных линейках сторон привязана к
+     * {@code fCurrentDiff}, который штатный {@code selectFirstDiff} ставит в конце refresh.
+     * Каретку мы ставим уже после refresh, поэтому подсветка оставалась на первом различии.
+     * {@code handleSelectionChanged} — тот же путь, что и при щелчке в стороне
+     * ({@code TextMergeViewer$21.mouseDown}): находит различие по карете и делает его текущим,
+     * не двигая каретку и не прокручивая текст.
+     */
+    private static void syncCurrentDiff(TextMergeViewer viewer, boolean leftSide)
+    {
+        if (viewer == null || viewer.getControl() == null || viewer.getControl().isDisposed())
+            return;
+        Object mergeViewer = Global.getField(viewer, leftSide ? "fLeft" : "fRight"); //$NON-NLS-1$ //$NON-NLS-2$
+        if (mergeViewer == null)
+            return;
+        try
+        {
+            Global.invoke(viewer, "handleSelectionChanged", mergeViewer); //$NON-NLS-1$
+            Object diff = Global.getField(viewer, "fCurrentDiff"); //$NON-NLS-1$
+            Global.tempLog("blame-compare-reveal", "syncCurrentDiff side=" + (leftSide ? "left" : "right") //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " diff=" + (diff == null ? "null" : diff.getClass().getSimpleName())); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+        catch (RuntimeException e)
+        {
+            // Подсветка маркера — дополнение к переходу; сам переход уже выполнен.
+            Global.tempLog("blame-compare-reveal", "syncCurrentDiff failed: " + e); //$NON-NLS-1$ //$NON-NLS-2$
+        }
     }
 
     private static void attach(CompareViewerSwitchingPane pane, Control viewerControl,
@@ -701,8 +778,20 @@ public final class CompareEditorCurrentLinesHook
 
         StyledText leftText = MergeViewerReflection.extractStyledText(viewer, "fLeft"); //$NON-NLS-1$
         StyledText rightText = MergeViewerReflection.extractStyledText(viewer, "fRight"); //$NON-NLS-1$
-        if (!restoreSavedPosition(pane, viewer) && !isNaparnikPreview(editorInput))
-            applyPendingLineRevealIfAny(leftText, rightText, config != null && config.isMirrored());
+        /*
+         * Явный переход по ссылке «Открыть двухпанельное сравнение» важнее позиции, запомненной
+         * перед сменой варианта сравнения (switchToBslViewerIfNeeded → setInput → trackPosition):
+         * иначе пересозданный вьюер восстанавливал старую каретку, а pendingLineReveal молча
+         * пропускался.
+         */
+        boolean hasPending = pendingLineReveal != null && !isNaparnikPreview(editorInput);
+        if (hasPending)
+            pane.setData(SAVED_POSITION_KEY, null);
+        boolean restoredSaved = !hasPending && restoreSavedPosition(pane, viewer);
+        Global.tempLog("blame-compare-reveal", "attach restoredSaved=" + restoredSaved + " hasPending=" + hasPending //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            + " pending=" + pendingLineReveal + " naparnik=" + isNaparnikPreview(editorInput)); //$NON-NLS-1$ //$NON-NLS-2$
+        if (!restoredSaved && !isNaparnikPreview(editorInput))
+            applyPendingLineRevealIfAny(viewer, leftText, rightText, config != null && config.isMirrored());
         SourceViewer leftViewer = MergeViewerReflection.extractSourceViewer(viewer, "fLeft"); //$NON-NLS-1$
         SourceViewer rightViewer = MergeViewerReflection.extractSourceViewer(viewer, "fRight"); //$NON-NLS-1$
         trackPosition(pane, leftViewer, leftText, rightText);
@@ -960,6 +1049,7 @@ public final class CompareEditorCurrentLinesHook
     {
         if (!(pane.getData(SAVED_POSITION_KEY) instanceof SavedPosition saved))
             return false;
+        Global.tempLog("blame-compare-reveal", "restoreSavedPosition saved=" + saved + " pending=" + pendingLineReveal); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         pane.setData(SAVED_POSITION_KEY, null);
         applySavedPosition(saved, MergeViewerReflection.extractSourceViewer(viewer, "fLeft"), //$NON-NLS-1$
             MergeViewerReflection.extractSourceViewer(viewer, "fRight"), 0); //$NON-NLS-1$
