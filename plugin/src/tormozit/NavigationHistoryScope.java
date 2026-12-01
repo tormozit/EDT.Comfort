@@ -24,8 +24,6 @@ import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
  */
 public class NavigationHistoryScope implements AutoCloseable
 {
-    private static final String LOG = "bsl-hyperlink-history"; //$NON-NLS-1$
-
     private final IWorkbenchPage page;
     private final INavigationHistory history;
     private Field ignoreEntries;
@@ -35,7 +33,7 @@ public class NavigationHistoryScope implements AutoCloseable
     {
         this.page = page;
         history = page == null ? null : page.getNavigationHistory();
-        Global.tempLog(LOG, "begin source=" + describeEditor(source)); //$NON-NLS-1$
+
         if (history == null)
             return;
         try
@@ -44,7 +42,7 @@ public class NavigationHistoryScope implements AutoCloseable
                 return;
             Field field = history.getClass().getDeclaredField("ignoreEntries"); //$NON-NLS-1$
             field.setAccessible(true);
-            Global.tempLog(LOG, "mark source ignoreEntries=" + field.getInt(history)); //$NON-NLS-1$
+
             history.markLocation(source);
             int previous = field.getInt(history);
             field.setInt(history, previous + 1);
@@ -52,7 +50,7 @@ public class NavigationHistoryScope implements AutoCloseable
         }
         catch (ReflectiveOperationException | RuntimeException e)
         {
-            Global.tempLog(LOG, "begin failed: " + e); //$NON-NLS-1$
+
             // При несовместимости платформы оставляем штатную историю переходов.
         }
     }
@@ -76,15 +74,15 @@ public class NavigationHistoryScope implements AutoCloseable
             BslXtextEditor bsl = GetRef.getActiveBslEditor(destination);
             if (bsl != null)
                 destination = bsl;
-            Global.tempLog(LOG, "finish opened=" + opened //$NON-NLS-1$
-                + " ignoreEntries=" + ignoreEntries.getInt(history) //$NON-NLS-1$
-                + " destination=" + describeEditor(destination)); //$NON-NLS-1$
+
+
+
             if (opened && destination != null)
                 history.markLocation(destination);
         }
         catch (ReflectiveOperationException | RuntimeException e)
         {
-            Global.tempLog(LOG, "finish failed: " + e); //$NON-NLS-1$
+
             // Не прерываем переход из-за ошибки истории.
         }
     }

@@ -16,6 +16,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.eclipse.core.resources.IProject;
+import org.eclipse.core.runtime.Adapters;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.IStatus;
 import org.eclipse.core.runtime.ListenerList;
@@ -194,6 +195,12 @@ public final class GitHistoryHook implements IStartup
     private static final String KEY_LAST_REPO = "lastRepoGitDir"; //$NON-NLS-1$
     private static final String REPOSITORY_MEMORY_KEY = "tormozit.gitHistoryRepositoryMemory";
     private static final String REPOSITORY_LOG = "git-history-repository";
+    // --- Память текущего коммита на репозиторий (#1119) ---
+    private static final String KEY_LAST_COMMIT_PREFIX = "lastCommit."; //$NON-NLS-1$
+    private static final String COMMIT_MEMORY_KEY = "tormozit.gitHistoryCommitMemory";
+    /** Предел попыток дочитывания, чтобы не зациклиться на отсутствующем коммите. */
+    private static final int COMMIT_RESTORE_MAX_ATTEMPTS = 64;
+    private static final int COMMIT_RESTORE_RETRY_MS = 200;
     /** Второстепенные данные (положение разделителя) — в {@link IDialogSettings}, сохраняются при
      * закрытии/пересоздании панели, а не живьём при каждом драге. */
     private static final String KEY_SASH_LEFT = "sashLeft"; //$NON-NLS-1$
@@ -517,6 +524,7 @@ public final class GitHistoryHook implements IStartup
         if (isGitHistoryPage(page))
         {
             installRepositoryMemory(view, page);
+            installCommitMemory(page);
             rememberLastRepo(page);
             return true;
         }
@@ -552,6 +560,7 @@ public final class GitHistoryHook implements IStartup
             if (ok)
             {
                 installRepositoryMemory(view, shown);
+                installCommitMemory(shown);
                 rememberLastRepo(shown);
             }
             Global.tempLog(REPOSITORY_LOG, "restore repository=" + repo.getDirectory() + " ok=" + ok);
@@ -654,6 +663,331 @@ public final class GitHistoryHook implements IStartup
             Global.tempLog(REPOSITORY_LOG, "listener installed page=" + describe(page));
         }
         catch (Exception error) { Global.tempLogException(REPOSITORY_LOG, "install listener failed", error); }
+    }
+
+    // -----------------------------------------------------------------------
+    // Память текущего коммита на репозиторий (#1119)
+    // -----------------------------------------------------------------------
+
+    /**
+     * Один раз на страницу: слушаем выбор в списке коммитов и смену репозитория.
+     * Выбранный коммит запоминаем по {@code lastCommit.<gitDir>} в {@link IDialogSettings};
+     * при смене репозитория/создании страницы восстанавливаем сохранённый.
+     *
+     * НЕПРОВЕРЕННЫЕ ДОПУЩЕНИЯ (#1119):
+     * 1) {@code getSelectionProvider()} → {@link TableViewer}; элементы {@code SWTCommit} → {@link RevCommit}.
+     * 2) {@code GitHistoryPage.Repository} приходит раньше транзитной автовыбора нового репо.
+     * 3) Коммит помечен «найден» только если реально присутствует в таблице (сравнение по SHA).
+     * 4) Дочитывание через public {@code loadItem(int)} + {@code GenerateHistoryJob.hasMore}.
+     * 5) Ключ репозитория — {@code Repository.getDirectory().getAbsolutePath()}.
+     */
+    private static void installCommitMemory(Object page)
+    {
+        try
+        {
+            Object controlObj = Global.call(page, "getControl");
+            if (!(controlObj instanceof Control c) || c.isDisposed())
+                return;
+            if (c.getData(COMMIT_MEMORY_KEY) != null)
+                return;
+            TableViewer viewer = commitViewer(page);
+            if (viewer == null)
+                return;
+            CommitMemory memory = new CommitMemory(page, c);
+            c.setData(COMMIT_MEMORY_KEY, memory);
+            viewer.addSelectionChangedListener(memory.selectionListener);
+            Table table = viewer.getTable();
+            if (table != null)
+            {
+                table.addListener(SWT.MouseDown, memory.userIntent);
+                table.addListener(SWT.KeyDown, memory.userIntent);
+            }
+            page.getClass().getMethod("addPropertyChangeListener", IPropertyChangeListener.class)
+                .invoke(page, memory.repoListener);
+            c.addDisposeListener(event ->
+            {
+                try
+                {
+                    page.getClass().getMethod("removePropertyChangeListener", IPropertyChangeListener.class)
+                        .invoke(page, memory.repoListener);
+                }
+                catch (Exception error) { }
+            });
+            // Страница могла создаться/загрузиться раньше нас, событие Repository уже прошло.
+            scheduleRestore(memory, currentRepo(page));
+        }
+        catch (Exception error) { }
+    }
+
+    private static final class CommitMemory
+    {
+        final Object page;
+        final Control control;
+        final ISelectionChangedListener selectionListener = this::onSelectionChanged;
+        final org.eclipse.swt.widgets.Listener userIntent = event -> cancelRestore(this);
+        final IPropertyChangeListener repoListener = this::onRepoChanged;
+        volatile boolean restoring;
+        volatile int restoreGen;
+        volatile String restoringSha;
+
+        CommitMemory(Object page, Control control)
+        {
+            this.page = page;
+            this.control = control;
+        }
+
+        private void onSelectionChanged(SelectionChangedEvent event)
+        {
+            if (restoring)
+                return; // наша программная восстановление/транзитная автовыбора во время восстановления
+            storeSelection(this, event.getSelection());
+        }
+
+        private void onRepoChanged(org.eclipse.jface.util.PropertyChangeEvent event)
+        {
+            if (!"GitHistoryPage.Repository".equals(event.getProperty()))
+                return;
+            Object newRepo = event.getNewValue();
+            if (!(newRepo instanceof Repository))
+                return;
+            scheduleRestore(this, (Repository) newRepo);
+        }
+    }
+
+    private static void scheduleRestore(CommitMemory memory, Repository repo)
+    {
+        if (memory.control.isDisposed())
+            return;
+        // Отменяем любое предыдущее ожидающее восстановление на этой странице.
+        cancelRestore(memory);
+        String key = repoKey(repo);
+        if (key == null)
+            return;
+        // Читаем сохранённое СИНХРОННО ДО транзитных событий выбора EGit после смены репозитория.
+        String sha = readStoredCommit(key);
+        if (sha == null)
+            return;
+        memory.restoring = true;
+        memory.restoringSha = sha;
+        int gen = ++memory.restoreGen;
+        Display display = memory.control.getDisplay();
+        Runnable task = () -> attemptRestore(memory, gen, key, sha, 0, -1);
+        if (display != null && !display.isDisposed())
+            display.asyncExec(task);
+        else
+            task.run();
+    }
+
+    private static void attemptRestore(CommitMemory memory, int gen, String key, String sha,
+        int attempt, int lastCount)
+    {
+        try
+        {
+            if (memory.control.isDisposed())
+                return;
+            if (!memory.restoring || gen != memory.restoreGen)
+                return;
+            String currentKey = repoKey(currentRepo(memory.page));
+            if (currentKey == null || !key.equals(currentKey))
+            {
+                cancelRestore(memory);
+                return;
+            }
+            TableViewer viewer = commitViewer(memory.page);
+            if (viewer == null || viewer.getControl() == null || viewer.getControl().isDisposed())
+            {
+                if (attempt >= COMMIT_RESTORE_MAX_ATTEMPTS)
+                {
+                    memory.restoring = false;
+                    memory.restoringSha = null;
+                    return;
+                }
+                retryRestore(memory, gen, key, sha, attempt + 1, lastCount);
+                return;
+            }
+            Table table = viewer.getTable();
+            int count = table != null ? table.getItemCount() : 0;
+
+            Object element = findElementBySha(viewer, sha);
+            if (element != null)
+            {
+                if (!isSingleSelectedSha(viewer, sha))
+                    setSingleSelection(memory, viewer, element);
+                writeStoredCommit(key, sha); // подтверждённый коммит всё равно храним
+                memory.restoring = false;
+                memory.restoringSha = null;
+                return;
+            }
+
+            boolean hasMore = isJobHasMore(memory.page);
+            boolean canConclude = count > 0 && !hasMore;
+            if (canConclude || attempt >= COMMIT_RESTORE_MAX_ATTEMPTS)
+            {
+                if (canConclude)
+                    removeStoredCommitIfSame(key, sha); // коммита больше нет в истории — чистим
+                memory.restoring = false;
+                memory.restoringSha = null;
+                return;
+            }
+
+            // Безопасное дочитывание (НИКОГДА не зовём loadCommit для неизвестного коммита —
+            // иначе EGit-GenerateHistoryJob может перезапускаться без конца).
+            if (count != lastCount)
+            {
+                int request = count; // loadNextBatch(n): n+128 > size; n > nextLoadHint
+                Global.invokeVoid(memory.page, "loadItem", request);
+            }
+            retryRestore(memory, gen, key, sha, attempt + 1, count);
+        }
+        catch (Exception error)
+        {
+            memory.restoring = false;
+            memory.restoringSha = null;
+        }
+    }
+
+    private static void retryRestore(CommitMemory memory, int gen, String key, String sha,
+        int attempt, int lastCount)
+    {
+        Display display = memory.control.getDisplay();
+        Runnable task = () -> attemptRestore(memory, gen, key, sha, attempt, lastCount);
+        if (display != null && !display.isDisposed())
+            display.timerExec(COMMIT_RESTORE_RETRY_MS, task);
+    }
+
+    private static void cancelRestore(CommitMemory memory)
+    {
+        memory.restoreGen++;
+        memory.restoring = false;
+        memory.restoringSha = null;
+    }
+
+    private static void setSingleSelection(CommitMemory memory, TableViewer viewer, Object element)
+    {
+        boolean was = memory.restoring;
+        memory.restoring = true;
+        try
+        {
+            viewer.setSelection(new StructuredSelection(element), true);
+        }
+        finally
+        {
+            memory.restoring = was;
+        }
+    }
+
+    private static void storeSelection(CommitMemory memory, org.eclipse.jface.viewers.ISelection selection)
+    {
+        try
+        {
+            if (!(selection instanceof IStructuredSelection sel))
+                return;
+            RevCommit commit = adaptToRevCommit(sel.getFirstElement());
+            if (commit == null || commit.getId() == null)
+                return;
+            String key = repoKey(currentRepo(memory.page));
+            if (key == null)
+                return;
+            String sha = commit.getId().name();
+            if (memory.restoring)
+                return;
+            writeStoredCommit(key, sha);
+        }
+        catch (Exception error) { }
+    }
+
+    private static RevCommit adaptToRevCommit(Object element)
+    {
+        if (element == null)
+            return null;
+        if (element instanceof RevCommit revCommit)
+            return revCommit;
+        Object adapted = Adapters.adapt(element, RevCommit.class);
+        return adapted instanceof RevCommit revCommit ? revCommit : null;
+    }
+
+    private static Object findElementBySha(TableViewer viewer, String sha)
+    {
+        int count = viewer.getTable() != null ? viewer.getTable().getItemCount() : 0;
+        for (int i = 0; i < count; i++)
+        {
+            Object element = viewer.getElementAt(i);
+            RevCommit commit = adaptToRevCommit(element);
+            if (commit != null && commit.getId() != null && sha.equals(commit.getId().name()))
+                return element;
+        }
+        return null;
+    }
+
+    private static boolean isSingleSelectedSha(TableViewer viewer, String sha)
+    {
+        IStructuredSelection selection = viewer.getStructuredSelection();
+        if (selection == null || selection.size() != 1)
+            return false;
+        RevCommit commit = adaptToRevCommit(selection.getFirstElement());
+        return commit != null && commit.getId() != null && sha.equals(commit.getId().name());
+    }
+
+    private static boolean isJobHasMore(Object page)
+    {
+        Object job = Global.getField(page, "job");
+        if (job == null)
+            return false;
+        Object hasMore = Global.getField(job, "hasMore");
+        // Не умеем прочитать поле — считаем, что может быть больше (не зачищаем преждевременно).
+        if (hasMore instanceof Boolean b)
+            return b.booleanValue();
+        return true;
+    }
+
+    private static TableViewer commitViewer(Object page)
+    {
+        Object provider = Global.call(page, "getSelectionProvider");
+        if (provider instanceof TableViewer tv)
+            return tv;
+        Object table = Global.getField(Global.getField(page, "graph"), "table");
+        return table instanceof TableViewer tv ? tv : null;
+    }
+
+    private static Repository currentRepo(Object page)
+    {
+        Object repo = Global.getField(page, "currentRepo");
+        return repo instanceof Repository r ? r : null;
+    }
+
+    private static String repoKey(Object repoObj)
+    {
+        if (!(repoObj instanceof Repository repo))
+            return null;
+        File directory = repo.getDirectory();
+        if (directory == null)
+            return null;
+        return directory.getAbsolutePath();
+    }
+
+    private static String readStoredCommit(String repoKey)
+    {
+        String value = dialogSettings().get(KEY_LAST_COMMIT_PREFIX + repoKey);
+        return value == null || value.isBlank() ? null : value;
+    }
+
+    private static void writeStoredCommit(String repoKey, String sha)
+    {
+        if (repoKey == null || sha == null)
+            return;
+        dialogSettings().put(KEY_LAST_COMMIT_PREFIX + repoKey, sha);
+    }
+
+    private static void removeStoredCommitIfSame(String repoKey, String sha)
+    {
+        if (repoKey == null || sha == null)
+            return;
+        String key = KEY_LAST_COMMIT_PREFIX + repoKey;
+        IDialogSettings settings = dialogSettings();
+        if (sha.equals(settings.get(key)))
+        {
+            settings.put(key, (String) null); // null удаляет ключ
+        }
     }
 
     private static void rememberLastRepo(Object historyPage)
