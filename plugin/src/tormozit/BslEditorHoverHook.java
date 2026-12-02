@@ -613,7 +613,7 @@ public final class BslEditorHoverHook implements IStartup
     {
         if (canceled.getAsBoolean() || !SmartCompletionProposal.isEdtDocumentationObjectReady(member))
             return null;
-        Object info = interactiveDocumentation("side-documentation", canceled, //$NON-NLS-1$
+        Object info = interactiveDocumentation(canceled,
             () -> hover.getHoverInfo(member, viewer, region));
         return canceled.getAsBoolean() ? null : completeSideHint(info, member, context);
     }
@@ -652,7 +652,7 @@ public final class BslEditorHoverHook implements IStartup
             if (canceled.getAsBoolean())
                 return null;
             EObject source = leaf == null ? null : NodeModelUtils.findActualSemanticObjectFor(leaf);
-            Object info = interactiveDocumentation("hover-documentation", canceled, //$NON-NLS-1$
+            Object info = interactiveDocumentation(canceled,
                 () -> hover.getHoverInfo(source, viewer, region));
             return new NativeDocumentation(info, source);
         });
@@ -836,11 +836,11 @@ public final class BslEditorHoverHook implements IStartup
     }
 
     /** Общая область расчёта штатной документации для наведения и боковой подсказки. */
-    private static Object interactiveDocumentation(String purpose, java.util.function.BooleanSupplier canceled,
+    private static Object interactiveDocumentation(java.util.function.BooleanSupplier canceled,
         java.util.function.Supplier<Object> work)
     {
         try (BslStructureInsertCommentTypes.InteractiveTypesScope ignored = Display.getCurrent() == null
-            ? BslStructureInsertCommentTypes.interactiveTypes(purpose, canceled) : null)
+            ? BslStructureInsertCommentTypes.interactiveTypes(canceled) : null)
         {
             return work.get();
         }
@@ -857,7 +857,7 @@ public final class BslEditorHoverHook implements IStartup
         if (!ParamHintHtmlModifier.needsMemberDocumentationRecovery(info))
             return info;
         if (viewer == null || !(viewer.getDocument() instanceof IXtextDocument document))
-            return member == null ? info : interactiveDocumentation("member-documentation-recovery", null,
+            return member == null ? info : interactiveDocumentation(null,
                 () -> ParamHintHtmlModifier.recoverMemberDocumentation(info, member, null));
         Object recovered = ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
         {
@@ -865,7 +865,7 @@ public final class BslEditorHoverHook implements IStartup
                 return info;
             EObject source = member != null ? member
                 : BslNodeLookup.containedAt(new EObjectAtOffsetHelper(), resource, offset);
-            return interactiveDocumentation("member-documentation-recovery", null,
+            return interactiveDocumentation(null,
                 () -> ParamHintHtmlModifier.recoverMemberDocumentation(info, source, resource));
         });
         return recovered != null ? recovered : info;

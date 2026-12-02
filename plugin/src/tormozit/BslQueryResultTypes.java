@@ -108,6 +108,7 @@ import com._1c.g5.v8.dt.ql.model.ABinaryOperatorsExpression;
 import com._1c.g5.v8.dt.ql.model.AbstractQuerySchemaQuerySourceJoin;
 import com._1c.g5.v8.dt.ql.model.AbstractQuerySchemaTable;
 import com._1c.g5.v8.dt.ql.model.CommonExpression;
+import com._1c.g5.v8.dt.ql.model.DbViewDescriptionTempTable;
 import com._1c.g5.v8.dt.ql.model.DbViewFromQuery;
 import com._1c.g5.v8.dt.ql.model.DbViewNestedTableFromQuery;
 import com._1c.g5.v8.dt.ql.model.InExpression;
@@ -116,6 +117,7 @@ import com._1c.g5.v8.dt.ql.model.NestedTableAllFieldsExpression;
 import com._1c.g5.v8.dt.ql.model.ParameterExpression;
 import com._1c.g5.v8.dt.ql.model.QuerySchema;
 import com._1c.g5.v8.dt.ql.model.QuerySchemaExpression;
+import com._1c.g5.v8.dt.ql.model.QuerySchemaNestedQuery;
 import com._1c.g5.v8.dt.ql.model.QuerySchemaOperator;
 import com._1c.g5.v8.dt.ql.model.QuerySchemaQuerySourceJoin;
 import com._1c.g5.v8.dt.ql.model.QuerySchemaSelectQuery;
@@ -124,6 +126,8 @@ import com._1c.g5.v8.dt.ql.model.QuerySchemaTable;
 import com._1c.g5.v8.dt.ql.model.SinglePartCommonExpression;
 import com._1c.g5.v8.dt.ql.model.QuerySchemaTotalControlPoint;
 import com._1c.g5.v8.dt.ql.model.QlPackage;
+import com._1c.g5.v8.dt.ql.model.StarExpression;
+import com._1c.g5.v8.dt.ql.model.UnresolvedDbView;
 import com._1c.g5.v8.dt.ql.resource.QlMapper;
 import com._1c.g5.v8.dt.ql.resource.QlParametersFinder;
 import com._1c.g5.v8.dt.ql.typesystem.IDynamicDbViewFieldComputer;
@@ -427,16 +431,16 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
      */
     static Map<String, List<TypeItem>> resultColumnsOf(Expression expression)
     {
-        return resultColumnsOf(expression, "QueryResult"); //$NON-NLS-1$
+        return resultColumnsOf(expression, "QueryResult", false); //$NON-NLS-1$
     }
 
-    /** Поля выборки из модели её запроса; {@code null} — связь с моделью не установлена. */
+    /** Полный набор полей выборки; {@code null}, если состав полей неизвестен целиком. */
     static Map<String, List<TypeItem>> selectionColumnsOf(Expression expression)
     {
-        return resultColumnsOf(expression, "QueryResultSelection"); //$NON-NLS-1$
+        return resultColumnsOf(expression, "QueryResultSelection", true); //$NON-NLS-1$
     }
 
-    private static Map<String, List<TypeItem>> resultColumnsOf(Expression expression, String kind)
+    private static Map<String, List<TypeItem>> resultColumnsOf(Expression expression, String kind, boolean requireComplete)
     {
         if (!canComputeQueryModel(expression))
             return null;
@@ -450,8 +454,11 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             if (shape == null || !shape.kind.equals(kind) || shape.results.isEmpty()
                 || !shape.results.get(0).ordinary)
                 return null;
+            Result result = shape.results.get(0);
+            if (requireComplete && !result.columnsComplete)
+                return null;
             Map<String, List<TypeItem>> columns = new java.util.LinkedHashMap<>();
-            for (Field field : shape.results.get(0).fields)
+            for (Field field : result.fields)
             {
                 String name = field.nameRu != null && !field.nameRu.isBlank() ? field.nameRu : field.name;
                 if (name != null && !name.isBlank())
@@ -1419,7 +1426,8 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         }
     }
     /** @param totals колонки итогов {@code ИТОГИ ПО} в порядке уровней */
-    private record Result(List<Field> fields, boolean ordinary, boolean dropped, List<String> totals) {}
+    private record Result(List<Field> fields, boolean ordinary, boolean dropped, List<String> totals,
+        boolean columnsComplete) {}
     private record Shape(String kind, List<Result> results) {}
 
     private static final class QuerySchemaUnavailableException extends IllegalStateException
@@ -1504,10 +1512,13 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 // Выборка неизменяема; у выгруженной таблицы колонки могут добавляться
                 // после запроса, поэтому одной его схемы для строгой проверки недостаточно.
                 if (source == null || !source.kind.equals("QueryResultSelection") //$NON-NLS-1$
-                    || source.results.size() != 1 || !source.results.get(0).ordinary)
+                    || source.results.size() != 1)
+                    continue;
+                Result result = source.results.get(0);
+                if (!result.ordinary || !result.columnsComplete)
                     continue;
                 String name = lower(access.getName());
-                boolean found = source.results.get(0).fields.stream()
+                boolean found = result.fields.stream()
                     .anyMatch(field -> name.equals(lower(field.name)) || name.equals(lower(field.nameRu)));
                 if (!found && !nativeProperties.computeIfAbsent(source.kind, kind ->
                     {
@@ -1522,7 +1533,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 {
                     problems.add(access);
                     Set<String> names = new java.util.LinkedHashSet<>();
-                    for (Field field : source.results.get(0).fields)
+                    for (Field field : result.fields)
                     {
                         if (field.name != null && !field.name.isBlank())
                             names.add(field.name);
@@ -1582,7 +1593,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                     if (literal == null)
                         return null;
                     List<Result> results = originsOnly
-                        ? List.of(new Result(List.of(), true, false, List.of())) : query(literal);
+                        ? List.of(new Result(List.of(), true, false, List.of(), false)) : query(literal);
                     if (results.isEmpty())
                         return null;
                     if (name.equals("execute") || name.equals("выполнить")) //$NON-NLS-1$ //$NON-NLS-2$
@@ -1625,7 +1636,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         private Shape tempTable(Expression expression)
         {
             if (originsOnly)
-                return new Shape("QueryTempTable", List.of(new Result(List.of(), true, false, List.of()))); //$NON-NLS-1$
+                return new Shape("QueryTempTable", List.of(new Result(List.of(), true, false, List.of(), false))); //$NON-NLS-1$
             BslTempTableSessions.Table table = BslTempTableSessions.tempTable(expression, cancellation);
             if (table == null)
                 return null;
@@ -1638,7 +1649,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                     target == null ? null : target.uri(), target == null ? -1 : target.offset(),
                     target == null ? 0 : target.length()));
             }
-            return new Shape("QueryTempTable", List.of(new Result(List.copyOf(fields), true, false, List.of()))); //$NON-NLS-1$
+            return new Shape("QueryTempTable", List.of(new Result(List.copyOf(fields), true, false, List.of(), true))); //$NON-NLS-1$
         }
 
         private Shape indexed(Shape source, Expression index)
@@ -1856,8 +1867,10 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             {
                 List<Field> fields = new ArrayList<>();
                 List<String> totals = new ArrayList<>();
+                boolean columnsComplete = false;
                 if (query instanceof QuerySchemaSelectQuery select && select.getPlacementTable() == null)
                 {
+                    columnsComplete = hasCompleteProjection(select);
                     for (QuerySchemaTotalControlPoint point : select.getTotalControlPoints())
                     {
                         String name = totalColumnName(point);
@@ -1893,11 +1906,47 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 // не равны колонкам SELECT: их здесь не подставляем.
                 results.add(new Result(List.copyOf(fields),
                     query instanceof QuerySchemaSelectQuery select && select.getPlacementTable() == null,
-                    query instanceof com._1c.g5.v8.dt.ql.model.QuerySchemaDropTableQuery, List.copyOf(totals)));
+                    query instanceof com._1c.g5.v8.dt.ql.model.QuerySchemaDropTableQuery, List.copyOf(totals),
+                    columnsComplete));
             }
             cached = List.copyOf(results);
             queries.put(literal, cached);
             return cached;
+        }
+
+        /** EDT строит dbview результата даже для звёздочки из неизвестного источника. */
+        private boolean hasCompleteProjection(QuerySchemaSelectQuery select)
+        {
+            boolean complete = true;
+            for (QuerySchemaOperator operator : select.getOperators())
+            {
+                if (operator.getSelectFields().stream().noneMatch(field -> field.getExpression() instanceof StarExpression))
+                    continue;
+                List<DbViewDef> sources = operator.getDbViewByFrom();
+                boolean resolved = !sources.isEmpty() && sources.stream().allMatch(this::hasKnownStarSource);
+                complete &= resolved;
+            }
+            return complete;
+        }
+
+        private boolean hasKnownStarSource(DbViewDef source)
+        {
+            // EDT раскрывает обычную звёздочку только по DbViewFromQuery.
+            if (!(source instanceof DbViewFromQuery) || source.eIsProxy())
+                return false;
+            EObject origin = source.getMdObject();
+            if (origin instanceof QuerySchemaNestedQuery nested)
+                return nested.getQuery() != null && hasCompleteProjection(nested.getQuery());
+            if (!(origin instanceof AbstractQuerySchemaTable reference))
+                return false;
+            DbViewElement table = reference.getComputeDbView();
+            if (table == null)
+                table = reference.getTableDbView();
+            if (!(table instanceof Table) || table.eIsProxy() || table instanceof UnresolvedDbView)
+                return false;
+            if (table instanceof DbViewDescriptionTempTable temporary)
+                return BslTempTableSessions.hasKnownColumns(temporary);
+            return true;
         }
 
         /** Колонки вложенной таблицы запроса — как обычный результат: из него строится РезультатЗапроса поля. */
@@ -2059,7 +2108,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                     column instanceof DbViewNestedTableFromQuery deeper
                         ? nestedResult(deeper, computer, literalUri, offset, length) : null));
             }
-            return new Result(List.copyOf(columns), true, false, List.of());
+            return new Result(List.copyOf(columns), true, false, List.of(), true);
         }
 
         /** Параметры схемы запроса в порядке первого упоминания и их ожидаемые типы EDT. */
@@ -2186,8 +2235,9 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             else if (shape.kind.equals("QueryResultSelection")) //$NON-NLS-1$
             {
                 fillFields(type, shape.results.get(0));
-                // Поля посчитаны — платформенное «ИмяПоля» (доступ к любому полю по имени) лишнее
-                if (!shape.results.get(0).fields.isEmpty() && type.getContextDef() instanceof ContextDefWithRefItem ref)
+                // При неполной схеме сохраняем платформенное «ИмяПоля» для доступа к остальным полям.
+                if (shape.results.get(0).columnsComplete && !shape.results.get(0).fields.isEmpty()
+                    && type.getContextDef() instanceof ContextDefWithRefItem ref)
                     ref.getRefProperties().removeIf(property -> "FieldName".equals(property.getName())); //$NON-NLS-1$
             }
             return type;

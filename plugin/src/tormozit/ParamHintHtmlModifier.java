@@ -8874,8 +8874,7 @@ public final class ParamHintHtmlModifier
                     && BslDocCommentComputedTypes.isExtendedTypesEnabled(method));
             if (!hasCallingModules)
                 return typesOfInScope(resource, methodName);
-            try (var scope = BslStructureInsertCommentTypes.interactiveTypes("foreignParamTypes",
-                () -> Thread.currentThread().isInterrupted()))
+            try (var scope = BslStructureInsertCommentTypes.interactiveTypes(() -> Thread.currentThread().isInterrupted()))
             {
                 return typesOfInScope(resource, methodName);
             }

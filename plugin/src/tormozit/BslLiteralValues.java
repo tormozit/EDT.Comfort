@@ -227,7 +227,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         shared.used.add(checkId);
         shared.canceled = canceled;
         shared.retain = retain;
-        return new ValidationPass(cache, shared, checkId);
+        return new ValidationPass(cache, shared);
     }
 
     /** Общая область анализа только для фоновых проверок; complete вызывается после полного прохода. */
@@ -239,12 +239,12 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         private final boolean queryScopeOwner;
         private boolean complete;
 
-        private ValidationPass(ValidationCache cache, SharedValidation shared, String checkId)
+        private ValidationPass(ValidationCache cache, SharedValidation shared)
         {
             this.cache = cache;
             this.shared = shared;
             queryScopeOwner = BslQueryResultTypes.beginOpenModuleCalculation(shared.module);
-            types = shared.types.open("column-check:" + checkId);
+            types = shared.types.open();
         }
 
         public Pass pass()
@@ -510,7 +510,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
     public static List<DynamicFeatureAccess> unknownRowMembers(Module module, BooleanSupplier canceled, Pass pass)
     {
         try (BslStructureInsertCommentTypes.InteractiveTypesScope ignored =
-            BslStructureInsertCommentTypes.interactiveTypes("row-field-check", canceled)) //$NON-NLS-1$
+            BslStructureInsertCommentTypes.interactiveTypes(canceled))
         {
             return unknownRowMembersWithComputedTypes(module, canceled, pass);
         }

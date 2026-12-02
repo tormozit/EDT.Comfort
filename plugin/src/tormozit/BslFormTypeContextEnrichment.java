@@ -207,12 +207,6 @@ public final class BslFormTypeContextEnrichment
                     return args[0];
             }
         }
-        else
-        {
-            var node = org.eclipse.xtext.nodemodel.util.NodeModelUtils.findActualNodeFor(access);
-            Global.tempLog("bsl-branch-types", "index=" + (node == null ? -1 : node.getOffset())
-                + " resource=" + access.eResource() + " native=[] result=Arbitrary");
-        }
         IRuntimeVersionSupport versions = (IRuntimeVersionSupport)args[2];
         Version version = versions.getRuntimeVersionOrDefault(access, Version.LATEST);
         IEObjectProvider provider = IEObjectProvider.Registry.INSTANCE.get(McorePackage.Literals.TYPE_ITEM, version);

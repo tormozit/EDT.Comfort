@@ -883,6 +883,9 @@ public final class ProblemViewHook implements IStartup
          */
         private static final int RELATED_IDS_MAX = 1024;
 
+        /** Максимум связанных id в одном множестве; как у {@link #MAX_SCOPE_IDS}. */
+        private static final int RELATED_PER_ID_MAX = MAX_SCOPE_IDS;
+
         private final java.util.Map<Object, java.util.Set<Object>> relatedIds =
             new java.util.LinkedHashMap<>(256, 0.75f, true)
             {
@@ -1077,9 +1080,28 @@ public final class ProblemViewHook implements IStartup
             if (numbers.isEmpty() || paths.isEmpty())
                 return;
             for (Object number : numbers)
-                relatedIds.computeIfAbsent(number, key -> new java.util.LinkedHashSet<>()).addAll(paths);
+                addRelated(number, paths);
             for (Object path : paths)
-                relatedIds.computeIfAbsent(path, key -> new java.util.LinkedHashSet<>()).addAll(numbers);
+                addRelated(path, numbers);
+        }
+
+        private void addRelated(Object key, java.util.Collection<?> related)
+        {
+            java.util.Set<Object> set = relatedIds.computeIfAbsent(key, ignored -> new java.util.LinkedHashSet<>());
+            set.addAll(related);
+            int beforeSize = set.size();
+            while (set.size() > RELATED_PER_ID_MAX)
+            {
+                java.util.Iterator<Object> it = set.iterator();
+                if (!it.hasNext())
+                    break;
+                it.next();
+                it.remove();
+            }
+            if (set.size() != beforeSize)
+                Global.tempLog("marker-related-cap",
+                    "key=" + key + " before=" + beforeSize + " after=" + set.size()
+                        + " max=" + RELATED_PER_ID_MAX);
         }
 
         /** Снимок отбора панели: объекты и проекты снимаются и учитываются вместе. */
@@ -1121,6 +1143,7 @@ public final class ProblemViewHook implements IStartup
                 for (Object id : ids)
                     sawHit |= changes.contains(id);
             }
+            clearCommitChanges(captured);
 
             if (!installed)
                 return finishTake(false, false, "наблюдатель пачки не установлен"); //$NON-NLS-1$
@@ -1141,14 +1164,42 @@ public final class ProblemViewHook implements IStartup
             return new Verdict(skip, touched, reason);
         }
 
+        private static void clearCommitChanges(Set<CommitChange> changes)
+        {
+            if (changes == null)
+                return;
+            int cleared = 0;
+            for (CommitChange change : changes)
+            {
+                if (change != null)
+                {
+                    if (change.ids != null)
+                        cleared++;
+                    change.ids = null;
+                }
+            }
+            Global.tempLog("marker-commit-change-clear", "changes=" + changes.size() + " cleared=" + cleared);
+        }
+
         /** Область не анализируется: не удерживать копии id до будущего включения отбора. */
         void discard()
         {
             synchronized (batchLock)
             {
+                clearCommitChanges(batchChanges);
                 batchChanges.clear();
                 inspected = 0;
                 unknown = false;
+            }
+            synchronized (storageJournals)
+            {
+                for (StorageJournal journal : storageJournals.values())
+                    journal.nextCommit.remove();
+            }
+            synchronized (recordChanges)
+            {
+                clearCommitChanges(new java.util.LinkedHashSet<>(recordChanges.values()));
+                recordChanges.clear();
             }
         }
 
@@ -1299,10 +1350,10 @@ public final class ProblemViewHook implements IStartup
         /** Осматривает тип записи; идентификаторы берём из журнала добавлений, а не после clear(). */
         private void inspect(Object record)
         {
-            Object storage = Global.getField(record, RECORD_STORAGE_FIELD);
-            Object recordType = Global.getField(record, "type"); //$NON-NLS-1$
             try
             {
+                Object storage = Global.getField(record, RECORD_STORAGE_FIELD);
+                Object recordType = Global.getField(record, "type"); //$NON-NLS-1$
                 // Этот тип записи нужен только штатной диагностике дубликатов. Он не
                 // коммитит маркеры и не добавляет проект в событие обновления.
                 if (recordType instanceof Enum<?> type && "CHECK_DUPLICATES".equals(type.name())) //$NON-NLS-1$
@@ -1339,6 +1390,7 @@ public final class ProblemViewHook implements IStartup
                 {
                     unknown = true;
                 }
+                Global.tempLog("marker-commit-inspect", "record=" + className(record) + " error=" + e);
                 Debug.log("наблюдатель пачки: запись не разобрана — " + e); //$NON-NLS-1$
             }
         }

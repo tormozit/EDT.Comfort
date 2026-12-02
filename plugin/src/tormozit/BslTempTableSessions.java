@@ -348,6 +348,12 @@ public final class BslTempTableSessions
         return issues;
     }
 
+    /** Колонки временной таблицы получены из сеанса, а не созданы EDT по отдельным обращениям. */
+    static boolean hasKnownColumns(DbViewDescriptionTempTable table)
+    {
+        return EcoreUtil.getExistingAdapter(table, Applied.class) != null;
+    }
+
     /** Поле создано EDT по обращению, но отсутствует в известной схеме источника. */
     static boolean isUnknownField(EObject object)
     {

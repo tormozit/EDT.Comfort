@@ -1539,7 +1539,23 @@ public class Activator extends AbstractUIPlugin
         private static final String CALLBACK = "tormozit.docCommentLink.resolve"; //$NON-NLS-1$
         private static final String PROPOSALS = "tormozit.docCommentLink.proposals"; //$NON-NLS-1$
         private static final String DOCUMENTATION_NODE = "tormozit.docCommentLink.documentationNode"; //$NON-NLS-1$
-        private static final java.util.Map<URI, Model> MODELS = new java.util.concurrent.ConcurrentHashMap<>();
+        /** Готовых моделей целей: одна модель крупного модуля — единицы мегабайт. */
+        private static final int MODELS_MAX = 64;
+        /**
+         * Разобранные цели ссылок, LRU. Старшая запись вытесняется по одной, а не сбросом всей
+         * карты: сброс выбрасывал и только что открытые модули, и они грузились заново.
+         */
+        private static final java.util.Map<URI, Model> MODELS =
+            java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<>(MODELS_MAX, 0.75f, true)
+            {
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<URI, Model> eldest)
+                {
+                    return size() > MODELS_MAX;
+                }
+            });
         private static final java.util.Set<URI> PENDING = java.util.concurrent.ConcurrentHashMap.newKeySet();
         private static final ThreadLocal<Boolean> PREPARING = new ThreadLocal<>();
 
@@ -2161,8 +2177,6 @@ public class Activator extends AbstractUIPlugin
                     return null;
                 publishReturnTypes(resource);
                 Model model = new Model(stamp, resource);
-                if (MODELS.size() >= 64)
-                    MODELS.clear();
                 MODELS.put(resourceUri, model);
                 return model;
             }

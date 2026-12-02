@@ -122,8 +122,7 @@ final class BslExpressionDetails
             protected IStatus run(IProgressMonitor monitor)
             {
                 try (BslStructureInsertCommentTypes.InteractiveTypesScope ignored =
-                    BslStructureInsertCommentTypes.interactiveTypes("hint",
-                        () -> monitor.isCanceled() || stamp(document) != stamp))
+                    BslStructureInsertCommentTypes.interactiveTypes(() -> monitor.isCanceled() || stamp(document) != stamp))
                 {
                     Details details = ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
                         stamp(document) == stamp ? describe(resource, member, offset, request) : null);

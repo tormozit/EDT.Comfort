@@ -5,9 +5,14 @@ import java.io.IOException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -73,23 +78,50 @@ final class HunspellDictionary
         }
     }
 
-    private final Map<String, Set<String>> wordFlags = new HashMap<>();
-    /** Леммы, у которых есть хотя бы одна запись без флага FORBIDDENWORD. */
-    private final Set<String> allowedWords = new HashSet<>();
-    private final Map<String, List<AffixRule>> suffixRules = new HashMap<>();
-    private final Map<String, List<AffixRule>> prefixRules = new HashMap<>();
-    private final Set<String> crossProductSuffixFlags = new HashSet<>();
-    private final Set<String> crossProductPrefixFlags = new HashSet<>();
-    private final Map<String, Boolean> resultCache = new ConcurrentHashMap<>();
-    /** Пары {@code from → to} из {@code ICONV} (порядок как в {@code .aff}). */
-    private final List<String[]> iconvRules = new ArrayList<>();
-    private final ScriptKind script;
-    private String forbiddenFlag;
-    private FlagMode flagMode = FlagMode.CHAR;
+    /**
+     * Разобранные правила {@code .aff}. Общие для словарей с одним и тем же файлом: русский AOT
+     * используется базовым словарём, леммами Comfort и пользовательским морфологическим.
+     */
+    private static final class AffixData
+    {
+        final Map<String, List<AffixRule>> suffixRules = new HashMap<>();
+        final Map<String, List<AffixRule>> prefixRules = new HashMap<>();
+        final Set<String> crossProductSuffixFlags = new HashSet<>();
+        final Set<String> crossProductPrefixFlags = new HashSet<>();
+        /** Пары {@code from → to} из {@code ICONV} (порядок как в {@code .aff}). */
+        final List<String[]> iconvRules = new ArrayList<>();
+        final Charset charset;
+        FlagMode flagMode = FlagMode.CHAR;
+        String forbiddenFlag;
 
-    private HunspellDictionary(ScriptKind script)
+        AffixData(Charset charset)
+        {
+            this.charset = charset;
+        }
+    }
+
+    private record CachedAffix(byte[] digest, AffixData data)
+    {
+    }
+
+    /** Последняя загруженная версия каждого из недавно использованных файлов. */
+    private static final int AFFIX_CACHE_MAX = 8;
+    private static final Map<Path, CachedAffix> AFFIX_CACHE = new LinkedHashMap<>(16, 0.75f, true);
+
+    private final Map<String, Set<String>> wordFlags = new HashMap<>();
+    /**
+     * Слова, все записи которых помечены {@code FORBIDDENWORD}. Обратное к прежнему
+     * {@code allowedWords}: запрещённых единицы, а не почти все леммы словаря.
+     */
+    private final Set<String> forbiddenWords = new HashSet<>();
+    private final Map<String, Boolean> resultCache = new ConcurrentHashMap<>();
+    private final AffixData affix;
+    private final ScriptKind script;
+
+    private HunspellDictionary(ScriptKind script, AffixData affix)
     {
         this.script = script != null ? script : ScriptKind.ANY;
+        this.affix = affix;
     }
 
     static HunspellDictionary load(File affFile, File dicFile, ScriptKind script) throws IOException
@@ -104,14 +136,41 @@ final class HunspellDictionary
     static HunspellDictionary load(File affFile, File dicFile, ScriptKind script, Charset dicCharset)
         throws IOException
     {
-        HunspellDictionary dict = new HunspellDictionary(script);
-        byte[] affBytes = Files.readAllBytes(affFile.toPath());
-        Charset affCharset = detectCharset(affBytes);
-        dict.parseAff(new String(affBytes, affCharset));
+        AffixData affix = sharedAffix(affFile);
+        HunspellDictionary dict = new HunspellDictionary(script, affix);
         byte[] dicBytes = Files.readAllBytes(dicFile.toPath());
-        Charset forDic = dicCharset != null ? dicCharset : affCharset;
+        Charset forDic = dicCharset != null ? dicCharset : affix.charset;
         dict.parseDic(new String(dicBytes, forDic));
         return dict;
+    }
+
+    /** Повторно использует разобранные правила при совпадении содержимого файла. */
+    private static AffixData sharedAffix(File affFile) throws IOException
+    {
+        Path path = affFile.toPath().toAbsolutePath();
+        byte[] affBytes = Files.readAllBytes(path);
+        byte[] digest;
+        try
+        {
+            digest = MessageDigest.getInstance("SHA-256").digest(affBytes); //$NON-NLS-1$
+        }
+        catch (NoSuchAlgorithmException impossible)
+        {
+            throw new IllegalStateException(impossible);
+        }
+
+        synchronized (AFFIX_CACHE)
+        {
+            CachedAffix cached = AFFIX_CACHE.get(path);
+            if (cached != null && Arrays.equals(cached.digest(), digest))
+                return cached.data();
+            Charset charset = detectCharset(affBytes);
+            AffixData created = parseAff(new String(affBytes, charset), charset);
+            AFFIX_CACHE.put(path, new CachedAffix(digest, created));
+            if (AFFIX_CACHE.size() > AFFIX_CACHE_MAX)
+                AFFIX_CACHE.remove(AFFIX_CACHE.keySet().iterator().next());
+            return created;
+        }
     }
 
     /**
@@ -122,9 +181,7 @@ final class HunspellDictionary
     static HunspellDictionary loadFromText(File affFile, String dicText, ScriptKind script)
         throws IOException
     {
-        HunspellDictionary dict = new HunspellDictionary(script);
-        byte[] affBytes = Files.readAllBytes(affFile.toPath());
-        dict.parseAff(new String(affBytes, detectCharset(affBytes)));
+        HunspellDictionary dict = new HunspellDictionary(script, sharedAffix(affFile));
         dict.parseDic(dicText);
         return dict;
     }
@@ -157,8 +214,9 @@ final class HunspellDictionary
         return StandardCharsets.UTF_8;
     }
 
-    private void parseAff(String text)
+    private static AffixData parseAff(String text, Charset charset)
     {
+        AffixData affix = new AffixData(charset);
         String[] lines = text.split("\r?\n"); //$NON-NLS-1$
         for (int i = 0; i < lines.length; i++)
         {
@@ -167,22 +225,22 @@ final class HunspellDictionary
             {
                 String mode = line.substring(5).trim();
                 if ("num".equalsIgnoreCase(mode)) //$NON-NLS-1$
-                    flagMode = FlagMode.NUM;
+                    affix.flagMode = FlagMode.NUM;
                 else if ("long".equalsIgnoreCase(mode)) //$NON-NLS-1$
-                    flagMode = FlagMode.LONG;
+                    affix.flagMode = FlagMode.LONG;
                 else
-                    flagMode = FlagMode.CHAR;
+                    affix.flagMode = FlagMode.CHAR;
             }
             else if (line.startsWith("FORBIDDENWORD ")) //$NON-NLS-1$
             {
-                forbiddenFlag = line.substring("FORBIDDENWORD ".length()).trim(); //$NON-NLS-1$
+                affix.forbiddenFlag = line.substring("FORBIDDENWORD ".length()).trim(); //$NON-NLS-1$
             }
             else if (line.startsWith("ICONV ")) //$NON-NLS-1$
             {
                 // «ICONV N» — счётчик; «ICONV from to» — замена ввода перед проверкой
                 String[] parts = line.trim().split("\\s+"); //$NON-NLS-1$
                 if (parts.length >= 3)
-                    iconvRules.add(new String[] { parts[1], parts[2] });
+                    affix.iconvRules.add(new String[] { parts[1], parts[2] });
             }
             else if (line.startsWith("SFX ") || line.startsWith("PFX ")) //$NON-NLS-1$ //$NON-NLS-2$
             {
@@ -203,9 +261,9 @@ final class HunspellDictionary
                 }
                 if (crossProduct)
                 {
-                    (suffix ? crossProductSuffixFlags : crossProductPrefixFlags).add(flag);
+                    (suffix ? affix.crossProductSuffixFlags : affix.crossProductPrefixFlags).add(flag);
                 }
-                List<AffixRule> rules = (suffix ? suffixRules : prefixRules)
+                List<AffixRule> rules = (suffix ? affix.suffixRules : affix.prefixRules)
                     .computeIfAbsent(flag, k -> new ArrayList<>());
                 int read = 0;
                 int j = i + 1;
@@ -224,6 +282,7 @@ final class HunspellDictionary
                 i = j - 1;
             }
         }
+        return affix;
     }
 
     /**
@@ -231,7 +290,7 @@ final class HunspellDictionary
      * В en_US.aff поля выровнены несколькими пробелами; схлопываем {@code \\s+}.
      * Условие Hunspell якорится к концу основы (SFX) или началу (PFX).
      */
-    private AffixRule parseRuleLine(String line, boolean suffix)
+    private static AffixRule parseRuleLine(String line, boolean suffix)
     {
         String[] tokens = line.trim().split("\\s+"); //$NON-NLS-1$
         if (tokens.length < 4)
@@ -320,14 +379,25 @@ final class HunspellDictionary
      */
     private void putEntry(String word, Set<String> flags)
     {
+        // FORBIDDENWORD запрещает только свою запись, а не все омонимы леммы
+        boolean forbidden = affix.forbiddenFlag != null && flags.contains(affix.forbiddenFlag);
         Set<String> known = wordFlags.get(word);
         if (known == null)
+        {
+            // Пустой набор общий: у большинства лемм AOT пометок нет.
+            wordFlags.put(word, flags.isEmpty() ? Set.of() : new HashSet<>(flags));
+            if (forbidden)
+                forbiddenWords.add(word);
+            return;
+        }
+        if (!forbidden)
+            forbiddenWords.remove(word);
+        if (flags.isEmpty())
+            return;
+        if (known.isEmpty())
             wordFlags.put(word, new HashSet<>(flags));
         else
             known.addAll(flags);
-        // FORBIDDENWORD запрещает только свою запись, а не все омонимы леммы
-        if (forbiddenFlag == null || !flags.contains(forbiddenFlag))
-            allowedWords.add(word);
     }
 
     private Set<String> parseFlags(String token)
@@ -335,7 +405,7 @@ final class HunspellDictionary
         if (token.isEmpty())
             return Set.of();
         Set<String> flags = new HashSet<>();
-        switch (flagMode)
+        switch (affix.flagMode)
         {
         case NUM:
             for (String part : token.split(","))
@@ -392,7 +462,7 @@ final class HunspellDictionary
         forms.add(lemma);
         if (flag == null || flag.isBlank())
             return new ArrayList<>(forms);
-        List<AffixRule> rules = suffixRules.get(flag.trim());
+        List<AffixRule> rules = affix.suffixRules.get(flag.trim());
         if (rules == null || rules.isEmpty())
             return new ArrayList<>(forms);
         for (AffixRule rule : rules)
@@ -574,10 +644,10 @@ final class HunspellDictionary
     /** Входные замены Hunspell ({@code ICONV}) — до поиска в {@code .dic} и аффиксах. */
     private String applyIconv(String word)
     {
-        if (word == null || word.isEmpty() || iconvRules.isEmpty())
+        if (word == null || word.isEmpty() || affix.iconvRules.isEmpty())
             return word;
         String result = word;
-        for (String[] rule : iconvRules)
+        for (String[] rule : affix.iconvRules)
         {
             String from = rule[0];
             if (!from.isEmpty() && result.contains(from))
@@ -593,21 +663,21 @@ final class HunspellDictionary
         Set<String> flags = wordFlags.get(root);
         if (flags == null)
             return false;
-        if (isForbidden(root, flags))
+        if (isForbidden(root))
             return false;
         return requiredFlag == null || flags.contains(requiredFlag);
     }
 
     /** Лемма запрещена, только если все её записи в {@code .dic} помечены FORBIDDENWORD. */
-    private boolean isForbidden(String root, Set<String> flags)
+    private boolean isForbidden(String root)
     {
-        return forbiddenFlag != null && flags.contains(forbiddenFlag) && !allowedWords.contains(root);
+        return affix.forbiddenFlag != null && forbiddenWords.contains(root);
     }
 
     /** @return корень слова, если подходит правило суффикса, иначе null. */
     private String checkSuffix(String word)
     {
-        for (Map.Entry<String, List<AffixRule>> e : suffixRules.entrySet())
+        for (Map.Entry<String, List<AffixRule>> e : affix.suffixRules.entrySet())
         {
             String flag = e.getKey();
             for (AffixRule rule : e.getValue())
@@ -630,7 +700,7 @@ final class HunspellDictionary
     /** @return корень слова, если подходит правило приставки, иначе null. */
     private String checkPrefix(String word)
     {
-        for (Map.Entry<String, List<AffixRule>> e : prefixRules.entrySet())
+        for (Map.Entry<String, List<AffixRule>> e : affix.prefixRules.entrySet())
         {
             String flag = e.getKey();
             for (AffixRule rule : e.getValue())
@@ -650,10 +720,10 @@ final class HunspellDictionary
     /** Комбинация "приставка + суффикс" — только для правил с cross-product (Y). */
     private boolean checkPrefixAndSuffix(String word)
     {
-        for (Map.Entry<String, List<AffixRule>> se : suffixRules.entrySet())
+        for (Map.Entry<String, List<AffixRule>> se : affix.suffixRules.entrySet())
         {
             String suffixFlag = se.getKey();
-            if (!crossProductSuffixFlags.contains(suffixFlag))
+            if (!affix.crossProductSuffixFlags.contains(suffixFlag))
                 continue;
             for (AffixRule sRule : se.getValue())
             {
@@ -665,10 +735,10 @@ final class HunspellDictionary
                 String afterSuffix = word.substring(0, stemEnd) + sRule.strip;
                 if (!sRule.conditionMatches(afterSuffix))
                     continue;
-                for (Map.Entry<String, List<AffixRule>> pe : prefixRules.entrySet())
+                for (Map.Entry<String, List<AffixRule>> pe : affix.prefixRules.entrySet())
                 {
                     String prefixFlag = pe.getKey();
-                    if (!crossProductPrefixFlags.contains(prefixFlag))
+                    if (!affix.crossProductPrefixFlags.contains(prefixFlag))
                         continue;
                     for (AffixRule pRule : pe.getValue())
                     {
@@ -680,7 +750,7 @@ final class HunspellDictionary
                         Set<String> flags = wordFlags.get(root);
                         if (flags == null)
                             continue;
-                        if (isForbidden(root, flags))
+                        if (isForbidden(root))
                             continue;
                         if (flags.contains(suffixFlag) && flags.contains(prefixFlag))
                             return true;

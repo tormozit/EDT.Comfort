@@ -9785,7 +9785,7 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
         boolean expressionTypes = !onUi && completionDocument != null
             && (memberDot >= 0 || isStringLiteralAssistContext(completionDocument, off));
         try (BslStructureInsertCommentTypes.InteractiveTypesScope ignored = expressionTypes
-            ? BslStructureInsertCommentTypes.interactiveTypes("completion", DELEGATE_STALE_CHECK.get(), receiverOnly) : null)
+            ? BslStructureInsertCommentTypes.interactiveTypes(DELEGATE_STALE_CHECK.get(), receiverOnly) : null)
         {
             long nativeStarted = System.nanoTime();
             try

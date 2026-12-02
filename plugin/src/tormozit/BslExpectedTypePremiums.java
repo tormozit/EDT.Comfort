@@ -1275,7 +1275,7 @@ final class BslExpectedTypePremiums
         Map<ICompletionProposal, Boolean> assignmentAllowed = new java.util.IdentityHashMap<>();
         Boolean read;
         try (BslStructureInsertCommentTypes.InteractiveTypesScope ignored = Display.getCurrent() != null ? null
-            : BslStructureInsertCommentTypes.interactiveTypes("completion-context", //$NON-NLS-1$
+            : BslStructureInsertCommentTypes.interactiveTypes(
                 () -> !context.sameAs(requested) || monitor != null && monitor.isCanceled()))
         {
             IXtextDocument document = (IXtextDocument)context.document();
@@ -3575,7 +3575,7 @@ final class BslExpectedTypePremiums
             || SmartContentAssistProcessor.isCommentAssistContext(document, wordEnd))
             return null;
         try (BslStructureInsertCommentTypes.InteractiveTypesScope ignored =
-            BslStructureInsertCommentTypes.interactiveTypes("hint-receiver", null))
+            BslStructureInsertCommentTypes.interactiveTypes(null))
         {
             Context context = contextAt(document, wordEnd);
             if (context == null)
