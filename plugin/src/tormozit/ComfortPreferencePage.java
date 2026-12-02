@@ -1427,12 +1427,12 @@ public class ComfortPreferencePage
             if (weavingReport instanceof Supplier<?> report && report.get() instanceof String failures)
             {
                 if (failures.isBlank())
-                    body.append("**Несостоявшиеся вплетения:** нет\n"); //$NON-NLS-1$
+                    body.append("**Неуспешные вплетения:** нет\n"); //$NON-NLS-1$
                 else
-                    appendCollapsed(body, "Несостоявшиеся вплетения", failures); //$NON-NLS-1$
+                    appendCollapsed(body, "Неуспешные вплетения", failures); //$NON-NLS-1$
             }
             else
-                body.append("**Несостоявшиеся вплетения:** данные недоступны\n"); //$NON-NLS-1$
+                body.append("**Неуспешные вплетения:** данные недоступны\n"); //$NON-NLS-1$
 
             String plugins = extraPluginsText();
             Global.log(LOG_TAG, "установленные плагины: " + plugins.length() + " симв."); //$NON-NLS-1$ //$NON-NLS-2$

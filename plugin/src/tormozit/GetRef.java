@@ -78,13 +78,13 @@ public class GetRef extends AbstractHandler implements IElementUpdater
     ));
 
     static final Pattern METHOD_START = Pattern.compile(
-        "^\\s*(?:Асинх\\s+)?(?:Процедура|Функция|Procedure|Function)\\s+" +
+        "^\\s*(?:(?:Асинх|Async)\\s+)?(?:Процедура|Функция|Procedure|Function)\\s+" +
         "([А-ЯЁа-яёA-Za-z_][А-ЯЁа-яёA-Za-z0-9_]*)",
-        Pattern.UNICODE_CASE);
+        Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
 
     static final Pattern METHOD_END = Pattern.compile(
         "^\\s*(?:КонецПроцедуры|КонецФункции|EndProcedure|EndFunction)\\b",
-        Pattern.UNICODE_CASE);
+        Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
 
     // =========================================================================
     // IHandler
@@ -319,23 +319,39 @@ public class GetRef extends AbstractHandler implements IElementUpdater
     {
         if (doc == null || methodName == null || methodName.isBlank())
             return -1;
-        Pattern p = Pattern.compile(
-            "^\\s*(?:Асинх\\s+)?(?:Процедура|Функция|Procedure|Function)\\s+" //$NON-NLS-1$
-            + Pattern.quote(methodName) + "\\s*[\\(\\s]", //$NON-NLS-1$
-            Pattern.UNICODE_CASE);
-        try
+        Matcher declaration = METHOD_START.matcher(""); //$NON-NLS-1$
+        int lines = doc.getNumberOfLines();
+        for (int line0 = 0; line0 < lines; line0++)
         {
-            int lines = doc.getNumberOfLines();
-            for (int line0 = 0; line0 < lines; line0++)
-            {
-                IRegion info = doc.getLineInformation(line0);
-                String text = doc.get(info.getOffset(), info.getLength());
-                if (p.matcher(text).find())
-                    return line0;
-            }
+            String text = lineTextOrNull(doc, line0);
+            if (text == null)
+                break;
+            if (declaration.reset(text).find() && methodName.equalsIgnoreCase(declaration.group(1)))
+                return line0;
         }
-        catch (BadLocationException ignored) {}
         return -1;
+    }
+
+    static int findMethodEndLine(IDocument doc, int declarationLine0)
+    {
+        int lines = doc.getNumberOfLines();
+        for (int line0 = declarationLine0 + 1; line0 < lines; line0++)
+        {
+            String text = lineTextOrNull(doc, line0);
+            if (text == null || METHOD_START.matcher(text).find())
+                break;
+            if (METHOD_END.matcher(text).find())
+                return line0;
+        }
+        return -1;
+    }
+
+    static boolean isMethodLine(IDocument doc, long line0, int declarationLine0)
+    {
+        if (line0 < 0 || line0 >= doc.getNumberOfLines())
+            return false;
+        MethodInfo method = findEnclosingMethod(doc, (int)line0);
+        return method != null && method.declarationLine1 - 1 == declarationLine0;
     }
 
     private static ModuleLineContext computeModuleLineContext(BslXtextEditor bslEditor)

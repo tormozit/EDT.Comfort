@@ -27,16 +27,24 @@ final class BslTextFormatter
         boolean reindent = true;
         /** Сдвиг непервых строк инструкции по вложенности скобок. */
         boolean continuationShift = true;
+        /** Убирать отступ инструкции, больший расчётного по ключевым словам. */
+        boolean removeExcessIndent;
         /** {@code СжиматьВнутренниеПустотыВСтроке}. */
         boolean compressInnerSpaces;
         /** {@code СжиматьПустыеСтроки}. */
         boolean compressBlankLines;
         /** Штатная опция «Не учитывать отступ для препроцессора». */
         boolean noIndentPreprocessor;
+        /** Штатная опция «Отступ внутри метода». */
+        boolean indentMethodInternal = true;
+        /** Штатная опция отступа внутри условия. */
+        boolean indentInsideConditional = true;
         /** Сохранять отступы инструкций, уже расставленные штатным форматтером. */
         boolean preserveStructureIndent;
         /** Сохранять штатное выравнивание продолжений вместо сдвига по вложенности скобок. */
         boolean alignContinuation;
+        /** Строки перед этой позицией дают контекст вложенности для выделенного блока. */
+        int firstEditableLine;
         /** Один уровень отступа. */
         String indentUnit = "\t"; //$NON-NLS-1$
         /** Ширина табуляции в пробелах ({@code ЧислоПробеловВТабуляции}). */
@@ -70,12 +78,19 @@ final class BslTextFormatter
      * {@code ГруппыКлючевыхСлов}: «начало*конец условия, середина, конец конструкции»;
      * {@code *} — любая строка.
      */
+    private static final String CONDITIONAL_KEYWORDS =
+        "#?(Если|ИначеЕсли|If|ElsIf)*(Тогда|Then),#?(?:Иначе|Else),#?(?:КонецЕсли|EndIf)"; //$NON-NLS-1$
+    private static final String METHOD_KEYWORDS =
+        "(?:(?:Асинх\\s+|Async\\s+)?(?:Процедура|Функция|Procedure|Function))*," //$NON-NLS-1$
+            + "(?:КонецПроцедуры|КонецФункции|EndProcedure|EndFunction)"; //$NON-NLS-1$
+    private static final String REGION_KEYWORDS =
+        "(?:#Область|#Region)*,(?:#КонецОбласти|#EndRegion)"; //$NON-NLS-1$
     private static final String[] KEYWORD_GROUPS = {
-        "#?(Если|ИначеЕсли|Для|Пока|If|ElsIf|For|While)*(Тогда|Цикл|Then|Do),#?(?:Иначе|Else)," //$NON-NLS-1$
-            + "#?(КонецЕсли|КонецЦикла|EndIf|EndDo)", //$NON-NLS-1$
-        "(?:(?:Асинх\\s+|Async\\s+)?(?:Процедура|Функция|Procedure|Function)|Попытка|Try|#Область|#Region)*," //$NON-NLS-1$
-            + "(?:Исключение|Except)," //$NON-NLS-1$
-            + "(?:КонецПроцедуры|КонецФункции|КонецПопытки|#КонецОбласти|EndProcedure|EndFunction|EndTry|#EndRegion)" //$NON-NLS-1$
+        CONDITIONAL_KEYWORDS,
+        "(Для|Пока|For|While)*(Цикл|Do),(?:КонецЦикла|EndDo)", //$NON-NLS-1$
+        "(?:Попытка|Try)*,(?:Исключение|Except),(?:КонецПопытки|EndTry)", //$NON-NLS-1$
+        METHOD_KEYWORDS,
+        REGION_KEYWORDS
     };
 
     private static final Pattern INNER_SPACES = Pattern.compile("[ \\f\\t\\u000B]+"); //$NON-NLS-1$
@@ -91,6 +106,7 @@ final class BslTextFormatter
         int expressionLevel;
         int conditionStartLevel;
         int nextLevelShift;
+        boolean startsIndentedBody;
     }
 
     /**
@@ -114,22 +130,25 @@ final class BslTextFormatter
 
         State state = new State();
         int statementLevel = baseLevel;
+        int pendingBodyLevel = -1;
         String previousLine = null;
         Integer commentedBlockLevel = null;
         for (int index = 0; index < document.size(); index++)
         {
             String line = document.get(index);
+            boolean editable = index >= settings.firstEditableLine;
             String lineTrimmedLeft = trimLeft(line);
             if (lineTrimmedLeft.startsWith("~") && trimRight(line).endsWith(":")) //$NON-NLS-1$ //$NON-NLS-2$
             {
                 // Метка
-                if (settings.reindent)
+                if (editable && settings.reindent && !settings.preserveStructureIndent)
                     document.set(index, lineTrimmedLeft);
                 continue;
             }
             String bare = trim(line);
             String code = fillCommentsAndLiterals(bare);
             String bareCode = trim(code);
+            String content = settings.preserveStructureIndent ? lineTrimmedLeft : bare;
             if (index > 0 && settings.compressBlankLines && bare.isEmpty())
             {
                 String nextLine = index == document.size() - 1 ? "" : trimLeft(document.get(index + 1)); //$NON-NLS-1$
@@ -160,7 +179,7 @@ final class BslTextFormatter
                 {
                     commentedBlockLevel = null;
                 }
-                if (canDelete)
+                if (canDelete && editable)
                 {
                     document.remove(index);
                     if (document.size() < index + 1)
@@ -169,15 +188,16 @@ final class BslTextFormatter
                     continue;
                 }
             }
-            if (settings.compressInnerSpaces && !bare.startsWith("|") && !startsWith(bare, "//")) //$NON-NLS-1$ //$NON-NLS-2$
+            if (editable && settings.compressInnerSpaces && !bare.startsWith("|") && !startsWith(bare, "//")) //$NON-NLS-1$ //$NON-NLS-2$
             {
-                int quote = bare.indexOf('"');
-                String head = quote < 0 ? bare : bare.substring(0, quote);
-                bare = INNER_SPACES.matcher(head).replaceAll(" ") + (quote < 0 ? "" : bare.substring(quote)); //$NON-NLS-1$ //$NON-NLS-2$
+                int quote = content.indexOf('"');
+                String head = quote < 0 ? content : content.substring(0, quote);
+                content = INNER_SPACES.matcher(head).replaceAll(" ") + (quote < 0 ? "" : content.substring(quote)); //$NON-NLS-1$ //$NON-NLS-2$
             }
             int levelShift = 0;
             int previousExpressionLevel = state.expressionLevel;
-            boolean keywordFound = findFormattingKeywords(code, state, previousLine);
+            int previousInstructionLevel = state.instructionLevel;
+            boolean keywordFound = findFormattingKeywords(code, state, previousLine, settings);
             state.instructionLevel = Math.max(-baseLevel, state.instructionLevel);
             if (index > 0)
             {
@@ -194,26 +214,46 @@ final class BslTextFormatter
                 if (settings.preserveStructureIndent)
                 {
                     boolean continuation = previousExpressionLevel > 0 && !keywordFound;
+                    String indent = leadingWhitespace(line);
+                    int columns = indentColumns(indent, settings.tabWidth);
+                    boolean bodyStart = pendingBodyLevel >= 0 && !continuation && !bare.isEmpty()
+                        && !bare.startsWith("#") && state.instructionLevel >= previousInstructionLevel; //$NON-NLS-1$
+                    if (bodyStart)
+                        lineLevel = Math.max(lineLevel, pendingBodyLevel);
+                    boolean missingBodyIndent = bodyStart && editable && settings.reindent
+                        && columns < pendingBodyLevel * settings.tabWidth;
+                    boolean excess = editable && !continuation && settings.reindent && settings.removeExcessIndent && !bare.isEmpty()
+                        && !bare.startsWith("#") && columns > lineLevel * settings.tabWidth; //$NON-NLS-1$
+                    int appliedLevel = missingBodyIndent ? pendingBodyLevel : lineLevel;
                     if (!continuation)
-                        statementLevel = leadingWhitespace(line).replace("\t", " ".repeat(settings.tabWidth)).length() //$NON-NLS-1$ //$NON-NLS-2$
-                            / Math.max(1, settings.tabWidth);
-                    if (lineTrimmedLeft.startsWith("|")) //$NON-NLS-1$
-                        document.set(index, line);
-                    else if (continuation && settings.continuationShift && !settings.alignContinuation)
-                        document.set(index, lineWithIndent(line, bare, statementLevel + levelShift, settings));
+                        statementLevel = excess || missingBodyIndent ? appliedLevel : columns / settings.tabWidth;
+                    if (!editable || lineTrimmedLeft.startsWith("|")) //$NON-NLS-1$
+                    {
+                        // Контекст и строки литерала сохраняются.
+                    }
+                    else if (continuation && settings.continuationShift && !settings.alignContinuation && !bare.isEmpty()
+                        && !bare.startsWith("#") && !bare.startsWith("&")) //$NON-NLS-1$ //$NON-NLS-2$
+                        document.set(index, lineWithIndent(line, content, statementLevel + levelShift, settings));
+                    else if (missingBodyIndent || excess)
+                        document.set(index, lineWithIndent(line, content, appliedLevel, settings));
                     else
-                        document.set(index, leadingWhitespace(line) + bare);
+                        document.set(index, indent + content);
                 }
-                else
-                    document.set(index, lineWithIndent(line, bare, lineLevel, settings));
+                else if (editable && !lineTrimmedLeft.startsWith("|")) //$NON-NLS-1$
+                    document.set(index, lineWithIndent(line, content, lineLevel, settings));
             }
             else
             {
                 if (keywordFound)
                     state.instructionLevel = 0;
-                if (!hasLineAbove && !settings.preserveStructureIndent)
-                    document.set(index, lineWithIndent(line, bare, baseLevel, settings));
+                if (editable && !hasLineAbove && !settings.preserveStructureIndent && !lineTrimmedLeft.startsWith("|")) //$NON-NLS-1$
+                    document.set(index, lineWithIndent(line, content, baseLevel, settings));
             }
+            if (!bareCode.isEmpty())
+                pendingBodyLevel = -1;
+            if (settings.preserveStructureIndent && state.startsIndentedBody)
+                pendingBodyLevel = indentColumns(leadingWhitespace(document.get(index)), settings.tabWidth)
+                    / settings.tabWidth + 1;
             state.instructionLevel += state.nextLevelShift;
             previousLine = line;
             if (isBlank(code))
@@ -239,20 +279,25 @@ final class BslTextFormatter
     }
 
     /** {@code НайтиКлючевыеСловаФорматирования}. */
-    private static boolean findFormattingKeywords(String code, State state, String previousLine)
+    private static boolean findFormattingKeywords(String code, State state, String previousLine, Settings settings)
     {
         state.nextLevelShift = 0;
+        state.startsIndentedBody = false;
         boolean found = false;
         boolean foundReliably = false;
         for (String group : KEYWORD_GROUPS)
         {
+            boolean noIndent = (group == METHOD_KEYWORDS && !settings.indentMethodInternal)
+                || (group == CONDITIONAL_KEYWORDS && !settings.indentInsideConditional)
+                || (group == REGION_KEYWORDS && settings.preserveStructureIndent);
+            int indent = noIndent ? 0 : 1;
             String[] words = group.split(","); //$NON-NLS-1$
             for (int i = 0; i < words.length; i++)
                 words[i] = words[i].trim();
             String constructionEnd = words[words.length - 1];
             if (count(EMPTY_LINE_START + constructionEnd + "(?=//|\\s*;|\\s*$)", code) > 0) //$NON-NLS-1$
             {
-                state.instructionLevel--;
+                state.instructionLevel -= indent;
                 found = true;
             }
             else
@@ -264,9 +309,9 @@ final class BslTextFormatter
                     {
                         if (count(EMPTY_LINE_START + word + "(?=//|\\s*$)", code) > 0) //$NON-NLS-1$
                         {
-                            state.instructionLevel--;
+                            state.instructionLevel -= indent;
                             found = true;
-                            state.nextLevelShift = 1;
+                            state.nextLevelShift = indent;
                             state.expressionLevel = 0;
                         }
                     }
@@ -279,7 +324,8 @@ final class BslTextFormatter
                             // Конец условия на отдельной строке
                             state.instructionLevel = state.conditionStartLevel;
                             found = true;
-                            state.nextLevelShift = 1;
+                            state.nextLevelShift = indent;
+                            state.startsIndentedBody = indent > 0;
                             state.expressionLevel = 0;
                         }
                         else
@@ -315,7 +361,7 @@ final class BslTextFormatter
                             }
                             if (wordIndex > 0 || "ИначеЕсли".equalsIgnoreCase(firstWord) //$NON-NLS-1$
                                 || "ElsIf".equalsIgnoreCase(firstWord)) //$NON-NLS-1$
-                                state.instructionLevel--;
+                                state.instructionLevel -= indent;
                             if (conditionStarts > conditionEnds)
                             {
                                 state.expressionLevel = 1;
@@ -329,12 +375,13 @@ final class BslTextFormatter
                                 foundReliably = conditionStarts >= conditionEnds;
                                 boolean directive = code.startsWith("#"); //$NON-NLS-1$
                                 if ((!needConstructionEnd && !directive)
-                                    || ((state.instructionLevel > 0
+                                    || ((settings.preserveStructureIndent
+                                            || state.instructionLevel > 0
                                             || !directive
                                             || (previousLine != null && !previousLine.isEmpty()
                                                 && !trimLeft(previousLine).startsWith("//"))) //$NON-NLS-1$
                                         && count(PRE_NAME + constructionEnd + "(?=//|\\s*;|\\s*$)", code) == 0)) //$NON-NLS-1$
-                                    state.nextLevelShift = 1;
+                                    state.nextLevelShift = indent;
                             }
                         }
                     }
@@ -365,6 +412,14 @@ final class BslTextFormatter
             }
         }
         return result.toString();
+    }
+
+    private static int indentColumns(String indent, int tabWidth)
+    {
+        int columns = 0;
+        for (int i = 0; i < indent.length(); i++)
+            columns += indent.charAt(i) == '\t' ? tabWidth - columns % tabWidth : 1;
+        return columns;
     }
 
     private static String lineWithIndent(String original, String bare, int level, Settings settings)

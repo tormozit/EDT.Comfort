@@ -44,6 +44,7 @@ import org.eclipse.jface.text.IRegion;
 import org.eclipse.jface.text.ITextHoverExtension;
 import org.eclipse.jface.text.ITextHoverExtension2;
 import org.eclipse.jface.text.ITextViewer;
+import org.eclipse.jface.text.ITextViewerExtension5;
 import org.eclipse.jface.text.contentassist.ICompletionProposal;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.InternalEObject;
@@ -81,6 +82,7 @@ import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 public final class BslEditorHoverHook implements IStartup
 {
     private static final String HOOK_MARKER = "tormozit.irHoverWrapped"; //$NON-NLS-1$
+    private static final String HOVER_LOG = "bsl-hover"; //$NON-NLS-1$
 
     private final Set<DtGranularEditor<?>> hookedGranularEditors =
         Collections.newSetFromMap(new WeakHashMap<>());
@@ -187,6 +189,7 @@ public final class BslEditorHoverHook implements IStartup
         ISourceViewer viewer = editor.getInternalSourceViewer();
         if (!(viewer instanceof SourceViewer sourceViewer))
             return;
+        installHoverDiagnostics(sourceViewer);
         // Глобальный тумблер «Подсказки при наведении» применяется и к новым,
         // и к уже обёрнутым редакторам (повторные вызовы при активации/смене страницы).
         BslHoverHintState.applyToViewer(sourceViewer);
@@ -204,6 +207,37 @@ public final class BslEditorHoverHook implements IStartup
             sourceViewer.setData(HOOK_MARKER, Boolean.TRUE);
             IrBslHoverDebug.log("wrapped hover editor=" + editor.getTitle()); //$NON-NLS-1$
         }
+    }
+
+    private static void installHoverDiagnostics(SourceViewer viewer)
+    {
+        var text = viewer.getTextWidget();
+        if (text == null || text.isDisposed() || text.getData(HOVER_LOG) != null)
+            return;
+        text.setData(HOVER_LOG, Boolean.TRUE);
+        hoverLog(viewer, "open uri=" + (viewer.getDocument() instanceof IXtextDocument document //$NON-NLS-1$
+            ? document.getResourceURI() : null));
+        text.addListener(org.eclipse.swt.SWT.MouseHover, event ->
+        {
+            int widgetOffset = text.getOffsetAtPoint(new org.eclipse.swt.graphics.Point(event.x, event.y));
+            int offset = widgetOffset >= 0 && viewer instanceof ITextViewerExtension5 extension
+                ? extension.widgetOffset2ModelOffset(widgetOffset) : widgetOffset;
+            Object manager = Global.getField(viewer, "fTextHoverManager"); //$NON-NLS-1$
+            Object token = Global.getField(viewer, "fWidgetTokenKeeper"); //$NON-NLS-1$
+            hoverLog(viewer, "mouse off=" + offset + " mask=" + event.stateMask //$NON-NLS-1$ //$NON-NLS-2$
+                + " enabled=" + Global.getField(manager, "fEnabled") //$NON-NLS-1$ //$NON-NLS-2$
+                + " preferred=" + BslHoverHintState.isEnabled() //$NON-NLS-1$
+                + " worker=" + (Global.getField(manager, "fThread") != null) //$NON-NLS-1$ //$NON-NLS-2$
+                + " token=" + (token == manager && manager != null ? "hover" //$NON-NLS-1$ //$NON-NLS-2$
+                    : token == null ? "-" : token.getClass().getName())); //$NON-NLS-1$
+        });
+        text.addDisposeListener(event -> hoverLog(viewer, "close")); //$NON-NLS-1$
+    }
+
+    private static void hoverLog(ITextViewer viewer, String detail)
+    {
+        Global.incidentLog(HOVER_LOG, "viewer=" + Integer.toHexString(System.identityHashCode(viewer)) //$NON-NLS-1$
+            + " " + detail); //$NON-NLS-1$
     }
 
     private static boolean wrapTextHovers(SourceViewer sourceViewer, BslXtextEditor editor)
@@ -991,7 +1025,9 @@ public final class BslEditorHoverHook implements IStartup
         {
             IRegion region = delegate.getHoverRegion(textViewer, offset);
             IRegion queryRegion = contentHoverRegion(textViewer, offset);
-            return queryRegion != null ? queryRegion : region;
+            IRegion result = queryRegion != null ? queryRegion : region;
+            hoverLog(textViewer, "region off=" + offset + " start=" + (result == null ? -1 : result.getOffset())); //$NON-NLS-1$ //$NON-NLS-2$
+            return result;
         }
 
         @Override
@@ -1006,6 +1042,26 @@ public final class BslEditorHoverHook implements IStartup
 
         @Override
         public Object getHoverInfo2(ITextViewer textViewer, IRegion hoverRegion)
+        {
+            int offset = hoverRegion == null ? -1 : hoverRegion.getOffset();
+            long start = System.nanoTime();
+            try
+            {
+                Object info = computeHoverInfo(textViewer, hoverRegion);
+                hoverLog(textViewer, "info off=" + offset + " ms=" + (System.nanoTime() - start) / 1_000_000 //$NON-NLS-1$ //$NON-NLS-2$
+                    + " result=" + (info == null ? "-" : info.getClass().getSimpleName()) //$NON-NLS-1$ //$NON-NLS-2$
+                    + " interrupted=" + Thread.currentThread().isInterrupted()); //$NON-NLS-1$
+                return info;
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                Global.incidentLogException(HOVER_LOG, "viewer=" //$NON-NLS-1$
+                    + Integer.toHexString(System.identityHashCode(textViewer)) + " info off=" + offset, failure); //$NON-NLS-1$
+                throw failure;
+            }
+        }
+
+        private Object computeHoverInfo(ITextViewer textViewer, IRegion hoverRegion)
         {
             lastQueryHover = null;
             lastFunctionTarget = null;
@@ -1029,6 +1085,7 @@ public final class BslEditorHoverHook implements IStartup
                 String reason = hoverSuppressionReason(textViewer, hoverRegion);
                 if (reason != null)
                 {
+                    hoverLog(textViewer, "skip off=" + hoverRegion.getOffset() + " reason=" + reason); //$NON-NLS-1$ //$NON-NLS-2$
                     IrBslHoverDebug.step("hover", "suppressed reason=" + reason //$NON-NLS-1$ //$NON-NLS-2$
                         + " offset=" + (hoverRegion == null ? -1 : hoverRegion.getOffset())); //$NON-NLS-1$
                     return null;
@@ -1087,6 +1144,8 @@ public final class BslEditorHoverHook implements IStartup
             boolean reconciling = Boolean.TRUE.equals(Global.invoke(document, "needsReconciling")); //$NON-NLS-1$
             if (region == null || reconciling)
             {
+                hoverLog(viewer, "skip off=" + (region == null ? -1 : region.getOffset()) //$NON-NLS-1$
+                    + " reconciling=" + reconciling); //$NON-NLS-1$
                 return null;
             }
             org.eclipse.xtext.util.CancelIndicator cancellation =

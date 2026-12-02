@@ -1,11 +1,13 @@
 package tormozit.early;
 
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -53,8 +55,10 @@ public final class Activator
     @Override
     public void start(BundleContext context)
     {
+        StockTimingWeaving.install(context);
         WeavingFailures.install();
         IncidentDiagnostics.install(context);
+        FormModuleDiagnostics.install(context);
         IncrementalEditorValidationWeaving.install(context);
         ModuleContextDiagnostics.install(context);
         DocCommentLinkWeaving.install(context);
@@ -102,7 +106,328 @@ public final class Activator
         MarkerCreationDateWeaving.install(context);
         DebugBreakpointsWeaving.install(context);
         DebugValueWeaving.install(context);
+        DebugEvaluationDiagnostics.install(context);
         FormAttributeSelectionWeaving.install(context);
+    }
+
+    private static final class StockTimingWeaving implements WeavingHook
+    {
+        private static final String XTEXT_FORMATTER = "org/eclipse/xtext/ui/editor/formatting2/ContentFormatter"; //$NON-NLS-1$
+        private static final String FORMAT_WORK = XTEXT_FORMATTER + "$FormattingUnitOfWork"; //$NON-NLS-1$
+        private static final String BSL_FORMATTER = "com/e1c/g5/v8/dt/formatter/bsl/ui/BslContentFormatter"; //$NON-NLS-1$
+        private static final String XTEXT_FORMATTER_CORE = "org/eclipse/xtext/formatting2/AbstractFormatter2"; //$NON-NLS-1$
+        private static final String BSL_FORMATTER_RULES = "com/e1c/g5/v8/dt/formatter/bsl/BslFormatter2"; //$NON-NLS-1$
+        private static final String HANDLY_DOCUMENT = "org/eclipse/handly/xtext/ui/editor/HandlyXtextDocument"; //$NON-NLS-1$
+        private static final String HANDLY_PENDING = HANDLY_DOCUMENT + "$PendingChange"; //$NON-NLS-1$
+        private static final String HANDLY_LISTENER = HANDLY_DOCUMENT + "$DocumentListener"; //$NON-NLS-1$
+        private static final String HANDLY_SNAPSHOT = "org/eclipse/handly/snapshot/NonExpiringSnapshot"; //$NON-NLS-1$
+        private static final String SNAPSHOT_BASE = "org/eclipse/handly/snapshot/Snapshot"; //$NON-NLS-1$
+        private static final String SNAPSHOT_TYPE = "Lorg/eclipse/handly/snapshot/ISnapshot;"; //$NON-NLS-1$
+        private static final String CONTENTS_TYPE = "Ljava/lang/String;"; //$NON-NLS-1$
+        private static final String SNAPSHOT_CONSTRUCTOR = "(" + SNAPSHOT_TYPE + CONTENTS_TYPE + ")V"; //$NON-NLS-1$ //$NON-NLS-2$
+        private static final String CALLBACK = "tormozit.bslFormat.stockTiming"; //$NON-NLS-1$
+        private static final String RANGE_COMPARE = CALLBACK + ".rangeCompare"; //$NON-NLS-1$
+        private static final String RANGE_ACTIVE = CALLBACK + ".rangeActive"; //$NON-NLS-1$
+        private static final String BEGIN_HANDLY_BATCH = CALLBACK + ".beginHandlyBatch"; //$NON-NLS-1$
+        private static final String BEFORE_CHANGE = CALLBACK + ".beforeChange"; //$NON-NLS-1$
+        private static final String RECORD_CHANGE = CALLBACK + ".recordChange"; //$NON-NLS-1$
+        private static final String FINISH_CHANGE = CALLBACK + ".finishChange"; //$NON-NLS-1$
+
+        static void install(BundleContext context)
+        {
+            System.getProperties().putIfAbsent(CALLBACK, (BiConsumer<String, Boolean>) (phase, entering) -> {});
+            System.getProperties().putIfAbsent(RANGE_COMPARE, (BiFunction<Object, Object, Object>) (formatter, request) ->
+                ((org.eclipse.xtext.formatting2.IFormatter2) formatter)
+                    .format((org.eclipse.xtext.formatting2.FormatterRequest) request));
+            System.getProperties().putIfAbsent(RANGE_ACTIVE, (java.util.function.BooleanSupplier) () -> false);
+            System.getProperties().putIfAbsent(BEGIN_HANDLY_BATCH, (BiFunction<Object, Object, Object>) (document, edit) -> edit);
+            System.getProperties().putIfAbsent(BEFORE_CHANGE, (Consumer<Object>) event -> {});
+            System.getProperties().putIfAbsent(RECORD_CHANGE, (java.util.function.BiPredicate<Object, Object>) (pending, event) -> false);
+            System.getProperties().putIfAbsent(FINISH_CHANGE, (Consumer<Object>) pending -> {});
+            context.registerService(WeavingHook.class, new StockTimingWeaving(), null);
+            System.setProperty(CALLBACK + ".registered", "true"); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            if (woven.getState() != WovenClass.TRANSFORMING)
+                return;
+            String type = woven.getClassName().replace('.', '/');
+            int expected = switch (type)
+            {
+                case XTEXT_FORMATTER -> 5;
+                case FORMAT_WORK -> 1;
+                case BSL_FORMATTER -> 2;
+                case XTEXT_FORMATTER_CORE -> 4;
+                case BSL_FORMATTER_RULES -> 4;
+                case HANDLY_DOCUMENT, HANDLY_PENDING, HANDLY_LISTENER, HANDLY_SNAPSHOT -> 1;
+                default -> 0;
+            };
+            if (expected == 0)
+                return;
+            String statusKey = CALLBACK + "." + type.substring(type.lastIndexOf('/') + 1); //$NON-NLS-1$
+            try
+            {
+                Set<String> phases = new HashSet<>();
+                byte[] bytes = instrument(woven.getBytes(), type, phases);
+                if (phases.size() == expected)
+                {
+                    woven.setBytes(bytes);
+                    System.setProperty(statusKey, "applied"); //$NON-NLS-1$
+                }
+                else
+                {
+                    System.setProperty(statusKey, "phaseMismatch:" + phases); //$NON-NLS-1$
+                }
+            }
+            catch (RuntimeException | LinkageError e)
+            {
+                System.setProperty(statusKey, "failed:" + e); //$NON-NLS-1$
+            }
+        }
+
+        private static byte[] instrument(byte[] bytes, String type, Set<String> phases)
+        {
+            ClassReader reader = new ClassReader(bytes);
+            ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+            reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+            {
+                private boolean snapshotWrapped;
+                private boolean snapshotContents;
+                private boolean snapshotConstructorExists;
+
+                @Override
+                public FieldVisitor visitField(int access, String name, String descriptor, String signature, Object value)
+                {
+                    if (HANDLY_SNAPSHOT.equals(type) && (access & (Opcodes.ACC_FINAL | Opcodes.ACC_STATIC)) == Opcodes.ACC_FINAL)
+                    {
+                        snapshotWrapped |= "wrapped".equals(name) && SNAPSHOT_TYPE.equals(descriptor); //$NON-NLS-1$
+                        snapshotContents |= "contents".equals(name) && CONTENTS_TYPE.equals(descriptor); //$NON-NLS-1$
+                    }
+                    return super.visitField(access, name, descriptor, signature, value);
+                }
+
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
+                    String[] exceptions)
+                {
+                    if (HANDLY_SNAPSHOT.equals(type))
+                        snapshotConstructorExists |= "<init>".equals(name) && SNAPSHOT_CONSTRUCTOR.equals(descriptor); //$NON-NLS-1$
+                    return new MethodVisitor(Opcodes.ASM9, super.visitMethod(access, name, descriptor, signature, exceptions))
+                    {
+                        @Override
+                        public void visitCode()
+                        {
+                            super.visitCode();
+                            if (BSL_FORMATTER_RULES.equals(type) && "formatMethod".equals(name) //$NON-NLS-1$
+                                && ("(Lcom/_1c/g5/v8/dt/bsl/model/Method;" //$NON-NLS-1$
+                                    + "Lorg/eclipse/xtext/formatting2/IFormattableDocument;)V").equals(descriptor)) //$NON-NLS-1$
+                            {
+                                phases.add("methodRangeGuard"); //$NON-NLS-1$
+                                emitMethodRangeGuard();
+                            }
+                            if (HANDLY_PENDING.equals(type) && "add".equals(name) //$NON-NLS-1$
+                                && "(Lorg/eclipse/jface/text/DocumentEvent;)V".equals(descriptor)) //$NON-NLS-1$
+                            {
+                                phases.add("recordHandlyChange"); //$NON-NLS-1$
+                                emitRecordHandlyChange();
+                            }
+                            if (HANDLY_LISTENER.equals(type) && "documentAboutToBeChanged".equals(name) //$NON-NLS-1$
+                                && "(Lorg/eclipse/jface/text/DocumentEvent;)V".equals(descriptor)) //$NON-NLS-1$
+                            {
+                                phases.add("beforeHandlyChange"); //$NON-NLS-1$
+                                EarlyWeaving.emitGetProperty(mv, BEFORE_CHANGE, "java/util/function/Consumer"); //$NON-NLS-1$
+                                super.visitVarInsn(Opcodes.ALOAD, 1);
+                                super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Consumer", "accept", //$NON-NLS-1$ //$NON-NLS-2$
+                                    "(Ljava/lang/Object;)V", true); //$NON-NLS-1$
+                            }
+                        }
+
+                        @Override
+                        public void visitFieldInsn(int opcode, String owner, String field, String desc)
+                        {
+                            super.visitFieldInsn(opcode, owner, field, desc);
+                            // getAndResetPendingChange читает поле под тем же монитором, что и add.
+                            if (opcode == Opcodes.GETFIELD && HANDLY_DOCUMENT.equals(type)
+                                && "getAndResetPendingChange".equals(name) && type.equals(owner) //$NON-NLS-1$
+                                && "pendingChange".equals(field) && ("L" + HANDLY_PENDING + ";").equals(desc)) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                            {
+                                phases.add("finishHandlyChange"); //$NON-NLS-1$
+                                super.visitInsn(Opcodes.DUP);
+                                EarlyWeaving.emitGetProperty(mv, FINISH_CHANGE, "java/util/function/Consumer"); //$NON-NLS-1$
+                                super.visitInsn(Opcodes.SWAP);
+                                super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Consumer", "accept", //$NON-NLS-1$ //$NON-NLS-2$
+                                    "(Ljava/lang/Object;)V", true); //$NON-NLS-1$
+                            }
+                        }
+
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String called, String desc, boolean isInterface)
+                        {
+                            String phase = phase(type, name, owner, called);
+                            if ("applyEdits".equals(phase)) //$NON-NLS-1$
+                                emitBeginHandlyBatch();
+                            if (phase != null)
+                            {
+                                phases.add(phase);
+                                emitProbe(phase, true);
+                            }
+                            if ("calculateEdits".equals(phase)) //$NON-NLS-1$
+                                emitBiFunction(RANGE_COMPARE, "java/util/List"); //$NON-NLS-1$
+                            else
+                                super.visitMethodInsn(opcode, owner, called, desc, isInterface);
+                            if (phase != null)
+                                emitProbe(phase, false);
+                        }
+
+                        private void emitMethodRangeGuard()
+                        {
+                            Label format = new Label();
+                            EarlyWeaving.emitGetProperty(mv, RANGE_ACTIVE, "java/util/function/BooleanSupplier"); //$NON-NLS-1$
+                            super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BooleanSupplier", //$NON-NLS-1$
+                                "getAsBoolean", "()Z", true); //$NON-NLS-1$ //$NON-NLS-2$
+                            super.visitJumpInsn(Opcodes.IFEQ, format);
+                            super.visitVarInsn(Opcodes.ALOAD, 0);
+                            super.visitVarInsn(Opcodes.ALOAD, 1);
+                            super.visitVarInsn(Opcodes.ALOAD, 2);
+                            super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, XTEXT_FORMATTER_CORE, "shouldFormat", //$NON-NLS-1$
+                                "(Ljava/lang/Object;Lorg/eclipse/xtext/formatting2/IFormattableDocument;)Z", false); //$NON-NLS-1$
+                            super.visitJumpInsn(Opcodes.IFNE, format);
+                            emitProbe("skipMethod", true); //$NON-NLS-1$
+                            super.visitInsn(Opcodes.RETURN);
+                            super.visitLabel(format);
+                            super.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+                        }
+
+                        private void emitRecordHandlyChange()
+                        {
+                            Label nativeAdd = new Label();
+                            EarlyWeaving.emitGetProperty(mv, RECORD_CHANGE, "java/util/function/BiPredicate"); //$NON-NLS-1$
+                            super.visitVarInsn(Opcodes.ALOAD, 0);
+                            super.visitVarInsn(Opcodes.ALOAD, 1);
+                            super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiPredicate", "test", //$NON-NLS-1$ //$NON-NLS-2$
+                                "(Ljava/lang/Object;Ljava/lang/Object;)Z", true); //$NON-NLS-1$
+                            super.visitJumpInsn(Opcodes.IFEQ, nativeAdd);
+                            super.visitInsn(Opcodes.RETURN);
+                            super.visitLabel(nativeAdd);
+                            super.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+                        }
+
+                        private void emitBeginHandlyBatch()
+                        {
+                            super.visitInsn(Opcodes.DUP2);
+                            emitBiFunction(BEGIN_HANDLY_BATCH, "org/eclipse/text/edits/TextEdit"); //$NON-NLS-1$
+                            super.visitInsn(Opcodes.SWAP);
+                            super.visitInsn(Opcodes.POP);
+                        }
+
+                        private void emitBiFunction(String property, String resultType)
+                        {
+                            EarlyWeaving.emitGetProperty(mv, property, "java/util/function/BiFunction"); //$NON-NLS-1$
+                            super.visitInsn(Opcodes.DUP_X2);
+                            super.visitInsn(Opcodes.POP);
+                            super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiFunction", "apply", //$NON-NLS-1$ //$NON-NLS-2$
+                                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", true); //$NON-NLS-1$
+                            super.visitTypeInsn(Opcodes.CHECKCAST, resultType);
+                        }
+
+                        private void emitProbe(String phase, boolean entering)
+                        {
+                            EarlyWeaving.emitGetProperty(mv, CALLBACK, "java/util/function/BiConsumer"); //$NON-NLS-1$
+                            super.visitLdcInsn(phase);
+                            super.visitFieldInsn(Opcodes.GETSTATIC, "java/lang/Boolean", entering ? "TRUE" : "FALSE", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                                "Ljava/lang/Boolean;"); //$NON-NLS-1$
+                            super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer", "accept", //$NON-NLS-1$ //$NON-NLS-2$
+                                "(Ljava/lang/Object;Ljava/lang/Object;)V", true); //$NON-NLS-1$
+                        }
+                    };
+                }
+
+                @Override
+                public void visitEnd()
+                {
+                    if (snapshotWrapped && snapshotContents && !snapshotConstructorExists
+                        && SNAPSHOT_BASE.equals(reader.getSuperName()))
+                    {
+                        phases.add("snapshotFromContents"); //$NON-NLS-1$
+                        MethodVisitor ctor = super.visitMethod(Opcodes.ACC_PUBLIC, "<init>", SNAPSHOT_CONSTRUCTOR, //$NON-NLS-1$
+                            null, null);
+                        ctor.visitCode();
+                        ctor.visitVarInsn(Opcodes.ALOAD, 0);
+                        ctor.visitMethodInsn(Opcodes.INVOKESPECIAL, SNAPSHOT_BASE, "<init>", "()V", false); //$NON-NLS-1$ //$NON-NLS-2$
+                        ctor.visitVarInsn(Opcodes.ALOAD, 0);
+                        ctor.visitVarInsn(Opcodes.ALOAD, 1);
+                        ctor.visitFieldInsn(Opcodes.PUTFIELD, HANDLY_SNAPSHOT, "wrapped", SNAPSHOT_TYPE); //$NON-NLS-1$
+                        ctor.visitVarInsn(Opcodes.ALOAD, 0);
+                        ctor.visitVarInsn(Opcodes.ALOAD, 2);
+                        ctor.visitFieldInsn(Opcodes.PUTFIELD, HANDLY_SNAPSHOT, "contents", CONTENTS_TYPE); //$NON-NLS-1$
+                        ctor.visitInsn(Opcodes.RETURN);
+                        ctor.visitMaxs(0, 0);
+                        ctor.visitEnd();
+                    }
+                    super.visitEnd();
+                }
+            }, 0);
+            return writer.toByteArray();
+        }
+
+        private static String phase(String type, String method, String owner, String called)
+        {
+            if (BSL_FORMATTER.equals(type) && "format".equals(method)) //$NON-NLS-1$
+            {
+                if ("org/eclipse/xtext/ui/editor/model/IXtextDocument".equals(owner) && "priorityReadOnly".equals(called)) //$NON-NLS-1$ //$NON-NLS-2$
+                    return "priorityReadOnly"; //$NON-NLS-1$
+                if (BSL_FORMATTER.equals(owner) && "performApply".equals(called)) //$NON-NLS-1$
+                    return "applyEdits"; //$NON-NLS-1$
+            }
+            if (FORMAT_WORK.equals(type) && "exec".equals(method) && XTEXT_FORMATTER.equals(owner) && "exec".equals(called)) //$NON-NLS-1$ //$NON-NLS-2$
+                return "modelWork"; //$NON-NLS-1$
+            if (XTEXT_FORMATTER.equals(type) && "exec".equals(method)) //$NON-NLS-1$
+            {
+                if (XTEXT_FORMATTER.equals(owner) && "initRequest".equals(called)) //$NON-NLS-1$
+                    return "initRequest"; //$NON-NLS-1$
+                if ("org/eclipse/xtext/formatting2/IFormatter2".equals(owner) && "format".equals(called)) //$NON-NLS-1$ //$NON-NLS-2$
+                    return "calculateEdits"; //$NON-NLS-1$
+                if (XTEXT_FORMATTER.equals(owner) && "createTextEdit".equals(called)) //$NON-NLS-1$
+                    return "createTextEdit"; //$NON-NLS-1$
+            }
+            if (XTEXT_FORMATTER.equals(type) && "initRequest".equals(method) //$NON-NLS-1$
+                && "org/eclipse/xtext/formatting2/regionaccess/TextRegionAccessBuilder".equals(owner)) //$NON-NLS-1$
+            {
+                if ("forNodeModel".equals(called)) //$NON-NLS-1$
+                    return "indexNodeModel"; //$NON-NLS-1$
+                if ("create".equals(called)) //$NON-NLS-1$
+                    return "createRegionAccess"; //$NON-NLS-1$
+            }
+            if (XTEXT_FORMATTER_CORE.equals(type) && "format".equals(method)) //$NON-NLS-1$
+            {
+                if (XTEXT_FORMATTER_CORE.equals(owner))
+                    return switch (called)
+                    {
+                        case "initialize" -> "initializeFormatter"; //$NON-NLS-1$ //$NON-NLS-2$
+                        case "format" -> "formatResource"; //$NON-NLS-1$ //$NON-NLS-2$
+                        case "postProcess" -> "postProcessReplacements"; //$NON-NLS-1$ //$NON-NLS-2$
+                        default -> null;
+                    };
+                if ("org/eclipse/xtext/formatting2/IFormattableDocument".equals(owner) //$NON-NLS-1$
+                    && "renderToTextReplacements".equals(called)) //$NON-NLS-1$
+                    return "renderReplacements"; //$NON-NLS-1$
+            }
+            if (BSL_FORMATTER_RULES.equals(type) && "formatXtextResource".equals(method)) //$NON-NLS-1$
+            {
+                if (BSL_FORMATTER_RULES.equals(owner))
+                    return switch (called)
+                    {
+                        case "findAllUnproducingAndErrors" -> "scanProblemNodes"; //$NON-NLS-1$ //$NON-NLS-2$
+                        case "format" -> "formatBslTree"; //$NON-NLS-1$ //$NON-NLS-2$
+                        default -> null;
+                    };
+                if ("org/eclipse/xtext/resource/XtextResource".equals(owner) && "getErrors".equals(called)) //$NON-NLS-1$ //$NON-NLS-2$
+                    return "readModelErrors"; //$NON-NLS-1$
+            }
+            return null;
+        }
     }
 
     /** Подтверждённые отказы вплетений за время работы EDT. */
@@ -140,9 +465,12 @@ public final class Activator
     {
         private static final String CALLBACK = "tormozit.incident.diagnostic";
         private static final java.nio.file.Path FILE = diagnosticPath("incident-logs/diagnostic.log");
+        private static final java.nio.file.Path HOVER_FILE = diagnosticPath("incident-logs/bsl-hover.log");
         private static final long FILE_LIMIT = 4L * 1024 * 1024;
         private static IncidentDiagnostics instance;
         private final java.util.concurrent.ConcurrentLinkedQueue<String> lines =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
+        private final java.util.concurrent.ConcurrentLinkedQueue<String> hoverLines =
             new java.util.concurrent.ConcurrentLinkedQueue<>();
         private final java.util.Timer timer = new java.util.Timer("Комфорт: диагностика инцидентов", true);
         private final FrameworkLog fallback;
@@ -181,42 +509,49 @@ public final class Activator
             int length = text.length();
             if (length > 4096)
                 text = text.substring(0, 4096) + " originalChars=" + length;
-            lines.add(java.time.OffsetDateTime.now() + " pid=" + ProcessHandle.current().pid() + " [" + Thread.currentThread().getName()
+            var queue = "bsl-hover".equals(topic) ? hoverLines : lines;
+            queue.add(java.time.OffsetDateTime.now() + " pid=" + ProcessHandle.current().pid() + " [" + Thread.currentThread().getName()
                 + "] " + topic + " " + text.replace('\r', ' ').replace('\n', ' ') + "\r\n");
         }
 
         private synchronized void flush()
         {
+            flush(lines, FILE, "diagnostic");
+            flush(hoverLines, HOVER_FILE, "bsl-hover");
+        }
+
+        private void flush(java.util.Queue<String> queue, java.nio.file.Path file, String stem)
+        {
             var block = new StringBuilder();
             String line;
-            while ((line = lines.poll()) != null)
+            while ((line = queue.poll()) != null)
             {
                 block.append(line);
                 if (block.length() >= 16 * 1024)
                 {
-                    append(block.toString());
+                    append(file, stem, block.toString());
                     block.setLength(0);
                 }
             }
             if (!block.isEmpty())
-                append(block.toString());
+                append(file, stem, block.toString());
         }
 
-        private void append(String text)
+        private void append(java.nio.file.Path file, String stem, String text)
         {
             try
             {
-                java.nio.file.Files.createDirectories(FILE.getParent());
+                java.nio.file.Files.createDirectories(file.getParent());
                 byte[] bytes = text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-                if (java.nio.file.Files.exists(FILE) && java.nio.file.Files.size(FILE) + bytes.length > FILE_LIMIT)
+                if (java.nio.file.Files.exists(file) && java.nio.file.Files.size(file) + bytes.length > FILE_LIMIT)
                 {
-                    var previous = FILE.resolveSibling("diagnostic.1.log");
+                    var previous = file.resolveSibling(stem + ".1.log");
                     if (java.nio.file.Files.exists(previous))
-                        java.nio.file.Files.move(previous, FILE.resolveSibling("diagnostic.2.log"),
+                        java.nio.file.Files.move(previous, file.resolveSibling(stem + ".2.log"),
                             java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                    java.nio.file.Files.move(FILE, previous, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    java.nio.file.Files.move(file, previous, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
                 }
-                java.nio.file.Files.write(FILE, bytes, java.nio.file.StandardOpenOption.CREATE,
+                java.nio.file.Files.write(file, bytes, java.nio.file.StandardOpenOption.CREATE,
                     java.nio.file.StandardOpenOption.APPEND);
             }
             catch (Exception failure)
@@ -507,6 +842,98 @@ public final class Activator
             {
                 WeavingFailures.failed(woven, getClass(), error);
                 System.getProperties().put(PREFIX + "patch." + target, false);
+            }
+        }
+    }
+
+    /** Передаёт наблюдателю готовые результаты связывания BSL и списки свойств области видимости. */
+    private static final class FormModuleDiagnostics implements WeavingHook
+    {
+        private static final String LINKER = "com._1c.g5.v8.dt.bsl.linking.BslLinkingDiagnosticMessageProvider";
+        private static final String PROPERTIES_SCOPE = "com._1c.g5.v8.dt.bsl.scoping.ContextPropertiesScope";
+        private static final String ITEMS_SCOPE = "com._1c.g5.v8.dt.bsl.scoping.ContextItemsScope";
+        private static final Set<String> TARGETS = Set.of(LINKER, PROPERTIES_SCOPE, ITEMS_SCOPE);
+        private static final String LINK_EVENT = "tormozit.formModuleDiagnostic.link";
+        private static final String RAW_SCOPE = "tormozit.formModuleDiagnostic.rawScope";
+        private static final String FILTERED_SCOPE = "tormozit.formModuleDiagnostic.filteredScope";
+
+        static void install(BundleContext context)
+        {
+            BiConsumer<Object, Object> noop = (result, input) -> { };
+            System.getProperties().put(LINK_EVENT, noop);
+            System.getProperties().put(RAW_SCOPE, noop);
+            System.getProperties().put(FILTERED_SCOPE, noop);
+            context.registerService(WeavingHook.class, new FormModuleDiagnostics(), null);
+        }
+
+        @Override public void weave(WovenClass woven)
+        {
+            String target = woven.getClassName();
+            if (woven.getState() != WovenClass.TRANSFORMING || !TARGETS.contains(target))
+                return;
+            try
+            {
+                var reader = new ClassReader(woven.getBytes());
+                var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                int[] observations = {0};
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override public MethodVisitor visitMethod(int access, String name, String descriptor,
+                        String signature, String[] exceptions)
+                    {
+                        var delegate = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        boolean linking = LINKER.equals(target) && name.equals("getUnresolvedProxyMessage")
+                            && descriptor.equals("(Lorg/eclipse/xtext/linking/ILinkingDiagnosticMessageProvider$"
+                                + "ILinkingDiagnosticContext;)Lorg/eclipse/xtext/diagnostics/DiagnosticMessage;");
+                        boolean raw = PROPERTIES_SCOPE.equals(target) && name.equals("collectAllItems")
+                            && descriptor.equals("()Ljava/util/List;");
+                        boolean filtered = ITEMS_SCOPE.equals(target) && name.equals("getAllItems")
+                            && descriptor.equals("()Ljava/util/List;");
+                        if (!linking && !raw && !filtered)
+                            return delegate;
+                        return new MethodVisitor(Opcodes.ASM9, delegate)
+                        {
+                            @Override public void visitInsn(int opcode)
+                            {
+                                if (opcode == Opcodes.ARETURN && (linking || raw))
+                                    observe(linking ? LINK_EVENT : RAW_SCOPE, linking ? 1 : 0);
+                                super.visitInsn(opcode);
+                            }
+
+                            @Override public void visitFieldInsn(int opcode, String owner, String field, String desc)
+                            {
+                                super.visitFieldInsn(opcode, owner, field, desc);
+                                if (filtered && opcode == Opcodes.PUTFIELD && ITEMS_SCOPE.replace('.', '/').equals(owner)
+                                    && field.equals("allItems") && desc.equals("Ljava/util/List;"))
+                                {
+                                    mv.visitVarInsn(Opcodes.ALOAD, 0);
+                                    mv.visitFieldInsn(Opcodes.GETFIELD, owner, field, desc);
+                                    observe(FILTERED_SCOPE, 0);
+                                    mv.visitInsn(Opcodes.POP);
+                                }
+                            }
+
+                            private void observe(String property, int inputSlot)
+                            {
+                                mv.visitInsn(Opcodes.DUP);
+                                EarlyWeaving.emitGetProperty(mv, property, "java/util/function/BiConsumer");
+                                mv.visitInsn(Opcodes.SWAP);
+                                mv.visitVarInsn(Opcodes.ALOAD, inputSlot);
+                                mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer", "accept",
+                                    "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
+                                observations[0]++;
+                            }
+                        };
+                    }
+                }, 0);
+                if (observations[0] > 0)
+                    woven.setBytes(writer.toByteArray());
+                else
+                    WeavingFailures.unmatched(woven, getClass());
+            }
+            catch (RuntimeException | LinkageError error)
+            {
+                WeavingFailures.failed(woven, getClass(), error);
             }
         }
     }
@@ -899,6 +1326,206 @@ public final class Activator
                 WeavingFailures.failed(woven, getClass(), failure);
                 System.getProperties().put(STATUS, "error " + failure);
             }
+        }
+    }
+
+    /** Временная диагностика общего пути вычисления выражений в EDT 2026.1.3. */
+    private static final class DebugEvaluationDiagnostics implements WeavingHook
+    {
+        private static final String CALLBACK = "tormozit.debug.evaluationDiagnostic";
+        private static final String LOG_SINK = CALLBACK + ".sink";
+        private static final String PENDING_LOG = CALLBACK + ".pending";
+        private static final String CORE = "com._1c.g5.v8.dt.debug.core";
+        private static final String VERSION = "19.0.1.v202609041212";
+        private static final String MODEL = "com._1c.g5.v8.dt.internal.debug.core.model.";
+        private static final String RUNTIME_CLIENT = "com/_1c/g5/v8/dt/debug/core/runtime/client/IRuntimeDebugClient";
+        private static final Set<String> TRANSPORT_METHODS =
+            Set.of("evaluateExpression", "evaluateExpressions", "evaluateVariables");
+        private static final Map<String, Set<String>> TARGETS = Map.of(
+            MODEL + "BslWatchExpressionDelegate", Set.of("evaluateExpression", "evaluate", "lambda$0",
+                "createWatchExpressionResult"),
+            CORE + ".model.evaluation.EvaluationJob", Set.of("run"),
+            MODEL + "evaluation.RuntimeEvaluationEngine", Set.of("evaluateExpression", "evaluateExpressions",
+                "evaluateVariables", "addEvaluationListener", "removeEvaluationListener", "notifyEvaluated",
+                "notifySuspended", "shouldEvaluate"),
+            MODEL + "RuntimeEventDispatchJob", Set.of("processExpressionEvaluationEvent"),
+            MODEL + "values.BslValue", Set.of("valueStateChanged", "valueContextChanged"));
+
+        static void install(BundleContext context)
+        {
+            System.getProperties().put(CALLBACK, (BiConsumer<Object, String>) DebugEvaluationDiagnostics::record);
+            context.registerService(WeavingHook.class, new DebugEvaluationDiagnostics(), null);
+            record(VERSION, "registered debug.core");
+        }
+
+        @SuppressWarnings("unchecked")
+        private static void record(Object value, String phase)
+        {
+            try
+            {
+                String detail;
+                if (value instanceof Throwable failure)
+                {
+                    var stack = new java.io.StringWriter();
+                    failure.printStackTrace(new java.io.PrintWriter(stack));
+                    detail = stack.toString();
+                }
+                else if (value == null || value instanceof java.util.UUID || value instanceof Boolean
+                    || value instanceof String)
+                    detail = String.valueOf(value);
+                else
+                    detail = value.getClass().getName() + "@" + Integer.toHexString(System.identityHashCode(value));
+                String line = "[" + Thread.currentThread().getName() + "] " + phase + " "
+                    + detail.replace('\r', ' ').replace('\n', ' ');
+                var properties = System.getProperties();
+                synchronized (properties)
+                {
+                    if (properties.get(LOG_SINK) instanceof Consumer<?> sink)
+                        ((Consumer<String>) sink).accept(line);
+                    else
+                    {
+                        var pending = (StringBuilder) properties.computeIfAbsent(PENDING_LOG,
+                            key -> new StringBuilder());
+                        pending.append(java.time.Instant.now()).append(' ').append(line).append('\n');
+                    }
+                }
+            }
+            catch (RuntimeException | LinkageError ignored)
+            {
+                // Сбой записи диагностики не должен прерывать вычисление.
+            }
+        }
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            String type = woven.getClassName();
+            Set<String> methods = TARGETS.get(type);
+            if (woven.getState() != WovenClass.TRANSFORMING || methods == null)
+                return;
+            var bundle = woven.getBundleWiring().getBundle();
+            if (!CORE.equals(bundle.getSymbolicName()) || !VERSION.equals(bundle.getVersion().toString()))
+            {
+                record(bundle.getVersion().toString(), type + " skipped: bundle version");
+                return;
+            }
+            Set<String> matched = new HashSet<>();
+            try
+            {
+                var reader = new ClassReader(woven.getBytes());
+                var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String descriptor,
+                        String signature, String[] exceptions)
+                    {
+                        MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        if (!methods.contains(name))
+                            return mv;
+                        matched.add(name);
+                        String phase = type.substring(type.lastIndexOf('.') + 1) + "." + name;
+                        return new MethodVisitor(Opcodes.ASM9, mv)
+                        {
+                            @Override
+                            public void visitCode()
+                            {
+                                super.visitCode();
+                                int slot = switch (name)
+                                {
+                                    case "addEvaluationListener", "removeEvaluationListener", "notifyEvaluated" -> 1;
+                                    case "evaluate" -> 2;
+                                    case "lambda$0" -> 6;
+                                    default -> 0;
+                                };
+                                super.visitVarInsn(Opcodes.ALOAD, slot);
+                                emitProbe(mv, phase + ".enter");
+                            }
+
+                            @Override
+                            public void visitInsn(int opcode)
+                            {
+                                if (opcode == Opcodes.ATHROW)
+                                    logTop(phase + ".throw");
+                                else if (opcode == Opcodes.IRETURN && "shouldEvaluate".equals(name))
+                                    logBoolean(phase + ".return");
+                                else if (opcode == Opcodes.RETURN && "valueStateChanged".equals(name))
+                                {
+                                    // Существующий guard возвращается при null до штатной рассылки события.
+                                    super.visitVarInsn(Opcodes.ALOAD, 0);
+                                    super.visitFieldInsn(Opcodes.GETFIELD, type.replace('.', '/'), "contextVariables",
+                                        "[Lcom/_1c/g5/v8/dt/debug/core/model/IBslVariable;");
+                                    emitProbe(mv, phase + ".return contextVariables");
+                                }
+                                super.visitInsn(opcode);
+                            }
+
+                            @Override
+                            public void visitMethodInsn(int opcode, String owner, String called, String desc,
+                                boolean isInterface)
+                            {
+                                boolean transport = RUNTIME_CLIENT.equals(owner) && TRANSPORT_METHODS.contains(called);
+                                boolean callback = "evaluationComplete".equals(called)
+                                    || "watchEvaluationFinished".equals(called);
+                                boolean listenerLookup = "notifyEvaluated".equals(name) && "java/util/Map".equals(owner)
+                                    && "remove".equals(called);
+                                if (callback)
+                                    logTop(phase + "." + called + ".before");
+                                if ("log".equals(called) && "(Ljava/lang/Throwable;)V".equals(desc))
+                                    logTop(phase + ".caught");
+                                if (transport)
+                                {
+                                    super.visitVarInsn(Opcodes.ALOAD, 0);
+                                    emitProbe(mv, phase + ".transport.before");
+                                }
+                                super.visitMethodInsn(opcode, owner, called, desc, isInterface);
+                                if (transport || listenerLookup || "getExpressionResultID".equals(called)
+                                    || "getErrorOccurred".equals(called) || "getResultValueInfo".equals(called)
+                                    || "getResult".equals(called))
+                                    logTop(phase + "." + called + ".return");
+                                else if ("()Z".equals(desc) && ("isEnabled".equals(called) || "isSuspended".equals(called)))
+                                    logBoolean(phase + "." + called + ".return");
+                                else if (callback)
+                                {
+                                    super.visitVarInsn(Opcodes.ALOAD, 0);
+                                    emitProbe(mv, phase + "." + called + ".returned");
+                                }
+                            }
+
+                            private void logBoolean(String step)
+                            {
+                                super.visitInsn(Opcodes.DUP);
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Boolean", "valueOf",
+                                    "(Z)Ljava/lang/Boolean;", false);
+                                emitProbe(mv, step);
+                            }
+
+                            private void logTop(String step)
+                            {
+                                super.visitInsn(Opcodes.DUP);
+                                emitProbe(mv, step);
+                            }
+                        };
+                    }
+                }, 0);
+                if (!matched.isEmpty())
+                    woven.setBytes(writer.toByteArray());
+                record(matched.toString(), type + " instrumented; expected " + methods);
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                record(failure, type + " instrumentation failed");
+            }
+        }
+
+        /** Забирает объект с вершины стека; остальные операнды штатного метода остаются на месте. */
+        private static void emitProbe(MethodVisitor mv, String phase)
+        {
+            EarlyWeaving.emitGetProperty(mv, CALLBACK, "java/util/function/BiConsumer");
+            mv.visitInsn(Opcodes.SWAP);
+            mv.visitLdcInsn(phase);
+            mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer", "accept",
+                "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
         }
     }
 

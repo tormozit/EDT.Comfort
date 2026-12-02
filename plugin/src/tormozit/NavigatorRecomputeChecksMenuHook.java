@@ -626,7 +626,7 @@ public final class NavigatorRecomputeChecksMenuHook implements IStartup
         {
             MenuItem item = ComfortSubmenuHelper.createSortedMenuItem(menu, SWT.PUSH, TITLE, ITEM_TEXT);
             ComfortSubmenuHelper.setMenuItemTooltip(item,
-                "Пересчитать производные данные выбранного объекта и всего его поддерева"); //$NON-NLS-1$
+                "Пересчитать производные данные выбранного объекта и его поддерева, обновить поисковый индекс модулей"); //$NON-NLS-1$
             item.addListener(SWT.Selection, event ->
             {
                 try
@@ -732,6 +732,7 @@ public final class NavigatorRecomputeChecksMenuHook implements IStartup
                 Object.class, IContextCollectingSession.class, IBmTransaction.class);
             collect.setAccessible(true);
             boolean[] collected = { false };
+            Set<IFile> modules = new LinkedHashSet<>();
             boolean accepted = manager.updateDerivedData((session, model) ->
             {
                 model.executeReadonlyTask(new AbstractBmTask<Void>("comfort.rebuildDerivedData") //$NON-NLS-1$
@@ -750,9 +751,11 @@ public final class NavigatorRecomputeChecksMenuHook implements IStartup
                                 var children = EcoreUtil.<EObject>getAllContents(object, false);
                                 while (children.hasNext())
                                     collectModelKeys(children.next(), keys);
-                                collectModuleKeys(object, keys);
+                                collectModuleFiles(object, modules);
                             }
                         }
+                        for (IFile file : modules)
+                            keys.add(URI.createPlatformResourceURI(file.getFullPath().toString(), true).toPlatformString(false));
                         for (Object key : keys)
                             collectContext(collect, manager, key, session, transaction);
                         return null;
@@ -766,9 +769,14 @@ public final class NavigatorRecomputeChecksMenuHook implements IStartup
             Global.tempLog(LOG, "project=" + project.getName() + " accepted=" + accepted); //$NON-NLS-1$ //$NON-NLS-2$
             if (!accepted)
                 throw new IllegalStateException("Derived data manager rejected the update"); //$NON-NLS-1$
-            ComfortCheckRecompute.toast(TITLE, collected[0]
+            String message = collected[0]
                 ? "Запрошен пересчёт производных данных поддерева." //$NON-NLS-1$
-                : "Нет данных поддерева для пересчёта."); //$NON-NLS-1$
+                : "Нет данных поддерева для пересчёта."; //$NON-NLS-1$
+            if (!modules.isEmpty())
+                message += IndexFreshness.queueReindex(project, manager, modules)
+                    ? " Запрошено обновление индекса модулей: " + modules.size() + "." //$NON-NLS-1$ //$NON-NLS-2$
+                    : " Не удалось запланировать обновление индекса модулей."; //$NON-NLS-1$
+            ComfortCheckRecompute.toast(TITLE, message);
         }
 
         private static void collectModelKeys(EObject object, Set<Object> keys)
@@ -786,7 +794,7 @@ public final class NavigatorRecomputeChecksMenuHook implements IStartup
                 keys.add(bm.bmGetId());
         }
 
-        private static void collectModuleKeys(EObject object, Set<Object> keys)
+        private static void collectModuleFiles(EObject object, Set<IFile> modules)
         {
             IResource resource = NavigatorResourceResolver.resolve(object);
             IContainer folder = null;
@@ -800,7 +808,7 @@ public final class NavigatorRecomputeChecksMenuHook implements IStartup
                 folder = file.getParent();
             Global.tempLog(LOG, "module scope resource=" + resource + " folder=" + folder); //$NON-NLS-1$ //$NON-NLS-2$
             if (resource instanceof IFile file && "bsl".equalsIgnoreCase(file.getFileExtension())) //$NON-NLS-1$
-                keys.add(URI.createPlatformResourceURI(file.getFullPath().toString(), true).toPlatformString(false));
+                modules.add(file);
             if (folder == null)
                 return;
             try
@@ -808,8 +816,7 @@ public final class NavigatorRecomputeChecksMenuHook implements IStartup
                 folder.accept(member ->
                 {
                     if (member instanceof IFile file && "bsl".equalsIgnoreCase(file.getFileExtension())) //$NON-NLS-1$
-                        keys.add(URI.createPlatformResourceURI(file.getFullPath().toString(), true)
-                            .toPlatformString(false));
+                        modules.add(file);
                     return true;
                 });
             }

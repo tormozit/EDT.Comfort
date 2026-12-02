@@ -673,10 +673,9 @@ public class GoToDefinition extends AbstractHandler
      *
      * <p>После открытия переходим к целевой строке:
      * <ul>
-     *   <li><b>Расширенная ссылка</b> ({@code r.method != null}): ищем объявление
-     *       метода в документе и добавляем смещение {@code r.offset} — переход
-     *       корректен, даже если метод переместился по файлу.</li>
-     *   <li><b>Стандартная ссылка</b>: переходим к абсолютному номеру строки {@code r.line}.</li>
+     *   <li>Если метод найден, применяем смещение {@code r.offset} от объявления.
+     *       При выходе за границы метода переходим в его конец и показываем уведомление.</li>
+     *   <li>Если ссылка не указывает на существующий метод, используем номер строки {@code r.line}.</li>
      * </ul>
      */
     private static boolean openModuleRefViaUri(ModuleLineRef r, IWorkbenchPage page, IProject project)
@@ -722,67 +721,43 @@ public class GoToDefinition extends AbstractHandler
             return false; 
         }
 
-        IXtextDocument document = (IXtextDocument) xtextEditor.getDocument();
-        int targetLine0 = resolveTargetLine(r, document);
+        IDocument document = xtextEditor.getDocument();
+        int declarationLine0 = GetRef.findMethodDeclarationLine(document, r.method);
+        long methodLine0 = (long)declarationLine0 + r.offset;
+        boolean missingMethodLine = declarationLine0 >= 0
+            && !GetRef.isMethodLine(document, methodLine0, declarationLine0);
+        int endLine0 = missingMethodLine ? GetRef.findMethodEndLine(document, declarationLine0) : -1;
+        int targetLine0 = Math.max(0, r.line - 1);
+        if (declarationLine0 >= 0)
+            targetLine0 = missingMethodLine ? Math.max(endLine0, declarationLine0) : (int)methodLine0;
+
+        Global.tempLog("go-to-module-line", "file=" + file.getFullPath() + " moduleLine=" + r.line //$NON-NLS-1$
+            + " column=" + r.column + " method=" + r.method + " methodOffset=" + r.offset //$NON-NLS-1$
+            + " declarationLine=" + (declarationLine0 + 1) + " missingMethodLine=" + missingMethodLine //$NON-NLS-1$
+            + " endLine=" + (endLine0 + 1) + " targetLine=" + (targetLine0 + 1)); //$NON-NLS-1$
 
         try
         {
-            int offset = document.getLineOffset(Math.max(0, targetLine0));
-            xtextEditor.selectAndReveal(offset + r.column, 0);
-            return true; 
+            var line = document.getLineInformation(targetLine0);
+            int column = Math.min(r.column, line.getLength());
+            if (missingMethodLine)
+                column = endLine0 >= 0 ? line.getLength() : 0;
+            xtextEditor.selectAndReveal(line.getOffset() + column, 0);
+            if (missingMethodLine)
+            {
+                String destination = endLine0 >= 0 ? "Каретка установлена в конце метода."
+                    : "Конец метода не найден, открыто его объявление.";
+                ToastNotification.show("Перейти",
+                    "В методе «" + r.method + "» нет строки со смещением " + r.offset + ". " + destination, 6000);
+            }
+            return true;
         }
         catch (BadLocationException e)
         {
+            Global.tempLog("go-to-module-line", "selectAndReveal failed: " + e); //$NON-NLS-1$
             Global.log("GoToDefinition: selectAndReveal(" + targetLine0 + "): " + e); //$NON-NLS-1$ //$NON-NLS-2$
             return false; 
         }
-    }
-
-    /**
-     * Определяет 0-based номер целевой строки.
-     *
-     * <p>Для расширенной ссылки ({@code r.method != null}) ищет объявление метода
-     * и добавляет смещение {@code r.offset}. Это позволяет корректно перейти
-     * к строке даже если метод был перемещён по файлу со времени создания ссылки.
-     * Если метод не найден — использует абсолютный {@code r.line}.
-     */
-    private static int resolveTargetLine(ModuleLineRef r, IXtextDocument document)
-    {
-        if (r.method != null && !r.method.isEmpty())
-        {
-            int methodLine0 = findMethodLine(document, r.method);
-            if (methodLine0 >= 0) 
-                return methodLine0 + r.offset;
-        }
-        return Math.max(0, r.line - 1);
-    }
-
-    /**
-     * Ищет 0-based номер строки объявления метода {@code methodName}.
-     * Поддерживает «Процедура»/«Функция»/«Procedure»/«Function» и опциональный «Асинх».
-     *
-     * @return 0-based номер строки или {@code -1} если метод не найден
-     */
-    private static int findMethodLine(IXtextDocument document, String methodName)
-    {
-        Pattern p = Pattern.compile(
-            "^\\s*(?:Асинх\\s+)?(?:Процедура|Функция|Procedure|Function)\\s+" //$NON-NLS-1$
-            + Pattern.quote(methodName) + "\\s*[\\(\\s]", //$NON-NLS-1$
-            Pattern.UNICODE_CASE);
-
-        String text  = document.get();
-        int    pos   = 0;
-        int    line  = 0;
-        while (pos <= text.length())
-        {
-            int eol = text.indexOf('\n', pos);
-            if (eol < 0) eol = text.length();
-            if (p.matcher(text.substring(pos, eol)).find()) 
-                return line;
-            pos = eol + 1;
-            line++;
-        }
-        return -1;
     }
 
     // =======================================================================

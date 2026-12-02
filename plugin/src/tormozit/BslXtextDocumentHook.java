@@ -15,6 +15,7 @@ import org.eclipse.core.commands.NotHandledException;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.ResourcesPlugin;
+import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.Path;
 import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.emf.common.notify.impl.AdapterImpl;
@@ -52,17 +53,24 @@ import com._1c.g5.v8.bm.core.event.BmEvent;
 import com._1c.g5.v8.bm.integration.IBmLifecycleListener;
 import com._1c.g5.v8.bm.integration.IBmModel;
 import com._1c.g5.v8.bm.integration.event.IBmSyncEventListener;
+import com._1c.g5.v8.dt.bsl.model.BslContextDef;
+import com._1c.g5.v8.dt.bsl.model.BslIndexPackage;
 import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.Module;
+import com._1c.g5.v8.dt.bsl.model.ModuleContextDefIndex;
+import com._1c.g5.v8.dt.bsl.resource.BslLightClusteringBuilderStateCallback;
 import com._1c.g5.v8.dt.bsl.resource.BslResource;
 import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
 import com._1c.g5.v8.dt.bsl.util.BslUtil;
 import com._1c.g5.v8.dt.bsl.validation.IBslValidationContributor.ContextHolderAdapter;
 import com._1c.g5.v8.dt.core.bm.launch.IBmLaunchLifecycleListenerContributor;
 import com._1c.g5.v8.dt.core.platform.IBmModelManager;
+import com._1c.g5.v8.dt.core.platform.IDerivedDataManagerProvider;
 import com._1c.g5.v8.dt.core.platform.IResourceLookup;
+import com._1c.g5.v8.dt.mcore.util.Environments;
 import com._1c.g5.v8.dt.metadata.mdclass.CommonModule;
 import com._1c.g5.v8.dt.metadata.mdclass.MdClassPackage;
+import com.e1c.g5.dt.core.api.naming.INamingService;
 
 /**
  * Штатная EDT в {@code CustomXtextDocumentLocker.waitUpdatingDataModel} на UI-потоке
@@ -792,6 +800,7 @@ public final class BslXtextDocumentHook implements IStartup
             MD.getCommonModule_ClientManagedApplication(), MD.getCommonModule_ClientOrdinaryApplication(),
             MD.getCommonModule_Server(), MD.getCommonModule_ExternalConnection());
         private static final Path MODULE_FILE = new Path("Module.bsl"); //$NON-NLS-1$
+        private static final String LOG = "common-module-context-rebuild"; //$NON-NLS-1$
 
         private final IBmModel model;
 
@@ -836,16 +845,86 @@ public final class BslXtextDocumentHook implements IStartup
                 IBmModelManager manager = Global.getOsgiService(IBmModelManager.class);
                 IProject project = manager == null ? null : manager.getProject(model);
                 if (project == null || !project.isAccessible())
+                {
+                    Global.tempLog(LOG, "project unavailable moduleIds=" + moduleIds); //$NON-NLS-1$
                     return;
-                for (IFile file : resolveModuleFiles(project, manager, moduleIds))
+                }
+                Set<IFile> files = resolveModuleFiles(project, manager, moduleIds);
+                Global.tempLog(LOG, "project=" + project.getName() + " moduleIds=" + moduleIds //$NON-NLS-1$ //$NON-NLS-2$
+                    + " files=" + files); //$NON-NLS-1$
+                for (IFile file : files)
                 {
                     if (monitor.isCanceled())
                         return;
+                    publishChangedContext(project, manager, file, monitor);
                     refresh(file);
                 }
             });
             job.setSystem(true);
+            job.setRule(ForeignModuleModel.SERIAL);
             job.schedule();
+        }
+
+        private static void publishChangedContext(IProject project, IBmModelManager models, IFile file,
+            IProgressMonitor monitor)
+        {
+            URI uri = URI.createPlatformResourceURI(file.getFullPath().toString(), true);
+            long stamp = file.getModificationStamp();
+            try
+            {
+                var read = ForeignModuleModel.read(uri, file, null, resource ->
+                {
+                    if (!(resource instanceof BslResource bsl) || bsl.getParseResult() == null
+                        || bsl.getParseResult().hasSyntaxErrors()
+                        || !(bsl.getParseResult().getRootASTElement() instanceof Module module)
+                        || !(module.getOwner() instanceof CommonModule)
+                        || !(module.getContextDef() instanceof BslContextDef context)
+                        || context.getModuleUri() == null || !uri.equals(context.getModuleUri().trimFragment())
+                        || context.getEnvironments() == null)
+                        return "fresh context unavailable"; //$NON-NLS-1$
+                    var naming = bsl.getResourceServiceProvider().get(INamingService.class);
+                    String fqn = naming.getDependentObjectFqnAsString(context.getModuleUri(),
+                        BslIndexPackage.Literals.MODULE_CONTEXT_DEF_INDEX);
+                    Environments fresh = context.getEnvironments();
+                    Environments saved = publishedEnvironments(project, models, fqn);
+                    Global.tempLog(LOG, "compare uri=" + uri + " stamp=" + stamp //$NON-NLS-1$ //$NON-NLS-2$
+                        + " fqn=" + fqn + " saved=" + saved + " fresh=" + fresh); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    if (fresh.equals(saved))
+                        return "already published"; //$NON-NLS-1$
+
+                    var provider = Global.getOsgiService(IDerivedDataManagerProvider.class);
+                    var derived = provider == null ? null : provider.get(project);
+                    if (derived == null || monitor.isCanceled() || file.getModificationStamp() != stamp)
+                        return "publication skipped: model unavailable, canceled or file changed"; //$NON-NLS-1$
+                    // При смене флагов BM рассчитывает контекст без этапа публикации в сборщике.
+                    // Штатный обработчик обновляет и запись BM, и индекс экспортных методов.
+                    try
+                    {
+                        new BslLightClusteringBuilderStateCallback().afterWriteNewResourceDescriptions(bsl);
+                    }
+                    finally
+                    {
+                        // Штатный updater выключает автообёртку в текущем потоке сборки.
+                        derived.enableAutoWrapping();
+                    }
+                    return "publication finished: saved=" + publishedEnvironments(project, models, fqn); //$NON-NLS-1$
+                });
+                Global.tempLog(LOG, "publish uri=" + uri + " result=" + read.value()); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+            catch (RuntimeException | LinkageError error)
+            {
+                Global.tempLogException(LOG, "publish failed for " + uri, error); //$NON-NLS-1$
+            }
+        }
+
+        private static Environments publishedEnvironments(IProject project, IBmModelManager models, String fqn)
+        {
+            return models.executeReadOnlyTask(project, transaction ->
+            {
+                BslContextDef saved = transaction.getTopObjectByFqn(fqn) instanceof ModuleContextDefIndex index
+                    ? index.getContextDef() : null;
+                return saved == null ? null : saved.getEnvironments();
+            });
         }
 
         private static Set<IFile> resolveModuleFiles(IProject project, IBmModelManager manager, Set<Long> moduleIds)
@@ -868,8 +947,9 @@ public final class BslXtextDocumentHook implements IStartup
                 });
                 return files == null ? Set.of() : files;
             }
-            catch (RuntimeException ignored)
+            catch (RuntimeException error)
             {
+                Global.tempLogException(LOG, "resolve failed for " + project.getName(), error); //$NON-NLS-1$
                 return Set.of();
             }
         }

@@ -176,6 +176,27 @@ final class IndexFreshness
         return REPAIR_REVISION.get();
     }
 
+    /** Переиндексация модулей выбранного объекта по команде «Очистить кэши». */
+    static boolean queueReindex(IProject project, IDerivedDataManager manager, Set<IFile> files)
+    {
+        try
+        {
+            FtsAccess access = FtsAccess.create();
+            var provider = Global.getOsgiService(ITextSearchIndexProvider.class);
+            var index = provider == null ? null : provider.get(project);
+            boolean supported = access != null && index != null && FtsAccess.isLocalIndex(index);
+            int contexts = supported ? access.enqueue(manager, List.copyOf(files)).size() : 0;
+            Global.tempLog(DIAGNOSTIC_LOG, "Переиндексация выбранного объекта: проект=" + project.getName()
+                + " модулей=" + files.size() + " поддерживается=" + supported + " контекстов=" + contexts);
+            return contexts > 0;
+        }
+        catch (ReflectiveOperationException | RuntimeException | LinkageError error)
+        {
+            Global.tempLogException(DIAGNOSTIC_LOG, "Не удалось запланировать переиндексацию в " + project.getName(), error);
+            return false;
+        }
+    }
+
     void watchSearch(int revision, BooleanSupplier isCurrent, IntConsumer onRepair)
     {
         searchRevision = revision;

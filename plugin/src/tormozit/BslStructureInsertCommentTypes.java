@@ -2668,10 +2668,6 @@ public final class BslStructureInsertCommentTypes
             return false;
         long version = PropertyDescriptions.version();
         FilledDescriptions cached = cacheKey == null ? null : FILLED_DESCRIPTIONS.get(cacheKey);
-        if (cached != null)
-            Global.tempLog("filled-descriptions-weak",
-                "cacheKey=" + cacheKey + " identity=" + (cached.types() == cacheTypes)
-                    + " version=" + version + " cachedVersion=" + cached.version());
         if (cached != null && cached.types() == cacheTypes && cached.version() == version)
         {
             for (FilledDescription part : cached.parts())
