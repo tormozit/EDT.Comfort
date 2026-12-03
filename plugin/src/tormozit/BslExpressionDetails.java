@@ -8,11 +8,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.regex.Pattern;
 
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.IStatus;
 import org.eclipse.core.runtime.Status;
 import org.eclipse.core.runtime.jobs.Job;
+import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.common.util.EMap;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.util.EcoreUtil;
@@ -28,6 +30,7 @@ import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import com._1c.g5.v8.dt.bsl.common.DefaultStringLiteralTextProvider;
 import com._1c.g5.v8.dt.bsl.model.BinaryExpression;
 import com._1c.g5.v8.dt.bsl.model.BinaryOperation;
+import com._1c.g5.v8.dt.bsl.model.BslContextDefMethod;
 import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.Expression;
 import com._1c.g5.v8.dt.bsl.model.FantomVariableOccurrence;
@@ -36,6 +39,8 @@ import com._1c.g5.v8.dt.bsl.model.Function;
 import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.IndexAccess;
 import com._1c.g5.v8.dt.bsl.model.Method;
+import com._1c.g5.v8.dt.bsl.model.Module;
+import com._1c.g5.v8.dt.bsl.model.ModuleType;
 import com._1c.g5.v8.dt.bsl.model.NumberLiteral;
 import com._1c.g5.v8.dt.bsl.model.ProposalElement;
 import com._1c.g5.v8.dt.bsl.model.ReturnStatement;
@@ -43,21 +48,28 @@ import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.StringLiteral;
 import com._1c.g5.v8.dt.bsl.model.Variable;
+import com._1c.g5.v8.dt.bsl.resource.BslEventsService;
 import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
 import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
 import com._1c.g5.v8.dt.bsl.typesystem.util.TypeSystemUtil;
 import com._1c.g5.v8.dt.core.platform.IConfigurationAware;
 import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
+import com._1c.g5.v8.dt.lcore.util.CaseInsensitiveString;
 import com._1c.g5.v8.dt.mcore.DerivedProperty;
 import com._1c.g5.v8.dt.mcore.Property;
 import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.util.Environments;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
+import com._1c.g5.v8.dt.metadata.mdclass.EventSubscription;
 
 /** Разделы описания выражения для обеих подсказок. Расчёт никогда не выполняется в потоке показа. */
 final class BslExpressionDetails
 {
     private static final String MARK = "data-comfort-expression-details"; //$NON-NLS-1$
+    private static final String SUBSCRIPTION_MARK = "data-comfort-subscription-handlers"; //$NON-NLS-1$
+    private static final String SUBSCRIPTION_LOG = "bsl-subscription-hint"; //$NON-NLS-1$
+    private static final Pattern HEADING = Pattern.compile(
+        "(?is)<div\\b[^>]*\\bclass\\s*=\\s*['\"][^'\"]*\\b(?:infocontrol-heading|contentassist-heading-content)\\b[^'\"]*['\"][^>]*>"); //$NON-NLS-1$
     private static final Map<Object, Request> REQUESTS = Collections.synchronizedMap(new WeakHashMap<>());
 
     private BslExpressionDetails() {}
@@ -67,10 +79,12 @@ final class BslExpressionDetails
         return !REQUESTS.isEmpty();
     }
 
-    private record Details(String type, String footer)
+    private record Details(String type, String footer, String subscriptions)
     {
-        boolean isEmpty() { return type.isEmpty() && footer.isEmpty(); }
+        boolean isEmpty() { return type.isEmpty() && footer.isEmpty() && subscriptions.isEmpty(); }
     }
+
+    private record HandlerTarget(URI moduleUri, String methodName) {}
 
     private static final class Request
     {
@@ -81,7 +95,7 @@ final class BslExpressionDetails
         final java.lang.ref.WeakReference<EObject> member;
         final int offset;
         final Set<org.eclipse.emf.common.util.URI> callingTargets = java.util.concurrent.ConcurrentHashMap.newKeySet();
-        volatile Details details = new Details("", ""); //$NON-NLS-1$
+        volatile Details details = new Details("", "", ""); //$NON-NLS-1$
 
         Request(Object index, long stamp, IXtextDocument document, ITextViewer viewer, EObject member, int offset)
         {
@@ -124,10 +138,18 @@ final class BslExpressionDetails
                 try (BslStructureInsertCommentTypes.InteractiveTypesScope ignored =
                     BslStructureInsertCommentTypes.interactiveTypes(() -> monitor.isCanceled() || stamp(document) != stamp))
                 {
+                    Set<HandlerTarget> targets = new LinkedHashSet<>();
                     Details details = ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
-                        stamp(document) == stamp ? describe(resource, member, offset, request) : null);
+                        stamp(document) == stamp ? describe(resource, member, offset, request, targets) : null);
+                    Global.tempLog(SUBSCRIPTION_LOG, "source=" + document.getResourceURI() + " offset=" + offset
+                        + " member=" + (member == null ? "-" : member.getClass().getSimpleName())
+                        + " targets=" + targets); //$NON-NLS-1$
                     if (details == null || stamp(document) != stamp || REQUESTS.get(input) != request)
                         return Status.OK_STATUS;
+                    String subscriptions = subscriptionLinks(document, viewer, targets, monitor);
+                    if (monitor.isCanceled() || stamp(document) != stamp || REQUESTS.get(input) != request)
+                        return Status.OK_STATUS;
+                    details = new Details(details.type(), details.footer(), subscriptions);
                     request.details = details;
                     if (!details.isEmpty() && !display.isDisposed())
                         display.asyncExec(() -> {
@@ -194,9 +216,13 @@ final class BslExpressionDetails
             return html;
         if (html == null)
             html = IrBslHoverHtml.readHtml(input);
-        if (html == null || html.contains(MARK))
+        if (html == null)
             return html;
         Details details = request.details;
+        if (!details.subscriptions().isEmpty() && !html.contains(SUBSCRIPTION_MARK))
+            html = insertSubscriptionLinks(html, details.subscriptions());
+        if (html.contains(MARK))
+            return html;
         if (!details.type().isEmpty())
             html = withComputedType(html, details.type());
         if (details.footer().isEmpty())
@@ -206,14 +232,26 @@ final class BslExpressionDetails
         return end < 0 ? html + block : html.substring(0, end) + block + html.substring(end);
     }
 
+    private static String insertSubscriptionLinks(String html, String links)
+    {
+        String block = "<div " + SUBSCRIPTION_MARK + ">Обработчик для: " + links + "</div>"; //$NON-NLS-1$
+        int insert = html.indexOf("<div class=\"hover-content\">"); //$NON-NLS-1$
+        if (insert < 0)
+        {
+            var heading = HEADING.matcher(html);
+            int end = heading.find() ? html.indexOf("</div>", heading.end()) : -1; //$NON-NLS-1$
+            insert = end < 0 ? html.lastIndexOf("</body>") : end + "</div>".length(); //$NON-NLS-1$
+        }
+        String result = insert < 0 ? html + block : html.substring(0, insert) + block + html.substring(insert);
+        return MetadataTypeMenu.style(result);
+    }
+
     /** Одна разметка типа для обеих подсказок: штатный префикс перед именем члена. */
     private static String withComputedType(String html, String typeHtml)
     {
         String type = "<div " + MARK + "-type><b>Тип</b>: " + typeHtml + "</div>";
         // Те же заголовки EDT, что использует IrBslHoverHtml.findHeadingTextInsertOffset.
-        var heading = java.util.regex.Pattern.compile(
-            "(?is)<div\\b[^>]*\\bclass\\s*=\\s*['\"][^'\"]*\\b(?:infocontrol-heading|contentassist-heading-content)\\b[^'\"]*['\"][^>]*>")
-            .matcher(html);
+        var heading = HEADING.matcher(html);
         int insert = -1;
         int prefixStart = -1;
         int prefixEnd = -1;
@@ -280,7 +318,8 @@ final class BslExpressionDetails
         return html;
     }
 
-    private static Details describe(XtextResource resource, EObject member, int offset, Request request)
+    private static Details describe(XtextResource resource, EObject member, int offset, Request request,
+        Set<HandlerTarget> targets)
     {
         if (resource == null || resource.getContents().isEmpty())
             return null;
@@ -302,6 +341,7 @@ final class BslExpressionDetails
         List<TypeItem> describedTypes = new ArrayList<>();
         for (EObject object : members)
         {
+            collectHandlerTargets(object, resource, targets);
             int position = offset;
             if (object instanceof FantomVariableOccurrence occurrence)
             {
@@ -366,15 +406,118 @@ final class BslExpressionDetails
         // Без разрешения typeItemsHtml не видит имён и подсказка остаётся со штатным типом.
         List<TypeItem> resolvedTypes = new ArrayList<>();
         for (TypeItem item : describedTypes)
-            resolvedTypes.add(item == null ? null
-                : (TypeItem)(item.eIsProxy() ? EcoreUtil.resolve(item, resource) : item));
+            resolvedTypes.add(ForeignModuleModel.resolveForHint(item, resource) instanceof TypeItem resolved ? resolved : item);
         String typeHtml = BslExpectedTypePremiums.typeItemsHtml(resource, resolvedTypes);
         String type = typeHtml == null || typeHtml.isBlank() ? "" : typeHtml;
         if (!indexes.isEmpty())
             attribute(html, "Индексы", String.join(" ", indexes.stream().map(value -> "[" + value + "]").toList())); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
         if (!hints.isEmpty())
             attribute(html, "Подсказка", String.join("\n", hints)); //$NON-NLS-1$ //$NON-NLS-2$
-        return new Details(type, html.toString());
+        return new Details(type, html.toString(), ""); //$NON-NLS-1$
+    }
+
+    private static void collectHandlerTargets(EObject object, XtextResource context, Set<HandlerTarget> targets)
+    {
+        if (object instanceof Invocation invocation)
+            object = invocation.getMethodAccess();
+        if (object instanceof StaticFeatureAccess access)
+        {
+            for (FeatureEntry entry : access.getFeatureEntries())
+                addHandlerTarget(entry.getFeature(), context, targets);
+        }
+        else if (object instanceof DynamicFeatureAccess access)
+        {
+            for (FeatureEntry entry : access.getFeatureEntries())
+                addHandlerTarget(entry.getFeature(), context, targets);
+        }
+        else
+            addHandlerTarget(object, context, targets);
+    }
+
+    private static void addHandlerTarget(EObject object, XtextResource context, Set<HandlerTarget> targets)
+    {
+        URI uri;
+        String name;
+        if (object instanceof Method method && method.eResource() != null)
+        {
+            Module module = EcoreUtil2.getContainerOfType(method, Module.class);
+            if (module == null || module.getModuleType() != ModuleType.COMMON_MODULE)
+                return;
+            uri = method.eResource().getURI();
+            name = method.getName();
+        }
+        else if (object instanceof BslContextDefMethod exported && !exported.eIsProxy())
+        {
+            uri = exported.getSourceUri();
+            name = exported.getName();
+        }
+        else
+            return;
+        if (uri != null && uri.isRelative() && context.getURI() != null)
+            uri = uri.resolve(context.getURI());
+        if (ForeignModuleModel.isBslResource(uri) && name != null)
+            targets.add(new HandlerTarget(uri.trimFragment(), name));
+    }
+
+    /** Поставщик EDT может открыть транзакцию БМ, поэтому обращаемся к нему только из фонового задания. */
+    private static String subscriptionLinks(IXtextDocument document, ITextViewer viewer, Set<HandlerTarget> targets,
+        IProgressMonitor monitor)
+    {
+        Set<EventSubscription> subscriptions = new LinkedHashSet<>();
+        for (HandlerTarget target : targets)
+        {
+            if (monitor.isCanceled())
+                break;
+            try
+            {
+                List<EventSubscription> matches;
+                if (target.moduleUri().equals(document.getResourceURI()))
+                    matches = ContentAssistSessionReloader.readOnlyPeekAst(document,
+                        resource -> findSubscriptions(resource, target));
+                else
+                {
+                    var file = ForeignModuleModel.fileOf(target.moduleUri());
+                    matches = file == null ? null : ForeignModuleModel.read(target.moduleUri(), file, null,
+                        resource -> resource instanceof XtextResource xtext ? findSubscriptions(xtext, target) : null)
+                        .value();
+                }
+                Global.tempLog(SUBSCRIPTION_LOG, "module=" + target.moduleUri() + " method=" + target.methodName()
+                    + " matches=" + (matches == null ? "no-model" : matches.size())); //$NON-NLS-1$
+                if (matches != null)
+                    subscriptions.addAll(matches);
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                Global.tempLogException(SUBSCRIPTION_LOG, target.toString(), failure);
+            }
+        }
+        if (subscriptions.isEmpty())
+            return ""; //$NON-NLS-1$
+        var editor = SmartContentAssistProcessor.resolveEditorForLiteralAudit(viewer);
+        List<String> links = new ArrayList<>();
+        for (EventSubscription subscription : subscriptions)
+        {
+            String fullName = GetRef.eObjectToFullName(subscription);
+            if (fullName == null && subscription.getName() != null)
+                fullName = "ПодпискаНаСобытие." + subscription.getName(); //$NON-NLS-1$
+            Global.tempLog(SUBSCRIPTION_LOG, "link=" + fullName + " menuContext=" + (editor != null)); //$NON-NLS-1$
+            if (fullName != null)
+                links.add(MetadataTypeMenu.objectLink(subscription, fullName, editor));
+        }
+        return String.join(", ", links); //$NON-NLS-1$
+    }
+
+    private static List<EventSubscription> findSubscriptions(XtextResource resource, HandlerTarget target)
+    {
+        if (resource == null || !(BslNodeLookup.rootAst(resource) instanceof Module module)
+            || module.getModuleType() != ModuleType.COMMON_MODULE)
+            return List.of();
+        BslEventsService events = resource.getResourceServiceProvider().get(BslEventsService.class);
+        var handlers = events.getEventHandlersContainer(module).get(new CaseInsensitiveString(target.methodName()));
+        if (handlers == null)
+            return List.of();
+        return handlers.stream().filter(EventSubscription.class::isInstance)
+            .map(EventSubscription.class::cast).toList();
     }
 
     private static void attribute(StringBuilder html, String title, String text)
@@ -401,7 +544,7 @@ final class BslExpressionDetails
     {
         if (!(property instanceof DerivedProperty derived) || derived.getSource() == null)
             return null;
-        EObject source = EcoreUtil.resolve(derived.getSource(), resource);
+        EObject source = ForeignModuleModel.resolveForHint(derived.getSource(), resource);
         // Тот же источник DerivedProperty, что используется для перехода в метаданные.
         Object tooltip = Global.invoke(source, "getToolTip"); //$NON-NLS-1$
         if (!(tooltip instanceof EMap<?, ?> map) || map.isEmpty())

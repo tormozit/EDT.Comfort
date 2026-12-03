@@ -1,7 +1,9 @@
 package tormozit;
 
-import java.util.Locale;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Iterator;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
@@ -32,6 +34,7 @@ import org.eclipse.jface.text.source.projection.ProjectionAnnotationModel;
 import org.eclipse.jface.text.source.projection.ProjectionViewer;
 import org.eclipse.xtext.nodemodel.ICompositeNode;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
+import org.eclipse.xtext.ui.editor.folding.FoldedPosition;
 import org.eclipse.swt.widgets.Composite;
 import org.eclipse.swt.widgets.Button;
 
@@ -271,11 +274,88 @@ public final class BslEditorFoldingHook
                 java.util.Collection<org.eclipse.xtext.ui.editor.folding.FoldedPosition> positions =
                     (java.util.Collection<org.eclipse.xtext.ui.editor.folding.FoldedPosition>) filter.invoke(target, calculated.positions);
                 Annotation[] removed = (Annotation[]) merge.invoke(target, positions, model);
-                update.invoke(target, false, model, positions, removed);
+                Annotation[] deletions = retainExpandedEndRegions(doc, model, positions, removed);
+                update.invoke(target, false, model, positions, deletions);
             }
             catch (ReflectiveOperationException | RuntimeException e)
             {
             }
+        }
+
+        /** Замена развёрнутой области заставляет JFace повторно показать и скрыть вложенные свёртки. */
+        private static Annotation[] retainExpandedEndRegions(IDocument doc, ProjectionAnnotationModel model,
+            Collection<FoldedPosition> additions, Annotation[] removed)
+        {
+            if (removed.length == 0 || additions.isEmpty())
+                return removed;
+
+            int length = doc.getLength();
+            int tailStart = length;
+            try
+            {
+                while (tailStart > 0 && Character.isWhitespace(doc.getChar(tailStart - 1)))
+                    tailStart--;
+            }
+            catch (BadLocationException e)
+            {
+                return removed;
+            }
+            if (tailStart == length || tailStart == 0)
+                return removed;
+
+            var deletions = new ArrayList<Annotation>(removed.length);
+            for (Annotation annotation : removed)
+            {
+                Position position = model.getPosition(annotation);
+                if (annotation instanceof ProjectionAnnotation projection && !projection.isCollapsed()
+                    && position instanceof FoldedPosition existing && !existing.isDeleted()
+                    && retainMatchingEndRegion(existing, additions, tailStart, length))
+                    continue;
+                deletions.add(annotation);
+            }
+            return deletions.size() == removed.length ? removed : deletions.toArray(Annotation[]::new);
+        }
+
+        private static boolean retainMatchingEndRegion(FoldedPosition existing, Collection<FoldedPosition> additions,
+            int tailStart, int documentLength)
+        {
+            int offset = existing.getOffset();
+            int previousLength = existing.getLength();
+            int previousEnd = offset + previousLength;
+            if (offset >= tailStart || previousEnd < tailStart || previousEnd > documentLength)
+                return false;
+
+            FoldedPosition match = null;
+            for (FoldedPosition candidate : additions)
+            {
+                int candidateLength = candidate.getLength();
+                int candidateEnd = offset + candidateLength;
+                if (candidate.getClass() != existing.getClass() || candidate.getOffset() != offset
+                    || candidateLength == previousLength || candidateEnd < tailStart || candidateEnd > documentLength)
+                    continue;
+
+                // Используем то же равенство позиций, что и штатное слияние, с новой длиной области.
+                existing.setLength(candidateLength);
+                boolean sameRegion;
+                try
+                {
+                    sameRegion = existing.equals(candidate);
+                }
+                finally
+                {
+                    existing.setLength(previousLength);
+                }
+                if (sameRegion)
+                {
+                    if (match != null)
+                        return false;
+                    match = candidate;
+                }
+            }
+            if (match == null || !additions.remove(match))
+                return false;
+            existing.setLength(match.getLength());
+            return true;
         }
 
         private record Calculation(long stamp, java.util.Collection<org.eclipse.xtext.ui.editor.folding.FoldedPosition> positions) {}

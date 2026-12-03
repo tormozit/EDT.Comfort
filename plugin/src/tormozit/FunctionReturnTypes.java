@@ -190,7 +190,8 @@ final class FunctionReturnTypes
             ((InternalEObject)type).eSetProxyURI(uri);
             try
             {
-                var resolved = EcoreUtil.resolve(type, context);
+                var resolved = ForeignModuleModel.isBslResource(uri)
+                    ? ForeignModuleModel.peekObject(uri, context.eResource()) : EcoreUtil.resolve(type, context);
                 if (!(resolved instanceof TypeItem item) || item.eIsProxy())
                 {
                     return List.of();
@@ -1448,7 +1449,15 @@ final class FunctionReturnTypes
                         TypeItem resolved = item;
                         if (item != null && item.eIsProxy())
                         {
-                            if (target.exported().eResource() != null)
+                            URI origin = EcoreUtil.getURI(item);
+                            if (origin.isRelative())
+                                origin = origin.resolve(target.module());
+                            if (ForeignModuleModel.isBslResource(origin))
+                            {
+                                if (ForeignModuleModel.readObject(origin) instanceof TypeItem ready)
+                                    resolved = ready;
+                            }
+                            else if (target.exported().eResource() != null)
                                 resolved = (TypeItem)EcoreUtil.resolve(item, target.exported());
                             else
                             {
@@ -1885,7 +1894,8 @@ final class FunctionReturnTypes
                 String name = null;
                 try
                 {
-                    org.eclipse.emf.ecore.EObject object = set != null ? set.getEObject(uri, true) : null;
+                    org.eclipse.emf.ecore.EObject object = ForeignModuleModel.isBslResource(uri)
+                        ? ForeignModuleModel.readObject(uri) : set != null ? set.getEObject(uri, true) : null;
                     name = object instanceof TypeItem type ? typeName(type) : null;
                 }
                 catch (RuntimeException error)

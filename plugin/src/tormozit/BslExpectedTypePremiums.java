@@ -2208,7 +2208,7 @@ final class BslExpectedTypePremiums
         for (TypeItem item : types)
         {
             EObject loaded = item != null && item.eIsProxy() && READ_RESOURCE.get() != null
-                ? EcoreUtil.resolve(item, READ_RESOURCE.get()) : item;
+                ? ForeignModuleModel.resolveForHint(item, READ_RESOURCE.get()) : item;
             if (loaded instanceof Type type && !type.eIsProxy() && type.isSysEnum())
                 return true;
         }
@@ -2219,7 +2219,7 @@ final class BslExpectedTypePremiums
     {
         if (item == null)
             return null;
-        EObject resolved = item.eIsProxy() ? EcoreUtil.resolve(item, resource) : item;
+        EObject resolved = ForeignModuleModel.resolveForHint(item, resource);
         return resolved instanceof Type type && !type.eIsProxy() ? type : null;
     }
 
@@ -3008,7 +3008,7 @@ final class BslExpectedTypePremiums
             var description = provider != null ? provider.getEObjectDescription(name) : null;
             EObject object = description != null ? description.getEObjectOrProxy() : null;
             if (object != null && object.eIsProxy())
-                object = EcoreUtil.resolve(object, resource);
+                object = ForeignModuleModel.resolveForHint(object, resource);
             return object instanceof Type type && !type.eIsProxy() ? type : null;
         }
         catch (RuntimeException e)
@@ -3699,7 +3699,7 @@ final class BslExpectedTypePremiums
                 String itemName = typeName(item);
                 if (!itemName.isEmpty() && !seenNames.add(itemName.toLowerCase(Locale.ROOT)))
                     continue;
-                TypeItem resolved = (TypeItem)EcoreUtil.resolve(item, resource);
+                TypeItem resolved = (TypeItem)ForeignModuleModel.resolveForHint(item, resource);
                 Object reference = Global.invoke(provider, "convertTypeItemToReference", //$NON-NLS-1$
                     resolved, resource, Boolean.TRUE, version, Boolean.FALSE);
                 if (reference == null)
@@ -5705,7 +5705,7 @@ final class BslExpectedTypePremiums
     {
         if (item != null && item.eIsProxy() && READ_RESOURCE.get() != null)
         {
-            EObject resolved = EcoreUtil.resolve(item, READ_RESOURCE.get());
+            EObject resolved = ForeignModuleModel.resolveForHint(item, READ_RESOURCE.get());
             if (resolved instanceof TypeItem loaded)
                 item = loaded;
         }

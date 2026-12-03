@@ -80,6 +80,8 @@ import org.eclipse.swt.widgets.TabFolder;
 import org.eclipse.swt.widgets.TabItem;
 import org.eclipse.swt.widgets.Text;
 import org.eclipse.swt.widgets.TypedListener;
+import org.eclipse.text.edits.MultiTextEdit;
+import org.eclipse.text.edits.ReplaceEdit;
 import org.eclipse.text.edits.TextEdit;
 import org.eclipse.ui.IStartup;
 import org.eclipse.ui.IWorkbenchPage;
@@ -302,7 +304,20 @@ public final class BslFormatterHook implements IStartup
         static TextEdit begin(IDocument document, TextEdit edit)
         {
             StockTiming timing = STOCK_TIMING.get();
-            if (timing == null || !timing.wholeModule || edit.getChildrenSize() < 2)
+            if (timing == null)
+                return edit;
+            if (timing.normalizeModuleEnd)
+            {
+                try
+                {
+                    mergeModuleEnd(document, edit);
+                }
+                catch (BadLocationException e)
+                {
+                    // При недоступном диапазоне применяем исходные правки форматера.
+                }
+            }
+            if (!timing.wholeModule || edit.getChildrenSize() < 2)
                 return edit;
             long started = System.nanoTime();
             preparePendingHook(document);
@@ -525,6 +540,63 @@ public final class BslFormatterHook implements IStartup
 
     }
 
+    /** Нормализует конец модуля в том же наборе правок, который применяет EDT. */
+    private static void mergeModuleEnd(IDocument document, TextEdit edit) throws BadLocationException
+    {
+        if (!(edit instanceof MultiTextEdit))
+            return;
+
+        int length = document.getLength();
+        int end = length;
+        while (end > 0 && Character.isWhitespace(document.getChar(end - 1)))
+            end--;
+        if (end == 0)
+            return;
+
+        String delimiter = lineDelimiter(document, document.getLineOfOffset(end - 1));
+        TextEdit[] children = edit.getChildren();
+        int tailOffset = end;
+        int firstTailEdit = children.length;
+        while (firstTailEdit > 0)
+        {
+            TextEdit child = children[firstTailEdit - 1];
+            if (child.getOffset() < tailOffset && child.getExclusiveEnd() <= tailOffset)
+                break;
+            if (!(child instanceof ReplaceEdit) || child.hasChildren())
+                return;
+            tailOffset = child.getOffset() < tailOffset ? child.getOffset() : tailOffset;
+            firstTailEdit--;
+        }
+
+        String originalTail = document.get(tailOffset, length - tailOffset);
+        StringBuilder formattedTail = new StringBuilder(originalTail);
+        for (int i = children.length - 1; i >= firstTailEdit; i--)
+        {
+            ReplaceEdit child = (ReplaceEdit) children[i];
+            formattedTail.replace(child.getOffset() - tailOffset, child.getExclusiveEnd() - tailOffset, child.getText());
+        }
+        int lastContent = formattedTail.length();
+        while (lastContent > 0 && Character.isWhitespace(formattedTail.charAt(lastContent - 1)))
+            lastContent--;
+        if (lastContent == 0 && tailOffset == 0)
+            return;
+
+        // Сохраняем пробелы на последней строке, меняем только разделитель и строки после него.
+        int suffixStart = lastContent;
+        while (suffixStart < formattedTail.length() && formattedTail.charAt(suffixStart) != '\r'
+            && formattedTail.charAt(suffixStart) != '\n')
+            suffixStart++;
+        String normalized = formattedTail.substring(0, suffixStart) + delimiter;
+        if (normalized.contentEquals(formattedTail))
+            return;
+
+        Edit replacement = trimReplacement(tailOffset, originalTail, normalized);
+        for (int i = children.length - 1; i >= firstTailEdit; i--)
+            edit.removeChild(i);
+        if (replacement.length() > 0 || !replacement.text().isEmpty())
+            edit.addChild(new ReplaceEdit(replacement.offset(), replacement.length(), replacement.text()));
+    }
+
     private static final class StockTiming
     {
         private final long started = System.nanoTime();
@@ -537,6 +609,7 @@ public final class BslFormatterHook implements IStartup
         private String rangePath = "stock"; //$NON-NLS-1$
         private boolean rangeActive;
         private int skippedMethods;
+        private boolean normalizeModuleEnd;
 
         StockTiming(boolean selectedBlock, boolean wholeModule)
         {
@@ -948,9 +1021,9 @@ public final class BslFormatterHook implements IStartup
             options.compressBlankLines = reader.ownBoolean(KEY_COMPRESS_BLANK_LINES, DEFAULT_COMPRESS_BLANK_LINES);
             options.keepInvocation = reader.ownBoolean(KEY_KEEP_INVOCATION, DEFAULT_KEEP_INVOCATION);
             options.andOrTree = reader.ownBoolean(KEY_AND_OR_TREE, DEFAULT_AND_OR_TREE);
+            options.formattingOn = reader.stockBoolean("formattingOn", true); //$NON-NLS-1$
             if (options.hasCustomFormatting())
             {
-                options.formattingOn = reader.stockBoolean("formattingOn", true); //$NON-NLS-1$
                 options.margin = reader.stockInteger("printMarginColumn", 120); //$NON-NLS-1$
                 options.tabWidth = Math.max(1, reader.stockInteger("tabWidth", 4)); //$NON-NLS-1$
                 options.spacesForTabs = reader.stockBoolean("spacesForTabs", false); //$NON-NLS-1$
@@ -1082,12 +1155,6 @@ public final class BslFormatterHook implements IStartup
 
         private void format(IXtextDocument document, IRegion region, FormatTiming timing, Options options)
         {
-            if (!options.hasCustomFormatting())
-            {
-                timing.stage("stockOnly"); //$NON-NLS-1$
-                formatStock(document, region, false, false);
-                return;
-            }
             long started = System.nanoTime();
             if (!options.formattingOn)
             {
@@ -1130,9 +1197,15 @@ public final class BslFormatterHook implements IStartup
             StringBuilder log = new StringBuilder();
             try
             {
+                log.append("lines=").append(startLine + 1).append('-').append(endLine + 1); //$NON-NLS-1$
+                if (!options.hasCustomFormatting())
+                {
+                    timing.stage("stockOnly"); //$NON-NLS-1$
+                    formatStock(document, region, false, false, true);
+                    return;
+                }
                 timing.stage("treeBefore"); //$NON-NLS-1$
                 String problem = treeProblem(document, startLine, endLine);
-                log.append("lines=").append(startLine + 1).append('-').append(endLine + 1); //$NON-NLS-1$
                 // Штатный пропускает только узлы с ошибкой, остальное (в т.ч. «;» в конце) форматирует.
                 boolean stockFormatted = problem == null || problem.startsWith(SYNTAX_ERROR);
                 if (stockFormatted)
@@ -1140,7 +1213,7 @@ public final class BslFormatterHook implements IStartup
                     if (problem != null)
                         log.append(" before=").append(problem); //$NON-NLS-1$
                     timing.stage("stock"); //$NON-NLS-1$
-                    formatStock(document, region, selectedBlock, wholeModule);
+                    formatStock(document, region, selectedBlock, wholeModule, true);
                     timing.stage("treeAfter"); //$NON-NLS-1$
                     problem = treeProblem(document, startLine, document.getNumberOfLines() - 1 - linesAfter);
                     log.append(" stock=done"); //$NON-NLS-1$
@@ -1190,8 +1263,15 @@ public final class BslFormatterHook implements IStartup
 
         private void formatStock(IDocument document, IRegion region, boolean selectedBlock, boolean wholeModule)
         {
+            formatStock(document, region, selectedBlock, wholeModule, false);
+        }
+
+        private void formatStock(IDocument document, IRegion region, boolean selectedBlock, boolean wholeModule,
+            boolean normalizeModuleEnd)
+        {
             StockTiming previous = STOCK_TIMING.get();
             StockTiming timing = new StockTiming(selectedBlock, wholeModule);
+            timing.normalizeModuleEnd = normalizeModuleEnd;
             STOCK_TIMING.set(timing);
             try
             {
@@ -1450,6 +1530,9 @@ public final class BslFormatterHook implements IStartup
         boolean reindent, boolean continuationShift, boolean stockFormatted) throws BadLocationException
     {
         long started = System.nanoTime();
+        // Последняя пустая строка представляет разделитель файла, который уже обработал штатный набор правок.
+        if (endLine > startLine && endLine == document.getNumberOfLines() - 1 && document.getLineLength(endLine) == 0)
+            endLine--;
         BslTextFormatter.Settings settings = new BslTextFormatter.Settings();
         settings.reindent = reindent;
         settings.continuationShift = continuationShift;

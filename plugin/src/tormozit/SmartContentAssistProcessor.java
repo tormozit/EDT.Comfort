@@ -519,7 +519,7 @@ public class SmartContentAssistProcessor implements IContentAssistProcessor
 
     /** Результат фонового расчёта вместе с контекстом, для которого он посчитан. */
     private record BackgroundStock(int dot, int gen, String receiver, ICompletionProposal[] list,
-        java.util.Map<Object, Object> dataEvents, long dependencyRevision)
+        java.util.Map<Object, Object> dataEvents, long dependencyRevision, boolean refined)
     {}
 
     private Job memberStockBackgroundJob;
@@ -3952,7 +3952,7 @@ return;
         if (stock.dependencyRevision() != FunctionReturnTypes.localContextRevision(viewer.getDocument()))
             return false;
         publishMemberStock(viewer, stock.dot(), stock.gen(), stock.receiver(), stock.list(),
-            stock.dataEvents());
+            stock.dataEvents(), stock.refined());
         return hasMemberStock(dot);
     }
 
@@ -10422,7 +10422,7 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                 // Дождавшись замка, считать уже незачем, если контекст сменился.
                 DELEGATE_STALE_CHECK.set(() -> contextGen != memberStockContextGen);
                 BslExpectedTypePremiums.beginInitialContextRead();
-                try
+                try (var external = new BslStructureInsertCommentTypes.ExportedMemberTypesPreparation())
                 {
                     uiBlockLog("memberStock.bg.run", "dot=" + dotContextKey); //$NON-NLS-1$ //$NON-NLS-2$
                     ICompletionProposal[] raw = EMPTY;
@@ -10489,7 +10489,7 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                         // ограниченные повторы, что и для пустого ответа EDT.
                         if (containsOnlyTemplateProposals(raw))
                             raw = EMPTY;
-                        if (raw != null && raw.length > 0)
+                        if (raw != null && (raw.length > 0 || external.hasSources()))
                             break;
                         // Пусто — значит разбор ещё не догнал текст (типичный случай сразу после
                         // набранной точки: тип локальной переменной ещё не выведен). Повторять
@@ -10510,11 +10510,57 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                             }
                         }
                     }
-                    // Метку «идёт расчёт для этой точки» снимаем в любом исходе, иначе после
-                    // неудачи повторный расчёт для той же точки уже не запустится.
-                    if (memberStockBackgroundGen == contextGen
-                        && memberStockBackgroundDot == dotContextKey)
-                        memberStockBackgroundDot = -1;
+                    boolean refine = raw != null && external.hasSources();
+                    if (refine)
+                    {
+                        if (raw.length > 0)
+                            publish(raw, dataEvents, false);
+                        java.util.function.BooleanSupplier stale = () -> monitor.isCanceled()
+                            || memberStockBackgroundDot != dotContextKey || contextGen != memberStockContextGen
+                            || dependencyRevision != FunctionReturnTypes.localContextRevision(doc);
+                        try
+                        {
+                            external.prepare(stale);
+                            for (int attempt = 1; attempt <= MEMBER_STOCK_BG_ATTEMPTS; attempt++)
+                            {
+                                if (stale.getAsBoolean())
+                                    return Status.CANCEL_STATUS;
+                                ICompletionProposal[] enriched = ContentAssistSessionReloader.withMemberModelReady(
+                                    (IXtextDocument)doc, probeOffset, stale, () -> BslDataEventGuard.runIsolated(
+                                        () -> computeMemberStockViaSelectionProxy(viewer, probeOffset)));
+                                dataEvents = BslDataEventGuard.drainIsolated(doc);
+                                if (stale.getAsBoolean())
+                                    return Status.CANCEL_STATUS;
+                                boolean templates = containsOnlyTemplateProposals(enriched);
+                                uiBlockLog("memberStock.bg.refineAttempt", "dot=" + dotContextKey + " attempt=" + attempt
+                                    + " n=" + (enriched == null ? -1 : enriched.length) + " templates=" + templates);
+                                if (enriched == null)
+                                    break;
+                                if (enriched.length > 0 && !templates)
+                                {
+                                    publish(enriched, dataEvents, true);
+                                    return Status.OK_STATUS;
+                                }
+                                // Открытие окна из готового списка тоже сбрасывает режим EDT.
+                                if (attempt < MEMBER_STOCK_BG_ATTEMPTS)
+                                    Thread.sleep(MEMBER_STOCK_BG_RETRY_MS);
+                            }
+                        }
+                        catch (InterruptedException interrupted)
+                        {
+                            Thread.currentThread().interrupt();
+                            return Status.CANCEL_STATUS;
+                        }
+                        catch (RuntimeException | LinkageError failure)
+                        {
+                            BslDataEventGuard.drainIsolated(doc);
+                            if (stale.getAsBoolean() || isCanceledByNewerRequest(failure))
+                                return Status.CANCEL_STATUS;
+                            uiBlockLogThrowable("memberStock.bg.refineError", failure);
+                        }
+                        if (raw.length > 0)
+                            return Status.OK_STATUS;
+                    }
                     if (raw == null)
                     {
                         uiBlockLog("memberStock.bg.lockBusyGiveUp", "dot=" + dotContextKey); //$NON-NLS-1$ //$NON-NLS-2$
@@ -10527,30 +10573,31 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                                 contextReceiver));
                         return Status.CANCEL_STATUS;
                     }
-                    final ICompletionProposal[] result = raw;
-                    BslExpectedTypePremiums.prepareInitialPremiums(doc, probeOffset, result, choiceProject);
-                    final java.util.Map<Object, Object> events = dataEvents;
-                    // Результат кладём в поля до постановки в UI: пока Display занят
-                    // подсветкой, asyncExec стоит секундами (лог 11.09.2026: probe n=5 в 00:19:00,
-                    // show в 00:19:10). Показ — тот же Paint+timerExec(0), что у списка слов.
-                    backgroundStock = new BackgroundStock(dotContextKey, contextGen, contextReceiver,
-                        result, events, dependencyRevision);
-                    runWordListOnUi(viewer, display, "member", //$NON-NLS-1$
-                        () ->
-                        {
-                            if (dependencyRevision == FunctionReturnTypes.localContextRevision(doc))
-                                publishMemberStock(viewer, dotContextKey, contextGen, contextReceiver, result, events);
-                        });
+                    publish(raw, dataEvents, false);
                     return Status.OK_STATUS;
                 }
                 finally
                 {
+                    if (memberStockBackgroundGen == contextGen && memberStockBackgroundDot == dotContextKey)
+                        memberStockBackgroundDot = -1;
                     BslExpectedTypePremiums.endInitialContextRead();
                     DELEGATE_STALE_CHECK.remove();
                     BslXtextDocumentHook.markAssistBackground(false);
                     restoreAssistWorkerPriority(worker, workerPriority);
                     DELEGATE_LOCK_WAIT_BG.remove();
                 }
+            }
+
+            private void publish(ICompletionProposal[] result, java.util.Map<Object, Object> events, boolean refined)
+            {
+                BslExpectedTypePremiums.prepareInitialPremiums(doc, probeOffset, result, choiceProject);
+                backgroundStock = new BackgroundStock(dotContextKey, contextGen, contextReceiver,
+                    result, events, dependencyRevision, refined);
+                uiBlockLog("memberStock.bg.result", "dot=" + dotContextKey + " n=" + result.length + " refined=" + refined);
+                runWordListOnUi(viewer, display, "member", () -> {
+                    if (dependencyRevision == FunctionReturnTypes.localContextRevision(doc))
+                        publishMemberStock(viewer, dotContextKey, contextGen, contextReceiver, result, events, refined);
+                });
             }
         };
         job.setSystem(true);
@@ -10613,7 +10660,7 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
      */
     private void publishMemberStock(ITextViewer viewer, int dotContextKey, int contextGen,
                                     String contextReceiver, ICompletionProposal[] result,
-                                    java.util.Map<Object, Object> dataEvents)
+                                    java.util.Map<Object, Object> dataEvents, boolean refined)
     {
         // Поколение контекста результат больше не бракует: годность решает живой контекст
         // (точка и получатель проверяются ниже). По поколению выбрасывался уже посчитанный
@@ -10678,11 +10725,18 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
             BslDataEventGuard.mergeIntoReal(liveDoc, dataEvents);
         }
         int prev = memberStockFullListDot == dotContextKey ? memberStockFullList.length : 0;
-        if (result.length <= prev)
+        if (refined && prev > 0)
+        {
+            memberStockFullList = unwrapProposals(result);
+        }
+        else if (result.length <= prev)
         {
             return;
         }
-        captureMemberStockFullList(result, dotContextKey);
+        else
+        {
+            captureMemberStockFullList(result, dotContextKey);
+        }
         if (memberStockFullListDot == dotContextKey)
             memberStockFullListComplete = true;
         // Положить список в поле мало — его никто не спросит. Расчёт, уже сходивший к делегату

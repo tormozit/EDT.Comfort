@@ -869,10 +869,11 @@ public final class BslXtextDocumentHook implements IStartup
             IProgressMonitor monitor)
         {
             URI uri = URI.createPlatformResourceURI(file.getFullPath().toString(), true);
+            Activator.invalidatePreparedBslModule(uri);
             long stamp = file.getModificationStamp();
             try
             {
-                var read = ForeignModuleModel.read(uri, file, null, resource ->
+                var read = ForeignModuleModel.readFresh(uri, file, resource ->
                 {
                     if (!(resource instanceof BslResource bsl) || bsl.getParseResult() == null
                         || bsl.getParseResult().hasSyntaxErrors()

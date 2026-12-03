@@ -1547,6 +1547,42 @@ public class Activator extends AbstractUIPlugin
         return DocCommentLinks.member(types, name);
     }
 
+    record PreparedBslModule(XtextResource resource, String source) {}
+
+    /** Фоновая подготовка членов: та же связанная модель, что у ссылок «см.». */
+    static PreparedBslModule prepareBslModule(URI uri, org.eclipse.core.resources.IFile file, boolean loadMissing)
+    {
+        Resource nativeResource = DocCommentLinks.peekNativeResource(uri);
+        if (DocCommentLinks.ready(nativeResource))
+            return new PreparedBslModule((XtextResource)nativeResource, "edt");
+        XtextResource cached = DocCommentLinks.cachedResource(uri, file, nativeResource);
+        if (cached != null)
+            return new PreparedBslModule(cached, "cache");
+        if (!loadMissing || Display.getCurrent() != null || isPreparingBslModule())
+            return new PreparedBslModule(null, "miss");
+        PreparedBslModule prepared = rebuildBslModule(uri, file);
+        return prepared.resource() == null || DocCommentLinks.sameSource(nativeResource, prepared.resource())
+            ? prepared : new PreparedBslModule(null, "source-changed");
+    }
+
+    static boolean isPreparingBslModule()
+    {
+        return Boolean.TRUE.equals(DocCommentLinks.PREPARING.get())
+            || Thread.currentThread() instanceof com._1c.g5.v8.dt.bsl.resource.BslInnerProcessorThread;
+    }
+
+    /** Для уже инвалидированного контекста компиляции нужна свежая связанная модель. */
+    static PreparedBslModule rebuildBslModule(URI uri, org.eclipse.core.resources.IFile file)
+    {
+        DocCommentLinks.Model prepared = DocCommentLinks.load(uri, file);
+        return new PreparedBslModule(prepared == null ? null : prepared.resource(), "disk");
+    }
+
+    static void invalidatePreparedBslModule(URI uri)
+    {
+        DocCommentLinks.invalidateModel(uri);
+    }
+
     /**
      * Общий резолвер «см.»: настоящий BSL Method/FormalParam вместо проверки одного имени (#1026).
      * Точки входа подтверждены bsl.comment 6.1.0.v202605050943: проверка, гиперссылки,
@@ -1560,24 +1596,76 @@ public class Activator extends AbstractUIPlugin
         /** Готовых моделей целей: одна модель крупного модуля — единицы мегабайт. */
         private static final int MODELS_MAX = 64;
         /**
-         * Разобранные цели ссылок, LRU. Старшая запись вытесняется по одной, а не сбросом всей
-         * карты: сброс выбрасывал и только что открытые модули, и они грузились заново.
+         * Связанные модули, LRU. Мягкие ссылки позволяют освободить модели при нехватке кучи.
          */
-        private static final java.util.Map<URI, Model> MODELS =
+        private static final java.util.Map<URI, CachedModel> MODELS =
             java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<>(MODELS_MAX, 0.75f, true)
             {
                 private static final long serialVersionUID = 1L;
 
                 @Override
-                protected boolean removeEldestEntry(java.util.Map.Entry<URI, Model> eldest)
+                protected boolean removeEldestEntry(java.util.Map.Entry<URI, CachedModel> eldest)
                 {
                     return size() > MODELS_MAX;
                 }
             });
         private static final java.util.Set<URI> PENDING = java.util.concurrent.ConcurrentHashMap.newKeySet();
         private static final ThreadLocal<Boolean> PREPARING = new ThreadLocal<>();
+        private static long modelsRevision;
 
-        private record Model(long stamp, XtextResource resource) {}
+        private record Model(long stamp, long revision, XtextResource resource) {}
+
+        private record CachedModel(long stamp, java.lang.ref.SoftReference<XtextResource> resource) {}
+
+        private static long modelsRevision()
+        {
+            synchronized (MODELS)
+            {
+                return modelsRevision;
+            }
+        }
+
+        private static void invalidateModels()
+        {
+            synchronized (MODELS)
+            {
+                modelsRevision++;
+                MODELS.clear();
+            }
+        }
+
+        private static void invalidateModel(URI uri)
+        {
+            synchronized (MODELS)
+            {
+                modelsRevision++;
+                MODELS.remove(uri.trimFragment());
+            }
+        }
+
+        private static boolean rememberModel(URI uri, Model model)
+        {
+            synchronized (MODELS)
+            {
+                if (model.revision() != modelsRevision)
+                    return false;
+                MODELS.put(uri, new CachedModel(model.stamp(), new java.lang.ref.SoftReference<>(model.resource())));
+                return true;
+            }
+        }
+
+        private static XtextResource cachedResource(URI uri, org.eclipse.core.resources.IFile file, Resource nativeResource)
+        {
+            CachedModel cached = MODELS.get(uri);
+            XtextResource resource = cached == null ? null : cached.resource().get();
+            if (resource == null || cached.stamp() != file.getModificationStamp() || !ready(resource))
+            {
+                if (cached != null)
+                    MODELS.remove(uri, cached);
+                return null;
+            }
+            return sameSource(nativeResource, resource) ? resource : null;
+        }
 
         static void start()
         {
@@ -1593,7 +1681,7 @@ public class Activator extends AbstractUIPlugin
             System.getProperties().put(CALLBACK, (java.util.function.Function<Object[], Object>)args -> args[0]);
             System.getProperties().put(PROPOSALS, (Consumer<Object[]>)args -> {});
             System.getProperties().put(DOCUMENTATION_NODE, (java.util.function.Function<Object[], Object>)args -> args[0]);
-            MODELS.clear();
+            invalidateModels();
         }
 
         private static boolean isDocumentationComment(Object[] args)
@@ -2043,11 +2131,10 @@ public class Activator extends AbstractUIPlugin
                 var file = ForeignModuleModel.fileOf(uri.trimFragment());
                 if (file == null)
                     return null;
-                Model cached = MODELS.get(uri.trimFragment());
-                if (cached != null && cached.stamp() == file.getModificationStamp() && ready(cached.resource())
-                    && sameSource(nativeResource, cached.resource()))
+                XtextResource cached = cachedResource(uri.trimFragment(), file, nativeResource);
+                if (cached != null)
                 {
-                    result = findMethod(cached.resource(), name);
+                    result = findMethod(cached, name);
                     return result;
                 }
                 Resource parsed = parsedModule(nativeResource) != null ? nativeResource : existing;
@@ -2180,6 +2267,7 @@ public class Activator extends AbstractUIPlugin
         {
             URI resourceUri = uri.trimFragment();
             long stamp = file.getModificationStamp();
+            long revision = modelsRevision();
             var services = IResourceServiceProvider.Registry.INSTANCE.getResourceServiceProvider(resourceUri);
             var set = services != null ? BslOccurrenceContextResolver.newLiveResourceSet(services, file.getProject()) : null;
             if (set == null)
@@ -2194,9 +2282,8 @@ public class Activator extends AbstractUIPlugin
                 if (!ready(resource) || stamp != file.getModificationStamp())
                     return null;
                 publishReturnTypes(resource);
-                Model model = new Model(stamp, resource);
-                MODELS.put(resourceUri, model);
-                return model;
+                Model model = new Model(stamp, revision, resource);
+                return rememberModel(resourceUri, model) ? model : null;
             }
             finally
             {
@@ -2240,22 +2327,18 @@ public class Activator extends AbstractUIPlugin
                             if (file != null && !monitor.isCanceled()
                                 && BslDocCommentComputedTypes.isExtendedTypesEnabled(source))
                             {
-                                Model model = document == null ? load(resourceUri, file)
-                                    : document.readOnly(resource ->
-                                    {
-                                        if (resource == null || resource.getResourceSet() == null)
-                                            return null;
-                                        XtextResource prepared = BslOccurrenceContextResolver.loadLinkedResource(
-                                            resourceUri, resource.getResourceSet());
-                                        if (ready(prepared))
-                                            publishReturnTypes(prepared);
-                                        return ready(prepared) ? new Model(file.getModificationStamp(), prepared) : null;
-                                    });
-                                if (model != null && BslDocCommentComputedTypes.isExtendedTypesEnabled(source))
+                                long revision = modelsRevision();
+                                var prepared = ForeignModuleModel.read(resourceUri, file, document, resource -> {
+                                    if (!ready(resource))
+                                        return null;
+                                    XtextResource linked = (XtextResource)resource;
+                                    publishReturnTypes(linked);
+                                    return new Model(file.getModificationStamp(), revision, linked);
+                                });
+                                Model model = prepared.value();
+                                if (model != null && BslDocCommentComputedTypes.isExtendedTypesEnabled(source)
+                                    && (!"editor".equals(prepared.source()) || rememberModel(resourceUri, model)))
                                 {
-                                    // И модель открытого документа нужна следующему обращению.
-                                    // Раньше сохранялась только модель, загруженная с диска.
-                                    MODELS.put(resourceUri, model);
                                     // Обновление типов потребителя выполняется отдельно от подсказки,
                                     // без запуска автопроверок и ожидания в потоке её показа.
                                     BslStructureInsertCommentTypes.refreshDocReturnConsumer(

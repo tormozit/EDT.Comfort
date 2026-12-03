@@ -2254,6 +2254,13 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             EObject cached = known != null ? known.get(sourceUri) : null;
             if (cached != null)
                 return cached;
+            if (REQUEST.get() != null && ForeignModuleModel.isBslResource(sourceUri))
+            {
+                EObject sourceMethod = ForeignModuleModel.peekObject(sourceUri, contextResource);
+                if (known != null && sourceMethod != null)
+                    known.put(sourceUri, sourceMethod);
+                return sourceMethod;
+            }
             Method shared = sharedSourceMethod(sourceResourceUri, exported.getName());
             if (shared != null)
             {

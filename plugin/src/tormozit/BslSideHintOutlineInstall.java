@@ -38,7 +38,6 @@ import org.eclipse.core.runtime.jobs.ISchedulingRule;
 import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
-import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.handly.model.ISourceElementExtension;
 import org.eclipse.handly.model.ISourceElementInfo;
@@ -1059,7 +1058,7 @@ public final class BslSideHintOutlineInstall
             if (!isExternalHandlerUri(handlerUri, currentUri))
                 return null;
             String handlerName = resolveHandlerName(element);
-            ResolvedHandlerTarget target = resolveHandlerTarget(contextDoc, handlerUri, handlerName);
+            ResolvedHandlerTarget target = resolveHandlerTarget(handlerUri, handlerName);
             if (target == null || target.eObject == null)
             {
 
@@ -1260,60 +1259,28 @@ public final class BslSideHintOutlineInstall
             return uri.hasFragment() ? uri.trimFragment() : uri;
         }
 
-        private static ResolvedHandlerTarget resolveHandlerTarget(IXtextDocument contextDoc, URI handlerUri,
-                String handlerName)
+        private static ResolvedHandlerTarget resolveHandlerTarget(URI handlerUri, String handlerName)
         {
-
-            if (contextDoc == null || handlerUri == null)
+            URI resourceUri = trimResourceUri(handlerUri);
+            var file = ForeignModuleModel.fileOf(resourceUri);
+            if (file == null)
                 return null;
             try
             {
-
-                return ContentAssistSessionReloader.readOnlyPeekAst(contextDoc, resource ->
-                        resolveHandlerTargetInResourceSet(resource, handlerUri, handlerName));
+                return ForeignModuleModel.read(resourceUri, file, null, resource -> {
+                    if (!(resource instanceof XtextResource xtext))
+                        return null;
+                    EObject target = handlerUri.hasFragment() ? xtext.getEObject(handlerUri.fragment()) : null;
+                    if (target == null)
+                        target = findMethodByName(xtext, handlerName);
+                    return target == null ? null : toResolvedTarget(target, resourceUri);
+                }).value();
             }
-
             catch (Exception e)
             {
-
                 BslSideHintDebug.problem("resolveHandlerTarget: " + e.getMessage()); //$NON-NLS-1$
                 return null;
             }
-
-        }
-
-        private static ResolvedHandlerTarget resolveHandlerTargetInResourceSet(XtextResource contextResource,
-                URI handlerUri, String handlerName)
-        {
-
-            if (contextResource == null || handlerUri == null)
-                return null;
-            EObject target = contextResource.getResourceSet().getEObject(handlerUri, true);
-            URI resourceUri = trimResourceUri(handlerUri);
-            if (target == null && resourceUri != null)
-            {
-
-                Resource emfResource = contextResource.getResourceSet().getResource(resourceUri, true);
-                if (emfResource instanceof XtextResource xtextResource)
-                {
-
-                    if (handlerUri.hasFragment())
-                    {
-
-                        target = emfResource.getEObject(handlerUri.fragment());
-                    }
-
-                    if (target == null && handlerName != null && !handlerName.isEmpty())
-                        target = findMethodByName(xtextResource, handlerName);
-                    if (target != null)
-                        return toResolvedTarget(target, resourceUri);
-                }
-
-            }
-
-            if (target != null)
-                return toResolvedTarget(target, resourceUri);
-            return null;
         }
 
         private static Method findMethodByName(XtextResource resource, String methodName)

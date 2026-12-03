@@ -89,8 +89,6 @@ import org.eclipse.xtext.util.Triple;
 import org.eclipse.xtext.util.concurrent.IUnitOfWork;
 
 import org.eclipse.core.runtime.IProgressMonitor;
-import org.eclipse.emf.ecore.EcoreFactory;
-import org.eclipse.emf.ecore.InternalEObject;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.xtext.scoping.IScopeProvider;
 import com._1c.g5.v8.bm.core.IBmTransaction;
@@ -6256,9 +6254,7 @@ public final class ParamHintHtmlModifier
                 // Как ExportMethodTypeProvider EDT, используем его исходный context.
                 EObject context = method instanceof BslContextDefMockMethod mock && mock.getContext() != null
                     ? mock.getContext() : method;
-                EObject proxy = EcoreFactory.eINSTANCE.createEObject();
-                ((InternalEObject)proxy).eSetProxyURI(exported.getSourceUri());
-                EObject resolved = EcoreUtil.resolve(proxy, context);
+                EObject resolved = ForeignModuleModel.peekObject(exported.getSourceUri(), context.eResource());
                 if (resolved instanceof com._1c.g5.v8.dt.bsl.model.Method source)
                     return source;
             }
@@ -8753,9 +8749,21 @@ public final class ParamHintHtmlModifier
         {
             if (ctx == null || paramName == null)
                 return null;
-            com._1c.g5.v8.dt.bsl.model.Method source = ParameterSeeLinks.documentedMethod(ctx);
+            EObject documented = ctx.documentationMethod != null ? ctx.documentationMethod : ctx.method;
+            com._1c.g5.v8.dt.bsl.model.Method source = ParameterSeeLinks.sourceMethod(documented);
             Resource resource = source != null ? source.eResource() : null;
-            if (resource == null || resource.getURI() == null || source.getName() == null)
+            String methodName = source == null ? null : source.getName();
+            URI origin = resource == null ? null : resource.getURI();
+            if (origin == null && documented instanceof BslContextDefMethod exported && exported.getSourceUri() != null)
+            {
+                EObject context = exported instanceof BslContextDefMockMethod mock && mock.getContext() != null
+                    ? mock.getContext() : exported;
+                origin = exported.getSourceUri();
+                if (origin.isRelative() && context.eResource() != null)
+                    origin = origin.resolve(context.eResource().getURI());
+                methodName = exported.getName();
+            }
+            if (origin == null || methodName == null)
             {
                 // Сразу после правки модель вызова отстаёт и вызов под кареткой не найден:
                 // берём ключ, запомненный на окне подсказки для этого же списка сигнатур.
@@ -8765,7 +8773,7 @@ public final class ParamHintHtmlModifier
                 log("noSource kept=" + kept + " param=" + paramName + " info=" + info); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 return info;
             }
-            URI uri = resource.getURI().trimFragment();
+            URI uri = origin.trimFragment();
             // Пакетно связанный ресурс — модель самого редактора: типы уже рассчитаны штатно.
             if (resource instanceof BslResource bsl && bsl.isLinkedBatch() && BslCallingModules.names(source).isEmpty())
             {
@@ -8778,7 +8786,6 @@ public final class ParamHintHtmlModifier
                 log("skip noFile uri=" + uri); //$NON-NLS-1$
                 return null;
             }
-            String methodName = source.getName();
             IXtextDocument document = ForeignModuleModel.openDocument(file);
             String stamp = ForeignModuleModel.stamp(file, document) + BslCallingModules.dependencyStamp(uri);
             String key = uri + "#" + stamp + "#" + methodName.toLowerCase(Locale.ROOT); //$NON-NLS-1$ //$NON-NLS-2$

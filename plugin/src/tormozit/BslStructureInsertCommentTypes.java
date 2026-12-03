@@ -63,9 +63,10 @@ import com._1c.g5.v8.dt.bsl.model.Block;
 import com._1c.g5.v8.dt.bsl.common.DefaultStringLiteralTextProvider;
 import com._1c.g5.v8.dt.bsl.model.BinaryExpression;
 import com._1c.g5.v8.dt.bsl.model.BinaryOperation;
-import com._1c.g5.v8.dt.bsl.model.BslFactory;
+import com._1c.g5.v8.dt.bsl.model.BslContextDefMethod;
 import com._1c.g5.v8.dt.bsl.model.BslContextDefMockProperty;
 import com._1c.g5.v8.dt.bsl.model.BslDerivedPropertySource;
+import com._1c.g5.v8.dt.bsl.model.BslFactory;
 import com._1c.g5.v8.dt.bsl.model.DeclareStatement;
 import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.ExplicitVariable;
@@ -73,6 +74,7 @@ import com._1c.g5.v8.dt.bsl.model.Expression;
 import com._1c.g5.v8.dt.bsl.model.ExtendedType;
 import com._1c.g5.v8.dt.bsl.model.FeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.FeatureEntry;
+import com._1c.g5.v8.dt.bsl.model.Function;
 import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.IndexAccess;
 import com._1c.g5.v8.dt.bsl.model.Method;
@@ -84,6 +86,7 @@ import com._1c.g5.v8.dt.bsl.model.Statement;
 import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
 import com._1c.g5.v8.dt.bsl.model.StringLiteral;
 import com._1c.g5.v8.dt.bsl.model.Variable;
+import com._1c.g5.v8.dt.bsl.resource.BslResource;
 import com._1c.g5.v8.dt.bsl.model.typesytem.ThreadSafeVariableTypeStateProvider;
 import com._1c.g5.v8.dt.bsl.model.typesytem.TypeSystemMode;
 import com._1c.g5.v8.dt.bsl.model.typesytem.VariableTypeState;
@@ -321,16 +324,9 @@ public final class BslStructureInsertCommentTypes
             return null;
         try
         {
-            ResourceSet resourceSet = null;
-            if (context != null && context.eResource() != null)
-                resourceSet = context.eResource().getResourceSet();
-            if (resourceSet == null)
-                return null;
-            Resource resource = resourceSet.getResource(sourceUri.trimFragment(), true);
-            if (resource == null || resource.getContents().isEmpty())
-                return null;
-            EObject root = resource.getContents().get(0);
-            return root instanceof Module module ? module : null;
+            XtextResource resource = ForeignModuleModel.peek(sourceUri, context == null ? null : context.eResource(), true);
+            return resource != null && resource.getParseResult() != null
+                && resource.getParseResult().getRootASTElement() instanceof Module module ? module : null;
         }
         catch (Throwable ignored)
         {
@@ -1339,16 +1335,15 @@ public final class BslStructureInsertCommentTypes
         }
     }
 
-    /** Модуль по URI: тот же, что у свойства, или загруженный в его же наборе ресурсов. */
+    /** Модуль по URI: текущая модель или уже подготовленная чужая. */
     private static Module moduleOf(Module module, URI uri)
     {
         Resource resource = module.eResource();
         if (resource != null && uri.equals(resource.getURI().trimFragment()))
             return module;
-        Resource other = resource == null || resource.getResourceSet() == null ? null
-            : resource.getResourceSet().getResource(uri, false);
-        return other != null && !other.getContents().isEmpty() && other.getContents().get(0) instanceof Module found
-            ? found : null;
+        XtextResource other = ForeignModuleModel.peek(uri, resource, false);
+        return other != null && other.getParseResult() != null
+            && other.getParseResult().getRootASTElement() instanceof Module found ? found : null;
     }
 
     private static String readPropertySourceDescription(Property property, BslDerivedPropertySource source,
@@ -2040,7 +2035,7 @@ public final class BslStructureInsertCommentTypes
         property = BslFormDataTypes.documentationProperty(property, resource.getContents().get(0));
         for (TypeItem item : property.getTypes())
         {
-            TypeItem resolved = (TypeItem)EcoreUtil.resolve(item, resource);
+            TypeItem resolved = (TypeItem)ForeignModuleModel.resolveForHint(item, resource);
             Object reference = Global.invoke(provider, "convertTypeItemToReference", //$NON-NLS-1$
                 resolved, resource, Boolean.valueOf(russian), version, Boolean.FALSE);
             if (reference != null)
@@ -2072,7 +2067,7 @@ public final class BslStructureInsertCommentTypes
         List<String> elements = new ArrayList<>();
         for (TypeItem element : collection.getCollectionElementTypes().allTypes())
         {
-            TypeItem resolved = (TypeItem)EcoreUtil.resolve(element, resource);
+            TypeItem resolved = (TypeItem)ForeignModuleModel.resolveForHint(element, resource);
             Object elementReference = Global.invoke(provider, "convertTypeItemToReference", //$NON-NLS-1$
                 resolved, resource, Boolean.valueOf(russian), version, Boolean.FALSE);
             if (elementReference != null)
@@ -4512,6 +4507,73 @@ public final class BslStructureInsertCommentTypes
 
     /** Область запроса редактора; потоки проверки модуля её не наследуют. */
     private static final ThreadLocal<InteractiveTypes> INTERACTIVE_TYPES = new ThreadLocal<>();
+    private static final ThreadLocal<ExportedMemberTypesPreparation> EXPORTED_MEMBER_TYPES = new ThreadLocal<>();
+
+    /** Загружает модели общих модулей между двумя расчётами списка, вне чтения модели редактора. */
+    static final class ExportedMemberTypesPreparation implements AutoCloseable
+    {
+        private final Map<URI, XtextResource> modules = new java.util.LinkedHashMap<>();
+        private boolean prepared;
+
+        ExportedMemberTypesPreparation()
+        {
+            EXPORTED_MEMBER_TYPES.set(this);
+        }
+
+        boolean hasSources()
+        {
+            return !modules.isEmpty();
+        }
+
+        void prepare(java.util.function.BooleanSupplier stale)
+        {
+            prepared = true;
+            for (var entry : modules.entrySet())
+            {
+                if (stale.getAsBoolean())
+                    return;
+                URI uri = entry.getKey();
+                long started = System.nanoTime();
+                String source = "none";
+                try
+                {
+                    var file = ForeignModuleModel.fileOf(uri);
+                    if (file == null)
+                        continue;
+                    var prepared = Activator.prepareBslModule(uri, file, true);
+                    source = prepared.source();
+                    entry.setValue(prepared.resource());
+                }
+                catch (java.util.concurrent.CancellationException | org.eclipse.core.runtime.OperationCanceledException canceled)
+                {
+                    throw canceled;
+                }
+                catch (RuntimeException | LinkageError failure)
+                {
+                    Global.tempLog("report-description-types", "prepareError uri=" + uri + " error=" + failure);
+                }
+                finally
+                {
+                    Global.tempLog("report-description-types", "prepared uri=" + uri + " ready=" + (entry.getValue() != null)
+                        + " source=" + source
+                        + " elapsedMs=" + (System.nanoTime() - started) / 1_000_000L);
+                }
+            }
+        }
+
+        private static boolean sharedReady(Module module, BslResource resource, URI uri)
+        {
+            return module != null && !module.eIsProxy() && resource != null && module.eResource() == resource
+                && uri.equals(resource.getURI()) && resource.isLinkedBatch() && resource.isFullyInitialized()
+                && resource.getParseResult() != null && resource.getParseResult().getRootASTElement() == module;
+        }
+
+        @Override
+        public void close()
+        {
+            EXPORTED_MEMBER_TYPES.remove();
+        }
+    }
 
     /** Только фоновый запрос редактора. Обычные читатели типов эту область не открывают. */
     static InteractiveTypesScope interactiveTypes(java.util.function.BooleanSupplier canceled)
@@ -5081,30 +5143,13 @@ public final class BslStructureInsertCommentTypes
                 entries = access.getFeatureEntries();
             List<TypeItem> inferred = new ArrayList<>();
             for (FeatureEntry entry : entries)
-                if (entry.getFeature() instanceof com._1c.g5.v8.dt.bsl.model.Function function && ready(function)
-                    && !activeMethods.contains(function))
-                {
-                    Frame arguments = new Frame();
-                    List<List<Identity>> identities = new ArrayList<>();
-                    for (int index = 0; index < function.getFormalParams().size(); index++)
-                    {
-                        List<TypeItem> types = index < call.getParams().size()
-                            ? expression(call.getParams().get(index), environments, null) : List.of();
-                        arguments.parameters.put(function.getFormalParams().get(index), types);
-                        identities.add(types.stream().map(Identity::new).toList());
-                    }
-                    CallKey key = new CallKey(new Identity(function), identities, environments);
-                    List<TypeItem> types = returns.get(key);
-                    if (types == null)
-                    {
-                        Frame previous = frame;
-                        frame = arguments;
-                        try { types = methodReturns(function, environments); }
-                        finally { frame = previous; }
-                        returns.put(key, types);
-                    }
-                    add(inferred, types);
-                }
+            {
+                EObject feature = entry.getFeature();
+                if (feature instanceof Function function && ready(function))
+                    add(inferred, functionCall(call, function, environments));
+                else if (feature instanceof BslContextDefMethod exported && exported.isRetVal())
+                    add(inferred, exportedCall(call, exported, environments));
+            }
             List<TypeItem> owners = List.of();
             if (inferred.isEmpty() && call.getMethodAccess() instanceof DynamicFeatureAccess access)
             {
@@ -5114,7 +5159,165 @@ public final class BslStructureInsertCommentTypes
             List<TypeItem> nativeResult = nativeTypes(call, environments, provided);
             List<TypeItem> computed = owners.isEmpty() ? null
                 : BslInvocationTypeRules.interactiveCollectionAdd(call, owners, inferred, nativeResult);
-            return computed != null ? computed : merge(nativeResult, inferred);
+            List<TypeItem> result = computed != null ? computed : merge(nativeResult, inferred);
+            if (call.getMethodAccess() != null && isReportDescriptionTrace(call.getMethodAccess().getName()))
+            {
+                Global.tempLog("report-description-types", "call=" + call.getMethodAccess().getName()
+                    + " features=" + entries.stream().map(FeatureEntry::getFeature).map(feature -> feature == null
+                        ? "null" : feature.getClass().getSimpleName()).toList() + " native=" + traceTypes(nativeResult)
+                    + " inferred=" + traceTypes(inferred) + " result=" + traceTypes(result));
+            }
+            return result;
+        }
+
+        private List<TypeItem> functionCall(Invocation call, Function function, Environments environments)
+        {
+            if (activeMethods.contains(function))
+                return List.of();
+            Frame arguments = new Frame();
+            List<List<Identity>> identities = new ArrayList<>();
+            for (int index = 0; index < function.getFormalParams().size(); index++)
+            {
+                List<TypeItem> types = index < call.getParams().size()
+                    ? expression(call.getParams().get(index), environments, null) : List.of();
+                arguments.parameters.put(function.getFormalParams().get(index), types);
+                identities.add(types.stream().map(Identity::new).toList());
+            }
+            CallKey key = new CallKey(new Identity(function), identities, environments);
+            List<TypeItem> types = returns.get(key);
+            if (types != null)
+                return types;
+            Frame previous = frame;
+            frame = arguments;
+            try
+            {
+                types = methodReturns(function, environments);
+                returns.put(key, types);
+                return types;
+            }
+            finally
+            {
+                frame = previous;
+            }
+        }
+
+        private List<TypeItem> exportedCall(Invocation call, BslContextDefMethod exported, Environments environments)
+        {
+            URI sourceUri = exported.getSourceUri();
+            Module caller = EcoreUtil2.getContainerOfType(call, Module.class);
+            if (sourceUri == null || caller == null)
+                return List.of();
+            URI uri = sourceUri.trimFragment();
+            Resource callerResource = caller.eResource();
+            Method declared = callerResource != null && uri.equals(callerResource.getURI())
+                ? methodNamed(caller, exported.getName()) : null;
+            if (declared instanceof Function function && ready(function))
+            {
+                traceExportedCall(exported, "loaded");
+                return functionCall(call, function, environments);
+            }
+            // Полный расчёт чужого модуля разрешён только в фоновой подготовке членов получателя.
+            if (!receiverOnly || !activeMethods.isEmpty() || (receiver != null && receiver != call)
+                || org.eclipse.swt.widgets.Display.getCurrent() != null)
+            {
+                traceExportedCall(exported, "not-prepared");
+                return List.of();
+            }
+            var file = ForeignModuleModel.fileOf(uri);
+            if (file == null || !BslDocCommentComputedTypes.isExtendedTypesEnabled(file.getProject()))
+            {
+                traceExportedCall(exported, "no-source");
+                return List.of();
+            }
+            ExportedMemberTypesPreparation preparation = EXPORTED_MEMBER_TYPES.get();
+            if (preparation != null)
+            {
+                if (!preparation.prepared)
+                {
+                    var prepared = Activator.prepareBslModule(uri, file, false);
+                    traceExportedCall(exported, "first-pass-" + prepared.source());
+                    if (prepared.resource() != null)
+                    {
+                        List<TypeItem> types = preparedCall(call, exported, environments, uri, prepared.resource());
+                        if (!types.isEmpty())
+                            return types;
+                    }
+                    preparation.modules.putIfAbsent(uri, null);
+                    traceExportedCall(exported, "deferred");
+                    return List.of();
+                }
+                return preparedCall(call, exported, environments, uri, preparation.modules.get(uri));
+            }
+            check();
+            traceExportedCall(exported, "background-read");
+            try
+            {
+                var read = ForeignModuleModel.read(uri, file, null, resource -> {
+                    check();
+                    Module module = resource != null && !resource.getContents().isEmpty()
+                        && resource.getContents().get(0) instanceof Module found ? found : null;
+                    Method method = module == null ? null : methodNamed(module, exported.getName());
+                    traceExportedCall(exported, method instanceof Function && ready(method) ? "source-ready" : "source-missing");
+                    return method instanceof Function function && ready(function)
+                        ? functionCall(call, function, environments) : List.<TypeItem>of();
+                });
+                return read.value() == null ? List.of() : read.value();
+            }
+            catch (java.util.concurrent.CancellationException | org.eclipse.core.runtime.OperationCanceledException canceled)
+            {
+                throw canceled;
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                traceExportedCall(exported, failure.toString());
+                return List.of();
+            }
+        }
+
+        private List<TypeItem> preparedCall(Invocation call, BslContextDefMethod exported, Environments environments,
+            URI uri, XtextResource resource)
+        {
+            if (!(resource instanceof BslResource shared) || shared.getLock() == null)
+            {
+                traceExportedCall(exported, "source-unavailable");
+                return List.of();
+            }
+            synchronized (shared.getLock())
+            {
+                check();
+                Module module = shared.getParseResult() != null && shared.getParseResult().getRootASTElement() instanceof Module root
+                    ? root : null;
+                Method method = ExportedMemberTypesPreparation.sharedReady(module, shared, uri)
+                    ? methodNamed(module, exported.getName()) : null;
+                traceExportedCall(exported, method instanceof Function ? "source-ready" : "source-missing");
+                return method instanceof Function function ? functionCall(call, function, environments) : List.of();
+            }
+        }
+
+        private static void traceExportedCall(BslContextDefMethod exported, String phase)
+        {
+            if (isReportDescriptionTrace(exported.getName()))
+                Global.tempLog("report-description-types", "export=" + exported.getName() + " uri="
+                    + exported.getSourceUri() + " phase=" + phase);
+        }
+
+        private static boolean isReportDescriptionTrace(String name)
+        {
+            return "ОписаниеОтчета".equalsIgnoreCase(name) || "НайденныеОписанияОтчета".equalsIgnoreCase(name)
+                || "ОписаниеОтчетаПоУмолчанию".equalsIgnoreCase(name);
+        }
+
+        private static List<String> traceTypes(List<TypeItem> types)
+        {
+            return types.stream().map(item -> {
+                String name = McoreUtil.getTypeName(item);
+                if (item instanceof Type type && !type.eIsProxy() && type.getContextDef() != null
+                    && !type.getContextDef().eIsProxy())
+                {
+                    return name + type.getContextDef().allProperties().stream().map(Property::getName).toList();
+                }
+                return name;
+            }).toList();
         }
 
         private List<TypeItem> methodReturns(com._1c.g5.v8.dt.bsl.model.Function function, Environments environments)
@@ -5284,7 +5487,7 @@ public final class BslStructureInsertCommentTypes
             for (TypeItem owner : owners)
             {
                 check();
-                EObject resolved = owner.eIsProxy() ? EcoreUtil.resolve(owner, context) : owner;
+                EObject resolved = ForeignModuleModel.resolveForHint(owner, context.eResource());
                 if (resolved instanceof Type type && type.getCollectionElementTypes() != null)
                 {
                     List<TypeItem> refined = loopEnvironments != null && CollectionValueTypes.isStructure(type)
@@ -5309,7 +5512,7 @@ public final class BslStructureInsertCommentTypes
             for (TypeItem owner : owners)
             {
                 check();
-                EObject resolved = owner.eIsProxy() ? EcoreUtil.resolve(owner, context) : owner;
+                EObject resolved = ForeignModuleModel.resolveForHint(owner, context.eResource());
                 if (!(resolved instanceof Type type) || type.getContextDef() == null)
                     continue;
                 List<? extends EObject> candidates = methods ? type.getContextDef().allMethods()
@@ -5907,8 +6110,17 @@ public final class BslStructureInsertCommentTypes
                     return types;
                 var services = resource.getResourceServiceProvider();
                 TypesComputer computer = services.get(TypesComputer.class);
+                InteractiveTypes interactive = INTERACTIVE_TYPES.get();
+                boolean expanded = interactive != null && interactive.nativeRead == 0;
+                // Аргумент вставки — зависимость типа массива, даже если он вне получателя перед точкой.
                 List<TypeItem> elements = collect(types, additions, plan.assignments.getOrDefault(variable, List.of()),
-                    offset, environments, (expression, envs) -> computer.computeTypes(expression, envs));
+                    offset, environments, (expression, envs) -> expanded
+                        ? interactive.expression(expression, envs, null) : computer.computeTypes(expression, envs));
+                if ("НайденныеОписанияОтчета".equalsIgnoreCase(variable.getName()))
+                {
+                    Global.tempLog("report-description-types", "array=" + variable.getName() + " offset=" + offset
+                        + " expanded=" + expanded + " elements=" + InteractiveTypes.traceTypes(elements));
+                }
                 if (elements.isEmpty())
                     return types;
                 var versions = services.get(com._1c.g5.v8.dt.platform.version.IRuntimeVersionSupport.class);
@@ -5922,6 +6134,10 @@ public final class BslStructureInsertCommentTypes
                         result.add(item);
                 result.add(array);
                 return result;
+            }
+            catch (java.util.concurrent.CancellationException | org.eclipse.core.runtime.OperationCanceledException canceled)
+            {
+                throw canceled;
             }
             catch (RuntimeException | LinkageError failure)
             {
