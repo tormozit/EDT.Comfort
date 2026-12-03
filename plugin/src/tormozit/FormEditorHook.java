@@ -213,6 +213,7 @@ import com._1c.g5.v8.dt.form.model.EventHandlerContainer;
 import com._1c.g5.v8.dt.form.model.DynamicListExtInfo;
 import com._1c.g5.v8.dt.form.model.Form;
 import com._1c.g5.v8.dt.form.model.FormAttribute;
+import com._1c.g5.v8.dt.form.model.FormChildrenGroup;
 import com._1c.g5.v8.dt.form.model.CommandHandler;
 import com._1c.g5.v8.dt.form.model.CommandHandlerContainer;
 import com._1c.g5.v8.dt.form.model.CommandHandlerExtension;
@@ -234,6 +235,7 @@ import com._1c.g5.v8.dt.form.model.Table;
 import com._1c.g5.v8.dt.form.model.TableHolder;
 import com._1c.g5.v8.dt.form.model.Titled;
 import com._1c.g5.v8.dt.form.model.TooltipContainer;
+import com._1c.g5.v8.dt.form.model.UsualGroupExtInfo;
 import com._1c.g5.v8.dt.form.service.item.FormNewItemDescriptor;
 import com._1c.g5.v8.dt.form.service.item.IFormItemManagementService;
 import com._1c.g5.v8.dt.form.service.item.IFormItemMovementService;
@@ -255,6 +257,7 @@ import com._1c.g5.v8.dt.form.ui.editor.item.FormItemActionsGroup;
 import com._1c.g5.v8.dt.platform.version.IRuntimeVersionSupport;
 import com._1c.g5.v8.dt.platform.version.Version;
 import com._1c.g5.wiring.ServiceAccess;
+import com._1c.g5.v8.dt.mcore.McorePackage;
 import com._1c.g5.v8.dt.mcore.Picture;
 import com._1c.g5.v8.dt.mcore.PictureRef;
 import com._1c.g5.v8.dt.mcore.TypeDescription;
@@ -4028,9 +4031,13 @@ public class FormEditorHook implements IStartup
         /** Значение многоязычной строки на языке редактирования; {@code null} — не задано. */
         static String localized(EMap<String, String> map, String language)
         {
-            if (map == null || map.isEmpty() || language == null)
+            if (map == null || language == null)
                 return null;
-            return trimToNull(map.get(language));
+            // После правки формы размер и индекс ключей BM-карты могут отставать от её записей.
+            for (Map.Entry<String, String> translation : map)
+                if (language.equals(translation.getKey()))
+                    return trimToNull(translation.getValue());
+            return null;
         }
 
         /** То же для объекта, у которого нужный геттер есть, но общего интерфейса нет. */
@@ -4598,17 +4605,8 @@ public class FormEditorHook implements IStartup
             if (viewer == null || tree == null || tree.isDisposed()
                 || viewer.getControl().isDisposed())
                 return;
-            SmartMatcher matcher = ItemsTree.matcherOf(tree);
-            if (matcher != null && !matcher.isEmpty)
-            {
-                // Последняя начатая операция могла закончиться уже после скрытия дерева.
-                // Не теряем её новые совпадения даже при полностью опустевшей очереди.
-                if (!tree.isVisible() || state.filterAwaitingPaint)
-                    state.filterRefreshNeeded = true;
-                else
-                    ItemsTree.refreshFilterResults(viewer, tree);
+            if (refreshTitleFilter(state))
                 return;
-            }
             if (!tree.isVisible())
                 return;
             Set<FormItem> updated = new HashSet<>(batch);
@@ -4617,6 +4615,22 @@ public class FormEditorHook implements IStartup
                 if (row.getData() != null && updated.contains(ItemsTree.domainItem(row.getData())))
                     DecorationRelay.updateItem(viewer, row);
             }
+        }
+
+        private static boolean refreshTitleFilter(PageState state)
+        {
+            if (state == null)
+                return false;
+            Tree tree = state.tree;
+            SmartMatcher matcher = ItemsTree.matcherOf(tree);
+            if (matcher == null || matcher.isEmpty)
+                return false;
+            // Сохраняем новые совпадения, если дерево скрыто или первый кадр ещё не отрисован.
+            if (!tree.isVisible() || state.filterAwaitingPaint)
+                state.filterRefreshNeeded = true;
+            else
+                ItemsTree.refreshFilterResults(state.viewer, tree);
+            return true;
         }
 
         /** Разрешение ссылок — фоновый поток. Здесь и только здесь допустимы походы в BM. */
@@ -9414,6 +9428,8 @@ public class FormEditorHook implements IStartup
 
         private static final String KEY_REFRESH_STAMP = "tormozit.formItemsTree.refreshed"; //$NON-NLS-1$
 
+        private static final String KEY_GROUP_SUFFIX = "tormozit.formItemsTree.groupSuffix"; //$NON-NLS-1$
+
         /** Матчер фильтра дерева: хранится на дереве — его читает и провайдер подписи. */
         private static final String KEY_MATCHER = "tormozit.formItemsTree.matcher"; //$NON-NLS-1$
 
@@ -9569,7 +9585,7 @@ public class FormEditorHook implements IStartup
         private static final FeatureNameLocalizationProvider FEATURE_NAMES =
             new FeatureNameLocalizationProvider();
 
-        /** Названия видов групп — из локализации EDT (см. {@link #groupKindName}). */
+        /** Названия видов групп — из локализации EDT (см. {@link #groupSuffix}). */
         private static final EnumLiteralLocalizationProvider GROUP_KIND_NAMES =
             new EnumLiteralLocalizationProvider();
 
@@ -9788,6 +9804,8 @@ public class FormEditorHook implements IStartup
                         new CountLabelProvider(element -> sizeValue(element, WIDTH_FEATURE)));
 
             tree.addListener(SWT.Paint, event -> refreshVisibleRows(viewer, tree));
+            hookGroupDirectionChanges(page, viewer, tree);
+            hookTitleChanges(page, viewer, tree);
             tree.addListener(SWT.MouseDoubleClick, event -> onDoubleClick(page, viewer, tree, event));
             tree.addListener(SWT.Dispose, event -> saveWidths(tree));
             // Ширины — общий механизм плагина: колонки занимают всю клиентскую область и
@@ -10436,10 +10454,79 @@ public class FormEditorHook implements IStartup
             return null;
         }
 
+        /** EDT обновляет предпросмотр при смене группировки, поэтому строки обновляем отдельно. */
+        private static void hookGroupDirectionChanges(FormEditorPage page, TreeViewer viewer, Tree tree)
+        {
+            IBmModel model = page.getBmModel();
+            if (model == null)
+                return;
+            Display display = tree.getDisplay();
+            IBmAsyncEventListener listener = event -> {
+                boolean groupingChanged = event.getChangeEvents() != null
+                    && event.getChangeEvents().values().stream().anyMatch(change ->
+                        change.getFeatures().contains(FormPackage.Literals.USUAL_GROUP_EXT_INFO__GROUP));
+                Global.tempLog("form-group-direction", "BM groupingChanged=" + groupingChanged); //$NON-NLS-1$ //$NON-NLS-2$
+                if (groupingChanged)
+                    display.asyncExec(() -> {
+                        if (tree.isDisposed())
+                            return;
+                        for (TreeItem row : updateRows(tree))
+                            if (isGroupSuffixStale(row, row.getData()))
+                                DecorationRelay.updateItem(viewer, row);
+                    });
+            };
+            model.addAsyncEventListener(listener,
+                BmEventFilter.eClassChangeFilter(FormPackage.Literals.USUAL_GROUP_EXT_INFO));
+            tree.addListener(SWT.Dispose, event -> model.removeAsyncEventListener(listener));
+        }
+
+        private static boolean isGroupSuffixStale(TreeItem row, Object element)
+        {
+            return !Objects.equals(row.getData(KEY_GROUP_SUFFIX), groupSuffix(domainItem(element)));
+        }
+
+        /** Обновление после правки свойства, даже если EDT перерисовала только предпросмотр. */
+        private static void hookTitleChanges(FormEditorPage page, TreeViewer viewer, Tree tree)
+        {
+            IBmModel model = page.getBmModel();
+            if (model == null)
+                return;
+            Display display = tree.getDisplay();
+            IBmAsyncEventListener listener = event -> {
+                boolean titleChanged = event.getChangeEvents() != null
+                    && event.getChangeEvents().values().stream().anyMatch(change -> {
+                        var features = change.getFeatures();
+                        // Добавление и удаление перевода меняют список, правка текста меняет его запись.
+                        if (features.contains(FormPackage.Literals.TITLED__TITLE))
+                            return true;
+                        if (!features.contains(McorePackage.Literals.LOCAL_STRING_MAP_ENTRY__VALUE)
+                            && !features.contains(McorePackage.Literals.LOCAL_STRING_MAP_ENTRY__KEY))
+                            return false;
+                        EObject entry = change.getObject();
+                        return entry != null && entry.eContainingFeature() == FormPackage.Literals.TITLED__TITLE;
+                    });
+                if (!titleChanged)
+                    return;
+                display.asyncExec(() -> {
+                    if (tree.isDisposed() || InheritedTitles.refreshTitleFilter(InheritedTitles.STATES.get(page)))
+                        return;
+                    if (viewer.getLabelProvider(COLUMN_TITLE) instanceof TitleLabelProvider titleProvider
+                        && !ColumnVisibilityMenu.isHidden(tree.getColumn(COLUMN_TITLE)))
+                        for (TreeItem row : updateRows(tree))
+                            if (titleProvider.isTextStale(row))
+                                DecorationRelay.updateItem(viewer, row);
+                });
+            };
+            model.addAsyncEventListener(listener, BmEventFilter.changeFilter());
+            tree.addListener(SWT.Dispose, event -> model.removeAsyncEventListener(listener));
+        }
+
         /** Текст колонки на экране разошёлся с текущим значением модели. */
         private static boolean isStale(TreeViewer viewer, TreeItem row)
         {
             Object element = row.getData();
+            if (isGroupSuffixStale(row, element))
+                return true;
             for (int column = COLUMN_TITLE; column <= COLUMN_LAST; column++)
             {
                 if (ColumnVisibilityMenu.isHidden(viewer.getTree().getColumn(column)))
@@ -10447,7 +10534,7 @@ public class FormEditorHook implements IStartup
                 // «Заголовок» рисуется своим стилевым провайдером — у него текст и иконка отдельно.
                 if (viewer.getLabelProvider(column) instanceof TitleLabelProvider titleProvider)
                 {
-                    if (!titleProvider.getText(element).equals(row.getText(column)))
+                    if (titleProvider.isTextStale(row))
                         return true;
                     if (titleProvider.getImage(element) != row.getImage(column))
                         return true;
@@ -10482,19 +10569,22 @@ public class FormEditorHook implements IStartup
         }
 
         /**
-         * Вид группы для подписи; {@code null} — вид нейтральный или элемент не группа.
+         * Суффикс с направлением обычной группы или с названием специального вида группы.
          *
          * <p>Название вида берётся из локализации самой EDT
          * ({@code localization/FeatureNames*.properties}, ключ вида
          * {@code ManagedFormGroupType|Popup}) — тем же путём, каким его показывает поле «Вид»
          * панели «Свойства». Свои варианты названий не сочиняются: они разошлись бы с EDT.
          */
-        private static String groupKindName(FormItem item)
+        private static String groupSuffix(FormItem item)
         {
             if (!(item instanceof FormGroup group))
                 return null;
             ManagedFormGroupType type = group.getType();
-            if (type == null || isNeutralGroupKind(type))
+            if (type == ManagedFormGroupType.USUAL_GROUP)
+                return groupDirection(group);
+            if (type == null || type == ManagedFormGroupType.BUTTON_GROUP
+                || type == ManagedFormGroupType.COLUMN_GROUP)
                 return null;
             EEnumLiteral literal =
                 FormPackage.Literals.MANAGED_FORM_GROUP_TYPE.getEEnumLiteral(type.getValue());
@@ -10504,12 +10594,20 @@ public class FormEditorHook implements IStartup
             return name != null && !name.isBlank() ? name : literal.getName();
         }
 
-        /** Виды, которые в подписи не показываются: они и так очевидны по значку элемента. */
-        private static boolean isNeutralGroupKind(ManagedFormGroupType type)
+        private static String groupDirection(FormGroup group)
         {
-            return type == ManagedFormGroupType.USUAL_GROUP
-                || type == ManagedFormGroupType.BUTTON_GROUP
-                || type == ManagedFormGroupType.COLUMN_GROUP;
+            if (!(group.getExtInfo() instanceof UsualGroupExtInfo info))
+                return null;
+            FormChildrenGroup grouping = info.getGroup();
+            if (grouping == null)
+                return null;
+            return switch (grouping)
+            {
+                case VERTICAL -> "Верт"; //$NON-NLS-1$
+                case HORIZONTAL, ALWAYS_HORIZONTAL -> "Гориз"; //$NON-NLS-1$
+                case HORIZONTAL_IF_POSSIBLE -> "Гориз*"; //$NON-NLS-1$
+                default -> null;
+            };
         }
 
         /** Число непустых обработчиков строки дерева; у корня — обработчики самой формы. */
@@ -11986,7 +12084,7 @@ public class FormEditorHook implements IStartup
         }
 
         /**
-         * Штатная подпись элемента плюс вид группы в скобках — приглушённым цветом
+         * Штатная подпись элемента плюс направление или вид группы в скобках — приглушённым цветом
          * ({@link StyledString#DECORATIONS_STYLER}), чтобы он не сливался с именем.
          *
          * <p>Свой {@link StyledCellLabelProvider} вместо
@@ -12020,10 +12118,12 @@ public class FormEditorHook implements IStartup
                 Object element = cell.getElement();
                 String text = base.getText(element);
                 StyledString styled = new StyledString(text == null ? "" : text); //$NON-NLS-1$
-                String kind = groupKindName(domainItem(element));
-                if (kind != null)
-                    styled.append(" (" + kind + ")", StyledString.DECORATIONS_STYLER); //$NON-NLS-1$ //$NON-NLS-2$
-                String commandKind = InheritedTitles.buttonCommandKind(page, domainItem(element));
+                FormItem item = domainItem(element);
+                String suffix = groupSuffix(item);
+                cell.getItem().setData(KEY_GROUP_SUFFIX, suffix);
+                if (suffix != null)
+                    styled.append(" (" + suffix + ")", StyledString.DECORATIONS_STYLER); //$NON-NLS-1$ //$NON-NLS-2$
+                String commandKind = InheritedTitles.buttonCommandKind(page, item);
                 if (commandKind != null)
                     styled.append(" (" + commandKind + ")", StyledString.DECORATIONS_STYLER); //$NON-NLS-1$ //$NON-NLS-2$
                 SmartMatcher matcher = matcherOf(tree);
@@ -12075,6 +12175,8 @@ public class FormEditorHook implements IStartup
         private static final class TitleLabelProvider
             extends StyledCellLabelProvider
         {
+            private static final String KEY_TITLE_ORIGIN = "tormozit.formItemsTree.titleOrigin"; //$NON-NLS-1$
+
             private final FormEditorPage page;
 
             private final Tree tree;
@@ -12086,11 +12188,13 @@ public class FormEditorHook implements IStartup
                 this.tree = tree;
             }
 
-            /** Текст ячейки без стилей — им {@link #isStale} сверяет колонку с моделью. */
-            String getText(Object element)
+            /** При одинаковом тексте смена источника всё равно меняет цвет ячейки. */
+            boolean isTextStale(TreeItem row)
             {
-                EffectiveTitle.Info info = EffectiveTitle.of(page, domainItem(element));
-                return info == null ? "" : info.text; //$NON-NLS-1$
+                EffectiveTitle.Info info = EffectiveTitle.of(page, domainItem(row.getData()));
+                String text = info == null ? "" : info.text; //$NON-NLS-1$
+                return !text.equals(row.getText(COLUMN_TITLE))
+                    || row.getData(KEY_TITLE_ORIGIN) != (info == null ? null : info.origin);
             }
 
             /** Иконка ячейки — для сверки {@link #isStale} и для {@link #update}. */
@@ -12107,6 +12211,7 @@ public class FormEditorHook implements IStartup
                     return;
                 Object element = cell.getElement();
                 EffectiveTitle.Info info = EffectiveTitle.of(page, domainItem(element));
+                cell.getItem().setData(KEY_TITLE_ORIGIN, info == null ? null : info.origin);
                 String text = info == null ? "" : info.text; //$NON-NLS-1$
                 StyledString styled = new StyledString(text);
                 if (info != null && info.origin != EffectiveTitle.Origin.OWN && !text.isEmpty())
