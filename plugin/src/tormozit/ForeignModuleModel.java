@@ -93,7 +93,6 @@ final class ForeignModuleModel
         if (file == null)
             return null;
         var prepared = Activator.prepareBslModule(source, file, false);
-        Global.tempLog("foreign-module-model", "peek uri=" + source + " source=" + prepared.source());
         if (prepared.resource() == null && prepareMissing && !Activator.isPreparingBslModule())
             request(source, file);
         return prepared.resource();
@@ -132,19 +131,19 @@ final class ForeignModuleModel
         if (!PENDING.add(uri))
             return;
         Job job = Job.create("Комфорт: подготовка модели модуля", monitor -> {
+            boolean ready = false;
             try
             {
                 if (monitor.isCanceled())
                     return Status.CANCEL_STATUS;
-                long started = System.nanoTime();
-                var prepared = Activator.prepareBslModule(uri, file, true);
-                Global.tempLog("foreign-module-model", "prepare uri=" + uri + " source=" + prepared.source()
-                    + " ready=" + (prepared.resource() != null) + " ms=" + (System.nanoTime() - started) / 1_000_000L);
+                ready = Activator.prepareBslModule(uri, file, true).resource() != null;
                 return Status.OK_STATUS;
             }
             finally
             {
                 PENDING.remove(uri);
+                if (ready)
+                    BslExpectedTypePremiums.hoverReceiverTargetReady(uri);
             }
         });
         job.setRule(SERIAL);
@@ -216,40 +215,24 @@ final class ForeignModuleModel
             value = document.readOnly(resource -> reader.apply(resource));
         if (value != null)
             return new Read<>(value, "editor"); //$NON-NLS-1$
-        long started = System.nanoTime();
-        return readPrepared(uri, Activator.prepareBslModule(uri, file, true), started, reader);
+        return readPrepared(Activator.prepareBslModule(uri, file, true), reader);
     }
 
     static <T> Read<T> readFresh(URI uri, IFile file, Function<Resource, T> reader)
     {
-        long started = System.nanoTime();
-        return readPrepared(uri, Activator.rebuildBslModule(uri, file), started, reader);
+        return readPrepared(Activator.rebuildBslModule(uri, file), reader);
     }
 
-    private static <T> Read<T> readPrepared(URI uri, Activator.PreparedBslModule prepared, long started,
-        Function<Resource, T> reader)
+    private static <T> Read<T> readPrepared(Activator.PreparedBslModule prepared, Function<Resource, T> reader)
     {
         XtextResource resource = prepared.resource();
-        long waiting = System.nanoTime();
-        long acquired = waiting;
-        try
+        if (resource instanceof BslResource bsl && bsl.getLock() != null)
         {
-            if (resource instanceof BslResource bsl && bsl.getLock() != null)
+            synchronized (bsl.getLock())
             {
-                synchronized (bsl.getLock())
-                {
-                    acquired = System.nanoTime();
-                    return new Read<>(reader.apply(resource), prepared.source());
-                }
+                return new Read<>(reader.apply(resource), prepared.source());
             }
-            return new Read<>(null, prepared.source());
         }
-        finally
-        {
-            Global.tempLog("foreign-module-model", "read uri=" + uri + " source=" + prepared.source()
-                + " prepareMs=" + (waiting - started) / 1_000_000L
-                + " lockMs=" + (acquired - waiting) / 1_000_000L
-                + " readMs=" + (System.nanoTime() - acquired) / 1_000_000L);
-        }
+        return new Read<>(null, prepared.source());
     }
 }

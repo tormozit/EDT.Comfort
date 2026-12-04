@@ -922,41 +922,15 @@ boolean inLiteral = endCaret >= 0
             @Override
             public void documentChanged(DocumentEvent event)
             {
-                long t0 = System.nanoTime();
                 noteDocumentChangedForValidation(event);
-                String text = event == null ? null : event.getText();
                 if (inputJumpProbe != null)
                     inputJumpProbe.documentChanged(event);
-                boolean inDocLiteral = false;
-                if (text != null && !text.isEmpty() && event != null)
-                {
-                    IDocument d = viewer != null ? viewer.getDocument() : null;
-                    int caretAfter = event.getOffset() + text.length();
-                    String prefix = BslAssistSourceHeuristics.linePrefixToCaret(
-                        d, caretAfter, text.charAt(0), event.getOffset());
-                    inDocLiteral = BslAssistSourceHeuristics.isInsideStringLiteral(prefix);
-                }
-                SmartContentAssistProcessor.uiBlockLog("doc.chg", "text=\"" //$NON-NLS-1$ //$NON-NLS-2$
-                    + ContentAssistDebug.jsonEscapeForLog(clipLogText(text)) + "\"" //$NON-NLS-1$
-                    + " off=" + (event == null ? -1 : event.getOffset()) //$NON-NLS-1$
-                    + " pending=" + pendingAutoOpen //$NON-NLS-1$
-                    + " popup=" + ContentAssistPopupSync.isPopupVisible(assistant) //$NON-NLS-1$
-                    + " inLiteral=" + inDocLiteral); //$NON-NLS-1$
-                try
-                {
-                    resetAssistFilterPrefixOnNonFilterChar(event);
-                    scheduleEnsureBslDocumentListenerAfterAssistInsert(event);
-                    maybeShowParamHintOnChar();
-                    onDocumentChangedForCompletionAutoOpen(event);
-                    closePopupIfMemberContextGone(event);
-                    kickPopupFilterIfVisible();
-                }
-                finally
-                {
-                    long ms = (System.nanoTime() - t0) / 1_000_000L;
-                    SmartContentAssistProcessor.uiBlockLog("doc.chg.exit", "ms=" + ms //$NON-NLS-1$ //$NON-NLS-2$
-                        + " text=\"" + ContentAssistDebug.jsonEscapeForLog(clipLogText(text)) + "\""); //$NON-NLS-1$ //$NON-NLS-2$
-                }
+                resetAssistFilterPrefixOnNonFilterChar(event);
+                scheduleEnsureBslDocumentListenerAfterAssistInsert(event);
+                maybeShowParamHintOnChar();
+                onDocumentChangedForCompletionAutoOpen(event);
+                closePopupIfMemberContextGone(event);
+                kickPopupFilterIfVisible();
             }
         };
         doc.addDocumentListener(completionAutoOpenDocumentListener);
@@ -3332,8 +3306,6 @@ boolean inLiteral = endCaret >= 0
                     try
                     {
                         job.setRule(rule);
-                        SmartContentAssistProcessor.uiBlockLog("modelSync.ruleAttached", //$NON-NLS-1$
-                            "job=" + System.identityHashCode(job)); //$NON-NLS-1$
                         return true;
                     }
                     catch (RuntimeException e)
@@ -3472,10 +3444,6 @@ boolean inLiteral = endCaret >= 0
             // Поток уже держит чужое правило (beginRule не вкладывается в несовместимое).
             SmartContentAssistProcessor.uiBlockLogThrowable("modelSync.hold.err", e); //$NON-NLS-1$
         }
-        long waitMs = (System.nanoTime() - t0) / 1_000_000L;
-        SmartContentAssistProcessor.uiBlockLog("modelSync.hold", //$NON-NLS-1$
-            "held=" + held + " waitMs=" + waitMs //$NON-NLS-1$ //$NON-NLS-2$
-                + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$
         return Boolean.valueOf(held);
     }
 
@@ -4079,13 +4047,6 @@ boolean inLiteral = endCaret >= 0
     {
     }
 
-    private static String clipLogText(String text)
-    {
-        if (text == null)
-            return ""; //$NON-NLS-1$
-        return text.length() > 80 ? text.substring(0, 80) : text;
-    }
-
     private static final String BSL_DOCUMENT_LISTENER_SIMPLE =
         "BslProposalProvider$BslDocumentListener"; //$NON-NLS-1$
 
@@ -4555,29 +4516,20 @@ boolean inLiteral = endCaret >= 0
         if (suppressDocumentAutoOpenAfterSession
             && !Boolean.TRUE.equals(SmartCompletionProposal.PROPOSAL_APPLY_IN_PROGRESS.get()))
         {
-            SmartContentAssistProcessor.uiBlockLog("autoOpen.suppress.clear", //$NON-NLS-1$
-                "ch=" + (event.character == 0 ? 0 : (char)event.character)); //$NON-NLS-1$
             suppressDocumentAutoOpenAfterSession = false;
         }
-        char insertedPeek = event.character == 0 ? 0 : (char)event.character;
         if (!ComfortSettings.isReplaceListFiltersEnabled())
         {
-            SmartContentAssistProcessor.uiBlockLog("autoOpen.verify.skip", //$NON-NLS-1$
-                "why=listsOff ch=" + (int)insertedPeek); //$NON-NLS-1$
             return;
         }
         ContentAssistSettings settings = ContentAssistSettings.getInstance();
         if (settings == null || !settings.isEnabled())
         {
-            SmartContentAssistProcessor.uiBlockLog("autoOpen.verify.skip", //$NON-NLS-1$
-                "why=autoOpenOff ch=" + (int)insertedPeek); //$NON-NLS-1$
             return;
         }
-        char inserted = insertedPeek;
+        char inserted = event.character;
         if (inserted == 0)
         {
-            SmartContentAssistProcessor.uiBlockLog("autoOpen.verify.skip", //$NON-NLS-1$
-                "why=char0 key=" + event.keyCode); //$NON-NLS-1$
             return;
         }
 //        int startOffset = event.start; // У клавиатурного слушателя тут 0 всегда
@@ -4592,10 +4544,6 @@ boolean inLiteral = endCaret >= 0
             doc, inserted, startOffset, caretAfter, popupWasOpen, event.stateMask);
         if (branch != null)
             pendingAutoOpen = true;
-        SmartContentAssistProcessor.uiBlockLog("autoOpen.verify", "ch=" + inserted //$NON-NLS-1$ //$NON-NLS-2$
-            + " popup=" + popupWasOpen + " branch=" + branch //$NON-NLS-1$ //$NON-NLS-2$
-            + " pending=" + pendingAutoOpen + " caret=" + caretAfter //$NON-NLS-1$ //$NON-NLS-2$
-            + " inLiteral=" + inLiteral); //$NON-NLS-1$
         if ((inserted == '(' || inserted == ',') && !popupWasOpen)
         {
             boolean inComment = BslAssistSourceHeuristics.isInsideLineComment(linePrefix);
@@ -4794,19 +4742,10 @@ boolean inLiteral = endCaret >= 0
             || (skipText.length() >= 4
                 && skipText.regionMatches(true, skipText.length() - 4, "см. ", 0, 4)))) //$NON-NLS-1$
             scheduleAutoOpenAfterProposalTrigger(event);
-        boolean inLiteral = false;
         dotBeforeWordCaret = -1;
         if (".".equals(skipText) && event != null && viewer != null //$NON-NLS-1$
             && !wordRightOfCaret(viewer.getDocument(), event.getOffset() + 1).isEmpty())
             dotBeforeWordCaret = event.getOffset() + 1;
-        if (skipText != null && !skipText.isEmpty() && event != null)
-        {
-            IDocument d = viewer != null ? viewer.getDocument() : null;
-            int caretAfter = event.getOffset() + skipText.length();
-            String prefix = BslAssistSourceHeuristics.linePrefixToCaret(
-                d, caretAfter, skipText.charAt(0), event.getOffset());
-            inLiteral = BslAssistSourceHeuristics.isInsideStringLiteral(prefix);
-        }
         // «.» при открытом попапе слов: VerifyKey не ставит pending (popupWasOpen).
         // Без kickDoc окно остаётся со словарём (скрин 11.09.2026: «ф.» → шаблоны на «ф»).
         if (".".equals(skipText) && processor != null && event != null && !proposalApply
@@ -4826,42 +4765,31 @@ boolean inLiteral = endCaret >= 0
         }
         if (!pendingAutoOpen || !ComfortSettings.isReplaceListFiltersEnabled())
         {
-            SmartContentAssistProcessor.uiBlockLog("autoOpen.doc.skip", "why=noPending" //$NON-NLS-1$ //$NON-NLS-2$
-                + " pending=" + pendingAutoOpen //$NON-NLS-1$
-                + " filters=" + ComfortSettings.isReplaceListFiltersEnabled() //$NON-NLS-1$
-                + " text=\"" + ContentAssistDebug.jsonEscapeForLog(clipLogText(skipText)) + "\"" //$NON-NLS-1$ //$NON-NLS-2$
-                + " popup=" + ContentAssistPopupSync.isPopupVisible(assistant) //$NON-NLS-1$
-                + " inLiteral=" + inLiteral); //$NON-NLS-1$
             return;
         }
         pendingAutoOpen = false;
         ContentAssistSettings settings = ContentAssistSettings.getInstance();
         if (settings == null || !settings.isEnabled())
         {
-            SmartContentAssistProcessor.uiBlockLog("autoOpen.doc.skip", "why=settingOff"); //$NON-NLS-1$ //$NON-NLS-2$
             return;
         }
         if (event == null || event.getText() == null)
         {
-            SmartContentAssistProcessor.uiBlockLog("autoOpen.doc.skip", "why=noEvent"); //$NON-NLS-1$ //$NON-NLS-2$
             return;
         }
         String text = event.getText();
         if (text.isEmpty())
         {
-            SmartContentAssistProcessor.uiBlockLog("autoOpen.doc.skip", "why=empty"); //$NON-NLS-1$ //$NON-NLS-2$
             return;
         }
         char inserted = text.charAt(0);
         if (inserted == '\r' || inserted == '\n' || inserted == '\t')
         {
-            SmartContentAssistProcessor.uiBlockLog("autoOpen.doc.skip", "why=ws ch=" + (int)inserted); //$NON-NLS-1$ //$NON-NLS-2$
             return;
         }
         // Вставка proposal через SmartCompletionProposal.apply() — игнорируем.
         if (Boolean.TRUE.equals(SmartCompletionProposal.PROPOSAL_APPLY_IN_PROGRESS.get()))
         {
-            SmartContentAssistProcessor.uiBlockLog("autoOpen.doc.skip", "why=proposalApply ch=" + inserted); //$NON-NLS-1$ //$NON-NLS-2$
             return;
         }
         // Вставка необёрнутого proposal (пустой префикс — делегат не подключён).
@@ -4870,8 +4798,6 @@ boolean inLiteral = endCaret >= 0
         {
             if (inserted != '.')
             {
-                SmartContentAssistProcessor.uiBlockLog("autoOpen.doc.skip", //$NON-NLS-1$
-                    "why=suppressAfterSession ch=" + inserted); //$NON-NLS-1$
                 logAssistOpen("autoOpen.skip", "{\"reason\":\"suppressAfterSession\"" //$NON-NLS-1$ //$NON-NLS-2$
                     + ",\"ch\":\"" + ContentAssistDebug.jsonEscapeForLog(String.valueOf(inserted)) + "\"}"); //$NON-NLS-1$ //$NON-NLS-2$
                 return;
@@ -4900,16 +4826,11 @@ boolean inLiteral = endCaret >= 0
             + ",\"irPending\":" + manualIrAssistPending //$NON-NLS-1$
             + ",\"autoOpenPending\":" + completionAutoOpenPending //$NON-NLS-1$
             + ",\"awaitingWords\":" + isCompletionAutoOpenAwaitingWords() + "}"); //$NON-NLS-1$ //$NON-NLS-2$
-        SmartContentAssistProcessor.uiBlockLog("autoOpen.doc", "ch=" + inserted //$NON-NLS-1$ //$NON-NLS-2$
-            + " caret=" + caretAfter + " branch=" + branch //$NON-NLS-1$ //$NON-NLS-2$
-            + " popup=" + popupWasOpen); //$NON-NLS-1$
         int seq = completionAutoOpenSeq.incrementAndGet();
         completionAutoOpenActiveSeq = seq;
         completionAutoOpenAwaitingLogged = false;
         if (branch == null)
         {
-            SmartContentAssistProcessor.uiBlockLog("autoOpen.doc.skip", "why=noBranch ch=" + inserted //$NON-NLS-1$ //$NON-NLS-2$
-                + " popup=" + popupWasOpen); //$NON-NLS-1$
             return;
         }
         if ("dot".equals(branch))
@@ -4931,11 +4852,6 @@ boolean inLiteral = endCaret >= 0
             {
                 // Любой триггер только готовит список; разрешение показа даёт премия контекста.
                 scheduleCompletionAutoOpen(caretAfter, seq);
-            }
-            else
-            {
-                SmartContentAssistProcessor.uiBlockLog("autoOpen.doc.skip", //$NON-NLS-1$
-                    "why=spaceOrSymbolNoEdt ch=" + inserted + " branch=" + branch); //$NON-NLS-1$ //$NON-NLS-2$
             }
         }
         else
@@ -5045,8 +4961,6 @@ boolean inLiteral = endCaret >= 0
         int gen = completionAutoOpenScheduleGen.incrementAndGet();
         ContentAssistSettings settings = ContentAssistSettings.getInstance();
         int delay = settings != null ? settings.getTimeout() : 0;
-        SmartContentAssistProcessor.uiBlockLog("autoOpen.schedule", //$NON-NLS-1$
-            "delay=" + delay + " caret=" + expectedCaretAfter); //$NON-NLS-1$ //$NON-NLS-2$
         if (processor != null)
             processor.kickWordListFromDocumentChange(viewer, expectedCaretAfter);
         Control c = (Control)viewer.getTextWidget();
@@ -5071,8 +4985,6 @@ boolean inLiteral = endCaret >= 0
         boolean popupVisible = ContentAssistPopupSync.isPopupVisible(assistant);
         if (gen != genGlobal)
         {
-            SmartContentAssistProcessor.uiBlockLog("autoOpen.timer.skip", //$NON-NLS-1$
-                "why=genMismatch caret=" + liveCaret); //$NON-NLS-1$
             logAssistOpen("autoOpen.timer.skip", "{\"reason\":\"genMismatch\",\"caret\":" + liveCaret + "}"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             return;
         }
@@ -5082,15 +4994,11 @@ boolean inLiteral = endCaret >= 0
         }
         if (popupVisible)
         {
-            SmartContentAssistProcessor.uiBlockLog("autoOpen.timer.skip", //$NON-NLS-1$
-                "why=popupVisible caret=" + liveCaret); //$NON-NLS-1$
             logAssistOpen("autoOpen.timer.skip", "{\"reason\":\"popupVisible\",\"caret\":" + liveCaret + "}"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             return;
         }
         if (liveCaret < expectedCaretAfter)
         {
-            SmartContentAssistProcessor.uiBlockLog("autoOpen.timer.skip", //$NON-NLS-1$
-                "why=caretBehind live=" + liveCaret + " expected=" + expectedCaretAfter); //$NON-NLS-1$ //$NON-NLS-2$
             logAssistOpen("autoOpen.timer.skip", "{\"reason\":\"caretBehind\",\"live\":" + liveCaret //$NON-NLS-1$ //$NON-NLS-2$
                 + ",\"expected\":" + expectedCaretAfter + "}"); //$NON-NLS-1$ //$NON-NLS-2$
             return;

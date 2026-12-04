@@ -1449,6 +1449,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         final Map<StringLiteral, List<Result>> queries = new IdentityHashMap<>();
         final Map<String, BslStructureInsertCommentTypes.PropertySourceTarget> sources = new java.util.HashMap<>();
         final List<SimpleStatement> assignments;
+        private Map<SimpleStatement, AssignmentRange> validationAssignmentRanges;
         List<StaticFeatureAccess> staticAccesses;
         final Map<String, Set<String>> nativeProperties = new java.util.HashMap<>();
         final Map<DynamicFeatureAccess, List<String>> fieldCandidates = new IdentityHashMap<>();
@@ -1484,17 +1485,29 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
 
         boolean hasQueryFieldAccess(CancelIndicator indicator)
         {
-            for (DynamicFeatureAccess access : EcoreUtil2.getAllContentsOfType(method, DynamicFeatureAccess.class))
+            // При обходе ссылок одни и те же присваивания проверяются многократно.
+            // Абсолютные смещения действительны только в пределах текущего обхода AST.
+            validationAssignmentRanges = new IdentityHashMap<>();
+            cancellation = indicator;
+            try
             {
-                if (indicator.isCanceled())
-                    throw new org.eclipse.core.runtime.OperationCanceledException();
-                if (access.eContainer() instanceof Invocation invocation && invocation.getMethodAccess() == access)
-                    continue;
-                Shape source = shape(access.getSource(), Collections.newSetFromMap(new IdentityHashMap<>()));
-                if (source != null && source.kind.equals("QueryResultSelection")) //$NON-NLS-1$
-                    return true;
+                for (DynamicFeatureAccess access : EcoreUtil2.getAllContentsOfType(method, DynamicFeatureAccess.class))
+                {
+                    if (indicator.isCanceled())
+                        throw new org.eclipse.core.runtime.OperationCanceledException();
+                    if (access.eContainer() instanceof Invocation invocation && invocation.getMethodAccess() == access)
+                        continue;
+                    Shape source = shape(access.getSource(), Collections.newSetFromMap(new IdentityHashMap<>()));
+                    if (source != null && source.kind.equals("QueryResultSelection")) //$NON-NLS-1$
+                        return true;
+                }
+                return false;
             }
-            return false;
+            finally
+            {
+                cancellation = CancelIndicator.NullImpl;
+                validationAssignmentRanges = null;
+            }
         }
 
         List<DynamicFeatureAccess> unknownFields(CancelIndicator indicator)
@@ -1734,10 +1747,20 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         private SimpleStatement lastAssignment(Variable target, EObject use, boolean queryText, int after)
         {
             SimpleStatement last = null;
+            int lastStart = -1;
             int position = start(use);
             for (SimpleStatement assignment : assignments)
             {
-                if (assignment.getRight() == null || end(assignment) > position || start(assignment) <= after)
+                if (cancellation.isCanceled())
+                    throw new org.eclipse.core.runtime.OperationCanceledException();
+                if (assignment.getRight() == null)
+                    continue;
+                AssignmentRange range = validationAssignmentRanges == null ? null
+                    : validationAssignmentRanges.computeIfAbsent(assignment, AssignmentRange::of);
+                if ((range == null ? end(assignment) : range.end()) > position)
+                    continue;
+                int assignmentStart = range == null ? start(assignment) : range.start();
+                if (assignmentStart <= after)
                     continue;
                 Expression left = assignment.getLeft();
                 if (queryText)
@@ -1751,10 +1774,23 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 }
                 else if (variable(left) != target)
                     continue;
-                if (last == null || start(assignment) > start(last))
+                if (last == null || assignmentStart > lastStart)
+                {
                     last = assignment;
+                    lastStart = assignmentStart;
+                }
             }
             return last;
+        }
+
+        private record AssignmentRange(int start, int end)
+        {
+            private static AssignmentRange of(SimpleStatement assignment)
+            {
+                ICompositeNode node = NodeModelUtils.findActualNodeFor(assignment);
+                return node == null ? new AssignmentRange(-1, -1)
+                    : new AssignmentRange(node.getOffset(), node.getEndOffset());
+            }
         }
 
         /** Для модели запроса {@code Запрос.Текст = Ф(..., Запрос.Текст, ...)} сохраняет исходный текст. */
@@ -2170,6 +2206,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                                     .get(McorePackage.Literals.TYPE_ITEM, version);
                                 Type array = TypeSystemUtil.createExtendedArrayType(scalarTypes, typeProvider, method);
                                 labels.add(array);
+                                labels.add(queryParameterValueList(scalarTypes));
                             }
                         }
                     }
@@ -2184,6 +2221,24 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 result.put(entry.getValue(), BslLiteralValues.valueDescription(entry.getValue(),
                     types.getOrDefault(entry.getKey(), Set.of())));
             return result;
+        }
+
+        private Type queryParameterValueList(List<TypeItem> valueTypes)
+        {
+            Type item = EcoreUtil2.cloneWithProxies(platformType("ValueListItem")); //$NON-NLS-1$
+            for (var property : item.getContextDef().getProperties())
+                if ("Value".equals(property.getName())) //$NON-NLS-1$
+                {
+                    TypeContainerRef types = McoreFactory.eINSTANCE.createTypeContainerRef();
+                    types.getTypes().addAll(valueTypes);
+                    property.setTypeContainer(types);
+                    break;
+                }
+            Type list = EcoreUtil2.cloneWithProxies(platformType("ValueList")); //$NON-NLS-1$
+            var elements = McoreFactory.eINSTANCE.createTypeContainerDef();
+            elements.getTypes().add(item);
+            list.setCollectionElementTypes(elements);
+            return list;
         }
 
         /** Псевдоним SELECT; без псевдонима — имя поля, иначе само выражение (в том числе *). */

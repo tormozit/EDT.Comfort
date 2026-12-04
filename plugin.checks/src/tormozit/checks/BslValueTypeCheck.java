@@ -563,7 +563,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 .collect(java.util.stream.Collectors.joining(", ")); //$NON-NLS-1$
         }
 
-        /** В тексте ошибки сохраняем типы элементов, по которым установлена несовместимость массивов. */
+        /** В тексте ошибки сохраняем типы значений массивов и списков значений. */
         private static String typesLine(List<TypeItem> types, EObject context)
         {
             return "<" + typesLine(types, context, java.util.Collections.newSetFromMap(new IdentityHashMap<>()), " | ") + ">"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
@@ -584,12 +584,12 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             for (TypeItem item : sorted)
             {
                 String name = BslUtil.createTypesLineStr(List.of(item), true);
-                if (item instanceof Type array && "Array".equals(McoreUtil.getTypeName(item)) //$NON-NLS-1$
-                    && array.getCollectionElementTypes() != null && path.add(item))
+                if (item instanceof Type collection && isValueCollection(McoreUtil.getTypeName(item))
+                    && path.add(item))
                 {
                     try
                     {
-                        List<TypeItem> elements = resolve(array.getCollectionElementTypes().allTypes(), context);
+                        List<TypeItem> elements = collectionValues(collection, context);
                         if (elements != null && !elements.isEmpty() && !hasType(elements, "Arbitrary")) //$NON-NLS-1$
                         {
                             String elementNames = typesLine(elements, context, path, ", "); //$NON-NLS-1$
@@ -637,8 +637,9 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 && (hasType(expected, "Number") || hasType(expected, "Boolean")); //$NON-NLS-1$ //$NON-NLS-2$
             boolean concreteMetadataValues = expected.stream().anyMatch(Session::isConcreteMetadataValue)
                 && actual.stream().anyMatch(Session::isConcreteMetadataValue);
-            boolean arrays = hasType(expected, "Array") && hasType(actual, "Array"); //$NON-NLS-1$ //$NON-NLS-2$
-            if (!dateConversion && !concreteMetadataValues && !arrays)
+            boolean matchingCollections = hasType(expected, "Array") && hasType(actual, "Array") //$NON-NLS-1$ //$NON-NLS-2$
+                || hasType(expected, "ValueList") && hasType(actual, "ValueList"); //$NON-NLS-1$ //$NON-NLS-2$
+            if (!dateConversion && !concreteMetadataValues && !matchingCollections)
                 return BslUtil.intersectTypeItem(expected, actual, context);
             Set<String> strict = Set.of("Date", "Number", "Boolean"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             for (TypeItem target : expected)
@@ -646,10 +647,10 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 {
                     String targetName = McoreUtil.getTypeName(target);
                     String valueName = McoreUtil.getTypeName(value);
-                    if ("Array".equals(targetName) && "Array".equals(valueName) //$NON-NLS-1$ //$NON-NLS-2$
-                        && target instanceof Type targetArray && value instanceof Type valueArray)
+                    if (isValueCollection(targetName) && targetName.equals(valueName)
+                        && target instanceof Type targetCollection && value instanceof Type valueCollection)
                     {
-                        if (compatibleArrayElements(targetArray, valueArray, context, comparing))
+                        if (compatibleCollectionValues(targetCollection, valueCollection, context, comparing))
                             return true;
                         continue;
                     }
@@ -687,14 +688,44 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             return false;
         }
 
-        /** Неизвестный состав массива не доказывает ошибку; известные элементы сравниваются как значения. */
-        private static boolean compatibleArrayElements(Type expected, Type actual, EObject context,
+        private static boolean isValueCollection(String name)
+        {
+            return "Array".equals(name) || "ValueList".equals(name); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+
+        /** В списке значений сравниваем свойство Значение, в массиве — сам элемент. */
+        private static List<TypeItem> collectionValues(Type collection, EObject context)
+        {
+            if (collection.getCollectionElementTypes() == null)
+                return null;
+            List<TypeItem> elements = resolve(collection.getCollectionElementTypes().allTypes(), context);
+            if (elements == null || !"ValueList".equals(McoreUtil.getTypeName(collection))) //$NON-NLS-1$
+                return elements;
+            List<TypeItem> values = new ArrayList<>();
+            for (TypeItem item : elements)
+            {
+                if (!(item instanceof Type listItem) || listItem.getContextDef() == null)
+                    return null;
+                List<TypeItem> itemValues = List.of();
+                for (Property property : listItem.getContextDef().allProperties())
+                    if ("Value".equals(property.getName())) //$NON-NLS-1$
+                    {
+                        itemValues = resolve(property.getTypes(), context);
+                        break;
+                    }
+                if (itemValues == null || itemValues.isEmpty())
+                    return null;
+                values.addAll(itemValues);
+            }
+            return values;
+        }
+
+        /** Неизвестный состав коллекции не доказывает несовместимость. */
+        private static boolean compatibleCollectionValues(Type expected, Type actual, EObject context,
             Map<TypeItem, Set<TypeItem>> comparing)
         {
-            if (expected.getCollectionElementTypes() == null || actual.getCollectionElementTypes() == null)
-                return true;
-            List<TypeItem> targets = resolve(expected.getCollectionElementTypes().allTypes(), context);
-            List<TypeItem> values = resolve(actual.getCollectionElementTypes().allTypes(), context);
+            List<TypeItem> targets = collectionValues(expected, context);
+            List<TypeItem> values = collectionValues(actual, context);
             if (targets == null || values == null || targets.isEmpty() || values.isEmpty())
                 return true;
             if (targets.stream().allMatch(type -> "Undefined".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$

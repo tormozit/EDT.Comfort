@@ -53,7 +53,12 @@ public final class IrBslHoverHtml
     public static String readDisplayHtml(Object input)
     {
         String html = decoratedHtml(input);
-        return BslExpressionDetails.append(input, html != null ? html : readHtml(input));
+        return displayHtml(input, html != null ? html : readHtml(input));
+    }
+
+    private static String displayHtml(Object input, String html)
+    {
+        return BslExpressionDetails.append(input, BslExpectedTypePremiums.withHoverReceiverType(input, html));
     }
 
     private static String decoratedHtml(Object input)
@@ -148,7 +153,7 @@ public final class IrBslHoverHtml
         if (browser.isDisposed() || control.getInput() != input)
             return;
         FunctionReturnTypes.refreshBoundFunctionType(input);
-        String html = BslExpressionDetails.append(input, decoratedHtml(input));
+        String html = displayHtml(input, decoratedHtml(input));
         if (html != null)
         {
             browser.setText(html);

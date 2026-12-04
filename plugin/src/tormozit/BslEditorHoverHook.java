@@ -905,34 +905,24 @@ public final class BslEditorHoverHook implements IStartup
         return recovered != null ? recovered : info;
     }
 
-    /** Доработки описания из кнопки аннотации — те же, что при наведении. */
-    static java.util.function.Consumer<IInformationControl> createIdentifierDocDecorator(
-        ISourceViewer viewer, IRegion region, Object info)
+    /** Описание по команде из аннотации читает тот же готовый AST, что и наведение. */
+    static Object readIdentifierDocumentation(BslDispatchingEObjectTextHover hover,
+        ISourceViewer viewer, IRegion region, IXtextDocument document)
     {
-        if (viewer instanceof SourceViewer sourceViewer)
-        {
-            @SuppressWarnings("unchecked")
-            Map<Object, ITextHover> hovers =
-                (Map<Object, ITextHover>)Global.getField(sourceViewer, "fTextHovers"); //$NON-NLS-1$
-            if (hovers != null)
-                for (ITextHover hover : hovers.values())
-                    if (hover instanceof IrBslTextHoverWrapper existing)
-                    {
-                        IrBslTextHoverWrapper wrapper =
-                            new IrBslTextHoverWrapper(existing.delegate, existing.editor, false);
-                        wrapper.prepareHoverDecorations(viewer, region, info);
-                        return control -> {
-                            String html = IrBslHoverHtml.readHtml(info);
-                            String decorated = wrapper.applyHoverDecorations(html);
-                            if (!decorated.equals(html))
-                            {
-                                IrBslHoverHtml.withHtml(info, decorated);
-                                IrBslHoverHtml.applyHtmlToControl(control, decorated);
-                            }
-                        };
-                    }
-        }
-        return control -> {};
+        if (Boolean.TRUE.equals(Global.invoke(document, "needsReconciling"))) //$NON-NLS-1$
+            return null;
+        NativeDocumentation description = readNativeDocumentation(hover, viewer, region, document, () -> false);
+        return description != null
+            ? recoverMemberDocumentation(viewer, description.member(), region.getOffset(), description.info()) : null;
+    }
+
+    /** Оформляет готовое описание из кнопки аннотации в фоновом потоке. */
+    static Object decorateIdentifierDocumentation(BslXtextEditor editor, ISourceViewer viewer, IRegion region,
+        Object info, String platformAvailabilityColor)
+    {
+        IrBslTextHoverWrapper wrapper = new IrBslTextHoverWrapper(null, editor, false, platformAvailabilityColor);
+        wrapper.prepareNativeHoverDecorations(viewer, region, info);
+        return wrapper.maybeDecorateHoverInfo(info);
     }
 
     private static boolean isWrappableBslHover(ITextHover hover)
@@ -973,8 +963,6 @@ public final class BslEditorHoverHook implements IStartup
         private volatile String lastMemberSeeLinksHtml;
         private volatile Map<String, String> lastMethodDescriptionLinks = Map.of();
         private volatile String lastPlatformAvailabilityHtml;
-        /** «Приемник: …» места слова под указателем — как в боковой подсказке списка. */
-        private volatile String lastReceiverTypeLine;
         private volatile boolean lastCreationSite;
         private volatile HtmlIntegrityWatcher activeWatcher;
         private volatile ContentHover lastQueryHover;
@@ -989,14 +977,9 @@ public final class BslEditorHoverHook implements IStartup
 
         IrBslTextHoverWrapper(ITextHover delegate, BslXtextEditor editor, boolean suppressPointerHover)
         {
-            this.delegate = delegate;
-            this.delegateExt = delegate instanceof ITextHoverExtension ext ? ext : null;
-            this.delegateExt2 = delegate instanceof ITextHoverExtension2 ext2 ? ext2 : null;
-            this.editor = editor;
-            this.suppressPointerHover = suppressPointerHover;
             // Обёртка создаётся при подключении редактора в UI-потоке,
             // но EDT вызывает getHoverInfo2 из фонового TextViewerHoverManager.
-            this.platformAvailabilityColor = PlatformWordAvailability.recentColor();
+            this(delegate, editor, suppressPointerHover, PlatformWordAvailability.recentColor());
             // Слабая ссылка: слушатель не держит обёртку закрытого редактора.
             java.lang.ref.WeakReference<IrBslTextHoverWrapper> self = new java.lang.ref.WeakReference<>(this);
             FunctionReturnTypes.addListener(() ->
@@ -1007,6 +990,17 @@ public final class BslEditorHoverHook implements IStartup
                 wrapper.refreshFunctionType();
                 return true;
             });
+        }
+
+        IrBslTextHoverWrapper(ITextHover delegate, BslXtextEditor editor, boolean suppressPointerHover,
+            String platformAvailabilityColor)
+        {
+            this.delegate = delegate;
+            this.delegateExt = delegate instanceof ITextHoverExtension ext ? ext : null;
+            this.delegateExt2 = delegate instanceof ITextHoverExtension2 ext2 ? ext2 : null;
+            this.editor = editor;
+            this.suppressPointerHover = suppressPointerHover;
+            this.platformAvailabilityColor = platformAvailabilityColor;
         }
 
         @Override
@@ -1101,8 +1095,7 @@ public final class BslEditorHoverHook implements IStartup
                 return info;
             final int offset = hoverRegion.getOffset();
             info = recoverMemberDocumentation(textViewer, offset, info);
-            BslStructureInsertCommentTypes.completePropertyHover(info, textViewer, offset);
-            prepareHoverDecorations(textViewer, hoverRegion, info);
+            prepareNativeHoverDecorations(textViewer, hoverRegion, info);
             scheduleFunctionTypeSync(info, offset);
             IRSession session = IrBslExpressionHtmlSupport.resolveConnectedSession(editor);
             if (session == null)
@@ -1156,8 +1149,9 @@ public final class BslEditorHoverHook implements IStartup
             return nativeInfo != null ? nativeInfo.info() : null;
         }
 
-        private void prepareHoverDecorations(ITextViewer textViewer, IRegion region, Object info)
+        private void prepareNativeHoverDecorations(ITextViewer textViewer, IRegion region, Object info)
         {
+            BslStructureInsertCommentTypes.completePropertyHover(info, textViewer, region.getOffset());
             String directive = resolveHoverDirective(region.getOffset());
             lastDirective = (directive != null && !directive.isBlank()) ? directive : null;
             lastCreationSite = isImplicitVariableCreationAt(region);
@@ -1175,9 +1169,9 @@ public final class BslEditorHoverHook implements IStartup
             lastMemberSeeLinksHtml = resolveMemberSeeLinksHtml(textViewer, region);
             lastPlatformAvailabilityHtml = PlatformWordAvailability.hoverBlock(info, platformAvailabilityColor);
             // При ИР описание слова строит ИР — как и в боковой подсказке списка.
-            lastReceiverTypeLine = IrBslExpressionHtmlSupport.resolveConnectedSession(editor) != null ? null
-                : BslExpectedTypePremiums.receiverTypeLineAt(textViewer.getDocument(),
-                    region.getOffset() + region.getLength());
+            if (IrBslExpressionHtmlSupport.resolveConnectedSession(editor) == null)
+                BslExpectedTypePremiums.requestHoverReceiverType(
+                    info, textViewer, editor, region.getOffset() + region.getLength());
         }
 
         /**
@@ -1438,7 +1432,6 @@ public final class BslEditorHoverHook implements IStartup
             if (withSeeLinks != null)
                 result = withSeeLinks;
             result = ParamHintHtmlModifier.injectMethodDescriptionLinks(result, lastMethodDescriptionLinks);
-            result = BslExpectedTypePremiums.prependReceiverType(result, lastReceiverTypeLine);
             return MetadataTypeMenu.decorate(
                 PlatformWordAvailability.injectHoverBlock(result, lastPlatformAvailabilityHtml),
                 editor.getInternalSourceViewer(), editor);
@@ -1547,18 +1540,10 @@ public final class BslEditorHoverHook implements IStartup
                             break;
                         }
                 }
-                org.eclipse.xtext.resource.IResourceServiceProvider provider = resource == null ? null
-                    : org.eclipse.xtext.resource.IResourceServiceProvider.Registry.INSTANCE
-                        .getResourceServiceProvider(resource.getURI());
-                if (access == null)
-                    return null;
-                com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer computer = provider == null
-                    ? null : provider.get(com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer.class);
                 List<com._1c.g5.v8.dt.bsl.model.FeatureEntry> entries =
                     access instanceof StaticFeatureAccess staticAccess ? staticAccess.getFeatureEntries()
-                    : computer == null ? List.of()
-                        : com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer
-                            .resolveDynamicFeatureAccess(access, computer);
+                    : access instanceof com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess dynamicAccess
+                        ? dynamicAccess.getFeatureEntries() : List.of();
                 for (com._1c.g5.v8.dt.bsl.model.FeatureEntry entry : entries)
                 {
                     EObject feature = entry.getFeature();
@@ -1924,8 +1909,10 @@ public final class BslEditorHoverHook implements IStartup
             IXtextBrowserInformationControl control = resolved.control;
             if (control == null || !resolved.visible)
                 return false;
-            Object decoratedInput = IrBslHoverHtml.withHtml(control.getInput(), mergedHtml);
-            if (!IrBslHoverHtml.applyHtmlToControl(control, mergedHtml))
+            Object input = control.getInput();
+            Object decoratedInput = IrBslHoverHtml.withHtml(input, mergedHtml);
+            String html = BslExpectedTypePremiums.withHoverReceiverType(input, mergedHtml);
+            if (!IrBslHoverHtml.applyHtmlToControl(control, html))
                 return false;
             if (control.hasDelayedInputChangeListener())
                 control.notifyDelayedInputChange(decoratedInput);

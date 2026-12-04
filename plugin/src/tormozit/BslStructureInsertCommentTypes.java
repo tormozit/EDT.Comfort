@@ -10,6 +10,7 @@ import java.util.Collection;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -2053,19 +2054,40 @@ public final class BslStructureInsertCommentTypes
         return List.of(group);
     }
 
-    /** Штатная ссылка свойства не раскрывает элементы ExtendedCollectionType. */
-    private static Object collectionTypeReference(TypeItem item, Object reference, Object provider,
+    /** Массив содержит значения напрямую, список значений — в свойствах элементов. */
+    static List<TypeItem> collectionTypeValues(Type collection)
+    {
+        if (collection.getCollectionElementTypes() == null)
+            return List.of();
+        if ("ValueList".equals(McoreUtil.getTypeName(collection))) //$NON-NLS-1$
+        {
+            List<TypeItem> values = new ArrayList<>();
+            for (TypeItem element : collection.getCollectionElementTypes().allTypes())
+            {
+                if (!(element instanceof Type listItem) || listItem.getContextDef() == null)
+                    return List.of();
+                Property value = listItem.getContextDef().allProperties().stream()
+                    .filter(property -> "Value".equals(property.getName())).findFirst().orElse(null); //$NON-NLS-1$
+                if (value == null || value.getTypes().isEmpty())
+                    return List.of();
+                values.addAll(value.getTypes());
+            }
+            return values;
+        }
+        return collection instanceof com._1c.g5.v8.dt.bsl.model.ExtendedCollectionType
+            || "Array".equals(McoreUtil.getTypeName(collection)) //$NON-NLS-1$
+            ? collection.getCollectionElementTypes().allTypes() : List.of();
+    }
+
+    /** Штатная ссылка показывает только имя коллекции. */
+    private static Object collectionTypeReference(Type collection, Object reference, Object provider,
         Resource resource, boolean russian, Object version) throws Exception
     {
-        if (!(item instanceof Type collection)
-            || !(item instanceof com._1c.g5.v8.dt.bsl.model.ExtendedCollectionType
-                || "Array".equals(collection.getName())) //$NON-NLS-1$
-            || collection.getCollectionElementTypes() == null
-            || collection.getCollectionElementTypes().allTypes().stream()
-                .anyMatch(element -> "Arbitrary".equals(McoreUtil.getTypeName(element)))) //$NON-NLS-1$
+        List<TypeItem> values = collectionTypeValues(collection);
+        if (values.stream().anyMatch(element -> "Arbitrary".equals(McoreUtil.getTypeName(element)))) //$NON-NLS-1$
             return reference;
-        List<String> elements = new ArrayList<>();
-        for (TypeItem element : collection.getCollectionElementTypes().allTypes())
+        Set<String> elements = new LinkedHashSet<>();
+        for (TypeItem element : values)
         {
             TypeItem resolved = (TypeItem)ForeignModuleModel.resolveForHint(element, resource);
             Object elementReference = Global.invoke(provider, "convertTypeItemToReference", //$NON-NLS-1$
@@ -2075,8 +2097,11 @@ public final class BslStructureInsertCommentTypes
         }
         if (elements.isEmpty())
             return reference;
-        String html = typeReferenceHtml(reference) + (russian ? " из " : " of ") //$NON-NLS-1$ //$NON-NLS-2$
-            + String.join(", ", elements); //$NON-NLS-1$
+        // Границы цепочки ссылок для сортировки MetadataTypeMenu: имя коллекции и её элементы
+        // нельзя переставить с соседними типами. Сами ссылки остаются доступны для меню.
+        String boundary = "<!--comfort-collection-type-->"; //$NON-NLS-1$
+        String html = boundary + typeReferenceHtml(reference) + (russian ? " из " : " of ") //$NON-NLS-1$ //$NON-NLS-2$
+            + String.join(", ", elements) + boundary; //$NON-NLS-1$
         Class<?> referenceClass = Class.forName(
             "com._1c.g5.v8.dt.internal.bsl.ui.documentation.page.PlatformReference", //$NON-NLS-1$
             true, reference.getClass().getClassLoader());
@@ -4533,30 +4558,21 @@ public final class BslStructureInsertCommentTypes
                 if (stale.getAsBoolean())
                     return;
                 URI uri = entry.getKey();
-                long started = System.nanoTime();
-                String source = "none";
                 try
                 {
                     var file = ForeignModuleModel.fileOf(uri);
                     if (file == null)
                         continue;
                     var prepared = Activator.prepareBslModule(uri, file, true);
-                    source = prepared.source();
                     entry.setValue(prepared.resource());
                 }
                 catch (java.util.concurrent.CancellationException | org.eclipse.core.runtime.OperationCanceledException canceled)
                 {
                     throw canceled;
                 }
-                catch (RuntimeException | LinkageError failure)
+                catch (RuntimeException | LinkageError ignored)
                 {
-                    Global.tempLog("report-description-types", "prepareError uri=" + uri + " error=" + failure);
-                }
-                finally
-                {
-                    Global.tempLog("report-description-types", "prepared uri=" + uri + " ready=" + (entry.getValue() != null)
-                        + " source=" + source
-                        + " elapsedMs=" + (System.nanoTime() - started) / 1_000_000L);
+                    // Остальные модули можно подготовить при недоступности одного из них.
                 }
             }
         }
@@ -5159,15 +5175,7 @@ public final class BslStructureInsertCommentTypes
             List<TypeItem> nativeResult = nativeTypes(call, environments, provided);
             List<TypeItem> computed = owners.isEmpty() ? null
                 : BslInvocationTypeRules.interactiveCollectionAdd(call, owners, inferred, nativeResult);
-            List<TypeItem> result = computed != null ? computed : merge(nativeResult, inferred);
-            if (call.getMethodAccess() != null && isReportDescriptionTrace(call.getMethodAccess().getName()))
-            {
-                Global.tempLog("report-description-types", "call=" + call.getMethodAccess().getName()
-                    + " features=" + entries.stream().map(FeatureEntry::getFeature).map(feature -> feature == null
-                        ? "null" : feature.getClass().getSimpleName()).toList() + " native=" + traceTypes(nativeResult)
-                    + " inferred=" + traceTypes(inferred) + " result=" + traceTypes(result));
-            }
-            return result;
+            return computed != null ? computed : merge(nativeResult, inferred);
         }
 
         private List<TypeItem> functionCall(Invocation call, Function function, Environments environments)
@@ -5213,20 +5221,17 @@ public final class BslStructureInsertCommentTypes
                 ? methodNamed(caller, exported.getName()) : null;
             if (declared instanceof Function function && ready(function))
             {
-                traceExportedCall(exported, "loaded");
                 return functionCall(call, function, environments);
             }
             // Полный расчёт чужого модуля разрешён только в фоновой подготовке членов получателя.
             if (!receiverOnly || !activeMethods.isEmpty() || (receiver != null && receiver != call)
                 || org.eclipse.swt.widgets.Display.getCurrent() != null)
             {
-                traceExportedCall(exported, "not-prepared");
                 return List.of();
             }
             var file = ForeignModuleModel.fileOf(uri);
             if (file == null || !BslDocCommentComputedTypes.isExtendedTypesEnabled(file.getProject()))
             {
-                traceExportedCall(exported, "no-source");
                 return List.of();
             }
             ExportedMemberTypesPreparation preparation = EXPORTED_MEMBER_TYPES.get();
@@ -5235,7 +5240,6 @@ public final class BslStructureInsertCommentTypes
                 if (!preparation.prepared)
                 {
                     var prepared = Activator.prepareBslModule(uri, file, false);
-                    traceExportedCall(exported, "first-pass-" + prepared.source());
                     if (prepared.resource() != null)
                     {
                         List<TypeItem> types = preparedCall(call, exported, environments, uri, prepared.resource());
@@ -5243,13 +5247,11 @@ public final class BslStructureInsertCommentTypes
                             return types;
                     }
                     preparation.modules.putIfAbsent(uri, null);
-                    traceExportedCall(exported, "deferred");
                     return List.of();
                 }
                 return preparedCall(call, exported, environments, uri, preparation.modules.get(uri));
             }
             check();
-            traceExportedCall(exported, "background-read");
             try
             {
                 var read = ForeignModuleModel.read(uri, file, null, resource -> {
@@ -5257,7 +5259,6 @@ public final class BslStructureInsertCommentTypes
                     Module module = resource != null && !resource.getContents().isEmpty()
                         && resource.getContents().get(0) instanceof Module found ? found : null;
                     Method method = module == null ? null : methodNamed(module, exported.getName());
-                    traceExportedCall(exported, method instanceof Function && ready(method) ? "source-ready" : "source-missing");
                     return method instanceof Function function && ready(function)
                         ? functionCall(call, function, environments) : List.<TypeItem>of();
                 });
@@ -5269,7 +5270,6 @@ public final class BslStructureInsertCommentTypes
             }
             catch (RuntimeException | LinkageError failure)
             {
-                traceExportedCall(exported, failure.toString());
                 return List.of();
             }
         }
@@ -5279,7 +5279,6 @@ public final class BslStructureInsertCommentTypes
         {
             if (!(resource instanceof BslResource shared) || shared.getLock() == null)
             {
-                traceExportedCall(exported, "source-unavailable");
                 return List.of();
             }
             synchronized (shared.getLock())
@@ -5289,35 +5288,8 @@ public final class BslStructureInsertCommentTypes
                     ? root : null;
                 Method method = ExportedMemberTypesPreparation.sharedReady(module, shared, uri)
                     ? methodNamed(module, exported.getName()) : null;
-                traceExportedCall(exported, method instanceof Function ? "source-ready" : "source-missing");
                 return method instanceof Function function ? functionCall(call, function, environments) : List.of();
             }
-        }
-
-        private static void traceExportedCall(BslContextDefMethod exported, String phase)
-        {
-            if (isReportDescriptionTrace(exported.getName()))
-                Global.tempLog("report-description-types", "export=" + exported.getName() + " uri="
-                    + exported.getSourceUri() + " phase=" + phase);
-        }
-
-        private static boolean isReportDescriptionTrace(String name)
-        {
-            return "ОписаниеОтчета".equalsIgnoreCase(name) || "НайденныеОписанияОтчета".equalsIgnoreCase(name)
-                || "ОписаниеОтчетаПоУмолчанию".equalsIgnoreCase(name);
-        }
-
-        private static List<String> traceTypes(List<TypeItem> types)
-        {
-            return types.stream().map(item -> {
-                String name = McoreUtil.getTypeName(item);
-                if (item instanceof Type type && !type.eIsProxy() && type.getContextDef() != null
-                    && !type.getContextDef().eIsProxy())
-                {
-                    return name + type.getContextDef().allProperties().stream().map(Property::getName).toList();
-                }
-                return name;
-            }).toList();
         }
 
         private List<TypeItem> methodReturns(com._1c.g5.v8.dt.bsl.model.Function function, Environments environments)
@@ -6059,7 +6031,8 @@ public final class BslStructureInsertCommentTypes
             Resource resource = (Resource)args[2];
             if (original == null || !(item instanceof Type collection)
                 || !(item instanceof com._1c.g5.v8.dt.bsl.model.ExtendedCollectionType
-                    || "Array".equals(McoreUtil.getTypeName(item))) //$NON-NLS-1$
+                    || "Array".equals(McoreUtil.getTypeName(item)) //$NON-NLS-1$
+                    || "ValueList".equals(McoreUtil.getTypeName(item))) //$NON-NLS-1$
                 || resource == null || resource.getContents().isEmpty()
                 || !BslDocCommentComputedTypes.isExtendedTypesEnabled(resource.getContents().get(0)))
                 return original;
@@ -6068,7 +6041,7 @@ public final class BslStructureInsertCommentTypes
                 return original;
             try
             {
-                return collectionTypeReference(item, original, args[5], resource,
+                return collectionTypeReference(collection, original, args[5], resource,
                     ((Boolean)args[3]).booleanValue(), args[4]);
             }
             catch (Exception | LinkageError failure)
@@ -6116,11 +6089,6 @@ public final class BslStructureInsertCommentTypes
                 List<TypeItem> elements = collect(types, additions, plan.assignments.getOrDefault(variable, List.of()),
                     offset, environments, (expression, envs) -> expanded
                         ? interactive.expression(expression, envs, null) : computer.computeTypes(expression, envs));
-                if ("НайденныеОписанияОтчета".equalsIgnoreCase(variable.getName()))
-                {
-                    Global.tempLog("report-description-types", "array=" + variable.getName() + " offset=" + offset
-                        + " expanded=" + expanded + " elements=" + InteractiveTypes.traceTypes(elements));
-                }
                 if (elements.isEmpty())
                     return types;
                 var versions = services.get(com._1c.g5.v8.dt.platform.version.IRuntimeVersionSupport.class);

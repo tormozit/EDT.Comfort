@@ -8888,8 +8888,6 @@ return result;
                 ends[i] = bounds.get(i)[1];
             }
             envRanges = new EnvRanges(starts, ends, keys.toArray(new String[0]));
-            uiBlockLog("envRanges.build", "n=" + n //$NON-NLS-1$ //$NON-NLS-2$
-                + " project=" + project); //$NON-NLS-1$ //$NON-NLS-2$
         }
         catch (Exception | LinkageError e)
         {
@@ -11955,12 +11953,6 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
 
         long t0 = System.nanoTime();
         boolean dropGhost = true;
-        // #region agent log
-        uiBlockLog("filterAndSort.enter", "in=" + raw.length //$NON-NLS-1$ //$NON-NLS-2$
-        + " dropGhost=" + dropGhost //$NON-NLS-1$
-        + " filter=" + filter //$NON-NLS-1$
-        + " caller=" + uiBlockCaller()); //$NON-NLS-1$
-        // #endregion
         java.lang.management.ThreadMXBean mx =
         java.lang.management.ManagementFactory.getThreadMXBean();
         long tid = Thread.currentThread().getId();
@@ -12060,23 +12052,12 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                     + " disp=\"" + clipLogDisplay(display) + "\""); //$NON-NLS-1$ //$NON-NLS-2$
                 // #endregion
             }
-            if ((i + 1) % 50 == 0 || i == 0)
-            {
-                // #region agent log
-                uiBlockLog("filterAndSort.progress", "i=" + i //$NON-NLS-1$ //$NON-NLS-2$
-                    + " elapsedMs=" + ((System.nanoTime() - t0) / 1_000_000L) //$NON-NLS-1$
-                    + " itemMs=" + (iNs / 1_000_000L) //$NON-NLS-1$
-                    + " maxItemMs=" + (maxItemNs / 1_000_000L)); //$NON-NLS-1$
-                // #endregion
-            }
             if (score > 0)
                 filtered.add(unwrapped);
         }
         scoreMs = (System.nanoTime() - tScore) / 1_000_000L;
         if (filtered.isEmpty())
         {
-            uiBlockLog("filterAndSort.empty", "in=" + raw.length //$NON-NLS-1$ //$NON-NLS-2$
-                + " filter=" + filter); //$NON-NLS-1$
             return EMPTY;
         }
 

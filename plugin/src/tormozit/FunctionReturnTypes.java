@@ -2399,8 +2399,16 @@ final class FunctionReturnTypes
     /** Текст того же набора типов, который EDT показывает ссылками в боковой подсказке. */
     static String typeSetText(List<TypeItem> types)
     {
-        return formatTypeNames(FormItemTypes.displayTypes(types).stream().map(FunctionReturnTypes::typeName)
-            .filter(name -> name != null && !name.isEmpty()).toList());
+        return typeSetText(types, false);
+    }
+
+    static String typeSetText(List<TypeItem> types, boolean preserveOrder)
+    {
+        List<String> names = FormItemTypes.displayTypes(types).stream().map(FunctionReturnTypes::typeName)
+            .filter(name -> name != null && !name.isEmpty()).distinct().toList();
+        if (!preserveOrder)
+            return formatTypeNames(names);
+        return names.isEmpty() ? "" : "<" + String.join(" | ", names) + ">"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
     }
 
     static String typeName(TypeItem type)
@@ -2428,14 +2436,12 @@ final class FunctionReturnTypes
                 TYPE_ORDERS.put(name, order);
         }
         if (name == null || !(type instanceof com._1c.g5.v8.dt.mcore.Type collection)
-            || !(type instanceof com._1c.g5.v8.dt.bsl.model.ExtendedCollectionType
-                || "Array".equals(type.getName())) //$NON-NLS-1$
-            || collection.getCollectionElementTypes() == null || !visiting.add(type))
+            || !visiting.add(type))
             return name;
         try
         {
             Set<String> elements = new LinkedHashSet<>();
-            for (TypeItem element : collection.getCollectionElementTypes().allTypes())
+            for (TypeItem element : BslStructureInsertCommentTypes.collectionTypeValues(collection))
             {
                 // Неизвестный элемент сохраняет обобщённое имя коллекции, как в подсказках.
                 if (element == null || "Arbitrary".equals(com._1c.g5.v8.dt.mcore.util.McoreUtil.getTypeName(element))) //$NON-NLS-1$

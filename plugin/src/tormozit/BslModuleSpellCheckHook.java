@@ -72,6 +72,7 @@ import org.eclipse.jface.text.Position;
 import org.eclipse.jface.text.TextSelection;
 import org.eclipse.jdt.ui.PreferenceConstants;
 import org.eclipse.jface.text.IDocument;
+import org.eclipse.jface.text.IDocumentExtension4;
 import org.eclipse.jface.text.contentassist.CompletionProposal;
 import org.eclipse.jface.text.contentassist.ContentAssistant;
 import org.eclipse.jface.text.contentassist.ICompletionProposal;
@@ -4210,11 +4211,12 @@ public final class BslModuleSpellCheckHook implements IStartup
     private static final String SYNTAX_HELP_ICON = "icons/eview/syntax_help.png"; //$NON-NLS-1$
     /** Отдельный presenter описания — без mouse-recompute {@code fTextHoverManager}. */
     private static volatile IdentifierDocHoverPresenter identifierDocPresenter;
+    private static int identifierDocRequest;
 
     /**
      * Фильтр proposals + кнопки sticky toolbar BSL ({@code IBslHoverContributor}):
      * «Назад/Вперёд» между маркерами и справа кнопка с иконкой синтакс-помощника
-     * (открывает штатную подсказку с описанием идентификатора).
+     * (открывает подсказку с описанием идентификатора).
      */
     static void installAnnotationNavigationActions(IToolBarManager manager,
         Collection<Annotation> annotations)
@@ -4336,7 +4338,7 @@ public final class BslModuleSpellCheckHook implements IStartup
             @Override
             public void run()
             {
-                openStandardIdentifierDocHover(viewer, offset);
+                openIdentifierDocHover(viewer, offset);
             }
         };
         action.setId("tormozit.comfort.annSyntaxHelp"); //$NON-NLS-1$
@@ -4451,10 +4453,9 @@ public final class BslModuleSpellCheckHook implements IStartup
             IRegion region = bslHover.getHoverRegion(viewer, offset);
             if (region == null)
                 region = new Region(offset, 1);
-            Object info = bslHover.getHoverInfo2(viewer, region);
+            Object info = BslEditorHoverHook.readIdentifierDocumentation(bslHover, viewer, region, xdoc);
             if (info == null)
                 return null;
-            info = BslEditorHoverHook.recoverMemberDocumentation(viewer, region.getOffset(), info);
             String html = IrBslHoverHtml.readHtml(info);
             if (html == null || html.isBlank())
                 return null;
@@ -4479,25 +4480,59 @@ public final class BslModuleSpellCheckHook implements IStartup
      * Отдельный presenter: constraints копируются с {@code fTextHoverManager}, без
      * mouse-{@code computeInformation} (иначе контент прыгает под указатель).
      */
-    private static void openStandardIdentifierDocHover(ISourceViewer viewer, int offset)
+    private static void openIdentifierDocHover(ISourceViewer viewer, int offset)
     {
-        if (viewer == null)
+        StyledText widget = viewer != null ? viewer.getTextWidget() : null;
+        if (widget == null || widget.isDisposed())
             return;
-        int useOffset = resolveDocHoverOffset(viewer, offset);
-        if (useOffset < 0)
-            return;
-        IdentifierDocHoverOpen prepared = prepareIdentifierDocHover(viewer, useOffset);
-        if (prepared == null)
+        int request = ++identifierDocRequest;
+        IdentifierDocHoverOpen prepared = resolveIdentifierDocHover(viewer, offset);
+        IDocument document = viewer.getDocument();
+        BslXtextEditor editor = null;
+        for (EditorSession session : SESSIONS.values())
+            if (session.viewer == viewer)
+            {
+                editor = session.editor;
+                break;
+            }
+        if (editor == null)
         {
-            return;
+            ContentAssistSessionReloader reloader = ContentAssistSessionReloader.forDocument(document);
+            editor = reloader != null ? reloader.getBslEditor() : null;
         }
-        closeAnnotationHover(viewer);
-        Display display = Display.getCurrent();
-        if (display == null)
-            display = Display.getDefault();
-        if (display == null)
+        if (editor == null || prepared == null)
             return;
-        display.asyncExec(() -> showPreparedIdentifierDocHover(viewer, prepared));
+
+        BslXtextEditor targetEditor = editor;
+        Display display = widget.getDisplay();
+        IDocumentExtension4 versioned = document instanceof IDocumentExtension4 extension ? extension : null;
+        long stamp = versioned != null
+            ? versioned.getModificationStamp() : IDocumentExtension4.UNKNOWN_MODIFICATION_STAMP;
+        String availabilityColor = PlatformWordAvailability.recentColor();
+        closeAnnotationHover(viewer);
+        Job job = Job.create("Комфорт: описание идентификатора", monitor -> { //$NON-NLS-1$
+            Object info;
+            try
+            {
+                info = BslEditorHoverHook.decorateIdentifierDocumentation(targetEditor, viewer, prepared.region,
+                    prepared.info, availabilityColor);
+            }
+            catch (RuntimeException | LinkageError ignored)
+            {
+                return Status.CANCEL_STATUS;
+            }
+            if (!monitor.isCanceled() && !display.isDisposed())
+                display.asyncExec(() -> {
+                    // При закрытии подсказки аннотации рабочая область может ещё не вернуть фокус редактору.
+                    if (request == identifierDocRequest && !widget.isDisposed()
+                        && viewer.getDocument() == document && (versioned == null || versioned.getModificationStamp() == stamp))
+                        showPreparedIdentifierDocHover(viewer,
+                            new IdentifierDocHoverOpen(info, prepared.creator, prepared.region));
+                });
+            return Status.OK_STATUS;
+        });
+        job.setSystem(true);
+        job.schedule();
     }
 
     /**
@@ -4526,12 +4561,13 @@ public final class BslModuleSpellCheckHook implements IStartup
         }
     }
 
-    /** Offset под указателем, иначе из AnnotationInfo исходного popup, иначе из кнопки toolbar. */
-    private static int resolveDocHoverOffset(ISourceViewer viewer, int fallbackOffset)
+    /** Описание под указателем, иначе по позиции аннотации или кнопки. */
+    private static IdentifierDocHoverOpen resolveIdentifierDocHover(ISourceViewer viewer, int fallbackOffset)
     {
         int pointer = resolveHoverPointerOffset(viewer);
-        if (pointer >= 0 && prepareIdentifierDocHover(viewer, pointer) != null)
-            return pointer;
+        IdentifierDocHoverOpen prepared = prepareIdentifierDocHover(viewer, pointer);
+        if (prepared != null)
+            return prepared;
         try
         {
             HoverControlRef hover = findHoverControlRef(viewer, false);
@@ -4544,14 +4580,14 @@ public final class BslModuleSpellCheckHook implements IStartup
                 {
                     Object pos = Global.getField(info, "position"); //$NON-NLS-1$
                     if (pos instanceof Position p && !p.isDeleted)
-                        return p.getOffset();
+                        fallbackOffset = p.getOffset();
                 }
             }
         }
         catch (Exception ignored)
         {
         }
-        return fallbackOffset;
+        return pointer == fallbackOffset ? null : prepareIdentifierDocHover(viewer, fallbackOffset);
     }
 
     private static void showPreparedIdentifierDocHover(ISourceViewer viewer,
@@ -4573,15 +4609,14 @@ public final class BslModuleSpellCheckHook implements IStartup
             // Иначе штатный mouse-hover открывает второй попап поверх нашего.
             suppressEditorTextHovers(viewer);
             IdentifierDocHoverPresenter presenter =
-                new IdentifierDocHoverPresenter(prepared.creator, viewer,
-                    BslEditorHoverHook.createIdentifierDocDecorator(viewer, prepared.region, prepared.info));
+                new IdentifierDocHoverPresenter(IrBslHoverHtml.wrapCreator(prepared.creator), viewer);
             Object srcMgr = Global.getField(viewer, "fTextHoverManager"); //$NON-NLS-1$
             copyHoverSizeConstraints(srcMgr, presenter);
             presenter.install(widget);
             presenter.show(prepared.info, area);
             identifierDocPresenter = presenter;
         }
-        catch (Exception e)
+        catch (Exception ignored)
         {
             restoreEditorTextHovers(viewer);
         }
@@ -4687,25 +4722,14 @@ public final class BslModuleSpellCheckHook implements IStartup
         private Rectangle pendingArea;
         private final InformationControlReplacer replacer;
         private final DocHoverCloser closer = new DocHoverCloser();
-        private final java.util.function.Consumer<IInformationControl> decorator;
         private boolean replacing;
 
-        IdentifierDocHoverPresenter(IInformationControlCreator creator, ISourceViewer viewer,
-            java.util.function.Consumer<IInformationControl> decorator)
+        IdentifierDocHoverPresenter(IInformationControlCreator creator, ISourceViewer viewer)
         {
             super(creator);
             this.viewer = viewer;
-            this.decorator = decorator;
             setCloser(closer);
-            replacer = new InformationControlReplacer(creator)
-            {
-                @Override
-                protected void showInformationControl(Rectangle subjectArea)
-                {
-                    decorator.accept(getInternalAccessor().getCurrentInformationControl());
-                    super.showInformationControl(subjectArea);
-                }
-            };
+            replacer = new InformationControlReplacer(creator);
             getInternalAccessor().setInformationControlReplacer(replacer);
         }
 
@@ -4714,13 +4738,6 @@ public final class BslModuleSpellCheckHook implements IStartup
         {
             super.install(subject);
             replacer.install(subject);
-        }
-
-        @Override
-        protected void showInformationControl(Rectangle subjectArea)
-        {
-            decorator.accept(getInternalAccessor().getCurrentInformationControl());
-            super.showInformationControl(subjectArea);
         }
 
         /** JFace сохраняет содержимое и границы при переходе в фокусируемый контрол. */

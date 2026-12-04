@@ -4,6 +4,7 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.Writer;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -16,8 +17,10 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -28,6 +31,7 @@ import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.IStatus;
 import org.eclipse.core.runtime.Status;
 import org.eclipse.core.runtime.jobs.Job;
+import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.resource.impl.ResourceSetImpl;
 import org.eclipse.emf.ecore.util.EcoreUtil;
@@ -38,6 +42,7 @@ import org.eclipse.jface.dialogs.MessageDialog;
 import org.eclipse.jface.layout.TableColumnLayout;
 import org.eclipse.jface.text.BadLocationException;
 import org.eclipse.jface.text.IDocument;
+import org.eclipse.jface.text.IDocumentExtension4;
 import org.eclipse.jface.text.IRegion;
 import org.eclipse.jface.text.ITextViewer;
 import org.eclipse.jface.text.contentassist.ContentAssistEvent;
@@ -116,6 +121,7 @@ import com._1c.g5.v8.dt.mcore.TypeContainer;
 import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.util.Environment;
 import com._1c.g5.v8.dt.mcore.util.Environments;
+import com._1c.g5.v8.dt.mcore.util.McoreUtil;
 import com._1c.g5.v8.dt.metadata.mdclass.AbstractForm;
 import com._1c.g5.v8.dt.metadata.mdclass.BasicForm;
 import com._1c.g5.v8.dt.metadata.mdclass.MdObject;
@@ -1410,11 +1416,12 @@ final class BslExpectedTypePremiums
         excludeKnownProcedures(resource, parentTypes, memberNames);
         Map<String, List<String>> memberTypes = detailed && !memberNames.isEmpty()
             ? collectMemberTypes(resource, context, memberNames, list) : Map.of();
-        String receiverLine = comment ? null : receiverTypeLine(expectation, resource, context);
-        String expectedTypeText = expectation == null || expectation.typeItems().isEmpty()
+        List<TypeItem> receiverItems = receiverTypeItems(expectation, resource);
+        String receiverLine = comment ? null : receiverTypeLine(expectation, receiverItems, resource, context);
+        String expectedTypeText = receiverItems.isEmpty()
                 ? receiverTypes(expectation).isEmpty() ? "" //$NON-NLS-1$
                     : "<" + String.join(" | ", receiverTypes(expectation)) + ">" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                : FunctionReturnTypes.typeSetText(expectation.typeItems());
+                : FunctionReturnTypes.typeSetText(receiverItems, receiverItems != expectation.typeItems());
         Map<String, String> predefined = predefinedTypes(resource, expectation, list);
         Facts facts = facts(resource, context, expectation, site, parentTypes, detailed);
         List<String> parentDisplayTypes = displayTypeNames(parentTypes, resource);
@@ -1886,6 +1893,8 @@ final class BslExpectedTypePremiums
                     types.addAll(parameter.getType());
                     // Временная сигнатура EDT содержит Param1 и т. п. Имя есть в объявлении метода.
                     boolean mock = method instanceof BslContextDefMockMethod;
+                    if (method instanceof BslContextDefMethod exported)
+                        rememberHoverReceiverTarget(exported.getSourceUri(), resource.getURI());
                     var source = mock || types.isEmpty()
                         ? ParamHintHtmlModifier.ParameterSeeLinks.sourceMethod(method) : null;
                     FormalParam formal = source != null && source.getFormalParams().size() > index
@@ -2372,8 +2381,10 @@ final class BslExpectedTypePremiums
     private static List<TypeItem> formalParameterTypes(com._1c.g5.v8.dt.bsl.model.Method method,
         FormalParam parameter)
     {
+        if (method.eResource() != null)
+            rememberHoverReceiverTarget(method.eResource().getURI(), null);
         ICompositeNode node = NodeModelUtils.findActualNodeFor(parameter);
-        List<TypeItem> documented = BslMethodParameterTypes.fromComment(method, parameter);
+        List<TypeItem> documented = readyTypesOnly() ? null : BslMethodParameterTypes.fromComment(method, parameter);
         if (documented != null && !documented.isEmpty())
             return documented;
         var foreign = ParamHintHtmlModifier.expectedParameterTypes(method, parameter.getName());
@@ -3565,18 +3576,132 @@ final class BslExpectedTypePremiums
         return browserInput ? IrBslHoverHtml.withHtml(info, result) : result;
     }
 
+    private static final Map<Object, HoverReceiver> HOVER_RECEIVERS = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final ThreadLocal<Set<URI>> HOVER_RECEIVER_TARGETS = new ThreadLocal<>();
+
+    private static void rememberHoverReceiverTarget(URI uri, URI context)
+    {
+        Set<URI> targets = HOVER_RECEIVER_TARGETS.get();
+        if (targets == null || uri == null)
+            return;
+        if (uri.isRelative() && context != null)
+            uri = uri.resolve(context);
+        if (ForeignModuleModel.isBslResource(uri))
+            targets.add(uri.trimFragment());
+    }
+
+    private static final class HoverReceiver
+    {
+        final WeakReference<ITextViewer> viewer;
+        final WeakReference<BslXtextEditor> editor;
+        final WeakReference<IXtextDocument> document;
+        final Set<URI> targets = ConcurrentHashMap.newKeySet();
+        final long stamp;
+        final Object index;
+        final int wordEnd;
+        volatile String line;
+
+        HoverReceiver(Object input, ITextViewer viewer, BslXtextEditor editor, IXtextDocument document, int wordEnd)
+        {
+            this.viewer = new WeakReference<>(viewer);
+            this.editor = new WeakReference<>(editor);
+            this.document = new WeakReference<>(document);
+            this.wordEnd = wordEnd;
+            stamp = ((IDocumentExtension4)document).getModificationStamp();
+            index = Global.invoke(input, "getIndex"); //$NON-NLS-1$
+        }
+
+        boolean isCurrent(Object input, IXtextDocument currentDocument)
+        {
+            return currentDocument != null && HOVER_RECEIVERS.get(input) == this
+                && ((IDocumentExtension4)currentDocument).getModificationStamp() == stamp
+                && Objects.equals(index, Global.invoke(input, "getIndex")); //$NON-NLS-1$
+        }
+
+        synchronized boolean read(Object input)
+        {
+            IXtextDocument currentDocument = document.get();
+            ITextViewer currentViewer = viewer.get();
+            BslXtextEditor currentEditor = editor.get();
+            if (!isCurrent(input, currentDocument) || currentViewer == null || currentEditor == null
+                || currentViewer.getDocument() != currentDocument)
+                return false;
+            String next = receiverTypeLineAt(currentDocument, wordEnd, targets);
+            if (next == null)
+                return false;
+            next = MetadataTypeMenu.decorate(next, currentViewer, currentEditor);
+            if (!isCurrent(input, currentDocument) || Objects.equals(next, line))
+                return false;
+            line = next;
+            return true;
+        }
+
+        void refresh(Object input)
+        {
+            Job job = Job.create("Комфорт: приемник выражения", monitor -> { //$NON-NLS-1$
+                boolean changed = !monitor.isCanceled() && read(input);
+                Display display = Display.getDefault();
+                if (changed && display != null && !display.isDisposed())
+                    display.asyncExec(() -> {
+                        if (isCurrent(input, document.get()))
+                            IrBslHoverHtml.refreshExpressionDetails(input);
+                    });
+                return Status.OK_STATUS;
+            });
+            job.setSystem(true);
+            job.schedule();
+        }
+    }
+
+    static void requestHoverReceiverType(Object input, ITextViewer viewer, BslXtextEditor editor, int wordEnd)
+    {
+        if (!IrBslHoverHtml.isBslBrowserInput(input) || !(viewer.getDocument() instanceof IXtextDocument document)
+            || !(document instanceof IDocumentExtension4))
+            return;
+        HoverReceiver receiver = new HoverReceiver(input, viewer, editor, document, wordEnd);
+        HOVER_RECEIVERS.put(input, receiver);
+        if (Display.getCurrent() == null)
+            receiver.read(input);
+        else
+            receiver.refresh(input);
+    }
+
+    static void hoverReceiverTargetReady(URI uri)
+    {
+        Map<Object, HoverReceiver> receivers;
+        synchronized (HOVER_RECEIVERS)
+        {
+            receivers = new LinkedHashMap<>(HOVER_RECEIVERS);
+        }
+        URI target = uri.trimFragment();
+        for (var entry : receivers.entrySet())
+        {
+            HoverReceiver receiver = entry.getValue();
+            if (receiver.targets.contains(target) && receiver.isCurrent(entry.getKey(), receiver.document.get()))
+                receiver.refresh(entry.getKey());
+        }
+    }
+
+    static String withHoverReceiverType(Object input, String html)
+    {
+        HoverReceiver receiver = HOVER_RECEIVERS.get(input);
+        if (receiver == null || receiver.line == null || !receiver.isCurrent(input, receiver.document.get()))
+            return html;
+        String base = html != null ? html : IrBslHoverHtml.readHtml(input);
+        return MetadataTypeMenu.style(prependReceiverType(base, receiver.line));
+    }
+
     /**
      * Та же строка для подсказки при наведении: место — слово, кончающееся в {@code wordEnd}, как будто его
      * набирают. Читает модель — только вне UI-потока (подсказка считается в фоне); иначе {@code null}.
      */
-    static String receiverTypeLineAt(IDocument document, int wordEnd)
+    private static String receiverTypeLineAt(IDocument document, int wordEnd, Set<URI> targets)
     {
-        if (!(document instanceof IXtextDocument xtextDocument) || wordEnd < 0 || Display.getCurrent() != null
-            || SmartContentAssistProcessor.isCommentAssistContext(document, wordEnd))
-            return null;
-        try (BslStructureInsertCommentTypes.InteractiveTypesScope ignored =
-            BslStructureInsertCommentTypes.interactiveTypes(null))
+        try
         {
+            if (!(document instanceof IXtextDocument xtextDocument) || wordEnd < 0 || Display.getCurrent() != null
+                || SmartContentAssistProcessor.isCommentAssistContext(document, wordEnd))
+                return null;
             Context context = contextAt(document, wordEnd);
             if (context == null)
                 return null;
@@ -3585,23 +3710,24 @@ final class BslExpectedTypePremiums
             {
                 if (resource == null)
                     return null;
-                ParamHintHtmlModifier.CallSiteInfo site = ParamHintHtmlModifier.findCallSiteAt(resource,
-                    context.start());
-                if (site != null && !site.contains(context.start()))
-                    site = null;
+                ParamHintHtmlModifier.CallSiteInfo site = contextCallSite(resource, context);
                 READ_RESOURCE.set(resource);
+                READY_TYPES_ONLY.set(Boolean.TRUE);
+                HOVER_RECEIVER_TARGETS.set(targets);
                 try
                 {
-                    return receiverTypeLine(expectation(resource, context, site, new ICompletionProposal[0]),
-                        resource, context);
+                    Expectation expected = expectation(resource, context, site, new ICompletionProposal[0]);
+                    return receiverTypeLine(expected, receiverTypeItems(expected, resource), resource, context);
                 }
                 finally
                 {
+                    READY_TYPES_ONLY.remove();
                     READ_RESOURCE.remove();
+                    HOVER_RECEIVER_TARGETS.remove();
                 }
             });
         }
-        catch (Exception e)
+        catch (Exception ignored)
         {
             return null;
         }
@@ -3609,21 +3735,62 @@ final class BslExpectedTypePremiums
 
     /**
      * Строка {@code Приемник: ИмяПараметра <ИмяТипа>} или {@code Приемник: <ИмяТипа>}.
-     * Если типа нет, возвращает {@code null}. Типы — ссылками EDT ({@link #edtTypesHtml}).
+     * Если тип неизвестен, выводит известное имя параметра. Типы — ссылками EDT ({@link #edtTypesHtml}).
      * Только под чтением модели {@code resource}.
      */
-    private static String receiverTypeLine(Expectation expectation, XtextResource resource, Context context)
+    private static String receiverTypeLine(Expectation expectation, List<TypeItem> items, XtextResource resource,
+        Context context)
     {
-        List<String> types = receiverTypes(expectation);
-        if (types.isEmpty())
+        if (expectation == null)
             return null;
-        String typesHtml = expectation != null && !expectation.typeItems().isEmpty()
-            ? typeItemsHtml(resource, expectation.typeItems()) : edtTypesHtml(resource, types);
+        List<String> types = receiverTypes(expectation);
         String name = expectation.formalParameterName();
+        if (types.isEmpty() && name.isBlank())
+            return null;
+        String typesHtml = ""; //$NON-NLS-1$
+        if (!types.isEmpty())
+        {
+            typesHtml = items.isEmpty() ? edtTypesHtml(resource, types)
+                : typeItemsHtml(resource, items, items != expectation.typeItems());
+            if (typesHtml == null)
+                typesHtml = escapeHtml("<" + String.join(" | ", types) + ">"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        }
         String parameter = name.isBlank() ? "" : ParamHintHtmlModifier.linkToParameterHint(escapeHtml(name), //$NON-NLS-1$
-            context.document(), context.start()) + " "; //$NON-NLS-1$
+            context.document(), context.start());
+        String separator = parameter.isEmpty() || typesHtml.isEmpty() ? "" : " "; //$NON-NLS-1$ //$NON-NLS-2$
         return "<div class=\"" + RECEIVER_TYPE_CLASS + "\"><b>Приемник</b>: " + parameter //$NON-NLS-1$ //$NON-NLS-2$
-            + (typesHtml != null ? typesHtml : escapeHtml("<" + String.join(" | ", types) + ">")) + "</div>"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+            + separator + typesHtml + "</div>"; //$NON-NLS-1$
+    }
+
+    /** Для параметра запроса коллекции дополняют список отдельных значений. */
+    private static List<TypeItem> receiverTypeItems(Expectation expectation, XtextResource resource)
+    {
+        if (expectation == null)
+            return List.of();
+        List<TypeItem> items = expectation.typeItems();
+        if (!("УстановитьПараметр".equalsIgnoreCase(expectation.callMethod()) //$NON-NLS-1$
+            || "SetParameter".equalsIgnoreCase(expectation.callMethod())) //$NON-NLS-1$
+            || items.stream().noneMatch(item -> queryParameterTypeGroup(item) != 0))
+            return items;
+        int[] order = TypeDescriptionPresentationHook.displayOrder(items, BslNodeLookup.rootAst(resource));
+        List<TypeItem> sorted = new ArrayList<>(items.size());
+        if (order == null)
+            sorted.addAll(items);
+        else
+            for (int index : order)
+                sorted.add(items.get(index));
+        sorted.sort(Comparator.comparingInt(BslExpectedTypePremiums::queryParameterTypeGroup));
+        return sorted;
+    }
+
+    private static int queryParameterTypeGroup(TypeItem item)
+    {
+        String name = McoreUtil.getTypeName(item);
+        if ("Array".equals(name)) //$NON-NLS-1$
+            return 1;
+        if ("ValueList".equals(name)) //$NON-NLS-1$
+            return 2;
+        return 0;
     }
 
     /** Общий набор ожидаемых типов для HTML и подписи окна. */
@@ -3682,6 +3849,11 @@ final class BslExpectedTypePremiums
     /** Типы ссылками EDT ({@link #edtTypesHtml}); без ссылок — текстом. {@code null} — типов нет. */
     static String typeItemsHtml(XtextResource resource, List<TypeItem> items)
     {
+        return typeItemsHtml(resource, items, false);
+    }
+
+    private static String typeItemsHtml(XtextResource resource, List<TypeItem> items, boolean preserveOrder)
+    {
         List<String> names = typeNames(items);
         if (names.isEmpty())
             return null;
@@ -3703,7 +3875,7 @@ final class BslExpectedTypePremiums
                 Object reference = Global.invoke(provider, "convertTypeItemToReference", //$NON-NLS-1$
                     resolved, resource, Boolean.TRUE, version, Boolean.FALSE);
                 if (reference == null)
-                    return escapeHtml(FunctionReturnTypes.typeSetText(items));
+                    return escapeHtml(FunctionReturnTypes.typeSetText(items, preserveOrder));
                 references.add(reference);
             }
             Class<?> pageUtil = Class.forName(
@@ -3715,7 +3887,7 @@ final class BslExpectedTypePremiums
         }
         catch (Exception | LinkageError failure)
         {
-            return escapeHtml(FunctionReturnTypes.typeSetText(items));
+            return escapeHtml(FunctionReturnTypes.typeSetText(items, preserveOrder));
         }
     }
 

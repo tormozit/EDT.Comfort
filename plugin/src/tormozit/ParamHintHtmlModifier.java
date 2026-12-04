@@ -8714,7 +8714,10 @@ public final class ParamHintHtmlModifier
                         if (!RESULTS.containsKey(key) && PENDING.add(key))
                             schedule(key, uri, file, methodName, document, null, null);
                         else if (RESULTS.containsKey(key) && (previous == null || !previous.key().equals(key)))
+                        {
+                            BslExpectedTypePremiums.hoverReceiverTargetReady(uri);
                             BslExpectedTypePremiums.foreignParameterTypesReady();
+                        }
                     }
                     finally
                     {
@@ -8861,6 +8864,7 @@ public final class ParamHintHtmlModifier
                         + " ms=" + (System.nanoTime() - start) / 1_000_000L //$NON-NLS-1$
                         + " types=" + types); //$NON-NLS-1$
                     refresh(key, browser, pages);
+                    BslExpectedTypePremiums.hoverReceiverTargetReady(uri);
                     Display display = Display.getDefault();
                     if (display != null && !display.isDisposed())
                         display.asyncExec(BslExpectedTypePremiums::foreignParameterTypesReady);
