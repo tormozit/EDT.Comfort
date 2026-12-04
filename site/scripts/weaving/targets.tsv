@@ -52,7 +52,12 @@ early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.internal.bsl.ui.documentation.Bsl
 early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.internal.bsl.ui.documentation.BslDocumentationProvider	tormozit.early.Activator$FormDataWeaving
 early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.internal.bsl.ui.documentation.page.PageUtil	tormozit.early.Activator$FormDataWeaving
 early	com._1c.g5.v8.dt.compare	com._1c.g5.v8.dt.compare.git.merge.AbstractMergePerformer$MergeCallback	tormozit.early.Activator$EarlyWeaving
+early	com._1c.g5.v8.dt.compare	com._1c.g5.v8.dt.internal.compare.run.RecompareOnChangedTopObjectsTask	tormozit.early.Activator$ComparisonFailureWeaving
 early	com._1c.g5.v8.dt.compare.ui	com._1c.g5.v8.dt.internal.compare.ui.editor.DtComparisonEditor	tormozit.early.Activator$EarlyWeaving
+early	com._1c.g5.v8.dt.compare.ui	com._1c.g5.v8.dt.internal.compare.ui.wizard.DataSourcesAndStrategyPage	tormozit.early.Activator$EarlyWeaving
+early	com._1c.g5.v8.dt.compare.ui	com._1c.g5.v8.dt.internal.compare.git.ui.dialogs.MergeOptionsSelectionDialog	tormozit.early.Activator$EarlyWeaving
+early	com._1c.g5.v8.dt.compare.ui	com._1c.g5.v8.dt.internal.compare.git.ui.dialogs.DtMergeTargetSelectionDialog	tormozit.early.Activator$EarlyWeaving
+early	com._1c.g5.v8.dt.compare	com._1c.g5.v8.dt.compare.git.merge.AbstractMergePerformer	tormozit.early.Activator$EarlyWeaving
 early	com._1c.g5.v8.dt.core	com._1c.g5.v8.dt.internal.core.platform.RecoveryOrchestrator	tormozit.early.Activator$ApplicationResetDiagnostics
 early	com._1c.g5.v8.dt.dcs.ui	com._1c.g5.v8.dt.dcs.ui.datasets.fields.DataSetsFieldsEditingSupport	tormozit.early.Activator$EarlyWeaving
 early	com._1c.g5.v8.dt.dcs.ui	com._1c.g5.v8.dt.dcs.ui.parameters.ParametersEditingSupport	tormozit.early.Activator$EarlyWeaving
@@ -61,6 +66,7 @@ early	com._1c.g5.v8.dt.debug.core	com._1c.g5.v8.dt.internal.debug.core.model.Run
 early	com._1c.g5.v8.dt.debug.core	com._1c.g5.v8.dt.internal.debug.core.model.values.BslContextValue	tormozit.early.Activator$DebugValueWeaving
 early	com._1c.g5.v8.dt.debug.core	com._1c.g5.v8.dt.internal.debug.core.model.values.BslIndexedValue	tormozit.early.Activator$DebugValueWeaving
 early	com._1c.g5.v8.dt.debug.core	com._1c.g5.v8.dt.internal.debug.core.model.values.BslValue	tormozit.early.Activator$DebugValueWeaving
+early	com._1c.g5.v8.dt.debug.ui	com._1c.g5.v8.dt.debug.ui.viewers.BslWatchExpressionModelProxyContainer$WatchExpressionResultListener	tormozit.early.Activator$DebugValueWeaving
 early	com._1c.g5.v8.dt.debug.ui	com._1c.g5.v8.dt.internal.debug.ui.values.modify.BslValueEditorDialog	tormozit.early.Activator$DebugValueEditorDialogWeaving
 early	com._1c.g5.v8.dt.form	com._1c.g5.v8.dt.form.resource.FormImplicitRefInferrer|com._1c.g5.v8.dt.internal.form.resource.FormImplicitRefInferrer	tormozit.early.Activator$TypeComputationWeaving
 early	com._1c.g5.v8.dt.form.presentation	com._1c.g5.v8.dt.form.internal.presentation.wysiwyg.FormWysiwygRepresentation	tormozit.early.Activator$EarlyWeaving
@@ -86,6 +92,7 @@ early	com._1c.g5.v8.dt.ui	com._1c.g5.v8.dt.ui.editor.DtEditorMatchingStrategy	to
 early	com._1c.g5.v8.dt.ui.validation	com._1c.g5.v8.dt.internal.ui.validation.LocationField	tormozit.early.Activator$LocationCellTextWeaving
 early	com._1c.g5.v8.dt.ui.validation	com._1c.g5.v8.dt.internal.ui.validation.MarkerTreeElementLabelProvider	tormozit.early.Activator$LocationCellTextWeaving
 early	com._1c.g5.v8.dt.validation	com._1c.g5.v8.dt.internal.validation.marker.MarkerManagerV2	tormozit.early.Activator$MarkerCreationDateWeaving
+early	com.e1c.g5.v8.dt.distribution	com.e1c.g5.v8.dt.internal.distribution.index.DistributionSupportIndexProvider	tormozit.early.Activator$ComparisonFailureWeaving
 early	com.e1c.edt.ai	com.e1c.edt.ai.assistent.HttpLog	tormozit.early.Activator$NaparnikWeaving
 early	com.e1c.edt.ai	com.e1c.edt.ai.assistent.SessionCall	tormozit.early.Activator$NaparnikWeaving
 early	com.e1c.edt.ai	com.e1c.edt.ai.assistent.TokenCheck	tormozit.early.Activator$NaparnikWeaving

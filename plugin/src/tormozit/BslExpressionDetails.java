@@ -67,7 +67,6 @@ final class BslExpressionDetails
 {
     private static final String MARK = "data-comfort-expression-details"; //$NON-NLS-1$
     private static final String SUBSCRIPTION_MARK = "data-comfort-subscription-handlers"; //$NON-NLS-1$
-    private static final String SUBSCRIPTION_LOG = "bsl-subscription-hint"; //$NON-NLS-1$
     private static final Pattern HEADING = Pattern.compile(
         "(?is)<div\\b[^>]*\\bclass\\s*=\\s*['\"][^'\"]*\\b(?:infocontrol-heading|contentassist-heading-content)\\b[^'\"]*['\"][^>]*>"); //$NON-NLS-1$
     private static final Map<Object, Request> REQUESTS = Collections.synchronizedMap(new WeakHashMap<>());
@@ -141,9 +140,6 @@ final class BslExpressionDetails
                     Set<HandlerTarget> targets = new LinkedHashSet<>();
                     Details details = ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
                         stamp(document) == stamp ? describe(resource, member, offset, request, targets) : null);
-                    Global.tempLog(SUBSCRIPTION_LOG, "source=" + document.getResourceURI() + " offset=" + offset
-                        + " member=" + (member == null ? "-" : member.getClass().getSimpleName())
-                        + " targets=" + targets); //$NON-NLS-1$
                     if (details == null || stamp(document) != stamp || REQUESTS.get(input) != request)
                         return Status.OK_STATUS;
                     String subscriptions = subscriptionLinks(document, viewer, targets, monitor);
@@ -481,14 +477,12 @@ final class BslExpressionDetails
                         resource -> resource instanceof XtextResource xtext ? findSubscriptions(xtext, target) : null)
                         .value();
                 }
-                Global.tempLog(SUBSCRIPTION_LOG, "module=" + target.moduleUri() + " method=" + target.methodName()
-                    + " matches=" + (matches == null ? "no-model" : matches.size())); //$NON-NLS-1$
                 if (matches != null)
                     subscriptions.addAll(matches);
             }
             catch (RuntimeException | LinkageError failure)
             {
-                Global.tempLogException(SUBSCRIPTION_LOG, target.toString(), failure);
+                // Продолжаем искать подписки в остальных модулях.
             }
         }
         if (subscriptions.isEmpty())
@@ -500,7 +494,6 @@ final class BslExpressionDetails
             String fullName = GetRef.eObjectToFullName(subscription);
             if (fullName == null && subscription.getName() != null)
                 fullName = "ПодпискаНаСобытие." + subscription.getName(); //$NON-NLS-1$
-            Global.tempLog(SUBSCRIPTION_LOG, "link=" + fullName + " menuContext=" + (editor != null)); //$NON-NLS-1$
             if (fullName != null)
                 links.add(MetadataTypeMenu.objectLink(subscription, fullName, editor));
         }

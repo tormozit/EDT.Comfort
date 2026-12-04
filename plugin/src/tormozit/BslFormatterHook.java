@@ -13,7 +13,6 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
@@ -159,10 +158,6 @@ public final class BslFormatterHook implements IStartup
     private static final String STOCK_FORMATTER_CLASS =
         "com.e1c.g5.v8.dt.formatter.bsl.ui.BslContentFormatter"; //$NON-NLS-1$
 
-    private static final String TEMP_LOG = "bsl-format"; //$NON-NLS-1$
-    private static final String REDRAW_LOG = "bsl-format-redraw"; //$NON-NLS-1$
-    private static final String TIMING_LOG = "bsl-format-timing"; //$NON-NLS-1$
-    private static final String STOCK_TIMING_LOG = "bsl-format-stock-timing"; //$NON-NLS-1$
     private static final String STOCK_TIMING_CALLBACK = "tormozit.bslFormat.stockTiming"; //$NON-NLS-1$
     private static final ThreadLocal<StockTiming> STOCK_TIMING = new ThreadLocal<>();
 
@@ -189,26 +184,8 @@ public final class BslFormatterHook implements IStartup
     private static void stockTimingPhase(String phase, boolean entering)
     {
         StockTiming timing = STOCK_TIMING.get();
-        if (timing == null)
-            return;
-        if ("skipMethod".equals(phase)) //$NON-NLS-1$
-        {
-            timing.skippedMethods++;
-            return;
-        }
-        long now = System.nanoTime();
-        if (entering)
-        {
-            timing.active.put(phase, now);
-        }
-        else
-        {
-            Long start = timing.active.remove(phase);
-            if (start != null)
-                timing.durations.append(' ').append(phase).append("Us=").append((now - start) / 1_000); //$NON-NLS-1$
-            if ("applyEdits".equals(phase)) //$NON-NLS-1$
-                timing.handlyBatch = null;
-        }
+        if (timing != null && !entering && "applyEdits".equals(phase)) //$NON-NLS-1$
+            timing.handlyBatch = null;
     }
 
     private static boolean isRangeFormattingActive()
@@ -223,60 +200,26 @@ public final class BslFormatterHook implements IStartup
         if (timing == null || !timing.selectedBlock)
             return formatter.format(request);
         if (!"applied".equals(StockTiming.weaveStatus("BslFormatter2"))) //$NON-NLS-1$ //$NON-NLS-2$
-        {
-            timing.rangePath = "stockHookUnavailable"; //$NON-NLS-1$
             return formatter.format(request);
-        }
         if (request.isEnableDebugTracing() || request.getTextRegionAccess().hasSyntaxError())
-        {
-            timing.rangePath = "stockSyntaxOrTrace"; //$NON-NLS-1$
             return formatter.format(request);
-        }
-
-        List<ITextReplacement> fastEdits = null;
         timing.rangeActive = true;
         try
         {
-            fastEdits = formatter.format(request);
+            List<ITextReplacement> edits = formatter.format(request);
             if (!request.isEnableDebugTracing())
-            {
-                timing.rangePath = "applied"; //$NON-NLS-1$
-                return fastEdits;
-            }
-            timing.rangePath = "fallbackTrace"; //$NON-NLS-1$
+                return edits;
         }
         catch (RuntimeException | LinkageError e)
         {
-            timing.rangePath = "fallbackException"; //$NON-NLS-1$
-            Global.tempLog(STOCK_TIMING_LOG, "range fallback: " + e); //$NON-NLS-1$
+            // После выхода из режима диапазона повторяем штатное форматирование.
         }
         finally
         {
             timing.rangeActive = false;
         }
         request.setEnableDebugTracing(false);
-        List<ITextReplacement> stock = formatter.format(request);
-        if (fastEdits != null)
-        {
-            int mismatch = firstDifferentReplacement(stock, fastEdits);
-            Global.tempLog(STOCK_TIMING_LOG, "range fallback equal=" + (mismatch < 0) + " firstMismatch=" + mismatch //$NON-NLS-1$ //$NON-NLS-2$
-                + " stockEdits=" + stock.size() + " candidateEdits=" + fastEdits.size()); //$NON-NLS-1$ //$NON-NLS-2$
-        }
-        return stock;
-    }
-
-    private static int firstDifferentReplacement(List<ITextReplacement> stock, List<ITextReplacement> candidate)
-    {
-        int common = Math.min(stock.size(), candidate.size());
-        for (int i = 0; i < common; i++)
-        {
-            ITextReplacement left = stock.get(i);
-            ITextReplacement right = candidate.get(i);
-            if (left.getOffset() != right.getOffset() || left.getLength() != right.getLength()
-                || !Objects.equals(left.getReplacementText(), right.getReplacementText()))
-                return i;
-        }
-        return stock.size() == candidate.size() ? -1 : common;
+        return formatter.format(request);
     }
 
     /** Оригинальные уведомления JFace остаются отдельными. Handly читает один снимок при запросе модели. */
@@ -320,7 +263,6 @@ public final class BslFormatterHook implements IStartup
             }
             if (!timing.wholeModule || edit.getChildrenSize() < 2)
                 return edit;
-            long started = System.nanoTime();
             preparePendingHook(document);
             if (document instanceof IDocumentExtension4 extension
                 && "applied".equals(StockTiming.weaveStatus("HandlyXtextDocument")) //$NON-NLS-1$ //$NON-NLS-2$
@@ -339,15 +281,9 @@ public final class BslFormatterHook implements IStartup
                 }
                 catch (ReflectiveOperationException | RuntimeException e)
                 {
-                    Global.tempLog(STOCK_TIMING_LOG, "handly batch unavailable: " + e); //$NON-NLS-1$
+                    // Остаётся штатная обработка изменений документа.
                 }
             }
-            Global.tempLog(STOCK_TIMING_LOG, "handly batch=" + (timing.handlyBatch != null) //$NON-NLS-1$
-                + " edits=" + edit.getChildrenSize() + " prepareUs=" + (System.nanoTime() - started) / 1_000 //$NON-NLS-1$ //$NON-NLS-2$
-                + " documentHook=" + StockTiming.weaveStatus("HandlyXtextDocument") //$NON-NLS-1$ //$NON-NLS-2$
-                + " pendingHook=" + StockTiming.weaveStatus("HandlyXtextDocument$PendingChange") //$NON-NLS-1$ //$NON-NLS-2$
-                + " listenerHook=" + StockTiming.weaveStatus("HandlyXtextDocument$DocumentListener") //$NON-NLS-1$ //$NON-NLS-2$
-                + " snapshotHook=" + StockTiming.weaveStatus("NonExpiringSnapshot")); //$NON-NLS-1$ //$NON-NLS-2$
             return edit;
         }
 
@@ -367,7 +303,7 @@ public final class BslFormatterHook implements IStartup
                 }
                 catch (ClassNotFoundException | RuntimeException | LinkageError e)
                 {
-                    Global.tempLog(STOCK_TIMING_LOG, "handly pending hook unavailable: " + e); //$NON-NLS-1$
+                    // Остаётся штатная обработка изменений документа.
                 }
                 return;
             }
@@ -431,14 +367,12 @@ public final class BslFormatterHook implements IStartup
                 pending.stamp = stamp;
                 if (++pending.events == 1)
                     PENDING.put(key, pending);
-                timing.handlyEvents++;
                 return true;
             }
             catch (BadLocationException | ReflectiveOperationException | RuntimeException e)
             {
                 finish(key);
                 timing.handlyBatch = null;
-                Global.tempLog(STOCK_TIMING_LOG, "handly batch fallback: " + e); //$NON-NLS-1$
                 return false;
             }
         }
@@ -450,7 +384,6 @@ public final class BslFormatterHook implements IStartup
             Pending pending = PENDING.get(key);
             if (pending == null)
                 return;
-            long started = System.nanoTime();
             String contents = pending.batch.text.get();
             ChangeRange range = pending.range;
             ReplaceRegion replacement = new ReplaceRegion(range.offset(), range.removed(),
@@ -465,11 +398,8 @@ public final class BslFormatterHook implements IStartup
             }
             catch (ReflectiveOperationException e)
             {
-                Global.tempLog(STOCK_TIMING_LOG, "handly flush failed: " + e); //$NON-NLS-1$
                 throw new IllegalStateException(e);
             }
-            Global.tempLog(STOCK_TIMING_LOG, "handly snapshot events=" + pending.events + " chars=" + contents.length() //$NON-NLS-1$ //$NON-NLS-2$
-                + " flushUs=" + (System.nanoTime() - started) / 1_000); //$NON-NLS-1$
         }
 
         private static Field field(Class<?> owner, String name, Class<?> type) throws NoSuchFieldException
@@ -600,37 +530,16 @@ public final class BslFormatterHook implements IStartup
 
     private static final class StockTiming
     {
-        private final long started = System.nanoTime();
-        private final Map<String, Long> active = new java.util.LinkedHashMap<>();
-        private final StringBuilder durations = new StringBuilder();
         private final boolean selectedBlock;
         private final boolean wholeModule;
         private HandlyChanges.Batch handlyBatch;
-        private int handlyEvents;
-        private String rangePath = "stock"; //$NON-NLS-1$
         private boolean rangeActive;
-        private int skippedMethods;
         private boolean normalizeModuleEnd;
 
         StockTiming(boolean selectedBlock, boolean wholeModule)
         {
             this.selectedBlock = selectedBlock;
             this.wholeModule = wholeModule;
-        }
-
-        void finish()
-        {
-            long elapsed = (System.nanoTime() - started) / 1_000;
-            Global.tempLog(STOCK_TIMING_LOG, "stock totalUs=" + elapsed + " measured=" + (durations.length() > 0) //$NON-NLS-1$ //$NON-NLS-2$
-                + durations + " unfinished=" + active.keySet() //$NON-NLS-1$
-                + " earlyHook=" + weaveStatus("registered") //$NON-NLS-1$ //$NON-NLS-2$
-                + " bslWeave=" + weaveStatus("BslContentFormatter") //$NON-NLS-1$ //$NON-NLS-2$
-                + " xtextWeave=" + weaveStatus("ContentFormatter") //$NON-NLS-1$ //$NON-NLS-2$
-                + " workWeave=" + weaveStatus("ContentFormatter$FormattingUnitOfWork") //$NON-NLS-1$ //$NON-NLS-2$
-                + " xtextCoreWeave=" + weaveStatus("AbstractFormatter2") //$NON-NLS-1$ //$NON-NLS-2$
-                + " bslRulesWeave=" + weaveStatus("BslFormatter2") //$NON-NLS-1$ //$NON-NLS-2$
-                + " rangePath=" + rangePath + " skippedMethods=" + skippedMethods //$NON-NLS-1$ //$NON-NLS-2$
-                + " handlyEvents=" + handlyEvents); //$NON-NLS-1$
         }
 
         private static String weaveStatus(String name)
@@ -665,7 +574,6 @@ public final class BslFormatterHook implements IStartup
         {
             if (!FORMAT_COMMAND_ID.equals(commandId))
                 return;
-            long started = System.nanoTime();
             try
             {
                 finish(commandId, false);
@@ -676,12 +584,12 @@ public final class BslFormatterHook implements IStartup
                 {
                     ISourceViewer viewer = editor.getInternalSourceViewer();
                     if (install(viewer))
-                        viewport = FormatViewport.capture(viewer, started);
+                        viewport = FormatViewport.capture(viewer);
                 }
             }
             catch (BadLocationException | RuntimeException e)
             {
-                Global.tempLog(TEMP_LOG, "preExecute failed: " + e); //$NON-NLS-1$
+                // Форматирование продолжится без восстановления видимой области.
             }
         }
 
@@ -721,31 +629,20 @@ public final class BslFormatterHook implements IStartup
                 return;
             FormatViewport saved = viewport;
             viewport = null;
-            long restoreStarted = System.nanoTime();
             try
             {
                 saved.finish(restore);
             }
             catch (BadLocationException | RuntimeException e)
             {
-                Global.tempLog(TEMP_LOG, "viewport finish failed: " + e); //$NON-NLS-1$
-            }
-            finally
-            {
-                long finished = System.nanoTime();
-                Global.tempLog(TIMING_LOG, "command success=" + restore //$NON-NLS-1$
-                    + " prepareUs=" + (saved.capturedAt() - saved.commandStarted()) / 1_000 //$NON-NLS-1$
-                    + " handlerUs=" + (restoreStarted - saved.capturedAt()) / 1_000 //$NON-NLS-1$
-                    + " finishViewportUs=" + (finished - restoreStarted) / 1_000 //$NON-NLS-1$
-                    + " totalUs=" + (finished - saved.commandStarted()) / 1_000); //$NON-NLS-1$
+                // Команда форматирования уже завершилась.
             }
         }
 
         private record FormatViewport(ISourceViewer viewer, ITextViewerExtension5 mapping, StyledText text,
-            IDocument document, Position anchor, ITextViewerExtension redrawBatch, int linePixel, int topPixel,
-            long commandStarted, long capturedAt)
+            IDocument document, Position anchor, ITextViewerExtension redrawBatch, int linePixel, int topPixel)
         {
-            static FormatViewport capture(ISourceViewer viewer, long commandStarted) throws BadLocationException
+            static FormatViewport capture(ISourceViewer viewer) throws BadLocationException
             {
                 StyledText text = viewer.getTextWidget();
                 IDocument document = viewer.getDocument();
@@ -761,8 +658,6 @@ public final class BslFormatterHook implements IStartup
                     && formatsWholeDocument(viewer, document) ? extension : null;
                 if (anchor != null)
                     document.addPosition(anchor);
-                Global.tempLog(TEMP_LOG, "viewport before widgetLine=" + widgetLine + " modelLine=" + modelLine //$NON-NLS-1$ //$NON-NLS-2$
-                    + " linePixel=" + linePixel + " topPixel=" + topPixel); //$NON-NLS-1$ //$NON-NLS-2$
                 try
                 {
                     if (redrawBatch != null)
@@ -783,13 +678,10 @@ public final class BslFormatterHook implements IStartup
                     {
                         if (anchor != null)
                             document.removePosition(anchor);
-                        Global.tempLog(REDRAW_LOG, "suspend failed batch=" + (redrawBatch != null) + " error=" + e); //$NON-NLS-1$ //$NON-NLS-2$
                     }
                     throw e;
                 }
-                Global.tempLog(REDRAW_LOG, "suspended topPixel=" + topPixel + " viewerBatch=" + (redrawBatch != null)); //$NON-NLS-1$ //$NON-NLS-2$
-                return new FormatViewport(viewer, mapping, text, document, anchor, redrawBatch, linePixel, topPixel,
-                    commandStarted, System.nanoTime());
+                return new FormatViewport(viewer, mapping, text, document, anchor, redrawBatch, linePixel, topPixel);
             }
 
             void finish(boolean restore) throws BadLocationException
@@ -805,42 +697,21 @@ public final class BslFormatterHook implements IStartup
                     {
                         // Сначала JFace обновляет видимый документ и метки, затем восстанавливаем прокрутку.
                         if (redrawBatch != null)
-                        {
-                            long resumeStarted = System.nanoTime();
-                            try
-                            {
-                                redrawBatch.setRedraw(true);
-                            }
-                            finally
-                            {
-                                Global.tempLog(REDRAW_LOG, "viewerBatch resumeUs=" + (System.nanoTime() - resumeStarted) / 1_000); //$NON-NLS-1$
-                            }
-                        }
+                            redrawBatch.setRedraw(true);
                     }
                     restoreScroll(restore);
                 }
                 finally
                 {
-                    if (text.isDisposed())
-                    {
-                        Global.tempLog(REDRAW_LOG, "widget disposed"); //$NON-NLS-1$
-                    }
-                    else
-                    {
-                        if (redrawBatch == null)
-                            text.setRedraw(true);
-                        Global.tempLog(REDRAW_LOG, "resumed restore=" + restore + " topPixel=" + text.getTopPixel()); //$NON-NLS-1$ //$NON-NLS-2$
-                    }
+                    if (!text.isDisposed() && redrawBatch == null)
+                        text.setRedraw(true);
                 }
             }
 
             private void restoreScroll(boolean restore) throws BadLocationException
             {
                 if (!restore || text.isDisposed() || viewer.getDocument() != document)
-                {
-                    Global.tempLog(TEMP_LOG, "viewport skipped restore=" + restore); //$NON-NLS-1$
                     return;
-                }
                 // После завершения сеанса правок JFace уже восстановил выделение и свою прокрутку.
                 int before = text.getTopPixel();
                 int modelLine = anchor == null || anchor.isDeleted() ? -1 : document.getLineOfOffset(anchor.offset);
@@ -849,9 +720,6 @@ public final class BslFormatterHook implements IStartup
                 int desired = visible ? Math.max(0, before + text.getLinePixel(widgetLine) - linePixel) : topPixel;
                 if (desired != before)
                     text.setTopPixel(desired);
-                Global.tempLog(TEMP_LOG, "viewport after modelLine=" + modelLine + " widgetLine=" + widgetLine //$NON-NLS-1$ //$NON-NLS-2$
-                    + " mapped=" + visible + " before=" + before + " desired=" + desired //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    + " actual=" + text.getTopPixel()); //$NON-NLS-1$
             }
         }
     }
@@ -880,9 +748,7 @@ public final class BslFormatterHook implements IStartup
             return true;
         if (!(current instanceof IContentFormatter delegate) || !STOCK_FORMATTER_CLASS.equals(delegate.getClass().getName()))
             return false;
-        boolean done = Global.setFieldForce(viewer, "fContentFormatter", new ComfortFormatter(delegate, viewer)); //$NON-NLS-1$
-        Global.tempLog(TEMP_LOG, "install viewer=" + viewer.getClass().getSimpleName() + " ok=" + done); //$NON-NLS-1$ //$NON-NLS-2$
-        return done;
+        return Global.setFieldForce(viewer, "fContentFormatter", new ComfortFormatter(delegate, viewer)); //$NON-NLS-1$
     }
 
     /** Флажок читается только из общих настроек, независимо от проекта. */
@@ -1131,39 +997,21 @@ public final class BslFormatterHook implements IStartup
         @Override
         public void format(IDocument document, IRegion region)
         {
-            FormatTiming timing = new FormatTiming();
-            try
-            {
-                format(document, region, timing);
-            }
-            finally
-            {
-                timing.finish();
-            }
-        }
-
-        private void format(IDocument document, IRegion region, FormatTiming timing)
-        {
             if (!(document instanceof IXtextDocument xtextDocument) || region == null)
             {
-                timing.stage("stockDirect"); //$NON-NLS-1$
                 formatStock(document, region, false, false);
                 return;
             }
-            timing.stage("options"); //$NON-NLS-1$
-            format(xtextDocument, region, timing, Options.read(delegate, xtextDocument));
+            format(xtextDocument, region, Options.read(delegate, xtextDocument));
         }
 
-        private void format(IXtextDocument document, IRegion region, FormatTiming timing, Options options)
+        private void format(IXtextDocument document, IRegion region, Options options)
         {
-            long started = System.nanoTime();
             if (!options.formattingOn)
             {
-                timing.stage("stockFormattingOff"); //$NON-NLS-1$
                 formatStock(document, region, false, false);
                 return;
             }
-            timing.stage("region"); //$NON-NLS-1$
             int startLine;
             int endLine;
             boolean selectedBlock;
@@ -1182,83 +1030,55 @@ public final class BslFormatterHook implements IStartup
             }
             catch (BadLocationException e)
             {
-                timing.stage("stockInvalidRegion"); //$NON-NLS-1$
                 formatStock(document, region, false, false);
                 return;
             }
-            timing.lines = endLine - startLine + 1;
             int linesAfter = wholeModule ? 0 : document.getNumberOfLines() - 1 - endLine;
-            timing.documentLines = document.getNumberOfLines();
             IRewriteTarget target = viewer instanceof ITextViewerExtension extension ? extension.getRewriteTarget() : null;
             if (target != null)
-            {
-                timing.stage("beginCompound"); //$NON-NLS-1$
                 target.beginCompoundChange();
-            }
-            StringBuilder log = new StringBuilder();
             try
             {
-                log.append("lines=").append(startLine + 1).append('-').append(endLine + 1); //$NON-NLS-1$
                 if (!options.hasCustomFormatting())
                 {
-                    timing.stage("stockOnly"); //$NON-NLS-1$
                     formatStock(document, region, false, false, true);
                     return;
                 }
-                timing.stage("treeBefore"); //$NON-NLS-1$
                 String problem = treeProblem(document, startLine, endLine);
                 // Штатный пропускает только узлы с ошибкой, остальное (в т.ч. «;» в конце) форматирует.
                 boolean stockFormatted = problem == null || problem.startsWith(SYNTAX_ERROR);
                 if (stockFormatted)
                 {
-                    if (problem != null)
-                        log.append(" before=").append(problem); //$NON-NLS-1$
-                    timing.stage("stock"); //$NON-NLS-1$
                     formatStock(document, region, selectedBlock, wholeModule, true);
-                    timing.stage("treeAfter"); //$NON-NLS-1$
                     problem = treeProblem(document, startLine, document.getNumberOfLines() - 1 - linesAfter);
-                    log.append(" stock=done"); //$NON-NLS-1$
                 }
                 if (problem == null)
                 {
-                    log.append(" engine=stock"); //$NON-NLS-1$
                     if (options.keepInvocation)
-                        log.append(" calls=").append(pass(timing, "calls", () -> keepInvocations(document, //$NON-NLS-1$ //$NON-NLS-2$
-                            startLine, document.getNumberOfLines() - 1 - linesAfter, options)));
+                        pass(() -> keepInvocations(document,
+                            startLine, document.getNumberOfLines() - 1 - linesAfter, options));
                     if (options.andOrTree)
-                        log.append(" trees=").append(pass(timing, "trees", () -> andOrTrees(document, //$NON-NLS-1$ //$NON-NLS-2$
-                            startLine, document.getNumberOfLines() - 1 - linesAfter, options)));
+                        pass(() -> andOrTrees(document,
+                            startLine, document.getNumberOfLines() - 1 - linesAfter, options));
                     if (options.continuationIndent || options.removeExcessIndent || options.compressInnerSpaces
                         || options.compressBlankLines)
-                        log.append(" text=").append(pass(timing, "text", () -> textPass(document, startLine, //$NON-NLS-1$ //$NON-NLS-2$
-                            document.getNumberOfLines() - 1 - linesAfter, options,
-                            options.continuationIndent || options.removeExcessIndent, options.continuationIndent, true)));
+                        pass(() -> textPass(document, startLine, document.getNumberOfLines() - 1 - linesAfter, options,
+                            options.continuationIndent || options.removeExcessIndent, options.continuationIndent, true));
                     if (options.continuationIndent && options.softAssignment)
-                        log.append(" softStrings=").append(pass(timing, "softStrings", () -> //$NON-NLS-1$ //$NON-NLS-2$
-                            alignAssignmentStrings(document, startLine, document.getNumberOfLines() - 1 - linesAfter)));
+                        pass(() -> alignAssignmentStrings(document,
+                            startLine, document.getNumberOfLines() - 1 - linesAfter));
                 }
                 else if (options.continuationIndent || options.removeExcessIndent || options.compressInnerSpaces
                     || options.compressBlankLines)
-                {
-                    log.append(" engine=text reason=").append(problem); //$NON-NLS-1$
-                    log.append(" text=").append(pass(timing, "textFallback", () -> textPass(document, startLine, //$NON-NLS-1$ //$NON-NLS-2$
-                        document.getNumberOfLines() - 1 - linesAfter, options,
-                        options.continuationIndent || options.removeExcessIndent, options.continuationIndent, stockFormatted)));
-                }
+                    pass(() -> textPass(document, startLine, document.getNumberOfLines() - 1 - linesAfter, options,
+                        options.continuationIndent || options.removeExcessIndent, options.continuationIndent, stockFormatted));
                 if (options.removeExcessIndent)
-                    log.append(" annotations=").append(pass(timing, "annotations", () -> AnnotationIndent.apply(document, //$NON-NLS-1$ //$NON-NLS-2$
-                        startLine, document.getNumberOfLines() - 1 - linesAfter, timing)));
+                    pass(() -> AnnotationIndent.apply(document, startLine, document.getNumberOfLines() - 1 - linesAfter));
             }
             finally
             {
                 if (target != null)
-                {
-                    timing.stage("endCompound"); //$NON-NLS-1$
                     target.endCompoundChange();
-                }
-                timing.stage("diagnosticLog"); //$NON-NLS-1$
-                log.append(" ms=").append((System.nanoTime() - started) / 1_000_000); //$NON-NLS-1$
-                Global.tempLog(TEMP_LOG, log.toString());
             }
         }
 
@@ -1284,40 +1104,7 @@ public final class BslFormatterHook implements IStartup
                     STOCK_TIMING.remove();
                 else
                     STOCK_TIMING.set(previous);
-                timing.finish();
             }
-        }
-    }
-
-    /** Замеры одного вызова форматтера в микросекундах. */
-    private static final class FormatTiming
-    {
-        private final long started = System.nanoTime();
-        private final StringBuilder durations = new StringBuilder();
-        private long stageStarted = started;
-        private String stage = "setup"; //$NON-NLS-1$
-        private int lines;
-        private int documentLines;
-
-        void stage(String next)
-        {
-            long now = System.nanoTime();
-            appendDuration(now);
-            stage = next;
-            stageStarted = now;
-        }
-
-        void finish()
-        {
-            long finished = System.nanoTime();
-            appendDuration(finished);
-            Global.tempLog(TIMING_LOG, "formatter lines=" + lines + " documentLines=" + documentLines //$NON-NLS-1$ //$NON-NLS-2$
-                + " totalUs=" + (finished - started) / 1_000 + durations); //$NON-NLS-1$
-        }
-
-        private void appendDuration(long end)
-        {
-            durations.append(' ').append(stage).append("Us=").append((end - stageStarted) / 1_000); //$NON-NLS-1$
         }
     }
 
@@ -1343,16 +1130,12 @@ public final class BslFormatterHook implements IStartup
                 .anyMatch(AnnotationIndent::startsWithAnnotation);
         }
 
-        static int apply(IXtextDocument document, int startLine, int endLine, FormatTiming timing)
+        static int apply(IXtextDocument document, int startLine, int endLine)
             throws BadLocationException
         {
             // Правки возможны только на строках с аннотацией внутри форматируемой области.
             if (!hasAnnotationLine(document, startLine, endLine))
-            {
-                timing.stage("annotationsSkipped"); //$NON-NLS-1$
                 return 0;
-            }
-            timing.stage("annotationsWork"); //$NON-NLS-1$
 
             List<int[]> pairs = null;
             String reason;
@@ -1445,18 +1228,15 @@ public final class BslFormatterHook implements IStartup
     }
 
     /** Проход Комфорта: сбой прохода не отменяет штатное форматирование. */
-    private static String pass(FormatTiming timing, String stage, PassBody body)
+    private static void pass(PassBody body)
     {
-        timing.stage(stage);
         try
         {
-            return Integer.toString(body.run());
+            body.run();
         }
         catch (Exception | LinkageError e)
         {
             Global.log("BslFormatterHook: " + e); //$NON-NLS-1$
-            Global.tempLog(TEMP_LOG, "pass failed: " + e); //$NON-NLS-1$
-            return "error"; //$NON-NLS-1$
         }
     }
 
@@ -1530,7 +1310,6 @@ public final class BslFormatterHook implements IStartup
     private static int textPass(IXtextDocument document, int startLine, int endLine, Options options,
         boolean reindent, boolean continuationShift, boolean stockFormatted) throws BadLocationException
     {
-        long started = System.nanoTime();
         // Последняя пустая строка представляет разделитель файла, который уже обработал штатный набор правок.
         if (endLine > startLine && endLine == document.getNumberOfLines() - 1 && document.getLineLength(endLine) == 0)
             endLine--;
@@ -1565,27 +1344,13 @@ public final class BslFormatterHook implements IStartup
         }
         List<String> formatted = BslTextFormatter.format(lines, lineAbove, settings);
         if (formatted.equals(lines))
-        {
-            Global.tempLog(REDRAW_LOG, "text changed=false prepareUs=" + (System.nanoTime() - started) / 1_000); //$NON-NLS-1$
             return 0;
-        }
         IRegion region = lineRegion(document, startLine, endLine);
         String oldText = document.get(region.getOffset(), region.getLength());
         String newText = String.join(lineDelimiter(document, startLine),
             formatted.subList(settings.firstEditableLine, formatted.size()));
         Edit edit = trimReplacement(region.getOffset(), oldText, newText);
-        long applyStarted = System.nanoTime();
-        try
-        {
-            document.replace(edit.offset(), edit.length(), edit.text());
-        }
-        finally
-        {
-            long finished = System.nanoTime();
-            Global.tempLog(REDRAW_LOG, "text regionChars=" + region.getLength() + " replacedChars=" + edit.length() //$NON-NLS-1$ //$NON-NLS-2$
-                + " insertedChars=" + edit.text().length() + " prepareUs=" + (applyStarted - started) / 1_000 //$NON-NLS-1$ //$NON-NLS-2$
-                + " applyUs=" + (finished - applyStarted) / 1_000); //$NON-NLS-1$
-        }
+        document.replace(edit.offset(), edit.length(), edit.text());
         return 1;
     }
 
@@ -2259,7 +2024,6 @@ public final class BslFormatterHook implements IStartup
             catch (Exception | LinkageError e)
             {
                 Global.log("BslFormatterHook: page " + e); //$NON-NLS-1$
-                Global.tempLog(TEMP_LOG, "page inject failed: " + e); //$NON-NLS-1$
             }
             return true;
         }
@@ -2269,10 +2033,7 @@ public final class BslFormatterHook implements IStartup
             Object manager = Global.invoke(page, "getPreferenceManager"); //$NON-NLS-1$
             Class<?> abstractPage = classNamed(page, ABSTRACT_PAGE_CLASS);
             if (manager == null || abstractPage == null)
-            {
-                Global.tempLog(TEMP_LOG, "page inject: manager=" + manager + " abstractPage=" + abstractPage); //$NON-NLS-1$ //$NON-NLS-2$
                 return;
-            }
             registerDefaults(manager);
             ClassLoader loader = abstractPage.getClassLoader();
             boolean russian = !Boolean.FALSE.equals(Global.invoke(page, "isRussianPreview")); //$NON-NLS-1$
@@ -2285,8 +2046,6 @@ public final class BslFormatterHook implements IStartup
             for (TabItem item : folder.getItems())
             {
                 Object provider = findTabProvider(item.getControl());
-                Global.tempLog(TEMP_LOG, "page tab '" + item.getText() + "' provider=" //$NON-NLS-1$ //$NON-NLS-2$
-                    + (provider == null ? null : provider.getClass().getSimpleName()));
                 if (provider == null)
                     continue;
                 providers.add(provider);
@@ -2382,9 +2141,6 @@ public final class BslFormatterHook implements IStartup
                 }
             }
             folder.getParent().layout(true, true);
-            Global.tempLog(TEMP_LOG, "page inject done tabs=" + providers.size() //$NON-NLS-1$
-                + " indent=" + (indentProvider != null) + " blank=" + (blankProvider != null) //$NON-NLS-1$ //$NON-NLS-2$
-                + " autowrap=" + (autowrapProvider != null) + " logic=" + (logicProvider != null)); //$NON-NLS-1$ //$NON-NLS-2$
         }
 
         /** Индикатор на проектной странице с обновлением после применения общих настроек. */
@@ -2496,10 +2252,7 @@ public final class BslFormatterHook implements IStartup
         private static void addArticleLink(Composite host)
         {
             if (host == null)
-            {
-                Global.tempLog(TEMP_LOG, "page inject: no options host for article link"); //$NON-NLS-1$
                 return;
-            }
             Link link = new Link(host, SWT.NONE);
             link.setText("<a>Статья «Иерархия логических выражений»</a>"); //$NON-NLS-1$
             link.setToolTipText(TooltipText.wrap(link, AND_OR_ARTICLE_URL + Global.pluginSignForTooltip()));
@@ -2519,10 +2272,7 @@ public final class BslFormatterHook implements IStartup
         {
             Composite host = optionsHost(provider, folder);
             if (host == null)
-            {
-                Global.tempLog(TEMP_LOG, "page inject: no options host for " + key); //$NON-NLS-1$
                 return;
-            }
             Object option = option(loader, "BooleanOption", key, label, manager); //$NON-NLS-1$
             if (booleanOptions != null)
                 booleanOptions.put(key, option);
@@ -2774,7 +2524,7 @@ public final class BslFormatterHook implements IStartup
             }
             catch (RuntimeException e)
             {
-                Global.tempLog(TEMP_LOG, "page reformat failed: " + e); //$NON-NLS-1$
+                // При сбое сохраняем существующий предпросмотр.
             }
         }
 

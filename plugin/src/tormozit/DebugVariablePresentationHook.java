@@ -9,21 +9,32 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
 
 import com.google.inject.Injector;
 
 import org.eclipse.core.runtime.Platform;
+import org.eclipse.debug.core.DebugEvent;
 import org.eclipse.debug.core.DebugException;
 import org.eclipse.debug.core.DebugPlugin;
+import org.eclipse.debug.core.IDebugEventSetListener;
 import org.eclipse.debug.core.ILaunchListener;
 import org.eclipse.debug.core.model.IErrorReportingExpression;
 import org.eclipse.debug.core.model.IExpression;
 import org.eclipse.debug.core.model.IValue;
 import org.eclipse.debug.core.model.IVariable;
+import org.eclipse.debug.core.model.IWatchExpression;
+import org.eclipse.debug.internal.ui.viewers.model.ILabelUpdateListener;
+import org.eclipse.debug.internal.ui.viewers.model.ITreeModelLabelProvider;
 import org.eclipse.debug.internal.ui.viewers.model.provisional.IElementLabelProvider;
 import org.eclipse.debug.internal.ui.viewers.model.provisional.ILabelUpdate;
+import org.eclipse.debug.internal.ui.viewers.model.provisional.IModelDelta;
+import org.eclipse.debug.internal.ui.viewers.model.provisional.TreeModelViewer;
 import org.eclipse.debug.ui.AbstractDebugView;
+import org.eclipse.debug.ui.DebugUITools;
 import org.eclipse.debug.ui.IDebugUIConstants;
+import org.eclipse.debug.ui.contexts.IDebugContextService;
 import org.eclipse.jface.resource.ImageDescriptor;
 import org.eclipse.jface.viewers.ColumnViewer;
 import org.eclipse.jface.viewers.ILazyTreePathContentProvider;
@@ -32,9 +43,16 @@ import org.eclipse.jface.viewers.TreePath;
 import org.eclipse.jface.viewers.TreeViewer;
 import org.eclipse.jface.viewers.Viewer;
 import org.eclipse.jface.viewers.ViewerLabel;
+import org.eclipse.swt.SWT;
+import org.eclipse.swt.graphics.Color;
 import org.eclipse.swt.graphics.FontData;
 import org.eclipse.swt.graphics.RGB;
+import org.eclipse.swt.graphics.Rectangle;
+import org.eclipse.swt.internal.DPIUtil;
+import org.eclipse.swt.internal.win32.OS;
+import org.eclipse.swt.internal.win32.RECT;
 import org.eclipse.swt.widgets.Display;
+import org.eclipse.swt.widgets.Event;
 import org.eclipse.swt.widgets.Tree;
 import org.eclipse.swt.widgets.TreeItem;
 import org.eclipse.ui.IStartup;
@@ -46,11 +64,13 @@ import org.eclipse.ui.IWorkbenchWindow;
 import org.eclipse.ui.IPartListener2;
 import org.eclipse.ui.IWorkbenchPartReference;
 import org.eclipse.ui.PlatformUI;
+import org.eclipse.ui.editors.text.EditorsUI;
 
 import org.osgi.framework.Bundle;
 
 import com._1c.g5.v8.dt.debug.core.model.IBslStackFrame;
 import com._1c.g5.v8.dt.debug.core.model.IBslVariable;
+import com._1c.g5.v8.dt.debug.core.model.IRuntimeDebugTargetThread;
 import com._1c.g5.v8.dt.debug.core.model.values.IBslValue;
 
 /**
@@ -97,6 +117,8 @@ public final class DebugVariablePresentationHook implements IStartup
             (java.util.function.Function<Object, Object>) DebugVariablePresentationHook::uniqueValueChildren);
         System.getProperties().put("tormozit.debug.valueTreeExpanded",
             (java.util.function.BiConsumer<Object, Object>) DebugVariablePresentationHook::valueTreeExpanded);
+        System.getProperties().put("tormozit.debug.watchResultPublished", //$NON-NLS-1$
+            (Consumer<Object>) ExpressionValueFreshness::resultPublished);
         Display display = Display.getDefault();
         if (display == null || display.isDisposed())
             return;
@@ -638,9 +660,290 @@ public final class DebugVariablePresentationHook implements IStartup
         if (viewer == null)
             return;
         if (viewer.getData(LISTENER_VIEW_KEY) == null)
+        {
             viewer.setData(LISTENER_VIEW_KEY, debugView);
+            if (EXPRESSIONS_VIEW_ID.equals(debugView.getViewSite().getId()) && viewer instanceof TreeModelViewer model)
+                new ExpressionValueFreshness(debugView, model).install();
+        }
         patchForDebugView(debugView);
         patchTreePendingProviders(viewer);
+    }
+
+    private static final class ExpressionValueFreshness
+    {
+        private static final String LOG = "debug-expressions-freshness"; //$NON-NLS-1$
+        private static final int BACKGROUND_WEIGHT = 35;
+        private static final char[] TREE_THEME = "TREEVIEW\0".toCharArray(); //$NON-NLS-1$
+        private static final List<ExpressionValueFreshness> VIEWS = new CopyOnWriteArrayList<>();
+
+        private final TreeModelViewer viewer;
+        private final Tree tree;
+        private final Display display;
+        private final IDebugContextService contexts;
+        private final Set<IWatchExpression> stale = Collections.newSetFromMap(new IdentityHashMap<>());
+        private final Map<TreeItem, CellColors[]> shadedRows = new IdentityHashMap<>();
+        private final Map<IWatchExpression, IValue> pendingLabels = new IdentityHashMap<>();
+        private IRuntimeDebugTargetThread suspendedThread;
+
+        ExpressionValueFreshness(AbstractDebugView view, TreeModelViewer viewer)
+        {
+            this.viewer = viewer;
+            tree = viewer.getTree();
+            display = tree.getDisplay();
+            contexts = DebugUITools.getDebugContextManager().getContextService(view.getViewSite().getWorkbenchWindow());
+        }
+
+        void install()
+        {
+            DebugPlugin debug = DebugPlugin.getDefault();
+            IDebugEventSetListener listener = events ->
+            {
+                for (DebugEvent event : events)
+                {
+                    int kind = event.getKind();
+                    if (event.getSource() instanceof IRuntimeDebugTargetThread thread
+                        && (kind == DebugEvent.SUSPEND || kind == DebugEvent.RESUME || kind == DebugEvent.TERMINATE))
+                        display.asyncExec(() -> updateSuspension(thread, kind));
+                }
+            };
+            debug.addDebugEventListener(listener);
+            VIEWS.add(this);
+            tree.addDisposeListener(event ->
+            {
+                VIEWS.remove(this);
+                debug.removeDebugEventListener(listener);
+            });
+            viewer.addModelChangedListener((delta, proxy) ->
+            {
+                if (stale.isEmpty())
+                    return;
+                int before = stale.size();
+                delta.accept((node, depth) ->
+                {
+                    if (node.getElement() instanceof IWatchExpression expression
+                        && (node.getFlags() & (IModelDelta.CONTENT | IModelDelta.REMOVED)) != 0)
+                        stale.remove(expression);
+                    return true;
+                });
+                Global.tempLog(LOG, "model-delta before=" + before + " remaining=" + stale.size());
+                if (before != stale.size())
+                    restoreFreshRows();
+            });
+            viewer.addLabelUpdateListener(new ILabelUpdateListener()
+            {
+                @Override public void labelUpdatesBegin() { }
+                @Override public void labelUpdatesComplete() { }
+                @Override public void labelUpdateStarted(ILabelUpdate update) { }
+
+                @Override
+                public void labelUpdateComplete(ILabelUpdate update)
+                {
+                    if (tree.isDisposed() || update.isCanceled() || !(update.getElement() instanceof IWatchExpression watch))
+                        return;
+                    IValue requested = pendingLabels.remove(watch);
+                    if (requested != null)
+                    {
+                        boolean current = watch.getValue() == requested;
+                        Global.tempLog(LOG, "direct-label-complete current=" + current);
+                        if (current && stale.remove(watch))
+                            restoreFreshRows();
+                    }
+                    if (stale.contains(watch) && viewer.findItem(update.getElementPath()) instanceof TreeItem item)
+                        shadeRow(item);
+                }
+            });
+            if ("win32".equals(SWT.getPlatform())) //$NON-NLS-1$
+                tree.addListener(SWT.EraseItem, this::useNativeSelectedForeground);
+        }
+
+        private static void resultPublished(Object expression)
+        {
+            try
+            {
+                if (!(expression instanceof IWatchExpression watch) || !(watch.getValue() instanceof IBslValue value))
+                    return;
+                Global.tempLog(LOG, "direct-label-published views=" + VIEWS.size());
+                for (ExpressionValueFreshness view : VIEWS)
+                    view.display.asyncExec(() -> view.requestPublishedLabel(watch, value));
+            }
+            catch (RuntimeException failure)
+            {
+                Global.tempLogException(LOG, "direct-label-publish", failure);
+            }
+        }
+
+        private void requestPublishedLabel(IWatchExpression watch, IBslValue value)
+        {
+            if (tree.isDisposed())
+                return;
+            TreePath path = new TreePath(new Object[] {watch});
+            IBslStackFrame frame = value.getStackFrame();
+            boolean requested = ComfortSettings.isImproveDebuggerWindowsEnabled() && watch.getValue() == value
+                && frame != null && frame.isSuspended() && viewer.findItem(path) instanceof TreeItem
+                && viewer.getLabelProvider() instanceof ITreeModelLabelProvider labels && labels.update(path);
+            if (requested)
+                pendingLabels.put(watch, value);
+            Global.tempLog(LOG, "direct-label-request scheduled=" + requested);
+        }
+
+        private void updateSuspension(IRuntimeDebugTargetThread thread, int kind)
+        {
+            if (tree.isDisposed())
+                return;
+            Object selected = contexts.getActiveContext(IDebugUIConstants.ID_DEBUG_VIEW)
+                instanceof IStructuredSelection selection ? selection.getFirstElement() : null;
+            Object activeThread = selected instanceof IBslStackFrame frame ? frame.getThread() : selected;
+            boolean active = thread.equals(activeThread) || thread.getDebugTarget().equals(selected);
+            if (kind == DebugEvent.SUSPEND && active)
+            {
+                suspendedThread = thread;
+                stale.clear();
+                pendingLabels.clear();
+                restoreFreshRows();
+                for (IExpression expression : DebugPlugin.getDefault().getExpressionManager().getExpressions())
+                {
+                    if (expression instanceof IWatchExpression watch && watch.getValue() != null)
+                    {
+                        stale.add(watch);
+                        if (viewer.findItem(new TreePath(new Object[] {watch})) instanceof TreeItem item)
+                            shadeRow(item);
+                    }
+                }
+            }
+            else if (kind != DebugEvent.SUSPEND && thread.equals(suspendedThread))
+            {
+                suspendedThread = null;
+                stale.clear();
+                pendingLabels.clear();
+                restoreFreshRows();
+            }
+            Global.tempLog(LOG, "debug-event kind=" + kind + " active=" + active + " stale=" + stale.size());
+        }
+
+        private void shadeRow(TreeItem item)
+        {
+            if (item.isDisposed() || !ComfortSettings.isImproveDebuggerWindowsEnabled())
+                return;
+            String[] columns = viewer.getVisibleColumns();
+            if (columns == null)
+                return;
+            CellColors[] previous = shadedRows.get(item);
+            CellColors[] colors = new CellColors[columns.length];
+            for (int i = 0; i < columns.length; i++)
+            {
+                String column = columns[i];
+                if (!COL_VAR_VALUE.equals(column) && !IDebugUIConstants.COLUMN_ID_VARIABLE_TYPE.equals(column)
+                    && !IDebugUIConstants.COLUMN_ID_VARIABLE_VALUE_TYPE.equals(column))
+                    continue;
+                Color foreground = item.getForeground(i);
+                CellColors prior = previous != null && i < previous.length ? previous[i] : null;
+                Color original = prior != null && foreground.equals(prior.shaded()) ? prior.original()
+                    : foreground.equals(item.getForeground()) ? null : foreground;
+                Color base = original == null ? item.getForeground() : original;
+                Color muted = mutedColor(base, item.getBackground(i));
+                colors[i] = new CellColors(original, muted);
+                item.setForeground(i, muted);
+                Global.tempLog(LOG, "native-color column=" + column + " from=" + base.getRGB() + " to=" + muted.getRGB());
+            }
+            shadedRows.put(item, colors);
+        }
+
+        private void restoreFreshRows()
+        {
+            var iterator = shadedRows.entrySet().iterator();
+            while (iterator.hasNext())
+            {
+                var entry = iterator.next();
+                TreeItem item = entry.getKey();
+                if (!item.isDisposed() && stale.contains(item.getData()))
+                    continue;
+                if (!item.isDisposed())
+                {
+                    CellColors[] colors = entry.getValue();
+                    int count = Math.min(colors.length, tree.getColumnCount());
+                    for (int i = 0; i < count; i++)
+                    {
+                        CellColors cell = colors[i];
+                        if (cell != null && item.getForeground(i).equals(cell.shaded()))
+                        {
+                            Color original = cell.original();
+                            item.setForeground(i, original == null || original.isDisposed() ? null : original);
+                        }
+                    }
+                }
+                iterator.remove();
+            }
+        }
+
+        private static Color mutedColor(Color textColor, Color backgroundColor)
+        {
+            RGB foreground = textColor.getRGB();
+            RGB background = backgroundColor.getRGB();
+            RGB muted = new RGB(mix(foreground.red, background.red), mix(foreground.green, background.green),
+                mix(foreground.blue, background.blue));
+            return EditorsUI.getSharedTextColors().getColor(muted);
+        }
+
+        private void useNativeSelectedForeground(Event event)
+        {
+            if ((event.detail & SWT.SELECTED) == 0 || !(event.item instanceof TreeItem item)
+                || !stale.contains(item.getData()) || !ComfortSettings.isImproveDebuggerWindowsEnabled())
+                return;
+            CellColors[] colors = shadedRows.get(item);
+            if (colors == null || event.index < 0 || event.index >= colors.length || colors[event.index] == null)
+                return;
+
+            // Win32 SWT заменяет цвет ячейки цветом выделения. Рисуем только фон темы,
+            // затем SWT сам рисует текст штатным шрифтом, с обычными отступами и обрезкой.
+            var area = tree.getClientArea();
+            var bounds = item.getBounds(event.index);
+            RECT row = pixelBounds(new Rectangle(area.x, bounds.y, area.width, bounds.height));
+            RECT clip = pixelBounds(bounds.intersection(event.gc.getClipping()));
+            long theme = OS.OpenThemeData(tree.handle, TREE_THEME);
+            Color foreground = colors[event.index].shaded();
+            if (theme != 0)
+            {
+                try
+                {
+                    int state = tree.isFocusControl() || (event.detail & SWT.HOT) != 0
+                        ? OS.TREIS_SELECTED : OS.TREIS_SELECTEDNOTFOCUS;
+                    OS.DrawThemeBackground(theme, event.gc.handle, OS.TVP_TREEITEM, state, row, clip);
+                }
+                finally
+                {
+                    OS.CloseThemeData(theme);
+                }
+            }
+            else
+            {
+                Display display = tree.getDisplay();
+                Color background = display.getSystemColor(SWT.COLOR_LIST_SELECTION);
+                event.gc.setBackground(background);
+                event.gc.fillRectangle(bounds);
+                foreground = mutedColor(display.getSystemColor(SWT.COLOR_LIST_SELECTION_TEXT), background);
+            }
+            event.gc.setForeground(foreground);
+            event.detail &= ~(SWT.SELECTED | SWT.HOT | SWT.BACKGROUND);
+            Global.tempLog(LOG, "native-selected-color column=" + event.index + " color=" + foreground.getRGB());
+        }
+
+        private static RECT pixelBounds(Rectangle bounds)
+        {
+            Rectangle pixels = DPIUtil.autoScaleUp(bounds);
+            RECT rect = new RECT();
+            rect.left = pixels.x;
+            rect.right = pixels.x + pixels.width;
+            rect.top = pixels.y;
+            rect.bottom = pixels.y + pixels.height;
+            return rect;
+        }
+
+        private static int mix(int foreground, int background)
+        {
+            return (foreground * (100 - BACKGROUND_WEIGHT) + background * BACKGROUND_WEIGHT) / 100;
+        }
+
+        private record CellColors(Color original, Color shaded) { }
     }
 
     private static boolean isVariableTreeView(AbstractDebugView view)

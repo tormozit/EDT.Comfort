@@ -74,9 +74,6 @@ import com.google.inject.Injector;
  */
 public final class BslOccurrenceMarkerHook implements IStartup
 {
-    /** Тема временного лога модуля. */
-    private static final String TEMP_TOPIC = "bsl-occurrence-marker"; //$NON-NLS-1$
-
     /** Функция контекста для вплетения из раннего бандла. */
     static void installLiteralCallbacks()
     {
@@ -272,21 +269,14 @@ public final class BslOccurrenceMarkerHook implements IStartup
         if (marker == null || !(provider instanceof IPostSelectionProvider post))
         {
             if (attempt >= MAX_ATTACH_ATTEMPTS)
-            {
-                Global.tempLog(TEMP_TOPIC, "сдались после " + attempt + " попыток: маркер=" //$NON-NLS-1$ //$NON-NLS-2$
-                    + marker + ", провайдер=" + provider); //$NON-NLS-1$
                 return;
-            }
             Display.getDefault().asyncExec(() -> attach(editor, attempt + 1));
             return;
         }
 
         Object listener = Global.invoke(marker, "getSelectionChangedListener"); //$NON-NLS-1$
         if (!(listener instanceof ISelectionChangedListener stock))
-        {
-            Global.tempLog(TEMP_TOPIC, "слушатель маркера недоступен: " + listener); //$NON-NLS-1$
             return;
-        }
 
         ISelectionChangedListener wrapper =
             event -> stock.selectionChanged(widen(editor, marker, event));
@@ -308,7 +298,6 @@ public final class BslOccurrenceMarkerHook implements IStartup
         }
         catch (Exception e)
         {
-            Global.tempLogException(TEMP_TOPIC, "маркер редактора", e); //$NON-NLS-1$
             return null;
         }
     }
@@ -363,7 +352,6 @@ public final class BslOccurrenceMarkerHook implements IStartup
         }
         catch (Exception e)
         {
-            Global.tempLogException(TEMP_TOPIC, "расширение выделения", e); //$NON-NLS-1$
             return event;
         }
     }

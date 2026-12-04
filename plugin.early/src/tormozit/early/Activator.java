@@ -5,10 +5,12 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -106,6 +108,7 @@ public final class Activator
         FullRebuildContainmentChecksWeaving.install(context);
         MarkerCreationDateWeaving.install(context);
         DebugBreakpointsWeaving.install(context);
+        DebugEvaluationDiagnostics.installCallback();
         DebugValueWeaving.install(context);
         DebugEvaluationDiagnostics.install(context);
         FormAttributeSelectionWeaving.install(context);
@@ -466,12 +469,9 @@ public final class Activator
     {
         private static final String CALLBACK = "tormozit.incident.diagnostic";
         private static final java.nio.file.Path FILE = diagnosticPath("incident-logs/diagnostic.log");
-        private static final java.nio.file.Path HOVER_FILE = diagnosticPath("incident-logs/bsl-hover.log");
         private static final long FILE_LIMIT = 4L * 1024 * 1024;
         private static IncidentDiagnostics instance;
         private final java.util.concurrent.ConcurrentLinkedQueue<String> lines =
-            new java.util.concurrent.ConcurrentLinkedQueue<>();
-        private final java.util.concurrent.ConcurrentLinkedQueue<String> hoverLines =
             new java.util.concurrent.ConcurrentLinkedQueue<>();
         private final java.util.Timer timer = new java.util.Timer("Комфорт: диагностика инцидентов", true);
         private final FrameworkLog fallback;
@@ -510,15 +510,13 @@ public final class Activator
             int length = text.length();
             if (length > 4096)
                 text = text.substring(0, 4096) + " originalChars=" + length;
-            var queue = "bsl-hover".equals(topic) ? hoverLines : lines;
-            queue.add(java.time.OffsetDateTime.now() + " pid=" + ProcessHandle.current().pid() + " [" + Thread.currentThread().getName()
+            lines.add(java.time.OffsetDateTime.now() + " pid=" + ProcessHandle.current().pid() + " [" + Thread.currentThread().getName()
                 + "] " + topic + " " + text.replace('\r', ' ').replace('\n', ' ') + "\r\n");
         }
 
         private synchronized void flush()
         {
             flush(lines, FILE, "diagnostic");
-            flush(hoverLines, HOVER_FILE, "bsl-hover");
         }
 
         private void flush(java.util.Queue<String> queue, java.nio.file.Path file, String stem)
@@ -1207,18 +1205,26 @@ public final class Activator
     {
         private static final String PREFIX = "com._1c.g5.v8.dt.internal.debug.core.model.values.";
         private static final String VIEWER = "org.eclipse.debug.internal.ui.viewers.model.InternalTreeModelViewer";
+        private static final String WATCH_CONTAINER = "com._1c.g5.v8.dt.debug.ui.viewers.BslWatchExpressionModelProxyContainer";
+        private static final String WATCH_RESULT_LISTENER = WATCH_CONTAINER + "$WatchExpressionResultListener";
+        private static final String DEBUG_THREAD = "com._1c.g5.v8.dt.internal.debug.core.model.RuntimeDebugTargetThread";
+        private static final String DEBUG_MODEL = "com/_1c/g5/v8/dt/debug/core/model/";
+        private static final String FRAME = DEBUG_MODEL + "IBslStackFrame";
         private static final Set<String> TARGETS = Set.of(PREFIX + "BslValue", PREFIX + "BslContextValue",
-            PREFIX + "BslIndexedValue", VIEWER);
+            PREFIX + "BslIndexedValue", VIEWER, WATCH_RESULT_LISTENER, WATCH_CONTAINER, DEBUG_THREAD);
         private static final String ARRAY = "[Lcom/_1c/g5/v8/dt/debug/core/model/IBslVariable;";
         private static final String CALLBACK = "tormozit.debug.uniqueValueChildren";
         private static final String STATUS = "tormozit.debug.uniqueValueChildren.patch";
         private static final String EXPANDED = "tormozit.debug.valueTreeExpanded";
+        private static final String WATCH_RESULT_PUBLISHED = "tormozit.debug.watchResultPublished";
 
         static void install(BundleContext context)
         {
             System.getProperties().putIfAbsent(CALLBACK, (Function<Object, Object>) value -> value);
             System.getProperties().putIfAbsent(EXPANDED,
                 (java.util.function.BiConsumer<Object, Object>) (viewer, item) -> { });
+            System.getProperties().putIfAbsent(WATCH_RESULT_PUBLISHED, (Consumer<Object>) expression -> { });
+            WatchSuspensions.install();
             context.registerService(WeavingHook.class, new DebugValueWeaving(), null);
         }
 
@@ -1239,6 +1245,13 @@ public final class Activator
                         String signature, String[] exceptions)
                     {
                         MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        if (WATCH_RESULT_LISTENER.equals(woven.getClassName()) && "watchEvaluationFinished".equals(name)
+                            && "(Lorg/eclipse/debug/core/model/IWatchExpressionResult;)V".equals(descriptor))
+                            return watchResultFallback(mv, patched);
+                        if (DEBUG_THREAD.equals(woven.getClassName()) && "suspended".equals(name) && "(I)V".equals(descriptor))
+                            return WatchSuspensions.threadSuspended(mv, patched);
+                        if (WATCH_CONTAINER.equals(woven.getClassName()))
+                            return WatchSuspensions.expressionContext(mv, name, descriptor, patched);
                         if (VIEWER.equals(woven.getClassName()) && "handleTreeExpand".equals(name)
                             && "(Lorg/eclipse/swt/events/TreeEvent;)V".equals(descriptor))
                         {
@@ -1316,6 +1329,20 @@ public final class Activator
                         };
                     }
                 }, 0);
+                if (WATCH_RESULT_LISTENER.equals(woven.getClassName()))
+                {
+                    DebugEvaluationDiagnostics.record(patched[0] == 1, "WatchExpressionResultListener.nullReevaluation.woven");
+                    if (patched[0] != 1)
+                    {
+                        WeavingFailures.unmatched(woven, getClass());
+                        return;
+                    }
+                }
+                if (WATCH_CONTAINER.equals(woven.getClassName()) && patched[0] != 2)
+                {
+                    WeavingFailures.unmatched(woven, getClass());
+                    return;
+                }
                 if (patched[0] > 0)
                     woven.setBytes(writer.toByteArray());
                 else
@@ -1326,6 +1353,201 @@ public final class Activator
             {
                 WeavingFailures.failed(woven, getClass(), failure);
                 System.getProperties().put(STATUS, "error " + failure);
+            }
+        }
+
+        /** debug.ui 10.0.1.v202609041212 и 11.0.0.v202610211527: опубликовать результат,
+         * если прежнее значение не сформировало запрос на обновление. */
+        private static MethodVisitor watchResultFallback(MethodVisitor mv, int[] patched)
+        {
+            return new MethodVisitor(Opcodes.ASM9, mv)
+            {
+                private boolean readTypeChange;
+                private boolean readReevaluation;
+                private Label publishResult;
+
+                @Override
+                public void visitMethodInsn(int opcode, String owner, String name, String descriptor,
+                    boolean isInterface)
+                {
+                    if (opcode == Opcodes.INVOKEVIRTUAL && "org/eclipse/debug/internal/core/WatchExpression".equals(owner)
+                        && "setResult".equals(name)
+                        && "(Lorg/eclipse/debug/core/model/IWatchExpressionResult;)V".equals(descriptor))
+                    {
+                        super.visitInsn(Opcodes.DUP2);
+                        super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                        super.visitInsn(Opcodes.POP);
+                        EarlyWeaving.emitGetProperty(mv, WATCH_RESULT_PUBLISHED, "java/util/function/Consumer");
+                        super.visitInsn(Opcodes.SWAP);
+                        super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Consumer", "accept",
+                            "(Ljava/lang/Object;)V", true);
+                        return;
+                    }
+                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                    if (opcode == Opcodes.INVOKESTATIC && (DEBUG_MODEL + "ReevaluationMerger").equals(owner)
+                        && "isTypeChanged".equals(name))
+                        readTypeChange = true;
+                    if (opcode == Opcodes.INVOKEINTERFACE && (DEBUG_MODEL + "values/IBslValue").equals(owner)
+                        && "reevaluate".equals(name)
+                        && ("()L" + DEBUG_MODEL + "evaluation/IEvaluationChain;").equals(descriptor))
+                    {
+                        readReevaluation = true;
+                        super.visitInsn(Opcodes.DUP);
+                        DebugEvaluationDiagnostics.emitProbe(mv, "WatchExpressionResultListener.reevaluate.return");
+                    }
+                }
+
+                @Override
+                public void visitJumpInsn(int opcode, Label target)
+                {
+                    if (opcode == Opcodes.IFNE && readTypeChange)
+                        publishResult = target;
+                    if (opcode == Opcodes.IFNULL && readReevaluation && publishResult != null)
+                    {
+                        target = publishResult;
+                        patched[0]++;
+                    }
+                    readTypeChange = false;
+                    readReevaluation = false;
+                    super.visitJumpInsn(opcode, target);
+                }
+            };
+        }
+
+        /** EDT переиспользует кадр стека. Совпадение кадра и строки имеет смысл только в пределах одной остановки. */
+        private static final class WatchSuspensions
+        {
+            private static final String STOP = "tormozit.debug.watchSuspension";
+            private static final String EVALUATION = STOP + ".evaluation";
+            private static final String CHANGED = STOP + ".changed";
+            private static final Map<Object, Long> stops = new WeakHashMap<>();
+            private static final Map<Object, Long> evaluations = new WeakHashMap<>();
+            private static long sequence;
+
+            static void install()
+            {
+                var properties = System.getProperties();
+                properties.put(STOP, (Consumer<Object>) WatchSuspensions::stopped);
+                properties.put(EVALUATION, (BiConsumer<Object, Object>) WatchSuspensions::evaluating);
+                properties.put(CHANGED, (BiPredicate<Object, Object>) WatchSuspensions::changed);
+            }
+
+            private static synchronized void stopped(Object thread)
+            {
+                stops.put(thread, ++sequence);
+                DebugEvaluationDiagnostics.record(thread, "WatchSuspensions.stopped sequence=" + sequence);
+            }
+
+            private static synchronized void evaluating(Object container, Object thread)
+            {
+                long stop = stops.getOrDefault(thread, 0L);
+                evaluations.put(container, stop);
+                DebugEvaluationDiagnostics.record(container, "WatchSuspensions.evaluating sequence=" + stop);
+            }
+
+            private static synchronized boolean changed(Object container, Object thread)
+            {
+                long stop = stops.getOrDefault(thread, 0L);
+                long evaluated = evaluations.getOrDefault(container, 0L);
+                boolean changed = stop != 0 && stop != evaluated;
+                DebugEvaluationDiagnostics.record(container, "WatchSuspensions.compare sequence=" + stop
+                    + " evaluated=" + evaluated + " changed=" + changed);
+                return changed;
+            }
+
+            private static MethodVisitor threadSuspended(MethodVisitor mv, int[] patched)
+            {
+                return new MethodVisitor(Opcodes.ASM9, mv)
+                {
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String name, String descriptor,
+                        boolean isInterface)
+                    {
+                        if (opcode == Opcodes.INVOKEVIRTUAL && DEBUG_THREAD.replace('.', '/').equals(owner)
+                            && "fireSuspendEvent".equals(name) && "(I)V".equals(descriptor))
+                        {
+                            EarlyWeaving.emitGetProperty(mv, STOP, "java/util/function/Consumer");
+                            super.visitVarInsn(Opcodes.ALOAD, 0);
+                            super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Consumer", "accept",
+                                "(Ljava/lang/Object;)V", true);
+                            patched[0]++;
+                        }
+                        super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                    }
+                };
+            }
+
+            private static MethodVisitor expressionContext(MethodVisitor mv, String name, String descriptor, int[] patched)
+            {
+                if ("createEvaluationChain".equals(name)
+                    && ("(Lcom/_1c/g5/v8/dt/debug/ui/viewers/BslWatchExpressionModelProxy;L" + FRAME + ";)L"
+                        + DEBUG_MODEL + "evaluation/IEvaluationChain;").equals(descriptor))
+                {
+                    return new MethodVisitor(Opcodes.ASM9, mv)
+                    {
+                        @Override
+                        public void visitCode()
+                        {
+                            super.visitCode();
+                            emitContext(mv, EVALUATION, "java/util/function/BiConsumer", 2);
+                            super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer", "accept",
+                                "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
+                            patched[0]++;
+                        }
+                    };
+                }
+                if (!"debugContextChanged".equals(name) || !"(Lorg/eclipse/debug/ui/contexts/DebugContextEvent;)V".equals(descriptor))
+                    return mv;
+                return new MethodVisitor(Opcodes.ASM9, mv)
+                {
+                    private boolean readCachedLine;
+                    private boolean readFrameLine;
+
+                    @Override
+                    public void visitFieldInsn(int opcode, String owner, String name, String descriptor)
+                    {
+                        readCachedLine = opcode == Opcodes.GETFIELD && WATCH_CONTAINER.replace('.', '/').equals(owner)
+                            && "contextLineNumber".equals(name) && "I".equals(descriptor);
+                        super.visitFieldInsn(opcode, owner, name, descriptor);
+                    }
+
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String name, String descriptor,
+                        boolean isInterface)
+                    {
+                        readFrameLine = readCachedLine && FRAME.equals(owner)
+                            && "getLineNumber".equals(name) && "()I".equals(descriptor);
+                        readCachedLine = false;
+                        super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                    }
+
+                    @Override
+                    public void visitJumpInsn(int opcode, Label target)
+                    {
+                        if (opcode == Opcodes.IF_ICMPEQ && readFrameLine)
+                        {
+                            super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Integer", "compare", "(II)I", false);
+                            emitContext(mv, CHANGED, "java/util/function/BiPredicate", 3);
+                            super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiPredicate", "test",
+                                "(Ljava/lang/Object;Ljava/lang/Object;)Z", true);
+                            super.visitInsn(Opcodes.IOR);
+                            opcode = Opcodes.IFEQ;
+                            patched[0]++;
+                        }
+                        readCachedLine = false;
+                        readFrameLine = false;
+                        super.visitJumpInsn(opcode, target);
+                    }
+                };
+            }
+
+            private static void emitContext(MethodVisitor mv, String property, String type, int frameSlot)
+            {
+                EarlyWeaving.emitGetProperty(mv, property, type);
+                mv.visitVarInsn(Opcodes.ALOAD, 0);
+                mv.visitVarInsn(Opcodes.ALOAD, frameSlot);
+                mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, FRAME, "getThread",
+                    "()L" + DEBUG_MODEL + "IRuntimeDebugTargetThread;", true);
             }
         }
     }
@@ -1352,9 +1574,13 @@ public final class Activator
             MODEL + "RuntimeEventDispatchJob", Set.of("processExpressionEvaluationEvent"),
             MODEL + "values.BslValue", Set.of("valueStateChanged", "valueContextChanged"));
 
-        static void install(BundleContext context)
+        static void installCallback()
         {
             System.getProperties().put(CALLBACK, (BiConsumer<Object, String>) DebugEvaluationDiagnostics::record);
+        }
+
+        static void install(BundleContext context)
+        {
             context.registerService(WeavingHook.class, new DebugEvaluationDiagnostics(), null);
             record(VERSION, "registered debug.core");
         }

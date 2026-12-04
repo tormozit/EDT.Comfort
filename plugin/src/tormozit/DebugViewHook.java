@@ -7,6 +7,7 @@ import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -90,6 +91,21 @@ public final class DebugViewHook implements IStartup, IAdapterFactory
     private static final Set<Class<?>> REGISTERED_SESSION_TYPES = ConcurrentHashMap.newKeySet();
     private static final AtomicBoolean DEBUG_DIAGNOSTICS_INSTALLED = new AtomicBoolean();
     private static final Set<UUID> DELETING_SESSIONS = ConcurrentHashMap.newKeySet();
+    private static final String GENERATION_REFRESH_LOG = "debug-generation-refresh"; //$NON-NLS-1$
+    private static final Set<GenerationRefresh> PENDING_GENERATION_REFRESHES = new LinkedHashSet<>();
+    private static final Job GENERATION_REFRESH_JOB = Job.createSystem(
+        "Комфорт: обновление поколений сеансов отладки", monitor -> //$NON-NLS-1$
+        {
+            List<GenerationRefresh> requests;
+            synchronized (PENDING_GENERATION_REFRESHES)
+            {
+                requests = List.copyOf(PENDING_GENERATION_REFRESHES);
+                PENDING_GENERATION_REFRESHES.clear();
+            }
+            for (GenerationRefresh request : requests)
+                request.run();
+            return Status.OK_STATUS;
+        });
 
     /**
      * Штатные EXPAND (включая LaunchProxy и отложенный RuntimeDebugTargetProxy.installed)
@@ -254,6 +270,8 @@ public final class DebugViewHook implements IStartup, IAdapterFactory
             return;
         debug.addDebugEventListener(events ->
         {
+            long started = System.nanoTime();
+            Set<GenerationRefresh> requests = new LinkedHashSet<>();
             for (DebugEvent event : events)
             {
                 Object source = event.getSource();
@@ -264,21 +282,54 @@ public final class DebugViewHook implements IStartup, IAdapterFactory
                             || frame.getDebugTarget() == source);
                     }
                 if (source instanceof IDebugElement element
-                    && element.getDebugTarget() instanceof IRuntimeDebugClientTarget target
-                    && !target.isTerminated())
+                    && element.getDebugTarget() instanceof IRuntimeDebugClientTarget target)
                 {
-                    if (source instanceof IRuntimeDebugTargetThread thread
-                        && thread.getThreadGroup() instanceof IDebugSession session)
-                        diagnoseGenerations(session, target);
-                    else
-                        diagnoseTarget(target);
+                    IDebugSession session = source instanceof IRuntimeDebugTargetThread thread
+                        && thread.getThreadGroup() instanceof IDebugSession group ? group : null;
+                    requests.add(new GenerationRefresh(target, session));
                 }
             }
+            boolean queued;
+            synchronized (PENDING_GENERATION_REFRESHES)
+            {
+                queued = PENDING_GENERATION_REFRESHES.addAll(requests);
+            }
+            if (queued)
+                GENERATION_REFRESH_JOB.schedule();
+            Global.tempLog(GENERATION_REFRESH_LOG, "debug-events count=" + events.length + " requests=" + requests.size()
+                + " elapsedUs=" + (System.nanoTime() - started) / 1_000);
         });
         for (var launch : debug.getLaunchManager().getLaunches())
             for (var target : launch.getDebugTargets())
                 if (target instanceof IRuntimeDebugClientTarget runtime && !runtime.isTerminated())
                     diagnoseTarget(runtime);
+    }
+
+    private record GenerationRefresh(IRuntimeDebugClientTarget target, IDebugSession session)
+    {
+        void run()
+        {
+            long started = System.nanoTime();
+            try
+            {
+                if (!target.isTerminated())
+                {
+                    if (session != null)
+                        diagnoseGenerations(session, target);
+                    else
+                        diagnoseTarget(target);
+                }
+            }
+            catch (RuntimeException failure)
+            {
+                Global.tempLogException(GENERATION_REFRESH_LOG, "generation-refresh", failure);
+            }
+            finally
+            {
+                Global.tempLog(GENERATION_REFRESH_LOG, "generation-refresh singleSession=" + (session != null)
+                    + " elapsedUs=" + (System.nanoTime() - started) / 1_000);
+            }
+        }
     }
 
     private static void diagnoseTarget(IRuntimeDebugClientTarget target)

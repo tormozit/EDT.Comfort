@@ -2757,8 +2757,6 @@ public final class BslEditorHyperlinkHook implements IStartup
         @Override
         public void open()
         {
-            Global.tempLog("bsl-hyperlink-history", "open delegate=" + delegate.getClass().getName()
-                + " target=" + (delegate instanceof XtextHyperlink link ? link.getURI() : delegate.getHyperlinkText()));
             boolean formTarget = isFormTargetLink(delegate);
             try (HistoryScope scope = new HistoryScope(page, source))
             {

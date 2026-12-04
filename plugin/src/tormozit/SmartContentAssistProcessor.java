@@ -67,6 +67,7 @@ import org.eclipse.xtext.util.concurrent.IUnitOfWork;
 import com._1c.g5.v8.dt.bsl.model.Block;
 import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.Expression;
+import com._1c.g5.v8.dt.bsl.model.FeatureEntry;
 import com._1c.g5.v8.dt.bsl.model.ImplicitVariable;
 import com._1c.g5.v8.dt.bsl.model.Label;
 import com._1c.g5.v8.dt.bsl.model.LabeledStatement;
@@ -86,6 +87,7 @@ import com._1c.g5.v8.dt.mcore.ITypeNameMapping;
 import com._1c.g5.v8.dt.mcore.McorePackage;
 import com._1c.g5.v8.dt.mcore.ParamSet;
 import com._1c.g5.v8.dt.mcore.Parameter;
+import com._1c.g5.v8.dt.mcore.Property;
 import com._1c.g5.v8.dt.mcore.Type;
 import com._1c.g5.v8.dt.mcore.TypeItem;
 
@@ -9800,6 +9802,8 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
             }
             if (raw != null && raw.length > 0 && !containsOnlyTemplateProposals(raw))
                 rememberMemberReceiverTypes(completionDocument, off);
+            if (memberDot >= 0)
+                raw = dropQuerySelectionFieldPlaceholder(raw);
             raw = dropTemplateTypesInLiteral(viewer, off, raw);
             FunctionReturnTypes.rememberVariableTargets(raw);
             delegateCompleted = true;
@@ -9856,6 +9860,40 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
         // #endregion
         }
 
+    }
+
+    /** Шаблон платформы может прийти из базового типа даже рядом с рассчитанными колонками. */
+    private static ICompletionProposal[] dropQuerySelectionFieldPlaceholder(ICompletionProposal[] proposals)
+    {
+        if (proposals == null)
+            return null;
+        List<ICompletionProposal> kept = null;
+        for (int i = 0; i < proposals.length; i++)
+        {
+            ICompletionProposal proposal = proposals[i];
+            boolean drop = unwrapProposal(proposal) instanceof ConfigurableCompletionProposal configurable
+                && isQuerySelectionFieldPlaceholder(Global.getField(configurable, "additionalProposalInfo")); //$NON-NLS-1$
+            if (drop && kept == null)
+                kept = new ArrayList<>(Arrays.asList(proposals).subList(0, i));
+            if (!drop && kept != null)
+                kept.add(proposal);
+        }
+        return kept == null ? proposals : kept.toArray(new ICompletionProposal[0]);
+    }
+
+    private static boolean isQuerySelectionFieldPlaceholder(Object info)
+    {
+        if (info instanceof FeatureEntry entry)
+            return isQuerySelectionFieldPlaceholder(entry.getFeature());
+        if (info instanceof ProposalElement element)
+            return !element.getList().isEmpty()
+                && element.getList().stream().allMatch(SmartContentAssistProcessor::isQuerySelectionFieldPlaceholder);
+        if (!(info instanceof Property property) || property.eIsProxy()
+            || !"FieldName".equals(property.getName())) //$NON-NLS-1$
+            return false;
+        Type owner = EcoreUtil2.getContainerOfType(property, Type.class);
+        return owner != null && "QueryResultSelection".equals(owner.getName()) //$NON-NLS-1$
+            && BslModuleSpellCheckHook.isPlatformElement(property);
     }
 
     /** Литералы EDT непосредственно перед первым методом в списке автодополнения. */

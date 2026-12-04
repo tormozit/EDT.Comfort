@@ -393,8 +393,6 @@ public final class MdReferenceSupport
         if (paths.isEmpty())
             return;
         boolean constantsSet = isConstantsSet(attribute);
-        Global.tempLog("broken-links-constant-path", "attribute=" + EcoreUtil.getURI(attribute)
-            + " paths=" + paths.size() + " constantsSet=" + constantsSet);
         if (!constantsSet)
             return;
         for (int index = 0; index < paths.size(); index++)
@@ -409,9 +407,6 @@ public final class MdReferenceSupport
             EObject constant = candidate ? transaction.getTopObjectByFqn("Constant." + name) : null;
             boolean broken = candidate && (constant == null || constant.eIsProxy()
                 || detachedFromConfiguration(constant));
-            Global.tempLog("broken-links-constant-path", "attribute=" + EcoreUtil.getURI(attribute)
-                + " segments=" + path.getSegments() + " candidate=" + candidate
-                + " target=" + (constant != null ? EcoreUtil.getURI(constant) : null) + " broken=" + broken);
             if (broken)
                 found.accept(new BrokenReference(attribute, feature, index, path));
         }
