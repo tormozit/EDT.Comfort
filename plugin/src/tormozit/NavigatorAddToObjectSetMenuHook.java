@@ -241,6 +241,7 @@ public final class NavigatorAddToObjectSetMenuHook implements IStartup
                 return item;
         }
         MenuItem item = new MenuItem(comfort, SWT.PUSH);
+        item.setImage(ComfortSubmenuHelper.viewImage(ObjectSetsView.VIEW_ID));
         item.setData(ITEM_MARKER, Boolean.TRUE);
         item.addSelectionListener(new SelectionAdapter()
         {

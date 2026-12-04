@@ -325,7 +325,10 @@ public final class GitHistoryHook implements IStartup
         display.timerExec(delay, () ->
         {
             if (isHistoryView(view))
+            {
+                FileSaveHistoryView.hookStockHistoryTitle(view, display);
                 ChangeSearchMode.installFoundMenu(view);
+            }
             boolean pageReady = ensureGitHistoryPage(view);
             Object historyPage = Global.call(view, "getHistoryPage"); //$NON-NLS-1$
             if (isGitHistoryPage(historyPage))

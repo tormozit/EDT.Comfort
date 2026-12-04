@@ -144,7 +144,7 @@
     <startup class="tormozit.OccurrencesToggleHook"/>
     <startup class="tormozit.WhitespaceToggleHook"/>
     <startup class="tormozit.TextEditorMenuHook"/>
-    <startup class="tormozit.XmlEditorShowInNavigatorHook"/>
+    <startup class="tormozit.XmlEditorMenuHook"/>
     <startup class="tormozit.QueryTextEditDialogHook"/>
     <startup class="tormozit.DynamicListSettingsDialogHook"/>
     <startup class="tormozit.QueryWizardHook"/>
@@ -199,7 +199,7 @@
          оставлен в src нетронутым, просто нигде не регистрируется. -->
     <!-- <startup class="tormozit.ListSelectionThemeHook"/> -->
     <startup class="tormozit.NavigatorFilterHook"/>
-    <startup class="tormozit.NavigatorShowInExplorerMenuHook"/>
+    <startup class="tormozit.NavigatorResourceMenuHook"/>
     <startup class="tormozit.ProjectStructureViewHook"/>
     <startup class="tormozit.FileSearchShowInProjectStructureMenuHook"/>
     <startup class="tormozit.InfobasesViewHook"/>
@@ -1678,6 +1678,14 @@
         icon="icons/eview16/git_file_diff.png"
         id="tormozit.GitFileDiffView"
         name="Изменения файла Git"
+        restorable="true"/>
+    <view
+        allowMultiple="false"
+        category="tormozit.views"
+        class="tormozit.FileSaveHistoryView"
+        icon="icons/eview16/file_save_history.png"
+        id="tormozit.FileSaveHistoryView"
+        name="История сохранений"
         restorable="true"/>
   </extension>
 

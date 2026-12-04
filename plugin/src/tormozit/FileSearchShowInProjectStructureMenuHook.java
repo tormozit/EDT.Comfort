@@ -38,7 +38,7 @@ import org.eclipse.ui.PlatformUI;
  * {@code FileSearchPage}) — выделяет файл или папку в
  * {@code org.eclipse.ui.navigator.ProjectExplorer}
  * через {@link NavigatorShowInProjectStructureHandler}, как и одноимённая команда
- * в навигаторе EDT ({@link NavigatorShowInExplorerMenuHook}) и в панелях Git
+ * в навигаторе EDT ({@link NavigatorResourceMenuHook}) и в панелях Git
  * ({@link GitChangedFileMenuHook}).
  */
 public final class FileSearchShowInProjectStructureMenuHook implements IStartup

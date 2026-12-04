@@ -6,11 +6,13 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Supplier;
 
 import org.eclipse.core.commands.ParameterizedCommand;
 import org.eclipse.jface.bindings.Binding;
 import org.eclipse.jface.bindings.TriggerSequence;
 import org.eclipse.jface.bindings.keys.KeySequence;
+import org.eclipse.jface.resource.ImageDescriptor;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.graphics.Image;
 import org.eclipse.swt.widgets.Menu;
@@ -24,6 +26,7 @@ import org.eclipse.ui.PlatformUI;
 import org.eclipse.ui.navigator.CommonViewer;
 import org.eclipse.ui.internal.keys.BindingService;
 import org.eclipse.ui.keys.IBindingService;
+import org.eclipse.ui.plugin.AbstractUIPlugin;
 
 /**
  * Общее подменю «Комфорт» в контекстных menю (find-or-create, без дубликатов).
@@ -50,6 +53,31 @@ final class ComfortSubmenuHelper
     private static final List<NavigatorMenuFiller> EXTERNAL_FILLERS = new CopyOnWriteArrayList<>();
 
     private ComfortSubmenuHelper() {}
+
+    static Image viewImage(String viewId)
+    {
+        return menuImage(viewId, () -> {
+            var view = PlatformUI.getWorkbench().getViewRegistry().find(viewId);
+            return view != null ? view.getImageDescriptor() : null;
+        });
+    }
+
+    static Image pluginImage(String pluginId, String path)
+    {
+        return menuImage(pluginId + ':' + path, () -> AbstractUIPlugin.imageDescriptorFromPlugin(pluginId, path));
+    }
+
+    private static Image menuImage(String key, Supplier<ImageDescriptor> descriptorSupplier)
+    {
+        var images = Activator.getDefault().getImageRegistry();
+        if (images.getDescriptor(key) == null)
+        {
+            ImageDescriptor descriptor = descriptorSupplier.get();
+            if (descriptor != null)
+                images.put(key, descriptor);
+        }
+        return images.get(key);
+    }
 
     /**
      * Наполнитель подменю «Комфорт» для стороннего меню.

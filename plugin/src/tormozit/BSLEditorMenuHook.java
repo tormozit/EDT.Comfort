@@ -763,6 +763,7 @@ public class BSLEditorMenuHook implements IStartup
                     });
                     addedItems.add(resetFoldingItem);
 
+                    FileSaveHistoryView.addEditorMenuItem(comfortSub, editor, addedItems);
                     addedItems.add(BslHoverHintState.addMenuItem(comfortSub));
                 } 
 

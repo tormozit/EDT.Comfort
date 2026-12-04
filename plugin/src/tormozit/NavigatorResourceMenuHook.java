@@ -27,13 +27,13 @@ import org.eclipse.ui.PlatformUI;
 import org.eclipse.ui.navigator.CommonViewer;
 
 /**
- * Добавляет «Показать в проводнике» в подменю «Комфорт» навигатора EDT.
+ * Добавляет команды для файлов и папок в подменю «Комфорт» навигатора EDT.
  * <p>
  * Раньше команда добавлялась в штатное подменю Open With (см. {@code hookOpenWithSubmenu}).
  * Если потребуется вернуть — заменить вызов {@link #hookComfortSubmenu} на
  * {@code hookOpenWithSubmenu(menu, viewer)} в {@link #tryHook}.
  */
-public final class NavigatorShowInExplorerMenuHook implements IStartup
+public final class NavigatorResourceMenuHook implements IStartup
 {
     private static final String HOOK_MARKER = "tormozit.navigatorShowInExplorerHook"; //$NON-NLS-1$
     private static final String SUB_HOOK_MARKER = "tormozit.navigatorShowInExplorerSubHook"; //$NON-NLS-1$
@@ -229,11 +229,14 @@ public final class NavigatorShowInExplorerMenuHook implements IStartup
                 ISelection selection = ComfortSubmenuHelper.menuSelection(comfortSub, viewer);
                 if (!(selection instanceof IStructuredSelection structured) || structured.isEmpty())
                     return;
+                FileSaveHistoryView.addNavigatorMenuItem(comfortSub, structured, added);
                 if (NavigatorResourceResolver.resolveFirst(structured) == null)
                     return;
 
                 MenuItem explorerItem = ComfortSubmenuHelper.createSortedMenuItem(
                     comfortSub, SWT.PUSH, ITEM_TEXT);
+                explorerItem.setImage(ComfortSubmenuHelper.pluginImage("org.eclipse.ui.ide", //$NON-NLS-1$
+                    "icons/full/elcl16/gotoobj_tsk.png")); //$NON-NLS-1$
                 ComfortSubmenuHelper.setMenuItemTooltip(explorerItem, ITEM_TOOLTIP);
                 explorerItem.addSelectionListener(new SelectionAdapter()
                 {
@@ -249,6 +252,8 @@ public final class NavigatorShowInExplorerMenuHook implements IStartup
 
                 MenuItem structureItem = ComfortSubmenuHelper.createSortedMenuItem(
                     comfortSub, SWT.PUSH, ITEM_TEXT_PROJECT_STRUCTURE);
+                structureItem.setImage(ComfortSubmenuHelper.viewImage(
+                    NavigatorShowInProjectStructureHandler.PROJECT_EXPLORER_ID));
                 ComfortSubmenuHelper.setMenuItemTooltip(structureItem, ITEM_TOOLTIP_PROJECT_STRUCTURE);
                 structureItem.addSelectionListener(new SelectionAdapter()
                 {

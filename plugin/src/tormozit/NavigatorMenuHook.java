@@ -232,6 +232,8 @@ public final class NavigatorMenuHook implements IStartup
             return;
         MenuItem item = ComfortSubmenuHelper.createSortedMenuItem(comfortSub, SWT.PUSH,
             "Показать в сравнениях"); //$NON-NLS-1$
+        item.setImage(ComfortSubmenuHelper.pluginImage("com._1c.g5.v8.dt.compare.ui", //$NON-NLS-1$
+            "icons/etool16/compare_with.png")); //$NON-NLS-1$
         ComfortSubmenuHelper.setMenuItemTooltip(item,
             "Выделить объект во всех открытых редакторах сравнения конфигураций"); //$NON-NLS-1$
         item.setEnabled(!openComparisons().isEmpty());

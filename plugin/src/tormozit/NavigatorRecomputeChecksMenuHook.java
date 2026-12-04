@@ -26,6 +26,7 @@ import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.jface.viewers.ITreeContentProvider;
 import org.eclipse.jface.viewers.ISelection;
 import org.eclipse.jface.viewers.IStructuredSelection;
+import org.eclipse.search.ui.NewSearchUI;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.events.MenuAdapter;
 import org.eclipse.swt.events.MenuEvent;
@@ -56,6 +57,7 @@ import com._1c.g5.v8.dt.metadata.mdclass.BasicForm;
 import com._1c.g5.v8.dt.metadata.mdclass.BasicTemplate;
 import com._1c.g5.v8.dt.metadata.mdclass.Configuration;
 import com._1c.g5.v8.dt.metadata.mdclass.MdObject;
+import com.e1c.g5.v8.dt.check.settings.IssueType;
 
 /**
  * Добавляет «Запустить проверки» в подменю «Комфорт» навигатора EDT — точечно пересчитывает проверки
@@ -247,6 +249,7 @@ public final class NavigatorRecomputeChecksMenuHook implements IStartup
 
                     MenuItem unreachable = ComfortSubmenuHelper.createSortedMenuItem(comfortSub, SWT.PUSH,
                         MdReachability.TITLE);
+                    unreachable.setImage(ComfortSubmenuHelper.viewImage(NewSearchUI.SEARCH_VIEW_ID));
                     ComfortSubmenuHelper.setMenuItemTooltip(unreachable, UNREACHABLE_TOOLTIP);
                     unreachable.addSelectionListener(new SelectionAdapter()
                     {
@@ -339,6 +342,7 @@ public final class NavigatorRecomputeChecksMenuHook implements IStartup
     {
         MenuItem find = ComfortSubmenuHelper.createSortedMenuItem(comfortSub, SWT.PUSH,
             brokenOnly ? "Найти битые ссылки метаданных" : "Найти ссылки в объекте");
+        find.setImage(ComfortSubmenuHelper.viewImage(NewSearchUI.SEARCH_VIEW_ID));
         ComfortSubmenuHelper.setMenuItemTooltip(find,
             brokenOnly ? "Найти битые ссылки в выбранных объектах с вложенными и показать в панели Поиск"
                 : "Найти все ссылки на метаданные в свойствах выбранных объектов с вложенными и показать в панели Поиск");
@@ -386,6 +390,7 @@ public final class NavigatorRecomputeChecksMenuHook implements IStartup
     {
         MenuItem spelling = ComfortSubmenuHelper.createSortedMenuItem(comfortSub, SWT.PUSH,
             allTexts ? UserTextSpellCheck.TITLE_ALL : UserTextSpellCheck.TITLE);
+        spelling.setImage(ValidationChecksFilterHook.typeImage(comfortSub.getDisplay(), IssueType.SPELLING));
         ComfortSubmenuHelper.setMenuItemTooltip(spelling, allTexts
             ? "Найти ошибки орфографии во всех текстах выбранных объектов с вложенными: в текстах для"
                 + " пользователя, в именах и комментариях объектов, в комментариях, строках и именах"

@@ -14,6 +14,7 @@ import org.eclipse.jface.viewers.TreeViewer;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.events.MenuAdapter;
 import org.eclipse.swt.events.MenuEvent;
+import org.eclipse.swt.graphics.Image;
 import org.eclipse.swt.widgets.Control;
 import org.eclipse.swt.widgets.Display;
 import org.eclipse.swt.widgets.Menu;
@@ -172,7 +173,10 @@ public final class NavigatorExpandToMenuHook implements IStartup
                 if (!(selection instanceof IStructuredSelection structured) || structured.isEmpty())
                     return;
 
+                Image expandImage = ComfortSubmenuHelper.pluginImage("org.eclipse.ui", //$NON-NLS-1$
+                    "icons/full/elcl16/expandall.png"); //$NON-NLS-1$
                 MenuItem cascade = ComfortSubmenuHelper.createSortedMenuItem(comfortSub, SWT.CASCADE, SUBMENU_TEXT);
+                cascade.setImage(expandImage);
                 ComfortSubmenuHelper.setMenuItemTooltip(cascade, "Развернуть выбранные узлы до выбранного вида элементов"); //$NON-NLS-1$
                 Menu targets = new Menu(cascade);
                 cascade.setMenu(targets);

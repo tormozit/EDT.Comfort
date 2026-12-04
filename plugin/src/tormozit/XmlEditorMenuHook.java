@@ -32,7 +32,7 @@ import org.eclipse.ui.texteditor.ITextEditor;
  *
  * <p>Действие «Показать в навигаторе» и сама команда (CTRL+T) — в {@link XmlEditorShowInNavigatorHandler}.
  */
-public class XmlEditorShowInNavigatorHook implements IStartup
+public class XmlEditorMenuHook implements IStartup
 {
     private static final String HOOK_MARKER = "tormozit.xmlEditorNavigatorMenuHooked"; //$NON-NLS-1$
 
@@ -164,6 +164,7 @@ public class XmlEditorShowInNavigatorHook implements IStartup
                 });
                 addedItems.add(item);
 
+                FileSaveHistoryView.addEditorMenuItem(comfortSub, editor, addedItems);
                 addedItems.add(BslHoverHintState.addMenuItem(comfortSub));
             }
 

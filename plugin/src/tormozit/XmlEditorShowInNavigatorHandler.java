@@ -19,7 +19,7 @@ import org.eclipse.ui.texteditor.ITextEditor;
  * работает для любого файла объекта ({@code .mdo}, {@code .form}, {@code .xml} и т.п.),
  * открытого в редакторе XML.
  *
- * <p>Пункт в контекстном меню добавляет {@link XmlEditorShowInNavigatorHook}.
+ * <p>Пункт в контекстном меню добавляет {@link XmlEditorMenuHook}.
  */
 public class XmlEditorShowInNavigatorHandler extends AbstractHandler
 {
