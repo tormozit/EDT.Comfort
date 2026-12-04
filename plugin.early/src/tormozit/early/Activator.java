@@ -64,6 +64,7 @@ public final class Activator
         DocCommentLinkWeaving.install(context);
         CheckSchedulerWeaving.install(context);
         CompareSideOrderWeaving.install(context);
+        ComparisonFailureWeaving.install(context);
         AssistLeafLookupWeaving.install(context);
         ApplicationResetDiagnostics.install(context);
         ApplicationRestorationWeaving.install(context);
@@ -1623,6 +1624,165 @@ public final class Activator
                 }
             }, ClassReader.EXPAND_FRAMES);
             return touched.get() ? writer.toByteArray() : null;
+        }
+    }
+
+    private static final class ComparisonFailureWeaving implements WeavingHook
+    {
+        private static final String PROVIDER =
+            "com/e1c/g5/v8/dt/internal/distribution/index/DistributionSupportIndexProvider";
+        private static final String TASK =
+            "com/_1c/g5/v8/dt/internal/compare/run/RecompareOnChangedTopObjectsTask";
+        private static final String SESSION = "com/_1c/g5/v8/dt/internal/compare/ComparisonSession";
+        private static final String ENGINE = "com/_1c/g5/v8/bm/core/IBmEngine";
+        private static final String NAMESPACE = "com/_1c/g5/v8/bm/core/IBmNamespace";
+        private static final String MD_OBJECT = "com/_1c/g5/v8/dt/metadata/mdclass/MdObject";
+        private static final String RUN = "(Lcom/_1c/g5/v8/dt/internal/compare/run/IBatchComparisonRunner;)Z";
+        private static final String CLOSED_TREE = "tormozit.compare.failure.closedTree";
+
+        static void install(BundleContext context)
+        {
+            System.getProperties().put(CLOSED_TREE, (java.util.function.BiPredicate<String, IllegalStateException>)
+                ComparisonFailureWeaving::closedTreeFailure);
+            context.registerService(WeavingHook.class, new ComparisonFailureWeaving(), null);
+        }
+
+        private static boolean closedTreeFailure(String namespace, IllegalStateException failure)
+        {
+            StackTraceElement[] stack = failure.getStackTrace();
+            return stack.length != 0 && "checkNamespaceActive".equals(stack[0].getMethodName())
+                && "com._1c.g5.v8.bm.core.internal.engine.BmEngineDelegate".equals(stack[0].getClassName())
+                && ("The namespace '" + namespace + "' is inactive").equals(failure.getMessage());
+        }
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            String owner = woven.getClassName().replace('.', '/');
+            if (woven.getState() != WovenClass.TRANSFORMING || (!PROVIDER.equals(owner) && !TASK.equals(owner)))
+                return;
+            try
+            {
+                byte[] bytes = transform(owner, woven.getBytes());
+                if (bytes != null)
+                    woven.setBytes(bytes);
+                else
+                    WeavingFailures.unmatched(woven, getClass());
+            }
+            catch (Throwable failure)
+            {
+                WeavingFailures.failed(woven, getClass(), failure);
+            }
+        }
+
+        private static byte[] transform(String owner, byte[] bytes)
+        {
+            ClassReader reader = new ClassReader(bytes);
+            ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_FRAMES);
+            int[] patched = { 0 };
+            reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+            {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
+                    String[] exceptions)
+                {
+                    if (TASK.equals(owner) && "run".equals(name) && RUN.equals(descriptor))
+                    {
+                        emitRecompare(super.visitMethod(access, name, descriptor, signature, exceptions));
+                        patched[0]++;
+                        return super.visitMethod(Opcodes.ACC_PRIVATE | Opcodes.ACC_SYNTHETIC, "runWithActiveTree",
+                            descriptor, signature, exceptions);
+                    }
+                    MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                    if (!PROVIDER.equals(owner) || !"getDistributionItemSettings".equals(name)
+                        || !descriptor.startsWith("(L" + MD_OBJECT + ";"))
+                        return mv;
+                    String result = Type.getReturnType(descriptor).getDescriptor();
+                    if (!"Lcom/_1c/g5/v8/dt/common/Pair;".equals(result) && !"Ljava/util/Optional;".equals(result))
+                        return mv;
+                    return new MethodVisitor(Opcodes.ASM9, mv)
+                    {
+                        @Override
+                        public void visitMethodInsn(int opcode, String target, String method, String desc, boolean itf)
+                        {
+                            super.visitMethodInsn(opcode, target, method, desc, itf);
+                            if (!MD_OBJECT.equals(target) || !"getUuid".equals(method) || !"()Ljava/util/UUID;".equals(desc))
+                                return;
+                            Label hasUuid = new Label();
+                            visitInsn(Opcodes.DUP);
+                            visitJumpInsn(Opcodes.IFNONNULL, hasUuid);
+                            visitInsn(Opcodes.POP);
+                            if ("Ljava/util/Optional;".equals(result))
+                                mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/Optional", "empty",
+                                    "()Ljava/util/Optional;", false);
+                            else
+                                visitInsn(Opcodes.ACONST_NULL);
+                            visitInsn(Opcodes.ARETURN);
+                            visitLabel(hasUuid);
+                            patched[0]++;
+                        }
+                    };
+                }
+            }, 0);
+            return patched[0] == 1 ? writer.toByteArray() : null;
+        }
+
+        private static void emitRecompare(MethodVisitor mv)
+        {
+            Label start = new Label(), end = new Label(), caught = new Label(), rethrow = new Label();
+            mv.visitCode();
+            // Модель может закрыться и после проверки isActive().
+            mv.visitTryCatchBlock(start, end, caught, "java/lang/IllegalStateException");
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitFieldInsn(Opcodes.GETFIELD, TASK, "session", "L" + SESSION + ";");
+            mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, SESSION, "getBmEngine", "()L" + ENGINE + ";", false);
+            mv.visitVarInsn(Opcodes.ASTORE, 2);
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitJumpInsn(Opcodes.IFNULL, start);
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, ENGINE, "isActive", "()Z", true);
+            mv.visitJumpInsn(Opcodes.IFNE, start);
+            // false позволяет штатному планировщику перейти к следующей задаче.
+            mv.visitInsn(Opcodes.ICONST_0);
+            mv.visitInsn(Opcodes.IRETURN);
+            mv.visitLabel(start);
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitVarInsn(Opcodes.ALOAD, 1);
+            mv.visitMethodInsn(Opcodes.INVOKESPECIAL, TASK, "runWithActiveTree", RUN, false);
+            mv.visitLabel(end);
+            mv.visitInsn(Opcodes.IRETURN);
+            mv.visitLabel(caught);
+            mv.visitVarInsn(Opcodes.ASTORE, 3);
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitJumpInsn(Opcodes.IFNULL, rethrow);
+            emitProperty(mv, CLOSED_TREE, "java/util/function/BiPredicate");
+            emitNamespaceName(mv);
+            mv.visitVarInsn(Opcodes.ALOAD, 3);
+            mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiPredicate", "test",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Z", true);
+            mv.visitJumpInsn(Opcodes.IFEQ, rethrow);
+            mv.visitInsn(Opcodes.ICONST_0);
+            mv.visitInsn(Opcodes.IRETURN);
+            mv.visitLabel(rethrow);
+            mv.visitVarInsn(Opcodes.ALOAD, 3);
+            mv.visitInsn(Opcodes.ATHROW);
+            mv.visitMaxs(0, 0);
+            mv.visitEnd();
+        }
+
+        private static void emitNamespaceName(MethodVisitor mv)
+        {
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, ENGINE, "asNamespace", "()L" + NAMESPACE + ";", true);
+            mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, NAMESPACE, "getName", "()Ljava/lang/String;", true);
+        }
+
+        private static void emitProperty(MethodVisitor mv, String key, String type)
+        {
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "getProperties", "()Ljava/util/Properties;", false);
+            mv.visitLdcInsn(key);
+            mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/Properties", "get", "(Ljava/lang/Object;)Ljava/lang/Object;", false);
+            mv.visitTypeInsn(Opcodes.CHECKCAST, type);
         }
     }
 
@@ -9835,6 +9995,16 @@ public final class Activator
         static final String PROP_PART_LIST_CONTROL = "tormozit.partList.controlPatch"; //$NON-NLS-1$
         private static final String COMPARISON_EDITOR =
             "com._1c.g5.v8.dt.internal.compare.ui.editor.DtComparisonEditor"; //$NON-NLS-1$
+        private static final String COMPARISON_SETUP =
+            "com._1c.g5.v8.dt.internal.compare.ui.wizard.DataSourcesAndStrategyPage"; //$NON-NLS-1$
+        private static final String GIT_MERGE_OPTIONS =
+            "com._1c.g5.v8.dt.internal.compare.git.ui.dialogs.MergeOptionsSelectionDialog"; //$NON-NLS-1$
+        private static final String GIT_MERGE_TARGET =
+            "com._1c.g5.v8.dt.internal.compare.git.ui.dialogs.DtMergeTargetSelectionDialog"; //$NON-NLS-1$
+        private static final String GIT_MERGE_PERFORMER =
+            "com._1c.g5.v8.dt.compare.git.merge.AbstractMergePerformer"; //$NON-NLS-1$
+        private static final String PROP_LAST_MERGE_SETTINGS_UI = "tormozit.compare.lastMergeSettingsUi"; //$NON-NLS-1$
+        private static final String PROP_LAST_MERGE_SETTINGS_GIT_FILE = "tormozit.compare.lastMergeSettingsGitFile"; //$NON-NLS-1$
         static final String PROP_MERGE_CONFIRMATION = "tormozit.compare.mergeConfirmation"; //$NON-NLS-1$
         private static final String PROP_AFTER_MERGE = "tormozit.compare.afterMerge"; //$NON-NLS-1$
         /** Задание штатного объединения Git: индексирует изменённые файлы и создаёт коммит слияния. */
@@ -9939,6 +10109,7 @@ public final class Activator
             "(Lorg/eclipse/xtext/util/concurrent/IUnitOfWork;)Ljava/lang/Object;"; //$NON-NLS-1$
         private static final List<String> TARGETS = List.of(BSL_PARSER, CUSTOM_BSL_PARSER, HELPER,
             SUPPRESSION_PROVIDER, FOLDING_PROVIDER, FOLDING_STRUCTURE, FOLDING_PREFERENCES, TAB_FOLDER, PART_LIST_CONTROL, COMPARISON_EDITOR,
+            COMPARISON_SETUP, GIT_MERGE_OPTIONS, GIT_MERGE_TARGET, GIT_MERGE_PERFORMER,
             MERGE_COMMIT_CALLBACK, EDITOR_MATCHING, GRANULAR_EDITOR, TREE_VIEWER, SEARCH_TREE_LAYOUT, NAVIGATOR_MAPPER,
             FORM_PRESENTATION, FORM_PAGE, FORM_RENDER_CALLBACK, PROPERTY_SHEET, PROPERTY_SHEET_MONITOR,
             MULTILANGUAGE_COMPONENT, SINGLE_LANGUAGE_COMPONENT,
@@ -10015,6 +10186,9 @@ public final class Activator
                 }
             });
             System.getProperties().putIfAbsent(PROP_AFTER_MERGE, (Function<Object, Object>) editor -> null);
+            System.getProperties().putIfAbsent(PROP_LAST_MERGE_SETTINGS_UI, (Consumer<Object>) dialog -> {});
+            System.getProperties().putIfAbsent(PROP_LAST_MERGE_SETTINGS_GIT_FILE,
+                (BiFunction<Object, Object, Object>) (handle, filename) -> filename);
             System.getProperties().putIfAbsent(PROP_BEFORE_MERGE_COMMIT, (Function<Object, Object>) callback -> null);
             System.getProperties().putIfAbsent(PROP_LOCAL_STRING_SOURCE,
                 (BiFunction<Object, Object, Object>) (dialog, component) -> dialog);
@@ -10152,6 +10326,94 @@ public final class Activator
             System.setProperty("tormozit.compare.mergeConfirmationPatch",
                 touched[0] == 1 && touched[1] == 1 ? "woven" : "missing merge call");
             return touched[0] == 1 && touched[1] == 1 ? writer.toByteArray() : null;
+        }
+
+        private static byte[] transformLastMergeSettings(String className, byte[] bytes)
+        {
+            String composite = "Lorg/eclipse/swt/widgets/Composite;"; //$NON-NLS-1$
+            String method;
+            String descriptor;
+            int returnOpcode;
+            if (COMPARISON_SETUP.equals(className))
+            {
+                method = "validateDataSources"; //$NON-NLS-1$
+                descriptor = "()Z"; //$NON-NLS-1$
+                returnOpcode = Opcodes.IRETURN;
+            }
+            else if (GIT_MERGE_OPTIONS.equals(className))
+            {
+                method = "createDialogArea"; //$NON-NLS-1$
+                descriptor = "(" + composite + ")" + composite; //$NON-NLS-1$ //$NON-NLS-2$
+                returnOpcode = Opcodes.ARETURN;
+            }
+            else if (GIT_MERGE_TARGET.equals(className))
+            {
+                method = "createCustomArea"; //$NON-NLS-1$
+                descriptor = "(" + composite + ")V"; //$NON-NLS-1$ //$NON-NLS-2$
+                returnOpcode = Opcodes.RETURN;
+            }
+            else
+            {
+                method = "buildDescriptor"; //$NON-NLS-1$
+                descriptor = null;
+                returnOpcode = -1;
+            }
+            ClassReader reader = new ClassReader(bytes);
+            ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+            int[] touched = new int[1];
+            reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+            {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String desc, String signature,
+                    String[] exceptions)
+                {
+                    MethodVisitor mv = super.visitMethod(access, name, desc, signature, exceptions);
+                    if (!method.equals(name) || descriptor != null && !descriptor.equals(desc))
+                        return mv;
+                    return new MethodVisitor(Opcodes.ASM9, mv)
+                    {
+                        @Override
+                        public void visitInsn(int opcode)
+                        {
+                            if (opcode == returnOpcode)
+                            {
+                                emitGetProperty(mv, PROP_LAST_MERGE_SETTINGS_UI, "java/util/function/Consumer"); //$NON-NLS-1$
+                                super.visitVarInsn(Opcodes.ALOAD, 0);
+                                super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Consumer", "accept", //$NON-NLS-1$ //$NON-NLS-2$
+                                    "(Ljava/lang/Object;)V", true); //$NON-NLS-1$
+                                touched[0]++;
+                            }
+                            super.visitInsn(opcode);
+                        }
+
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String name, String desc,
+                            boolean isInterface)
+                        {
+                            if (descriptor == null && opcode == Opcodes.INVOKEINTERFACE
+                                && owner.equals("com/_1c/g5/v8/dt/compare/core/IComparisonManager") //$NON-NLS-1$
+                                && name.equals("deserializeMergeSettings") //$NON-NLS-1$
+                                && desc.equals("(Lcom/_1c/g5/v8/dt/compare/core/ComparisonProcessHandle;Ljava/lang/String;)" //$NON-NLS-1$
+                                    + "Lcom/_1c/g5/v8/dt/compare/settings/model/RestoredMergeSettings;")) //$NON-NLS-1$
+                            {
+                                // Перед десериализацией EDT заменяем выбор репозитория файлом текущего проекта.
+                                super.visitInsn(Opcodes.DUP2);
+                                emitGetProperty(mv, PROP_LAST_MERGE_SETTINGS_GIT_FILE, "java/util/function/BiFunction"); //$NON-NLS-1$
+                                super.visitInsn(Opcodes.DUP_X2);
+                                super.visitInsn(Opcodes.POP);
+                                super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiFunction", "apply", //$NON-NLS-1$ //$NON-NLS-2$
+                                    "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", true); //$NON-NLS-1$
+                                super.visitTypeInsn(Opcodes.CHECKCAST, "java/lang/String"); //$NON-NLS-1$
+                                super.visitInsn(Opcodes.SWAP);
+                                super.visitInsn(Opcodes.POP);
+                                touched[0]++;
+                            }
+                            super.visitMethodInsn(opcode, owner, name, desc, isInterface);
+                        }
+                    };
+                }
+            }, 0);
+            return (descriptor == null ? touched[0] == 1 : touched[0] > 0) ? writer.toByteArray() : null;
         }
 
         /**
@@ -10843,6 +11105,9 @@ public final class Activator
                 return transformEditorMatching(bytes);
             if (COMPARISON_EDITOR.equals(className))
                 return transformComparisonEditor(bytes);
+            if (COMPARISON_SETUP.equals(className) || GIT_MERGE_OPTIONS.equals(className)
+                || GIT_MERGE_TARGET.equals(className) || GIT_MERGE_PERFORMER.equals(className))
+                return transformLastMergeSettings(className, bytes);
             if (MERGE_COMMIT_CALLBACK.equals(className))
                 return transformMergeCommitCallback(bytes);
             if (FOLDING_PROVIDER.equals(className))

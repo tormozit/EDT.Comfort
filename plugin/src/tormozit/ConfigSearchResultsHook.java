@@ -3411,21 +3411,8 @@ public final class ConfigSearchResultsHook implements IStartup
                         return true;
                     if (leaf != null && isInsideForm(leaf))
                     {
-                        EObject formChildElement = findNearestFormChild(leaf);
-                        if (formChildElement != null
-                            && GoToDefinition.openTopLevelFormElement(formChildElement, workbenchPage))
-                        {
-                            try
-                            {
-                                workbenchPage.showView(IPageLayout.ID_PROP_SHEET);
-                            }
-                            catch (Exception e)
-                            {
-                            }
-                            PropertyFieldFocus.schedule(workbenchPage, leaf, resolveMatchFeature(matchObj),
-                                typeTargets);
+                        if (openFormReference(leaf, workbenchPage, resolveMatchFeature(matchObj), typeTargets))
                             return true;
-                        }
                     }
                     // Обычный реквизит/измерение/ресурс объекта (не форма/СКД/табл. документ).
                     // Вложенные leaf (Синоним.ru / Подсказка.ru) — см. openNestedMdObjectMemberMatch;
@@ -5830,6 +5817,24 @@ public final class ConfigSearchResultsHook implements IStartup
         {
             return null;
         }
+    }
+
+    /** Переход к элементу формы и его свойству из результатов поиска и мастера удаления. */
+    private static boolean openFormReference(EObject leaf, IWorkbenchPage page,
+        EStructuralFeature feature, List<String> typeTargets)
+    {
+        EObject formChild = findNearestFormChild(leaf);
+        if (formChild == null || !GoToDefinition.openTopLevelFormElement(formChild, page))
+            return false;
+        try
+        {
+            page.showView(IPageLayout.ID_PROP_SHEET);
+        }
+        catch (Exception e)
+        {
+        }
+        PropertyFieldFocus.schedule(page, leaf, feature, typeTargets);
+        return true;
     }
 
     /**

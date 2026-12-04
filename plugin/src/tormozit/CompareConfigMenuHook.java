@@ -18,6 +18,14 @@ import java.util.Set;
 import java.util.HashMap;
 import java.util.BitSet;
 import java.util.function.Function;
+import java.util.function.BiFunction;
+import java.util.function.Consumer;
+import java.util.HexFormat;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.zip.ZipFile;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.core.runtime.OperationCanceledException;
@@ -83,6 +91,7 @@ import org.eclipse.swt.graphics.Rectangle;
 import org.eclipse.swt.widgets.Button;
 import org.eclipse.swt.widgets.Combo;
 import org.eclipse.swt.widgets.Composite;
+import org.eclipse.swt.widgets.Text;
 import org.eclipse.swt.widgets.Control;
 import org.eclipse.swt.widgets.Display;
 import org.eclipse.swt.widgets.Event;
@@ -98,6 +107,8 @@ import org.eclipse.swt.widgets.TreeColumn;
 import org.eclipse.swt.widgets.TreeItem;
 import org.eclipse.swt.widgets.Widget;
 import org.eclipse.swt.layout.GridData;
+import org.eclipse.swt.layout.GridLayout;
+import org.eclipse.jgit.lib.Repository;
 import org.eclipse.swt.layout.RowData;
 import org.eclipse.swt.layout.RowLayout;
 import org.eclipse.ui.IActionBars;
@@ -150,6 +161,10 @@ import com._1c.g5.v8.bm.core.IBmTransaction;
 import com._1c.g5.v8.bm.integration.AbstractBmTask;
 import com._1c.g5.v8.dt.compare.core.ComparisonUtils;
 import com._1c.g5.v8.dt.compare.core.IComparisonManager;
+import com._1c.g5.v8.dt.compare.datasource.FileSystemComparisonDataSourceDescriptor;
+import com._1c.g5.v8.dt.compare.datasource.GitComparisonDataSourceDescriptor;
+import com._1c.g5.v8.dt.compare.datasource.IComparisonDataSourceDescriptor;
+import com._1c.g5.v8.dt.compare.datasource.V8ProjectComparisonDataSourceDescriptor;
 import com._1c.g5.v8.dt.compare.core.IComparisonSession;
 import com._1c.g5.v8.dt.compare.core.IComparisonTreeFilter;
 import com._1c.g5.v8.dt.compare.datasource.IActiveComparisonDataSource;
@@ -184,6 +199,7 @@ import java.util.UUID;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import javafx.scene.control.TreeView;
 import org.eclipse.compare.internal.CompareEditorSelectionProvider;
 import org.eclipse.core.commands.AbstractHandler;
@@ -288,8 +304,301 @@ public class CompareConfigMenuHook implements IStartup
     private static final String TOOLBAR_EXPAND_ID =
             "tormozit.compareConf.toolbar.expand"; //$NON-NLS-1$
     private static final String NAVIGATOR_BUNDLE_ID = "org.eclipse.ui.navigator"; //$NON-NLS-1$
+
+    static boolean deferDuringMerge(IProject project, Runnable resume)
+    {
+        return MergeImportNotifications.deferDuringMerge(project, resume);
+    }
     private static final String COLLAPSE_ALL_ICON_PATH =
             "icons/full/elcl16/collapseall.png"; //$NON-NLS-1$
+
+    private static final class LastMergeSettings
+    {
+        private static final String TOPIC = "last-merge-settings"; //$NON-NLS-1$
+        private static final String BUTTON_KEY = "tormozit.compare.lastMergeSettingsButton"; //$NON-NLS-1$
+        private static final String GIT_SELECTION = "latest.settings"; //$NON-NLS-1$
+        private static final String PROJECT_SEPARATOR = " — "; //$NON-NLS-1$
+        private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm:ss") //$NON-NLS-1$
+            .withZone(ZoneId.systemDefault());
+
+        static void install()
+        {
+            System.getProperties().put("tormozit.compare.lastMergeSettingsUi", //$NON-NLS-1$
+                (Consumer<Object>) LastMergeSettings::updateOption);
+            System.getProperties().put("tormozit.compare.lastMergeSettingsGitFile", //$NON-NLS-1$
+                (BiFunction<Object, Object, Object>) LastMergeSettings::resolveGitFile);
+        }
+
+        static void save(IEditorPart editor)
+        {
+            Global.tempLog(TOPIC, "save editor=" + editor.getTitle()); //$NON-NLS-1$
+            if (!(Global.getField(editor, "comparisonManager") instanceof IComparisonManager manager) //$NON-NLS-1$
+                || !(Global.getField(editor, "comparisonArtifactsList") instanceof List<?> artifacts)) //$NON-NLS-1$
+            {
+                Global.tempLog(TOPIC, "save: comparison artifacts or manager unavailable"); //$NON-NLS-1$
+                return;
+            }
+            for (Object artifact : artifacts)
+            {
+                try
+                {
+                    if (!(Global.call(artifact, "getHandle") instanceof ComparisonProcessHandle handle)) //$NON-NLS-1$
+                    {
+                        Global.tempLog(TOPIC, "save: comparison handle unavailable"); //$NON-NLS-1$
+                        continue;
+                    }
+                    var main = handle.getMainDescriptor();
+                    var other = handle.getOtherDescriptor();
+                    Path repositoryFolder = main instanceof V8ProjectComparisonDataSourceDescriptor
+                        && other instanceof GitComparisonDataSourceDescriptor git ? gitFolder(git.getRepositoryPath()) : null;
+                    Path target = repositoryFolder == null ? pairFile(main, other) : gitFile(main, repositoryFolder);
+                    Global.tempLog(TOPIC, "save main=" + main.getProjectName() + " other=" //$NON-NLS-1$ //$NON-NLS-2$
+                        + other.getProjectName() + " git=" + (repositoryFolder != null) + " file=" + target); //$NON-NLS-1$ //$NON-NLS-2$
+                    if (target != null)
+                        saveXml(manager, handle, target, repositoryFolder);
+                }
+                catch (IOException | RuntimeException | LinkageError e)
+                {
+                    Global.tempLogException(TOPIC, "save failed", e); //$NON-NLS-1$
+                }
+            }
+        }
+
+        private static void saveXml(IComparisonManager manager, ComparisonProcessHandle handle, Path target,
+            Path repositoryFolder) throws IOException
+        {
+            Path folder = Files.createDirectories(target.getParent());
+            Path archive = Files.createTempFile(folder, "export-", ".zip"); //$NON-NLS-1$ //$NON-NLS-2$
+            Path xml = null;
+            try
+            {
+                manager.serializeMergeSettings(List.of(handle), archive.toString());
+                xml = Files.createTempFile(folder, "settings-", ".tmp"); //$NON-NLS-1$ //$NON-NLS-2$
+                // Экспорт одной сессии содержит один XML, который EDT умеет загружать напрямую.
+                try (ZipFile zip = new ZipFile(archive.toFile()))
+                {
+                    if (zip.size() != 1)
+                        throw new IOException("Unexpected merge settings archive size: " + zip.size()); //$NON-NLS-1$
+                    try (var stream = zip.getInputStream(zip.entries().nextElement()))
+                    {
+                        Files.copy(stream, xml, StandardCopyOption.REPLACE_EXISTING);
+                    }
+                }
+                Files.move(xml, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                if (repositoryFolder != null)
+                    Files.write(repositoryFolder.resolve(GIT_SELECTION), new byte[0]);
+                Global.tempLog(TOPIC, "saved " + target); //$NON-NLS-1$
+            }
+            finally
+            {
+                Files.deleteIfExists(archive);
+                if (xml != null)
+                    Files.deleteIfExists(xml);
+            }
+        }
+
+        private static Path pairFile(IComparisonDataSourceDescriptor main, IComparisonDataSourceDescriptor other)
+        {
+            String mainKey = sourceKey(main);
+            String otherKey = sourceKey(other);
+            if (mainKey == null || otherKey == null)
+                return null;
+            String mainName = main.getProjectName();
+            String otherName = other.getProjectName();
+            // Одинаково названные внешние проекты и пары с разделителем в имени различаем по ключу.
+            boolean separate = main instanceof FileSystemComparisonDataSourceDescriptor
+                || other instanceof FileSystemComparisonDataSourceDescriptor
+                || mainName.contains(PROJECT_SEPARATOR) || otherName.contains(PROJECT_SEPARATOR);
+            return namedSettingsFile(root().resolve("projects"), mainName + PROJECT_SEPARATOR + otherName, //$NON-NLS-1$
+                mainKey + '\0' + otherKey, separate);
+        }
+
+        private static String sourceKey(IComparisonDataSourceDescriptor descriptor)
+        {
+            if (descriptor == null || descriptor.getProjectName() == null || descriptor.getProjectName().isBlank())
+                return null;
+            if (descriptor instanceof V8ProjectComparisonDataSourceDescriptor project)
+                return "project:" + project.getProjectName(); //$NON-NLS-1$
+            if (descriptor instanceof FileSystemComparisonDataSourceDescriptor file)
+                return "folder:" + normalized(file.getPath()); //$NON-NLS-1$
+            return null;
+        }
+
+        private static Path gitFile(IComparisonDataSourceDescriptor project, Path repositoryFolder)
+        {
+            String name = project.getProjectName();
+            return name == null || name.isBlank() ? null : namedSettingsFile(repositoryFolder, name, name, false);
+        }
+
+        private static Path gitFolder(Path workTree)
+        {
+            return root().resolve("git").resolve(hash(normalized(workTree).toString()).substring(0, 20)); //$NON-NLS-1$
+        }
+
+        private static Path root()
+        {
+            return Activator.getDefault().getStateLocation().append("last-merge-settings").toFile().toPath(); //$NON-NLS-1$
+        }
+
+        private static Path normalized(Path path)
+        {
+            return path.toAbsolutePath().normalize();
+        }
+
+        private static String hash(String value)
+        {
+            try
+            {
+                return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256") //$NON-NLS-1$
+                    .digest(value.getBytes(StandardCharsets.UTF_8)));
+            }
+            catch (NoSuchAlgorithmException e)
+            {
+                throw new IllegalStateException(e);
+            }
+        }
+
+        private static Path namedSettingsFile(Path folder, String name, String key, boolean separate)
+        {
+            String safeName = name.replaceAll("[\\p{Cntrl}<>:\"/\\\\|?*]", "_").strip() //$NON-NLS-1$ //$NON-NLS-2$
+                .replaceFirst("[. ]+$", ""); //$NON-NLS-1$ //$NON-NLS-2$
+            if (safeName.isEmpty())
+                safeName = "Настройки объединения";
+            if (safeName.matches("(?i)(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\\..*)?")) //$NON-NLS-1$
+                safeName = "_" + safeName; //$NON-NLS-1$
+            if (safeName.codePointCount(0, safeName.length()) > 64)
+                safeName = safeName.substring(0, safeName.offsetByCodePoints(0, 64));
+            if (separate || !name.equals(safeName))
+                folder = folder.resolve(hash(key).substring(0, 20));
+            return folder.resolve(safeName + ".xml"); //$NON-NLS-1$
+        }
+
+        private static Object resolveGitFile(Object handleValue, Object fileValue)
+        {
+            if (!(fileValue instanceof String file) || !file.endsWith(GIT_SELECTION))
+                return fileValue;
+            try
+            {
+                if (handleValue instanceof ComparisonProcessHandle handle
+                    && handle.getOtherDescriptor() instanceof GitComparisonDataSourceDescriptor git)
+                {
+                    Path repositoryFolder = gitFolder(git.getRepositoryPath());
+                    if (!repositoryFolder.resolve(GIT_SELECTION).equals(normalized(Path.of(file))))
+                        return fileValue;
+                    Path settings = gitFile(handle.getMainDescriptor(), repositoryFolder);
+                    boolean exists = settings != null && Files.isRegularFile(settings);
+                    Global.tempLog(TOPIC, "Git import project=" + handle.getMainDescriptor().getProjectName() //$NON-NLS-1$
+                        + " repository=" + git.getRepositoryPath() + " file=" + settings + " exists=" + exists); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    return exists ? settings.toString() : null;
+                }
+            }
+            catch (RuntimeException | LinkageError e)
+            {
+                Global.tempLogException(TOPIC, "Git import lookup failed", e); //$NON-NLS-1$
+            }
+            return fileValue;
+        }
+
+        private static void updateOption(Object dialog)
+        {
+            try
+            {
+                Object control = Global.getField(dialog, "mergeSettingsControl"); //$NON-NLS-1$
+                Path file;
+                if (control != null)
+                {
+                    if (control instanceof Composite fileSelection)
+                        expandWizardFileSelection(dialog, fileSelection);
+                    file = pairFile(
+                        (IComparisonDataSourceDescriptor) Global.call(dialog, "getMainDataSourceDescriptor"), //$NON-NLS-1$
+                        (IComparisonDataSourceDescriptor) Global.call(dialog, "getOtherDataSourceDescriptor")); //$NON-NLS-1$
+                }
+                else
+                {
+                    control = Global.getField(dialog, "mergeSettingsFileSelectionControl"); //$NON-NLS-1$
+                    Object repository = Global.getField(dialog, "repository"); //$NON-NLS-1$
+                    if (repository == null)
+                        repository = Global.getField(dialog, "repo"); //$NON-NLS-1$
+                    file = repository instanceof Repository repo && !repo.isBare()
+                        ? gitFolder(repo.getWorkTree().toPath()).resolve(GIT_SELECTION) : null;
+                }
+                boolean exists = file != null && Files.isRegularFile(file);
+                Global.tempLog(TOPIC, "option dialog=" + dialog.getClass().getName() + " file=" + file //$NON-NLS-1$ //$NON-NLS-2$
+                    + " exists=" + exists); //$NON-NLS-1$
+                if (Global.getField(control, "filePathText") instanceof Text text && !text.isDisposed()) //$NON-NLS-1$
+                    updateButton(text, exists ? file : null);
+            }
+            catch (IOException | RuntimeException | LinkageError e)
+            {
+                Global.tempLogException(TOPIC, "option update failed", e); //$NON-NLS-1$
+            }
+        }
+
+        private static void expandWizardFileSelection(Object page, Composite fileSelection)
+        {
+            if (!(fileSelection.getParent().getLayout() instanceof GridLayout pageLayout)
+                || !(fileSelection.getLayoutData() instanceof GridData fileData))
+                return;
+            Global.tempLog(TOPIC, "wizard file selection span=" + fileData.horizontalSpan //$NON-NLS-1$
+                + " page columns=" + pageLayout.numColumns); //$NON-NLS-1$
+            if (fileData.horizontalSpan >= pageLayout.numColumns)
+                return;
+
+            // EDT 23.0.1 оставляет вторую колонку скрытому блоку настроек интеграции.
+            fileData.horizontalSpan = pageLayout.numColumns;
+            if (Global.getField(page, "integrationSettingsBlock") instanceof Control integration //$NON-NLS-1$
+                && integration.getLayoutData() instanceof GridData integrationData)
+            {
+                integrationData.exclude = !integration.getVisible();
+                Listener updateVisibility = event ->
+                {
+                    integrationData.exclude = event.type == SWT.Hide;
+                    Global.tempLog(TOPIC, "wizard integration settings excluded=" + integrationData.exclude); //$NON-NLS-1$
+                    integration.requestLayout();
+                };
+                integration.addListener(SWT.Show, updateVisibility);
+                integration.addListener(SWT.Hide, updateVisibility);
+                Global.tempLog(TOPIC, "wizard integration settings excluded=" + integrationData.exclude); //$NON-NLS-1$
+            }
+            if (fileSelection.getShell().isVisible())
+                fileSelection.requestLayout();
+        }
+
+        private static void updateButton(Text text, Path file) throws IOException
+        {
+            Composite group = text.getParent();
+            if (!(group.getLayout() instanceof GridLayout layout))
+                return;
+            Button button = text.getData(BUTTON_KEY) instanceof Button existing ? existing : null;
+            if (button == null)
+            {
+                if (file == null)
+                    return;
+                button = new Button(group, SWT.PUSH);
+                button.setLayoutData(new GridData(SWT.BEGINNING, SWT.CENTER, false, false));
+                button.setToolTipText(TooltipText.wrap(button,
+                    "Подставить в поле путь к последним автоматически сохраненным настройкам объединения. Такое сохранение выполняется в разрезе пары проектов при запуске объединения."
+                        + Global.pluginSignForTooltip()));
+                button.addListener(SWT.Selection, event -> text.setText((String) event.widget.getData(BUTTON_KEY)));
+                text.setData(BUTTON_KEY, button);
+            }
+            String previous = (String) button.getData(BUTTON_KEY);
+            String current = file == null ? null : file.toString();
+            String label = file == null ? "" : "Последние настройки от " //$NON-NLS-1$
+                + DATE.format(Files.getLastModifiedTime(file).toInstant());
+            boolean changed = button.getVisible() != (file != null) || !label.equals(button.getText());
+            layout.numColumns = file == null ? 2 : 3;
+            Global.tempLog(TOPIC, "file selection row columns=" + layout.numColumns + " latest=" + file); //$NON-NLS-1$ //$NON-NLS-2$
+            button.setData(BUTTON_KEY, current);
+            button.setText(label);
+            button.setVisible(file != null);
+            ((GridData) button.getLayoutData()).exclude = file == null;
+            if (previous != null && !previous.equals(current) && previous.equals(text.getText()))
+                text.setText(""); //$NON-NLS-1$
+            if (changed && group.getShell().isVisible())
+                group.requestLayout();
+        }
+    }
 
     /** Проверка будущего состояния; рабочая BM-модель и настройки сравнения не изменяются. */
     private static final class MergePreflight
@@ -320,16 +629,22 @@ public class CompareConfigMenuHook implements IStartup
                 return Boolean.FALSE;
             if (ComparisonRefresh.blocksMerge(editor))
                 return Boolean.FALSE;
+            boolean checking = pending.contains(editor);
+            Boolean confirmed = approved.remove(editor);
             Global.tempLog("broken-links-merge", "gate editor=" + System.identityHashCode(editor)
-                + " title=" + editor.getTitle() + " pending=" + pending.contains(editor)
-                + " approved=" + approved.get(editor));
+                + " title=" + editor.getTitle() + " pending=" + checking + " approved=" + confirmed);
+            // После фоновой проверки повторно вызываем штатный startMerge для того же объединения.
+            boolean saveOnClick = !checking && confirmed == null;
+            Global.tempLog(LastMergeSettings.TOPIC, "merge action editor=" + System.identityHashCode(editor) //$NON-NLS-1$
+                + " saveOnClick=" + saveOnClick); //$NON-NLS-1$
+            if (saveOnClick)
+                LastMergeSettings.save(editor);
             // Флажок выключен — штатное подтверждение EDT без проверки итогового состава.
             if (!ComfortSettings.isControlMdReferencesEnabled())
             {
                 Global.tempLog("broken-links-merge", "skip: setting disabled; standard confirmation");
                 return Boolean.TRUE.equals(Global.invoke(editor, "openMergeConfirmationDialog"));
             }
-            Boolean confirmed = approved.remove(editor);
             if (confirmed != null)
                 return confirmed || Boolean.TRUE.equals(Global.invoke(editor, "openMergeConfirmationDialog"));
             if (!pending.add(editor))
@@ -1677,6 +1992,7 @@ public class CompareConfigMenuHook implements IStartup
     @Override
     public void earlyStartup()
     {
+        LastMergeSettings.install();
         MergePreflight.install();
         MergeImportNotifications.install();
         // До UI: сравнение может стартовать раньше, чем отработает asyncExec ниже.
@@ -2261,6 +2577,8 @@ public class CompareConfigMenuHook implements IStartup
             Collections.synchronizedMap(new IdentityHashMap<>());
         private final Map<CompareMergeProcessBatch, Runnable> beforeTreeReconnect =
             Collections.synchronizedMap(new IdentityHashMap<>());
+        private final Map<CompareMergeProcessBatch, Set<IProject>> merging = new IdentityHashMap<>();
+        private final Map<IProject, List<Runnable>> afterMerge = new LinkedHashMap<>();
 
         private MergeImportNotifications(IComparisonManager manager)
         {
@@ -2333,7 +2651,11 @@ public class CompareConfigMenuHook implements IStartup
         @Override
         public void statusChanged(CompareMergeProcessBatch batch, CompareMergeProcessBatchStatus status)
         {
-            if (status == CompareMergeProcessBatchStatus.COMPARISON_STARTED)
+            if (status == CompareMergeProcessBatchStatus.MERGE_MAIN_PHASE_STARTED)
+                mergeStarted(batch);
+            else if (status == CompareMergeProcessBatchStatus.MERGE_FINISHED)
+                mergeFinished(batch);
+            else if (status == CompareMergeProcessBatchStatus.COMPARISON_STARTED)
             {
                 Map<ComparisonProcessHandle, IMergeSettingsModel> models = new LinkedHashMap<>();
                 for (CompareMergeProcessDescriptor descriptor : batch.getDescriptors())
@@ -2355,6 +2677,64 @@ public class CompareConfigMenuHook implements IStartup
                     Job.create("Проверка загруженных настроек объединения",
                         (org.eclipse.core.runtime.ICoreRunnable) monitor -> verifyImport(models != null ? models : Map.of(), reconnect)).schedule();
             }
+        }
+
+        private static synchronized boolean deferDuringMerge(IProject project, Runnable resume)
+        {
+            return installed != null && installed.defer(project, resume);
+        }
+
+        private synchronized boolean defer(IProject project, Runnable resume)
+        {
+            if (!isMerging(project))
+                return false;
+            afterMerge.computeIfAbsent(project, key -> new ArrayList<>()).add(resume);
+            return true;
+        }
+
+        private boolean isMerging(IProject project)
+        {
+            return merging.values().stream().anyMatch(projects -> projects.contains(project));
+        }
+
+        private void mergeStarted(CompareMergeProcessBatch batch)
+        {
+            Set<IProject> projects = new LinkedHashSet<>();
+            for (CompareMergeProcessDescriptor descriptor : batch.getDescriptors())
+            {
+                IComparisonSession session = manager.getComparisonSession(descriptor.getHandle());
+                IComparisonDataSource source = session == null ? null : session.getDataSource(ComparisonSide.MAIN);
+                IDtProject target = source == null ? null : source.getDtProject();
+                IProject project = target == null ? null : target.getWorkspaceProject();
+                if (project != null)
+                    projects.add(project);
+            }
+            synchronized (this)
+            {
+                merging.put(batch, projects);
+            }
+            Global.tempLog("common-module-context-rebuild", "merge started targets=" + projects); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+
+        private void mergeFinished(CompareMergeProcessBatch batch)
+        {
+            Set<IProject> projects;
+            List<Runnable> ready = new ArrayList<>();
+            synchronized (this)
+            {
+                projects = merging.remove(batch);
+                if (projects != null)
+                    for (IProject project : projects)
+                        if (!isMerging(project))
+                        {
+                            List<Runnable> pending = afterMerge.remove(project);
+                            if (pending != null)
+                                ready.addAll(pending);
+                        }
+            }
+            Global.tempLog("common-module-context-rebuild", "merge finished targets=" + projects //$NON-NLS-1$ //$NON-NLS-2$
+                + " resumed=" + ready.size()); //$NON-NLS-1$
+            ready.forEach(Runnable::run);
         }
 
         private void verifyImport(Map<ComparisonProcessHandle, IMergeSettingsModel> models, Runnable reconnect)

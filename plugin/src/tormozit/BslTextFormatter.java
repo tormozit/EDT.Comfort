@@ -107,6 +107,7 @@ final class BslTextFormatter
         int conditionStartLevel;
         int nextLevelShift;
         boolean startsIndentedBody;
+        boolean startsMethod;
     }
 
     /**
@@ -129,6 +130,8 @@ final class BslTextFormatter
             document.add(0, lineAbove);
 
         State state = new State();
+        boolean indentMethodParameters = settings.reindent && settings.continuationShift && settings.indentMethodInternal;
+        int methodDeclarationLevel = -1;
         int statementLevel = baseLevel;
         int pendingBodyLevel = -1;
         String previousLine = null;
@@ -198,6 +201,8 @@ final class BslTextFormatter
             int previousExpressionLevel = state.expressionLevel;
             int previousInstructionLevel = state.instructionLevel;
             boolean keywordFound = findFormattingKeywords(code, state, previousLine, settings);
+            boolean inMethodParameters = methodDeclarationLevel >= 0 && !keywordFound
+                && (previousExpressionLevel > 0 || bareCode.startsWith("(")); //$NON-NLS-1$
             state.instructionLevel = Math.max(-baseLevel, state.instructionLevel);
             if (index > 0)
             {
@@ -211,7 +216,17 @@ final class BslTextFormatter
                         levelShift = Math.min(levelShift, 1);
                 }
                 int lineLevel = baseLevel + state.instructionLevel + levelShift;
-                if (settings.preserveStructureIndent)
+                if (inMethodParameters && !bareCode.isEmpty()
+                    && !bare.startsWith("|") && !bare.startsWith("#") && !bare.startsWith("&")) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                {
+                    if (editable)
+                    {
+                        boolean closingLine = previousExpressionLevel == 1 && bareCode.startsWith(")"); //$NON-NLS-1$
+                        int parameterLevel = methodDeclarationLevel + (closingLine ? 0 : 2);
+                        document.set(index, lineWithIndent(line, content, parameterLevel, settings));
+                    }
+                }
+                else if (settings.preserveStructureIndent)
                 {
                     boolean continuation = previousExpressionLevel > 0 && !keywordFound;
                     String indent = leadingWhitespace(line);
@@ -266,12 +281,17 @@ final class BslTextFormatter
             else
             {
                 newExpressionLevel = state.expressionLevel;
-                if (newExpressionLevel == 0 && !keywordFound)
+                if (newExpressionLevel == 0 && !keywordFound && !inMethodParameters)
                     newExpressionLevel = 1;
                 newExpressionLevel = Math.max(0,
                     newExpressionLevel + count(bareCode, '(') - count(bareCode, ')'));
             }
             state.expressionLevel = newExpressionLevel;
+            if (indentMethodParameters && state.startsMethod && (newExpressionLevel > 0 || bareCode.indexOf('(') < 0))
+                methodDeclarationLevel = indentColumns(leadingWhitespace(document.get(index)), settings.tabWidth)
+                    / settings.tabWidth;
+            else if (newExpressionLevel == 0 || !inMethodParameters)
+                methodDeclarationLevel = -1;
         }
         if (hasLineAbove && !document.isEmpty())
             document.remove(0);
@@ -283,6 +303,7 @@ final class BslTextFormatter
     {
         state.nextLevelShift = 0;
         state.startsIndentedBody = false;
+        state.startsMethod = false;
         boolean found = false;
         boolean foundReliably = false;
         for (String group : KEYWORD_GROUPS)
@@ -373,6 +394,7 @@ final class BslTextFormatter
                                 state.expressionLevel = 0;
                                 found = true;
                                 foundReliably = conditionStarts >= conditionEnds;
+                                state.startsMethod = group == METHOD_KEYWORDS;
                                 boolean directive = code.startsWith("#"); //$NON-NLS-1$
                                 if ((!needConstructionEnd && !directive)
                                     || ((settings.preserveStructureIndent

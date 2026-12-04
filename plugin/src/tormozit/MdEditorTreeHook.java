@@ -3,6 +3,7 @@ package tormozit;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -135,6 +136,7 @@ import com._1c.g5.v8.dt.common.localization.FeatureNameLocalizationProvider;
 import com._1c.g5.v8.dt.md.ui.aef.components.StandardObjectsTreeComponent;
 import com._1c.g5.v8.dt.md.ui.editor.base.DtGranularEditor;
 import com._1c.g5.v8.dt.md.ui.shared.MdUiSharedImages;
+import com._1c.g5.v8.dt.form.copypaste.FormElementTransfer;
 import com._1c.g5.v8.dt.form.model.AbstractDataPath;
 import com._1c.g5.v8.dt.form.model.DataItem;
 import com._1c.g5.v8.dt.form.model.DataPathReferredObject;
@@ -482,6 +484,9 @@ public final class MdEditorTreeHook
             return;
         long now = System.currentTimeMillis();
         Long previous = lastScheduled.get(editor);
+        if (previous == null && editor instanceof DtGranularEditor<?> granular
+            && FormDataProcessorAttributeTransfer.isProcessor(granular.getModel()))
+            granular.addPageChangedListener(event -> display.asyncExec(() -> install(granular)));
         if (previous != null && now - previous.longValue() < RESCHEDULE_PAUSE_MS)
             return;
         lastScheduled.put(editor, Long.valueOf(now));
@@ -593,6 +598,14 @@ public final class MdEditorTreeHook
         }
         if (MdEditorAttributeMenuHook.isDataPageAttributesTree(tree))
         {
+            DtGranularEditor<?> editor = MdEditorAttributeMenuHook.editorOf(tree);
+            if (editor != null && FormDataProcessorAttributeTransfer.isProcessor(editor.getModel())
+                && !isStandardAttributesTree(tree)
+                && tree.getData(PROCESSOR_ATTRIBUTE_EDITOR) == null)
+            {
+                tree.setData(PROCESSOR_ATTRIBUTE_EDITOR, editor);
+                FormDataProcessorAttributeTransfer.installProcessorPaste(tree, editor);
+            }
             installAttributeDrag(viewer);
             installAttributeDrop(viewer);
             installFormColumns(viewer);
@@ -2258,6 +2271,8 @@ public final class MdEditorTreeHook
         tree.setData(FORM_COLUMN_DOUBLE_CLICK_MARKER, Boolean.TRUE);
     }
 
+    private static final String PROCESSOR_ATTRIBUTE_EDITOR = "tormozit.processorAttributeEditor"; //$NON-NLS-1$
+
     /**
      * Редактор объекта использует тот же {@code DtTreeView}, что и навигатор, но не подключает
      * {@code NavigatorDropAssistant}. Берём его экземпляр из Guice-инжектора EDT: в нём уже
@@ -2272,6 +2287,13 @@ public final class MdEditorTreeHook
         if (target == null)
             return;
         ensureLocalSelectionTransfer(target);
+        if (tree.getData(PROCESSOR_ATTRIBUTE_EDITOR) != null)
+        {
+            Transfer[] transfers = target.getTransfer();
+            Transfer[] extended = Arrays.copyOf(transfers, transfers.length + 1);
+            extended[transfers.length] = FormElementTransfer.getInstance();
+            target.setTransfer(extended);
+        }
         target.addDropListener(new DropTargetAdapter()
         {
             @Override
@@ -2301,6 +2323,16 @@ public final class MdEditorTreeHook
             @Override
             public void drop(DropTargetEvent event)
             {
+                if (FormDataProcessorAttributeTransfer.isFormDrop(event))
+                {
+                    if (tree.getData(PROCESSOR_ATTRIBUTE_EDITOR) instanceof DtGranularEditor<?> editor)
+                    {
+                        Set<String> before = visibleObjects(tree);
+                        if (FormDataProcessorAttributeTransfer.dropOnProcessor(event, editor))
+                            selectAddedObject(viewer, before, 0);
+                    }
+                    return;
+                }
                 // SWT на Windows оставляет MOVE даже при Ctrl в некоторых внутренних деревьях
                 // EDT. Перед передачей штатному assistant ещё раз берём фактическое состояние
                 // клавиши, чтобы handleDrop получил именно выбранную пользователем операцию.
@@ -2383,6 +2415,12 @@ public final class MdEditorTreeHook
 
     private static void updateDropDetail(DropTargetEvent event, Tree tree)
     {
+        if (FormDataProcessorAttributeTransfer.isFormDrop(event))
+        {
+            FormDataProcessorAttributeTransfer.updateProcessorDrop(event,
+                tree.getData(PROCESSOR_ATTRIBUTE_EDITOR) instanceof DtGranularEditor<?>);
+            return;
+        }
         Object source = LocalSelectionTransfer.getTransfer().getSelection();
         EObject target = dropTargetObject(tree, event);
         if (!(source instanceof TreeSelection selection) || target == null)

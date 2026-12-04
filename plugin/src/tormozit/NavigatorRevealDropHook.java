@@ -20,6 +20,7 @@ import org.eclipse.swt.dnd.TransferData;
 import org.eclipse.swt.widgets.Control;
 import org.eclipse.swt.widgets.Display;
 import org.eclipse.swt.widgets.Tree;
+import org.eclipse.swt.widgets.TreeItem;
 import org.eclipse.ui.IPartListener2;
 import org.eclipse.ui.IStartup;
 import org.eclipse.ui.IViewPart;
@@ -32,8 +33,10 @@ import org.eclipse.ui.IWorkbenchWindow;
 import org.eclipse.ui.PlatformUI;
 import org.eclipse.ui.navigator.CommonViewer;
 
+import com._1c.g5.v8.dt.form.copypaste.FormElementTransfer;
+
 /**
- * Сброс на навигатор = «Показать в навигаторе».
+ * Сброс на навигатор для показа объекта и копирования реквизитов из формы.
  *
  * <p>Источник при {@code dragStart} вызывает {@link #begin(EObject)}; навигатор при наведении
  * показывает курсор перемещения и по сбросу выделяет этот объект. Источники: наборы объектов,
@@ -42,6 +45,7 @@ import org.eclipse.ui.navigator.CommonViewer;
 public final class NavigatorRevealDropHook implements IStartup
 {
     private static final String DROP_MARKER = "tormozit.navigatorRevealDrop"; //$NON-NLS-1$
+    private static final String PASTE_MARKER = "tormozit.navigatorFormAttributePaste"; //$NON-NLS-1$
     private static final String DRAG_MARKER = "tormozit.navigatorRevealDragSource"; //$NON-NLS-1$
     private static volatile boolean hooksInstalled;
     private static volatile EObject pendingReveal;
@@ -235,35 +239,48 @@ public final class NavigatorRevealDropHook implements IStartup
         Tree tree = viewer.getTree();
         if (tree == null || tree.isDisposed())
             return;
-        installDropTarget(tree);
+        installDropTarget(viewer, navigator);
     }
 
-    private static void installDropTarget(Tree tree)
+    private static void installDropTarget(CommonViewer viewer, IViewPart navigator)
     {
+        Tree tree = viewer.getTree();
         if (Boolean.TRUE.equals(tree.getData(DROP_MARKER)))
             return;
+        if (!Boolean.TRUE.equals(tree.getData(PASTE_MARKER)))
+        {
+            FormDataProcessorAttributeTransfer.installNavigatorPaste(viewer, navigator.getViewSite());
+            tree.setData(PASTE_MARKER, Boolean.TRUE);
+        }
         DropTarget target = ensureDropTarget(tree);
         if (target == null)
             return;
         ensureLocalSelectionTransfer(target);
+        Transfer[] transfers = target.getTransfer();
+        if (Arrays.stream(transfers).noneMatch(transfer -> transfer == FormElementTransfer.getInstance()))
+        {
+            Transfer[] extended = Arrays.copyOf(transfers, transfers.length + 1);
+            extended[transfers.length] = FormElementTransfer.getInstance();
+            target.setTransfer(extended);
+        }
         target.addDropListener(new DropTargetAdapter()
         {
             @Override
             public void dragEnter(DropTargetEvent event)
             {
-                updateRevealDropDetail(event);
+                updateDetail(event);
             }
 
             @Override
             public void dragOperationChanged(DropTargetEvent event)
             {
-                updateRevealDropDetail(event);
+                updateDetail(event);
             }
 
             @Override
             public void dragOver(DropTargetEvent event)
             {
-                updateRevealDropDetail(event);
+                updateDetail(event);
             }
 
             @Override
@@ -271,15 +288,34 @@ public final class NavigatorRevealDropHook implements IStartup
             {
                 // CommonDropAdapter.validateDrop для чужих типов даёт false и в dropAccept
                 // ставит DROP_NONE — без перехвата drop не приходит.
-                updateRevealDropDetail(event);
+                updateDetail(event);
             }
 
             @Override
             public void drop(DropTargetEvent event)
             {
+                if (FormDataProcessorAttributeTransfer.isFormDrop(event))
+                {
+                    FormDataProcessorAttributeTransfer.dropOnNavigator(event, viewer, rowAt(event));
+                    return;
+                }
                 EObject obj = pendingReveal;
                 if (obj != null)
                     NavigatorReveal.revealAndActivateIfHidden(obj);
+            }
+
+            private void updateDetail(DropTargetEvent event)
+            {
+                if (FormDataProcessorAttributeTransfer.isFormDrop(event))
+                    FormDataProcessorAttributeTransfer.updateNavigatorDrop(event, rowAt(event));
+                else
+                    updateRevealDropDetail(event);
+            }
+
+            private Object rowAt(DropTargetEvent event)
+            {
+                TreeItem row = tree.getItem(tree.toControl(event.x, event.y));
+                return row != null ? row.getData() : null;
             }
         });
         tree.setData(DROP_MARKER, Boolean.TRUE);

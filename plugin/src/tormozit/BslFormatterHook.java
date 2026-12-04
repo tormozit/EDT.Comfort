@@ -107,6 +107,7 @@ import com._1c.g5.v8.dt.bsl.model.BooleanLiteral;
 import com._1c.g5.v8.dt.bsl.model.Conditional;
 import com._1c.g5.v8.dt.bsl.model.Expression;
 import com._1c.g5.v8.dt.bsl.model.FeatureAccess;
+import com._1c.g5.v8.dt.bsl.model.FormalParam;
 import com._1c.g5.v8.dt.bsl.model.IndexAccess;
 import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.ReturnStatement;
@@ -1526,7 +1527,7 @@ public final class BslFormatterHook implements IStartup
     // ---------------------------------------------------------------- отступы и пустые строки (ИР)
 
     /** Порт ИР по строкам области. @return 1, если текст изменился */
-    private static int textPass(IDocument document, int startLine, int endLine, Options options,
+    private static int textPass(IXtextDocument document, int startLine, int endLine, Options options,
         boolean reindent, boolean continuationShift, boolean stockFormatted) throws BadLocationException
     {
         long started = System.nanoTime();
@@ -1547,6 +1548,8 @@ public final class BslFormatterHook implements IStartup
         settings.preserveStructureIndent = stockFormatted;
         settings.alignContinuation = "alignment_on_wrap".equals(options.wrapType); //$NON-NLS-1$
         int firstContextLine = stockFormatted && options.removeExcessIndent ? 0 : startLine;
+        if (firstContextLine > 0 && continuationShift && options.indentMethodInternal)
+            firstContextLine = methodParameterContextLine(document, startLine);
         settings.firstEditableLine = startLine - firstContextLine;
         List<String> lines = new ArrayList<>();
         for (int line = firstContextLine; line <= endLine; line++)
@@ -1555,7 +1558,7 @@ public final class BslFormatterHook implements IStartup
             lines.add(document.get(info.getOffset(), info.getLength()));
         }
         String lineAbove = null;
-        if (firstContextLine > 0)
+        if (firstContextLine > 0 && firstContextLine == startLine)
         {
             IRegion above = document.getLineInformation(firstContextLine - 1);
             lineAbove = document.get(above.getOffset(), above.getLength());
@@ -1584,6 +1587,24 @@ public final class BslFormatterHook implements IStartup
                 + " applyUs=" + (finished - applyStarted) / 1_000); //$NON-NLS-1$
         }
         return 1;
+    }
+
+    /** При выделении внутри списка параметров прочитать объявление метода как контекст. */
+    private static int methodParameterContextLine(IXtextDocument document, int line) throws BadLocationException
+    {
+        IRegion info = document.getLineInformation(line);
+        String text = document.get(info.getOffset(), info.getLength());
+        int offset = info.getOffset() + BslTextFormatter.leadingWhitespace(text).length();
+        int declarationOffset = document.readOnly(resource ->
+        {
+            IParseResult parsed = resource == null ? null : resource.getParseResult();
+            INode leaf = parsed == null ? null : BslNodeLookup.leafAt(parsed.getRootNode(), offset);
+            EObject semantic = leaf == null ? null : NodeModelUtils.findActualSemanticObjectFor(leaf);
+            FormalParam param = semantic == null ? null : EcoreUtil2.getContainerOfType(semantic, FormalParam.class);
+            INode declaration = param == null ? null : NodeModelUtils.getNode(param.eContainer());
+            return declaration == null ? -1 : declaration.getOffset();
+        });
+        return declarationOffset < 0 ? line : document.getLineOfOffset(declarationOffset);
     }
 
     /** Первая строка перенесённого литерала получает отступ присваивания. */
@@ -2293,9 +2314,10 @@ public final class BslFormatterHook implements IStartup
             {
                 addBoolean(indentProvider, folder, loader, manager, booleanOptions, KEY_CONTINUATION_INDENT,
                     "Сдвигать непервые строки инструкции по вложенности скобок", //$NON-NLS-1$
-                    "Строка, продолжающая инструкцию, получает отступ по числу незакрытых скобок, и он всегда " //$NON-NLS-1$
-                    + "больше отступа первой строки инструкции. Штатное выравнивание переносов и строки " //$NON-NLS-1$
-                    + "многострочных литералов сохраняются. Пример — процедура «ПродолжениеИнструкции» ниже."); //$NON-NLS-1$
+                    "При включённом флажке «Отступ внутри метода» перенесённые параметры в объявлении " //$NON-NLS-1$
+                    + "метода получают отступ в два уровня. Для продолжений инструкций отступ рассчитывается " //$NON-NLS-1$
+                    + "по числу незакрытых скобок с учётом штатного выравнивания переносов. " //$NON-NLS-1$
+                    + "Отступы строк многострочных литералов сохраняются."); //$NON-NLS-1$
                 addBoolean(indentProvider, folder, loader, manager, booleanOptions, KEY_REMOVE_EXCESS_INDENT,
                     "Убирать избыточные отступы", //$NON-NLS-1$
                     "Отступ инструкции, больший расчётного по ключевым словам, заменяется расчётным. " //$NON-NLS-1$
@@ -2303,7 +2325,8 @@ public final class BslFormatterHook implements IStartup
                 addBoolean(indentProvider, folder, loader, manager, booleanOptions, KEY_COMPRESS_INNER_SPACES,
                     "Сжимать пустоты внутри строки", //$NON-NLS-1$
                     "Пробелы и табуляции подряд внутри строки (до первого строкового литерала) заменять одним " //$NON-NLS-1$
-                    + "пробелом. Комментарии и строки многострочного литерала («|») не меняются."); //$NON-NLS-1$
+                    + "пробелом. Комментарии и строки многострочного литерала («|») не меняются. " //$NON-NLS-1$
+                    + "В примере это видно по промежутку перед комментарием после присваивания."); //$NON-NLS-1$
                 appendPreview(indentProvider, russian ? INDENT_PREVIEW_RU : INDENT_PREVIEW_EN);
             }
             if (blankProvider != null)
@@ -2772,21 +2795,23 @@ public final class BslFormatterHook implements IStartup
         }
 
         private static final String INDENT_PREVIEW_RU = """
-            Процедура ПродолжениеИнструкции(Количество, Цена, СтавкаНДС)
+            Процедура ПродолжениеИнструкции(Количество, // Количество товара
+                Цена, СтавкаНДС)
             Сумма = Количество * Цена // Стоимость
             + СуммаНДС(Количество * Цена, // База расчёта НДС
             СтавкаНДС);
-            Итог   =   Сумма  +  1;
+            Итог = Сумма + 1;      // Итоговая сумма
             \t\t\t// Проверка избыточного отступа
             Возврат;
             КонецПроцедуры""";
 
         private static final String INDENT_PREVIEW_EN = """
-            Procedure StatementContinuation(Quantity, Price, VATRate)
+            Procedure StatementContinuation(Quantity, // Item quantity
+                Price, VATRate)
             Amount = Quantity * Price // Amount before VAT
             + VATAmount(Quantity * Price, // VAT calculation base
             VATRate);
-            Total   =   Amount  +  1;
+            Total = Amount + 1;      // Total amount
             \t\t\t// Check excess indentation
             Return;
             EndProcedure""";

@@ -291,7 +291,6 @@ import com._1c.g5.v8.dt.ui.commands.ShowPropertiesHandler;
 import com._1c.g5.v8.dt.ui.util.ContentUtil;
 import com._1c.g5.v8.dt.ui.util.DtImageDataRenderer;
 import com._1c.g5.v8.dt.ui.util.OpenHelper;
-import com.sun.jna.platform.win32.Kernel32;
 
 /**
  * Объединяет поведения редактора форм EDT:
@@ -657,7 +656,6 @@ public class FormEditorHook implements IStartup
         private static final String REPRESENTATION =
             "com._1c.g5.v8.dt.form.internal.presentation.wysiwyg.FormWysiwygRepresentation"; //$NON-NLS-1$
         private static final long SLOW_MS = 3000;
-        private static final String REBUILD_LOG = "form-preview-rebuild"; //$NON-NLS-1$
         private static final StackWalker REBUILD_STACK = StackWalker.getInstance();
         private static final String SETTINGS_PATCH = "tormozit.formPreview.settingsPatch"; //$NON-NLS-1$
         private static final String CLICK_PATCH = "tormozit.formPreview.clickPatch." + REPRESENTATION; //$NON-NLS-1$
@@ -697,13 +695,6 @@ public class FormEditorHook implements IStartup
                             state.deferredSettingsRequests++;
                             deferred = true;
                         }
-                        String caller = frames.stream().map(StackWalker.StackFrame::toString)
-                            .collect(java.util.stream.Collectors.joining(" <- ")); //$NON-NLS-1$
-                        String clickPatches = frames.stream().anyMatch(Preview::isNativeMouseUp)
-                            ? " " + clickPatchStatus() : ""; //$NON-NLS-1$ //$NON-NLS-2$
-                        trace(representation, "rebuild.request original=" + original //$NON-NLS-1$
-                            + " allowed=" + (allowed && !deferred) + " deferred=" + deferred //$NON-NLS-1$ //$NON-NLS-2$
-                            + clickPatches + " caller=" + caller); //$NON-NLS-1$
                     }
                     catch (RuntimeException e)
                     {
@@ -772,32 +763,18 @@ public class FormEditorHook implements IStartup
             return state;
         }
 
-        private static void trace(Object representation, String detail)
-        {
-            Global.tempLog(REBUILD_LOG, "preview=" + Integer.toHexString(System.identityHashCode(representation)) //$NON-NLS-1$
-                + " thread=" + Thread.currentThread().getName() + " " + detail); //$NON-NLS-1$ //$NON-NLS-2$
-        }
-
         private static boolean allowClickRequest(Object representation, Object event)
         {
             if (Display.getCurrent() == null || !Boolean.getBoolean(CLICK_PATCH) || !Boolean.getBoolean(CLICK_RENDER_PATCH))
                 return true;
             PreviewState state = state(representation);
             if (state == null)
-            {
-                if (fromNativeMouseUp())
-                    traceClick(representation, event, "pass reason=preview-state-unavailable"); //$NON-NLS-1$
                 return true;
-            }
             Object type = Global.invoke(event, "getEventType"); //$NON-NLS-1$
             if (type == null)
                 type = Global.invoke(event, "getType"); //$NON-NLS-1$
             if (!(type instanceof Enum<?> eventType))
-            {
-                if (fromNativeMouseUp())
-                    traceClick(representation, event, "pass reason=unsupported-event-api type=" + type); //$NON-NLS-1$
                 return true;
-            }
 
             switch (eventType.name())
             {
@@ -810,12 +787,10 @@ public class FormEditorHook implements IStartup
                         {
                             state.clickAwaitingUpdate = null;
                             state.clickUpdates.put(event, new ClickUpdate(null));
-                            state.clickPaints.put(event, new ClickPaint(event, "mouse")); //$NON-NLS-1$
-                            traceClick(representation, event, "update.deferred sameEvent=true"); //$NON-NLS-1$
+                            state.clickPaints.put(event, new ClickPaint());
                             return false;
                         }
                         state.clickAwaitingUpdate = event;
-                        traceClick(representation, event, "request type=" + eventType.name()); //$NON-NLS-1$
                     }
                     break;
                 case "NONE": //$NON-NLS-1$
@@ -824,13 +799,10 @@ public class FormEditorHook implements IStartup
                     {
                         state.clickAwaitingUpdate = null;
                         state.clickUpdates.put(click, new ClickUpdate(event));
-                        state.clickPaints.put(click, new ClickPaint(click, "mouse")); //$NON-NLS-1$
-                        traceClick(representation, click, "update.deferred"); //$NON-NLS-1$
+                        state.clickPaints.put(click, new ClickPaint());
                         return false;
                     }
-                    if (click == null && fromNativeMouseUp())
-                        traceClick(representation, event, "pass reason=update-without-click"); //$NON-NLS-1$
-                    if (!state.clickPaints.isEmpty() && fromNativePaint() && deferClickPaint(representation, state, event))
+                    if (!state.clickPaints.isEmpty() && fromNativePaint() && deferClickPaint(state, event))
                         return false;
                     break;
                 case "SELECT_BY_ID": //$NON-NLS-1$
@@ -840,8 +812,7 @@ public class FormEditorHook implements IStartup
                         REPRESENTATION.equals(frame.getClassName()) && "rebuildInternal".equals(frame.getMethodName())))) //$NON-NLS-1$
                     {
                         update.selectionRequested = true;
-                        state.clickPaints.put(event, new ClickPaint(renderingClick, "selection")); //$NON-NLS-1$
-                        traceClick(representation, renderingClick, "selection.request"); //$NON-NLS-1$
+                        state.clickPaints.put(event, new ClickPaint());
                     }
                     break;
                 default:
@@ -873,26 +844,17 @@ public class FormEditorHook implements IStartup
             });
         }
 
-        private static boolean deferClickPaint(Object representation, PreviewState state, Object paintEvent)
+        private static boolean deferClickPaint(PreviewState state, Object paintEvent)
         {
             // Только ещё не начатый расчёт может покрыть новое событие WM_PAINT.
-            for (var entry : state.clickPaints.entrySet())
+            for (ClickPaint paint : state.clickPaints.values())
             {
-                ClickPaint paint = entry.getValue();
                 if (paint.started)
                     continue;
                 paint.deferredEvent = paintEvent;
-                traceClickPaint(representation, entry.getKey(), paint, "deferred"); //$NON-NLS-1$
                 return true;
             }
-            trace(representation, "click.paint.pass reason=all-click-renders-started"); //$NON-NLS-1$
             return false;
-        }
-
-        private static String clickPatchStatus()
-        {
-            return "clickRequestPatch=" + System.getProperty(CLICK_PATCH, "unset") //$NON-NLS-1$ //$NON-NLS-2$
-                + " clickRenderPatch=" + System.getProperty(CLICK_RENDER_PATCH, "unset"); //$NON-NLS-1$ //$NON-NLS-2$
         }
 
         private static void onClickRender(Object representation, Object event, String phase)
@@ -906,106 +868,47 @@ public class FormEditorHook implements IStartup
                 if (paint != null)
                     paint.started = true;
                 if (state.clickUpdates.containsKey(event))
-                {
                     state.renderingClick = event;
-                    traceClick(representation, event, "render.begin"); //$NON-NLS-1$
-                }
                 return;
             }
             ClickPaint paint = state.clickPaints.remove(event);
             ClickUpdate update = state.clickUpdates.remove(event);
             boolean completed = "end".equals(phase); //$NON-NLS-1$
-            if (completed && paint != null && paint.deferredEvent != null)
-                traceClickPaint(representation, event, paint, "covered"); //$NON-NLS-1$
             if (update == null)
             {
                 if (!completed)
-                    replayClickPaint(representation, event, paint);
+                    replayClickPaint(representation, paint);
                 return;
             }
             state.renderingClick = null;
-            boolean sameEvent = update.event == null;
             if (completed && update.selectionRequested)
-            {
-                traceClick(representation, event, "update.merged sameEvent=" + sameEvent); //$NON-NLS-1$
                 return;
-            }
 
             // Повторяем исходный запрос mouseUp с updateOnly=true.
             boolean invoked = false;
             try
             {
-                Object replayEvent = sameEvent ? event : update.event;
+                Object replayEvent = update.event == null ? event : update.event;
                 invoked = Global.invokeVoid(representation, "rebuild", replayEvent, true); //$NON-NLS-1$
             }
             finally
             {
-                traceClick(representation, event, "update.replay after=" + phase + " invoked=" + invoked //$NON-NLS-1$ //$NON-NLS-2$
-                    + " sameEvent=" + sameEvent); //$NON-NLS-1$
-                if (!completed && paint != null && paint.deferredEvent != null)
-                {
-                    if (invoked)
-                        traceClickPaint(representation, event, paint, "replay-with-update"); //$NON-NLS-1$
-                    else
-                        replayClickPaint(representation, event, paint);
-                }
+                if (!completed && !invoked)
+                    replayClickPaint(representation, paint);
             }
         }
 
-        private static void replayClickPaint(Object representation, Object failedEvent, ClickPaint paint)
+        private static void replayClickPaint(Object representation, ClickPaint paint)
         {
             if (paint == null || paint.deferredEvent == null)
                 return;
-            boolean invoked = false;
-            try
-            {
-                invoked = Global.invokeVoid(representation, "rebuild", paint.deferredEvent, true); //$NON-NLS-1$
-            }
-            finally
-            {
-                traceClickPaint(representation, failedEvent, paint, "replay invoked=" + invoked); //$NON-NLS-1$
-            }
-        }
-
-        private static void traceClickPaint(Object representation, Object renderEvent, ClickPaint paint, String detail)
-        {
-            try
-            {
-                trace(representation, "click.paint." + detail + " clickId=" + Integer.toHexString(paint.clickId) //$NON-NLS-1$ //$NON-NLS-2$
-                    + " renderEvent=" + Integer.toHexString(System.identityHashCode(renderEvent)) //$NON-NLS-1$
-                    + " target=" + paint.target); //$NON-NLS-1$
-            }
-            catch (RuntimeException e)
-            {
-                // Запись диагностики не влияет на обработку события.
-            }
+            Global.invokeVoid(representation, "rebuild", paint.deferredEvent, true); //$NON-NLS-1$
         }
 
         private static final class ClickPaint
         {
-            final int clickId;
-            final String target;
             boolean started;
             Object deferredEvent;
-
-            ClickPaint(Object click, String target)
-            {
-                this.clickId = System.identityHashCode(click);
-                this.target = target;
-            }
-        }
-
-        private static void traceClick(Object representation, Object click, String detail)
-        {
-            try
-            {
-                trace(representation, "click." + detail + " clickId=" //$NON-NLS-1$ //$NON-NLS-2$
-                    + Integer.toHexString(System.identityHashCode(click)));
-            }
-            catch (RuntimeException e)
-            {
-                // Запись диагностики не влияет на обработку события.
-            }
         }
 
         private static final class ClickUpdate
@@ -1036,18 +939,9 @@ public class FormEditorHook implements IStartup
             PreviewState state = state(representation);
             if (state == null || state.deferredSettingsRequests == 0)
                 return;
-            int requests = state.deferredSettingsRequests;
             state.deferredSettingsRequests = 0;
-            boolean invoked = false;
-            try
-            {
-                // Все параметры уже записаны в представлении. Нужен один полный расчёт.
-                invoked = Global.invokeVoid(representation, "rebuild", false); //$NON-NLS-1$
-            }
-            finally
-            {
-                trace(representation, "settings.flush requests=" + requests + " invoked=" + invoked); //$NON-NLS-1$ //$NON-NLS-2$
-            }
+            // Все параметры уже записаны в представлении. Нужен один полный расчёт.
+            Global.invokeVoid(representation, "rebuild", false); //$NON-NLS-1$
         }
 
         private static void event(Object source, String phase)
@@ -1066,14 +960,10 @@ public class FormEditorHook implements IStartup
             }
             PreviewState state = state(source);
             if (state == null)
-            {
-                trace(source, phase);
                 return;
-            }
             if ("render.begin".equals(phase)) //$NON-NLS-1$
             {
                 state.starts.push(now);
-                trace(source, phase);
                 return;
             }
             long ms = state.starts.isEmpty() ? -1 : (now - state.starts.pop()) / 1_000_000;
@@ -1086,7 +976,6 @@ public class FormEditorHook implements IStartup
                 if (page != null)
                     page.getPartControl().getDisplay().asyncExec(state::notifySlow);
             }
-            trace(source, phase + " ms=" + ms); //$NON-NLS-1$
         }
 
         private static void attach(FormEditorPage page)
@@ -1101,19 +990,6 @@ public class FormEditorHook implements IStartup
             if (state == null)
                 return;
             state.page = new java.lang.ref.WeakReference<>(page);
-            try
-            {
-                Bundle presentation = Platform.getBundle("com._1c.g5.v8.dt.form.presentation"); //$NON-NLS-1$
-                Bundle model = Platform.getBundle("com._1c.g5.v8.dt.form.model"); //$NON-NLS-1$
-                trace(representation, "preview.hooks presentation=" + (presentation == null ? "unknown" : presentation.getVersion()) //$NON-NLS-1$ //$NON-NLS-2$
-                    + " model=" + (model == null ? "unknown" : model.getVersion()) //$NON-NLS-1$ //$NON-NLS-2$
-                    + " settingsPatch=" + System.getProperty(SETTINGS_PATCH, "unset") //$NON-NLS-1$ //$NON-NLS-2$
-                    + " " + clickPatchStatus()); //$NON-NLS-1$
-            }
-            catch (RuntimeException e)
-            {
-                // Временная диагностика не прерывает подключение переключателя макета.
-            }
             Action action = new Action("Скрыть макет формы", IAction.AS_CHECK_BOX) //$NON-NLS-1$
             {
                 @Override
@@ -2081,45 +1957,6 @@ public class FormEditorHook implements IStartup
         private static void onMouseDown(Event e)
         {
             downPoint = e.button == 1 && isWysiwyg(e.widget) ? new Point(e.x, e.y) : null;
-            if (downPoint != null)
-                traceMouse(e, "mouse.down", true); //$NON-NLS-1$
-        }
-
-        private static void traceMouse(Event event, String phase, boolean matchedDown)
-        {
-            try
-            {
-                String timing = mouseClock(event);
-                Global.tempLog(Preview.REBUILD_LOG, phase + " x=" + event.x + " y=" + event.y //$NON-NLS-1$ //$NON-NLS-2$
-                    + " header=" + (event.y < HEADER_BAND_PX) //$NON-NLS-1$
-                    + " focused=" + ((Control)event.widget).isFocusControl() //$NON-NLS-1$
-                    + " matchedDown=" + matchedDown + " widget=" //$NON-NLS-1$ //$NON-NLS-2$
-                    + Integer.toHexString(System.identityHashCode(event.widget)) + " " + timing); //$NON-NLS-1$
-            }
-            catch (RuntimeException e)
-            {
-                // Временная диагностика не должна прерывать обработку клика.
-            }
-        }
-
-        private static String mouseClock(Event event)
-        {
-            String timestamp = "swtEventTick=" + Integer.toUnsignedString(event.time); //$NON-NLS-1$
-            if (!Platform.OS_WIN32.equals(Platform.getOS()) || event.time == 0)
-                return timestamp + " queueMs=unavailable"; //$NON-NLS-1$
-            if (Preview.REBUILD_STACK.walk(frames -> frames.limit(18).anyMatch(frame ->
-                FormEditorHook.class.getName().equals(frame.getClassName()) && "simulateLeftClick".equals(frame.getMethodName())))) //$NON-NLS-1$
-                return timestamp + " queueMs=synthetic"; //$NON-NLS-1$
-            try
-            {
-                // SWT Win32 берёт Event.time из GetMessageTime. Вычитание int сохраняет разность при переполнении.
-                int now = Kernel32.INSTANCE.GetTickCount();
-                return timestamp + " handlerTick=" + Integer.toUnsignedString(now) + " queueMs=" + (now - event.time); //$NON-NLS-1$ //$NON-NLS-2$
-            }
-            catch (RuntimeException | LinkageError error)
-            {
-                return timestamp + " queueMs=unavailable clockError=" + error.getClass().getSimpleName(); //$NON-NLS-1$
-            }
         }
 
         private static void onMouseUp(Event e)
@@ -2129,7 +1966,6 @@ public class FormEditorHook implements IStartup
 
             if (e.button != 1 || !isWysiwyg(e.widget))
                 return;
-            traceMouse(e, "mouse.up", down != null); //$NON-NLS-1$
             if (down == null)
                 return;
             if (Math.abs(e.x - down.x) > DRAG_THRESHOLD_PX
@@ -7021,7 +6857,11 @@ public class FormEditorHook implements IStartup
                 if (Boolean.TRUE.equals(tree.getData(KEY_HOOKED)))
                     return;
                 tree.setData(KEY_HOOKED, Boolean.TRUE);
-                hookDropTarget(page, tree);
+                if (Global.getField(page, "attributesViewer") instanceof TreeViewer viewer) //$NON-NLS-1$
+                {
+                    hookDropTarget(page, viewer);
+                    FormDataProcessorAttributeTransfer.installFormPaste(viewer, page, editor.getSite());
+                }
             }
             catch (Exception e)
             {
@@ -7029,8 +6869,9 @@ public class FormEditorHook implements IStartup
             }
         }
 
-        private static void hookDropTarget(FormEditorPage page, Tree tree)
+        private static void hookDropTarget(FormEditorPage page, TreeViewer viewer)
         {
+            Tree tree = viewer.getTree();
             Object existing = tree.getData(DND.DROP_TARGET_KEY);
             DropTarget target = existing instanceof DropTarget dropTarget ? dropTarget
                 : new DropTarget(tree, DND.DROP_COPY | DND.DROP_MOVE | DND.DROP_LINK);
@@ -7045,6 +6886,8 @@ public class FormEditorHook implements IStartup
                 @Override
                 public void drop(DropTargetEvent event)
                 {
+                    if (FormDataProcessorAttributeTransfer.dropOnForm(event, viewer, page))
+                        return;
                     MdObject dragged = draggedMdObject();
                     if (dragged == null)
                         return;
@@ -7053,6 +6896,8 @@ public class FormEditorHook implements IStartup
 
                 private void allow(DropTargetEvent event)
                 {
+                    if (FormDataProcessorAttributeTransfer.updateFormDrop(event, page))
+                        return;
                     if (draggedMdObject() == null)
                         return;
                     preferLocalSelectionDataType(event);
@@ -7927,7 +7772,10 @@ public class FormEditorHook implements IStartup
                 Object plainText = clipboard.getContents(TextTransfer.getInstance());
                 Object formElements = clipboard.getContents(FormElementTransfer.getInstance());
                 if (tree == null || tree.isDisposed() || focus != tree
-                    || visible == null || visible.isEmpty() || visible.equals(plainText))
+                    || visible == null || visible.isEmpty())
+                    return;
+                if (FormDataProcessorAttributeTransfer.saveFormClipboard(clipboard, formElements, visible)
+                    || visible.equals(plainText))
                     return;
                 if (formElements != null)
                 {

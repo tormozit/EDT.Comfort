@@ -3,8 +3,14 @@ package tormozit;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+
+import org.eclipse.core.commands.ParameterizedCommand;
+import org.eclipse.core.expressions.IEvaluationContext;
 
 import org.eclipse.compare.CompareConfiguration;
 import org.eclipse.compare.CompareViewerPane;
@@ -12,6 +18,7 @@ import org.eclipse.compare.CompareViewerSwitchingPane;
 import org.eclipse.compare.contentmergeviewer.TextMergeViewer;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.runtime.NullProgressMonitor;
+import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.jface.action.Action;
 import org.eclipse.jface.action.ActionContributionItem;
@@ -46,6 +53,7 @@ import org.eclipse.jface.operation.IRunnableContext;
 import org.eclipse.jface.wizard.WizardDialog;
 import org.eclipse.ltk.core.refactoring.Change;
 import org.eclipse.ltk.core.refactoring.CompositeChange;
+import org.eclipse.ltk.core.refactoring.RefactoringStatus;
 import org.eclipse.ltk.core.refactoring.RefactoringStatusEntry;
 import org.eclipse.ltk.core.refactoring.TextEditBasedChange;
 import org.eclipse.ltk.core.refactoring.TextEditBasedChangeGroup;
@@ -54,6 +62,7 @@ import org.eclipse.ltk.core.refactoring.participants.ProcessorBasedRefactoring;
 import org.eclipse.ltk.ui.refactoring.RefactoringWizard;
 import org.eclipse.ltk.ui.refactoring.UserInputWizardPage;
 import org.eclipse.swt.SWT;
+import org.eclipse.swt.custom.SashForm;
 import org.eclipse.swt.custom.StyledText;
 import org.eclipse.swt.custom.ViewForm;
 import org.eclipse.swt.graphics.Color;
@@ -82,16 +91,25 @@ import org.eclipse.swt.widgets.Tree;
 import org.eclipse.swt.widgets.Widget;
 import org.eclipse.text.edits.MultiTextEdit;
 import org.eclipse.text.edits.TextEdit;
+import org.eclipse.ui.ISources;
+import org.eclipse.ui.PlatformUI;
+import org.eclipse.ui.commands.ICommandService;
+import org.eclipse.ui.handlers.IHandlerService;
 
+import com._1c.g5.v8.bm.core.IBmObject;
 import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.core.platform.IResourceLookup;
+import com._1c.g5.v8.dt.form.model.AbstractFormAttribute;
 import com._1c.g5.v8.dt.lcore.refactoring.IFullTextSearchChange;
+import com._1c.g5.v8.dt.metadata.mdclass.BasicFeature;
+import com._1c.g5.v8.dt.metadata.mdclass.MdObject;
+import com._1c.g5.v8.dt.refactoring.core.CleanReferenceProblem;
 import com._1c.g5.v8.dt.metadata.mdclass.EventSubscription;
 import com._1c.g5.v8.dt.metadata.mdclass.ScheduledJob;
 
 /**
  * Все доработки окна мастера рефакторинга LTK — «Рефакторинг», «Переименовать элемент», «Мастер
- * переименования», «Заменить совпадения текста». Три независимые части, у каждой своя привязка
+ * переименования», «Заменить совпадения текста», «Удаление объекта». У каждой доработки своя привязка
  * и жизненный цикл, общее — только
  * распознавание окна ({@link #isRefactoringWizardDialog}):
  *
@@ -115,7 +133,7 @@ import com._1c.g5.v8.dt.metadata.mdclass.ScheduledJob;
  */
 public final class RefactoringPreviewHook
 {
-    /** Диалог мастера рефакторинга — общее распознавание окна для всех трёх частей. */
+    /** Диалог мастера рефакторинга — общее распознавание окна. */
     private static final String DIALOG_NAME_PART_REFACTORING = "Refactoring"; //$NON-NLS-1$
     private static final String DIALOG_NAME_PART_DIALOG = "Dialog"; //$NON-NLS-1$
     /** Страница предпросмотра LTK — штатная {@code PreviewWizardPage} или её потомок EDT. */
@@ -224,10 +242,11 @@ public final class RefactoringPreviewHook
         if (!(shell.getData() instanceof IWizardContainer container))
             return;
         IWizardPage page = container.getCurrentPage();
-        if (page == null || !(Global.getField(page, "fViewer") instanceof Composite statusViewer) //$NON-NLS-1$
+        if (page == null || !(Global.getField(page, "fViewer") instanceof SashForm statusViewer) //$NON-NLS-1$
             || !statusViewer.getClass().getName().equals("org.eclipse.ltk.internal.ui.refactoring.RefactoringStatusViewer") //$NON-NLS-1$
             || !(Global.getField(statusViewer, "fTableViewer") instanceof TableViewer viewer)) //$NON-NLS-1$
             return;
+        StatusReferences.install(statusViewer, viewer);
         Table table = viewer.getTable();
         String key = "tormozit.refactoringStatusMessagesSorted"; //$NON-NLS-1$
         if (table.isDisposed() || Boolean.TRUE.equals(table.getData(key)))
@@ -249,6 +268,217 @@ public final class RefactoringPreviewHook
             }
         });
         viewer.setSelection(selection, true);
+    }
+
+    /** Сводка о ссылках из реквизитов и запуск штатного поиска. */
+    private static final class StatusReferences
+    {
+        private static final String STATE_KEY = "tormozit.refactoringStatusReferences"; //$NON-NLS-1$
+        private static final String FIND_REFERENCES = "com._1c.g5.v8.dt.search.ui.findRefToMdObject"; //$NON-NLS-1$
+
+        private record ReferenceLocation(String engine, long objectId, String property) {}
+        private record Target(URI uri, CleanReferenceProblem problem) {}
+        private record Summary(Target target, int severity, Set<ReferenceLocation> locations) {}
+
+        private final TableViewer viewer;
+        private final Set<URI> searched = new HashSet<>();
+        private RefactoringStatus original;
+        private RefactoringStatus displayed;
+
+        private StatusReferences(TableViewer viewer)
+        {
+            this.viewer = viewer;
+            Table table = viewer.getTable();
+            table.addListener(SWT.DefaultSelection, event -> searchSelected());
+            if (Global.invoke(table.getParent(), "getToolBarManager") instanceof ToolBarManager toolbar) //$NON-NLS-1$
+            {
+                Action find = new Action("Найти ссылки")
+                {
+                    @Override
+                    public void run()
+                    {
+                        searchSelected();
+                    }
+                };
+                ActionContributionItem item = new ActionContributionItem(find);
+                item.setMode(ActionContributionItem.MODE_FORCE_TEXT);
+                toolbar.add(item);
+                viewer.addSelectionChangedListener(event -> find.setEnabled(selectedTarget() != null));
+                find.setEnabled(selectedTarget() != null);
+                toolbar.update(true);
+            }
+        }
+
+        private static void install(SashForm pane, TableViewer viewer)
+        {
+            if (!(viewer.getInput() instanceof RefactoringStatus input))
+                return;
+            Table table = viewer.getTable();
+            StatusReferences state = table.getData(STATE_KEY) instanceof StatusReferences existing ? existing : null;
+            if (state != null)
+            {
+                if (state.displayed == input)
+                    return;
+                if (state.original == input && state.displayed != null)
+                {
+                    Global.invokeVoid(pane, "setStatus", state.displayed); //$NON-NLS-1$
+                    return;
+                }
+            }
+
+            Map<URI, Summary> summaries = new LinkedHashMap<>();
+            RefactoringStatus displayStatus = new RefactoringStatus();
+            for (RefactoringStatusEntry entry : input.getEntries())
+            {
+                if (entry.getData() instanceof CleanReferenceProblem problem
+                    && referencesFromAttribute(problem)
+                    && metadataTarget(problem) instanceof IBmObject metadata)
+                {
+                    URI uri = metadata.bmGetUri();
+                    Summary summary = summaries.computeIfAbsent(uri,
+                        key -> new Summary(new Target(key, problem), entry.getSeverity(), new HashSet<>()));
+                    summary.locations().add(new ReferenceLocation(problem.getReferencingEngine().getId(),
+                        problem.getReferencingObjectId(), problem.getReference().getName()));
+                }
+                else
+                    displayStatus.addEntry(entry);
+            }
+            Global.tempLog("form-attribute-delete", "status entries=" + input.getEntries().length
+                + " objects with attribute references=" + summaries.size());
+            if (summaries.isEmpty())
+                return;
+
+            for (Summary summary : summaries.values())
+            {
+                int count = summary.locations().size();
+                int ending = count % 100 / 10 == 1 ? 0 : count % 10;
+                String message = switch (ending)
+                {
+                    case 1 -> "Найдена " + count + " блокирующая ссылка";
+                    case 2, 3, 4 -> "Найдены " + count + " блокирующие ссылки";
+                    default -> "Найдены " + count + " блокирующих ссылок";
+                };
+                message += " на «" + MdReferenceSupport.localized(summary.target().uri())
+                    + "». Подробности в панели «Поиск».";
+                displayStatus.addEntry(new RefactoringStatusEntry(summary.severity(), message, null,
+                    "tormozit.comfort", RefactoringStatusEntry.NO_CODE, summary.target())); //$NON-NLS-1$
+            }
+            // Меняем представление статуса. Мастер EDT сохраняет исходные проблемы удаления.
+            if (!Global.invokeVoid(pane, "setStatus", displayStatus)) //$NON-NLS-1$
+            {
+                Global.tempLog("form-attribute-delete", "failed to display reference summary");
+                return;
+            }
+            if (state == null)
+            {
+                state = new StatusReferences(viewer);
+                table.setData(STATE_KEY, state);
+            }
+            state.original = input;
+            state.displayed = displayStatus;
+            state.scheduleSearch(summaries.values().stream().map(Summary::target).toList(), true);
+        }
+
+        private Target selectedTarget()
+        {
+            Object selection = viewer.getStructuredSelection().getFirstElement();
+            return selection instanceof RefactoringStatusEntry entry && entry.getData() instanceof Target target
+                ? target : null;
+        }
+
+        private void searchSelected()
+        {
+            Target target = selectedTarget();
+            if (target != null)
+                scheduleSearch(List.of(target), false);
+        }
+
+        private void scheduleSearch(List<Target> targets, boolean automatic)
+        {
+            var page = Global.getActivePage();
+            if (page == null)
+                return;
+            Shell shell = viewer.getTable().getShell();
+            Display display = shell.getDisplay();
+            display.asyncExec(() ->
+            {
+                if (shell.isDisposed())
+                    return;
+                // Как в DynamicListSettingsDialogHook: SWT/Win32 пересчитывает доступность окон в clearModal.
+                int style = shell.getStyle();
+                int modal = SWT.APPLICATION_MODAL | SWT.PRIMARY_MODAL | SWT.SYSTEM_MODAL;
+                if ((style & modal) != 0)
+                {
+                    Global.setField(shell, "style", style & ~modal); //$NON-NLS-1$
+                    Global.invokeVoid(display, "clearModal", shell); //$NON-NLS-1$
+                }
+                Shell workbenchShell = page.getWorkbenchWindow().getShell();
+                Global.tempLog("form-attribute-delete", "search targets=" + targets.size() + " automatic=" + automatic
+                    + " wizardVisible=" + shell.isVisible() + " wizardModal=" + ((shell.getStyle() & modal) != 0));
+                if (!workbenchShell.isDisposed())
+                    workbenchShell.setActive();
+
+                for (Target target : targets)
+                    if ((!automatic || !searched.contains(target.uri())) && search(target))
+                        searched.add(target.uri());
+            });
+        }
+
+        private static boolean search(Target target)
+        {
+            try
+            {
+                MdObject metadata = metadataTarget(target.problem());
+                if (metadata == null)
+                {
+                    Global.tempLog("form-attribute-delete", "search target unavailable=" + target.uri());
+                    ToastNotification.show("Найти ссылки", "Объект метаданных недоступен.");
+                    return false;
+                }
+
+                var workbench = PlatformUI.getWorkbench();
+                IHandlerService handlers = workbench.getService(IHandlerService.class);
+                ICommandService commands = workbench.getService(ICommandService.class);
+                IEvaluationContext context = handlers.createContextSnapshot(false);
+                StructuredSelection selection = new StructuredSelection(metadata);
+                context.addVariable(ISources.ACTIVE_CURRENT_SELECTION_NAME, selection);
+                context.addVariable(ISources.ACTIVE_MENU_SELECTION_NAME, selection);
+                handlers.executeCommandInContext(
+                    new ParameterizedCommand(commands.getCommand(FIND_REFERENCES), null), null, context);
+                Global.tempLog("form-attribute-delete", "search started target=" + target.uri());
+                return true;
+            }
+            catch (Exception error)
+            {
+                Global.tempLog("form-attribute-delete", "search failed target=" + target.uri() + " error=" + error);
+                ToastNotification.show("Найти ссылки", "Не удалось запустить поиск ссылок на «"
+                    + MdReferenceSupport.localized(target.uri()) + "».");
+                return false;
+            }
+        }
+
+        private static boolean referencesFromAttribute(CleanReferenceProblem problem)
+        {
+            EObject source = problem.getReferencingObject();
+            EObject container = source != null ? source.eContainer() : null;
+            // У обычного реквизита EDT присылает ссылку из TypeDescription, у формы — из самого реквизита.
+            boolean attribute = source instanceof AbstractFormAttribute || source instanceof BasicFeature
+                || container instanceof BasicFeature;
+            Global.tempLog("form-attribute-delete", "status reference source="
+                + (source != null ? source.eClass().getName() : null) + " container="
+                + (container != null ? container.eClass().getName() : null) + " attribute=" + attribute);
+            return attribute;
+        }
+
+        private static MdObject metadataTarget(CleanReferenceProblem problem)
+        {
+            EObject target = problem.getObject();
+            for (EObject object = target; object != null; object = object.eContainer())
+                if (object instanceof MdObject metadata)
+                    return metadata;
+            return target instanceof IBmObject object && object.bmGetTopObject() instanceof MdObject metadata
+                ? metadata : null;
+        }
     }
 
     private static boolean isPageOrShellShow(Control control, Shell shell)

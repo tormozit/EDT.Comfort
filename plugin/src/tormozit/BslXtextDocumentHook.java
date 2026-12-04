@@ -836,8 +836,12 @@ public final class BslXtextDocumentHook implements IStartup
                 if (!java.util.Collections.disjoint(change.getFeatures(), CONTEXT_FEATURES))
                     moduleIds.add(module.bmGetId());
             }
-            if (moduleIds.isEmpty())
-                return;
+            if (!moduleIds.isEmpty())
+                scheduleRefresh(moduleIds);
+        }
+
+        private void scheduleRefresh(Set<Long> moduleIds)
+        {
             Job job = Job.create("Пересчёт проверок общего модуля", monitor -> //$NON-NLS-1$
             {
                 if (monitor.isCanceled())
@@ -847,6 +851,12 @@ public final class BslXtextDocumentHook implements IStartup
                 if (project == null || !project.isAccessible())
                 {
                     Global.tempLog(LOG, "project unavailable moduleIds=" + moduleIds); //$NON-NLS-1$
+                    return;
+                }
+                if (CompareConfigMenuHook.deferDuringMerge(project, () -> scheduleRefresh(moduleIds)))
+                {
+                    Global.tempLog(LOG, "deferred until merge finishes project=" + project.getName() //$NON-NLS-1$
+                        + " moduleIds=" + moduleIds); //$NON-NLS-1$
                     return;
                 }
                 Set<IFile> files = resolveModuleFiles(project, manager, moduleIds);
