@@ -205,6 +205,7 @@ public final class ParamHintHtmlModifier
         "tormozit.paramHintSavedBoundsClose"; //$NON-NLS-1$
     /** Маркер кнопки закрытия на нижней панели ParametersHoverInfoControl. */
     private static final String CLOSE_TOOLBAR_MARK = "tormozit.paramHintClose"; //$NON-NLS-1$
+    private static final String PARAM_HINT_OWNER_KEY = "tormozit.paramHintOwner"; //$NON-NLS-1$
     /** Автовыбор сигнатуры: только при открытии (не на каждый Progress). */
     private static final int SIG_PICK_STRONG_SCORE = 10;
     private static final String SIG_PICK_DONE_MARK = "tormozit.sigPickDone"; //$NON-NLS-1$
@@ -275,6 +276,8 @@ public final class ParamHintHtmlModifier
             // по шрифту подсказки. И тот же размер запишем при закрытии окна — иначе
             // штатный saveBounds() вернёт гигант в настройки.
             Object hoverForBounds = findParametersHover(browser);
+            StyledText anchor = paramHintAnchorWidget(hoverForBounds);
+            shell.setData(PARAM_HINT_OWNER_KEY, anchor);
             SavedBounds.repair(hoverForBounds);
             ensureSavedBoundsRepairOnClose(shell, hoverForBounds);
 
@@ -299,7 +302,7 @@ public final class ParamHintHtmlModifier
                 catch (Exception ignored)
                 {
                 }
-                ensureParamHintShellGeometry(shell, paramHintAnchorWidget(hoverForBounds));
+                ensureParamHintShellGeometry(shell, anchor);
                 if (alphaHidden)
                 {
                     try
@@ -1106,6 +1109,11 @@ public final class ParamHintHtmlModifier
     private static boolean isParamHintAlreadyVisible()
     {
         return isParamHintShellVisible();
+    }
+
+    static boolean isParamHintFor(Shell shell, StyledText text)
+    {
+        return shell.getData(PARAM_HINT_OWNER_KEY) == text;
     }
 
     /**

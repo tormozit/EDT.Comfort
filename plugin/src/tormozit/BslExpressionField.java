@@ -530,7 +530,12 @@ public final class BslExpressionField
         {
             if (text.isDisposed() || !(event.widget instanceof Shell shell))
                 return;
-            if (shell == text.getShell() || !isOwnPopupShell(text, shell))
+            ContentAssistant assistant = ContentAssistPatcher.getContentAssistant(viewer);
+            Object popup = ContentAssistPopupSync.getPopupObject(assistant);
+            boolean proposal = shell == ContentAssistPopupSync.getProposalShell(popup);
+            boolean paramHint = ParamHintHtmlModifier.isParamHintFor(shell, text);
+            // Дочерние окна workbench принадлежат разным панелям, включая обычные подсказки.
+            if (!proposal && !paramHint)
                 return;
             String role = String.valueOf(text.getData("tormozit.bpFieldRole")); //$NON-NLS-1$
             long sinceClick = System.currentTimeMillis() - foreignClickAt[0];
