@@ -21,6 +21,7 @@ import org.eclipse.swt.SWT;
 import org.eclipse.swt.graphics.Point;
 import org.eclipse.swt.graphics.Rectangle;
 import org.eclipse.swt.graphics.RGB;
+import org.eclipse.swt.widgets.Control;
 import org.eclipse.swt.widgets.Display;
 import org.eclipse.swt.widgets.Monitor;
 import org.eclipse.swt.widgets.Shell;
@@ -118,7 +119,25 @@ public final class BreakpointListHook implements IStartup
                 syncEditorBreakpoint(ref.getPart(false));
             }
             @Override public void partBroughtToTop(IWorkbenchPartReference ref) {}
-            @Override public void partActivated(IWorkbenchPartReference ref) {}
+            @Override
+            public void partActivated(IWorkbenchPartReference ref)
+            {
+                if (!(ref.getPart(false) instanceof IViewPart view)
+                        || !IDebugUIConstants.ID_BREAKPOINT_VIEW.equals(ref.getId())
+                        || !(view instanceof IDebugView debugView))
+                    return;
+                Viewer viewer = debugView.getViewer();
+                Control control = viewer != null ? viewer.getControl() : null;
+                if (control == null || control.isDisposed())
+                    return;
+                ISelection selection = viewer.getSelection();
+                control.getDisplay().asyncExec(() ->
+                {
+                    if (!control.isDisposed() && view.getSite().getPage().getActivePart() == view
+                            && selection.equals(viewer.getSelection()))
+                        syncEditorBreakpoint(view);
+                });
+            }
             @Override public void partClosed(IWorkbenchPartReference ref) {}
             @Override public void partDeactivated(IWorkbenchPartReference ref) {}
             @Override public void partHidden(IWorkbenchPartReference ref) {}

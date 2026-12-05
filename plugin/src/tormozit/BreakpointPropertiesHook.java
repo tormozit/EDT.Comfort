@@ -1026,7 +1026,7 @@ public final class BreakpointPropertiesHook implements IStartup
         // Штатный checkContinueExecutionAvailability гасит пометку и при правке описания/выражения.
         Text descriptionText = (Text) Global.getField(actionsEditor, "descriptionText"); //$NON-NLS-1$
         if (descriptionText != null && !descriptionText.isDisposed())
-            descriptionText.addListener(SWT.Modify, e -> keepContinueEnabledLater.run());
+            wireConsoleDescription(actionsEditor, descriptionButton, descriptionText, keepContinueEnabledLater);
         Object pane = Global.getField(actionsEditor, "expressionPane"); //$NON-NLS-1$
         if (pane != null && Global.getField(pane, "document") instanceof IDocument document) //$NON-NLS-1$
             document.addDocumentListener(new IDocumentListener()
@@ -1050,6 +1050,34 @@ public final class BreakpointPropertiesHook implements IStartup
                     setConsoleMasterState(actionsEditor, continueButton.getSelection());
             });
         host.layout(true, true);
+    }
+
+    private static void wireConsoleDescription(Object actionsEditor, Button descriptionButton,
+            Text descriptionText, Runnable keepContinueEnabledLater)
+    {
+        boolean[] restoreCleanState = { false };
+        descriptionText.addListener(SWT.Verify, event ->
+        {
+            if (!event.doit || !CONSOLE_HIDDEN_DESCRIPTION.equals(event.text)
+                    || !Boolean.TRUE.equals(readMarkerAttribute(actionsEditor, MARKER_CONSOLE_HIDDEN_DESCRIPTION))
+                    || !StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
+                        ACTIONS_EDITOR.equals(frame.getClassName()) && "setFieldsRealState".equals(frame.getMethodName())))) //$NON-NLS-1$
+                return;
+            // Убираем служебное описание до того, как SWT передаст текст в нативное поле.
+            restoreCleanState[0] = !Boolean.TRUE.equals(Global.invoke(actionsEditor, "isDirty")); //$NON-NLS-1$
+            event.text = ""; //$NON-NLS-1$
+            descriptionButton.setSelection(false);
+            descriptionText.setEnabled(false);
+        });
+        descriptionText.addListener(SWT.Modify, event ->
+        {
+            if (restoreCleanState[0])
+            {
+                restoreCleanState[0] = false;
+                Global.invoke(actionsEditor, "setDirty", false); //$NON-NLS-1$
+            }
+            keepContinueEnabledLater.run();
+        });
     }
 
     /** Общий флажок включён: «Продолжить выполнение» доступно, даже когда EDT нечего выводить. */

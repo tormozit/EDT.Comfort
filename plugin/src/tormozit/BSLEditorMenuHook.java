@@ -24,6 +24,7 @@ import org.eclipse.jface.text.IDocument;
 import org.eclipse.jface.text.ITextViewerExtension5;
 import org.eclipse.jface.text.Position;
 import org.eclipse.jface.text.source.IAnnotationModel;
+import org.eclipse.jface.text.source.IAnnotationModelExtension2;
 import org.eclipse.jface.text.source.IVerticalRulerInfo;
 import org.eclipse.ui.texteditor.MarkerAnnotation;
 import org.eclipse.e4.ui.workbench.renderers.swt.HandledContributionItem;
@@ -309,6 +310,7 @@ public class BSLEditorMenuHook implements IStartup
     private static final class EditorBreakpoints
     {
         private static final String HOOKED = "tormozit.breakpointRulerMenu"; //$NON-NLS-1$
+        private static final int CARET_SYNC_DELAY_MS = 100;
         // Только настройки: расположение, сигнатура метода, регистрация и текущий
         // счётчик попаданий принадлежат целевой остановке и сюда не входят.
         private static final String[] SETTINGS = {
@@ -334,6 +336,7 @@ public class BSLEditorMenuHook implements IStartup
 
         private final BslXtextEditor editor;
         private final StyledText text;
+        private final Runnable caretSync = this::selectBreakpointAtCaret;
         private IDocument lastDocument;
         private int lastLine = -1;
 
@@ -356,23 +359,31 @@ public class BSLEditorMenuHook implements IStartup
             text.addCaretListener(event ->
             {
                 if (text.isFocusControl())
-                    hook.selectBreakpoint(event.caretOffset);
+                    hook.scheduleCaretSync();
             });
             text.addListener(SWT.FocusIn, event ->
             {
                 hook.lastLine = -1;
-                hook.selectBreakpoint(text.getCaretOffset());
+                hook.scheduleCaretSync();
             });
+            text.addListener(SWT.FocusOut, event -> text.getDisplay().timerExec(-1, hook.caretSync));
+            text.addDisposeListener(event -> text.getDisplay().timerExec(-1, hook.caretSync));
             if (text.isFocusControl())
-                hook.selectBreakpoint(text.getCaretOffset());
+                hook.scheduleCaretSync();
         }
 
-        private void selectBreakpoint(int caretOffset)
+        private void scheduleCaretSync()
         {
-            if (editor.getSite() == null)
+            text.getDisplay().timerExec(CARET_SYNC_DELAY_MS, caretSync);
+        }
+
+        private void selectBreakpointAtCaret()
+        {
+            if (text.isDisposed() || !text.isFocusControl() || editor.getSite() == null)
                 return;
             IWorkbenchPage page = editor.getSite().getPage();
-            if (page == null || !(page.findView(IDebugUIConstants.ID_BREAKPOINT_VIEW) instanceof AbstractDebugView view))
+            if (page == null || !(page.findView(IDebugUIConstants.ID_BREAKPOINT_VIEW) instanceof AbstractDebugView view)
+                    || !page.isPartVisible(view))
                 return;
             Viewer breakpoints = view.getViewer();
             if (breakpoints == null || breakpoints.getControl() == null || breakpoints.getControl().isDisposed())
@@ -381,7 +392,7 @@ public class BSLEditorMenuHook implements IStartup
 
             try
             {
-                int line = lineAtCaret(viewer, caretOffset);
+                int line = lineAtCaret(viewer, text.getCaretOffset());
                 if (line < 0)
                     return;
                 IDocument document = viewer.getDocument();
@@ -390,7 +401,7 @@ public class BSLEditorMenuHook implements IStartup
                 IBslLineBreakpoint breakpoint = findBreakpoint(viewer, line);
                 lastDocument = document;
                 lastLine = line;
-                if (breakpoint != null)
+                if (breakpoint != null && !isSelected(breakpoints.getSelection(), breakpoint))
                     breakpoints.setSelection(new StructuredSelection(breakpoint), true);
             }
             catch (BadLocationException ignored)
@@ -412,7 +423,7 @@ public class BSLEditorMenuHook implements IStartup
             {
                 int line = lineAtCaret(viewer, text.getCaretOffset());
                 IBslLineBreakpoint breakpoint = line >= 0 ? findBreakpoint(viewer, line) : null;
-                if (breakpoint != null)
+                if (breakpoint != null && !isSelected(breakpoints.getSelection(), breakpoint))
                     selectWhileViewLoads(part, breakpoints, editor, text, line, breakpoint, 0);
             }
             catch (BadLocationException ignored)
@@ -425,9 +436,7 @@ public class BSLEditorMenuHook implements IStartup
         {
             breakpoints.setSelection(new StructuredSelection(breakpoint), true);
             ISelection selection = breakpoints.getSelection();
-            boolean selected = selection instanceof IStructuredSelection structured && structured.size() == 1
-                && breakpoint.equals(structured.getFirstElement());
-            if (selected || attempt >= 20)
+            if (isSelected(selection, breakpoint) || attempt >= 20)
                 return;
             // Дерево точек загружается асинхронно. Повторяем, пока пользователь остаётся
             // на той же строке и не выбрал другую точку.
@@ -448,6 +457,12 @@ public class BSLEditorMenuHook implements IStartup
                 {
                 }
             });
+        }
+
+        private static boolean isSelected(ISelection selection, IBslLineBreakpoint breakpoint)
+        {
+            return selection instanceof IStructuredSelection structured && structured.size() == 1
+                && breakpoint.equals(structured.getFirstElement());
         }
 
         private static int lineAtCaret(ISourceViewer viewer, int caretOffset) throws BadLocationException
@@ -516,7 +531,14 @@ public class BSLEditorMenuHook implements IStartup
             IAnnotationModel model = viewer.getAnnotationModel();
             if (model == null)
                 return null;
-            var annotations = model.getAnnotationIterator();
+            IDocument document = viewer.getDocument();
+            int offset = document.getLineOffset(line);
+            int length = document.getLineLength(line);
+            // Последняя строка включает позицию в конце документа, даже если строка пустая.
+            if (line == document.getNumberOfLines() - 1)
+                length++;
+            var annotations = model instanceof IAnnotationModelExtension2 range
+                ? range.getAnnotationIterator(offset, length, false, true) : model.getAnnotationIterator();
             while (annotations.hasNext())
             {
                 var annotation = annotations.next();
@@ -524,7 +546,7 @@ public class BSLEditorMenuHook implements IStartup
                     continue;
                 Position position = model.getPosition(annotation);
                 if (position == null || position.isDeleted()
-                        || viewer.getDocument().getLineOfOffset(position.getOffset()) != line)
+                        || position.getOffset() < offset || position.getOffset() >= offset + length)
                     continue;
                 IBreakpoint breakpoint = DebugPlugin.getDefault().getBreakpointManager()
                     .getBreakpoint(markerAnnotation.getMarker());
