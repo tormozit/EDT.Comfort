@@ -67,6 +67,8 @@ import com._1c.g5.v8.dt.bsl.model.BinaryOperation;
 import com._1c.g5.v8.dt.bsl.model.BslContextDefMethod;
 import com._1c.g5.v8.dt.bsl.model.BslContextDefMockProperty;
 import com._1c.g5.v8.dt.bsl.model.BslDerivedPropertySource;
+import com._1c.g5.v8.dt.bsl.model.Conditional;
+import com._1c.g5.v8.dt.bsl.model.IfStatement;
 import com._1c.g5.v8.dt.bsl.model.BslFactory;
 import com._1c.g5.v8.dt.bsl.model.DeclareStatement;
 import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
@@ -104,6 +106,7 @@ import com._1c.g5.v8.dt.core.platform.IBmModelManager;
 import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
 import com._1c.g5.v8.dt.form.model.Form;
 import com._1c.g5.v8.dt.mcore.ContextDef;
+import com._1c.g5.v8.dt.mcore.ContextDefWithRefItem;
 import com._1c.g5.v8.dt.mcore.DerivedProperty;
 import com._1c.g5.v8.dt.mcore.Environmental;
 import com._1c.g5.v8.dt.mcore.McoreFactory;
@@ -3773,7 +3776,7 @@ public final class BslStructureInsertCommentTypes
     /**
      * ИР: СобратьДинамическиеСвойстваОбъекта, ветка таблицы/дерева значений:
      * Колонки.Ссылка.Имя = "Начало" и Колонки[Индекс].Имя = НовоеИмя.
-     * Как в ИР, собираем новые имена накопительно, не удаляя исходных.
+     * Безусловное переименование переносит свойство, а повторное добавление под старым именем создаёт новое.
      */
     private static final class ColumnRenames
     {
@@ -3887,7 +3890,8 @@ public final class BslStructureInsertCommentTypes
 
         private record CallIndexKey(Module module) {}
         private record ReturnIndexKey(Method method) {}
-        private record Rename(SimpleStatement statement, String name, String oldName) {}
+        private record ColumnChange(EObject source, String name, String oldName, boolean keepOriginal) {}
+        private record Branch(IfStatement statement, Conditional arm) {}
 
         /**
          * Вызовы модуля по имени метода, без учёта регистра, в порядке текста. Без индекса каждый
@@ -3929,9 +3933,7 @@ public final class BslStructureInsertCommentTypes
             if (method == null || method.eResource() == null)
                 return types;
             Method owner = method;
-            StatementPlan plan = BOUND_PLANS.get(new StatementPlanKey(owner), owner.eResource(),
-                () -> new StatementPlan(PLANS.get(owner, owner.eResource(),
-                    () -> EcoreUtil2.getAllContentsOfType(owner, SimpleStatement.class))));
+            StatementPlan plan = statementPlan(owner);
             int from = 0;
             SimpleStatement assignment = null;
             for (SimpleStatement statement : plan.assignments.getOrDefault(variable, List.of()))
@@ -3946,8 +3948,10 @@ public final class BslStructureInsertCommentTypes
             types = assignment == null && variable instanceof com._1c.g5.v8.dt.bsl.model.FormalParam param
                 ? callerRenames(types, param, owner, environments)
                 : calleeRenames(types, assignment, environments);
-            List<Rename> renames = new ArrayList<>();
-            for (SimpleStatement statement : plan.renames.getOrDefault(variable, List.of()))
+            List<ColumnChange> changes = new ArrayList<>();
+            Map<List<Branch>, Set<String>> releasedByBranch = new java.util.HashMap<>();
+            List<Branch> readPath = null;
+            for (SimpleStatement statement : plan.columnChanges.getOrDefault(variable, List.of()))
             {
                 int position = end(statement);
                 if (position <= from || position > offset)
@@ -3955,23 +3959,47 @@ public final class BslStructureInsertCommentTypes
                 Environmental environment = EcoreUtil2.getContainerOfType(statement, Environmental.class);
                 if (environment == null || !environment.environments().containsAny(environments))
                     continue;
+                List<Branch> path = branchPath(statement, owner);
+                if (!path.isEmpty() && readPath == null)
+                    readPath = branchPathAt(owner, offset);
+                if (!path.isEmpty() && conflicts(path, readPath))
+                    continue;
+                boolean supported = outsideLoopsAndTry(statement, owner);
+                boolean keepOriginal = !supported || !path.isEmpty() && (readPath.size() < path.size()
+                    || !readPath.subList(0, path.size()).equals(path));
+                Set<String> released = supported ? releasedByBranch.computeIfAbsent(path,
+                    key -> new java.util.TreeSet<>(String.CASE_INSENSITIVE_ORDER)) : null;
+                Invocation call = columnAddition(statement);
+                if (call != null)
+                {
+                    String name = insertedKey(call);
+                    if (name != null && released != null && released.remove(name))
+                        changes.add(new ColumnChange(call, name, null, keepOriginal));
+                    continue;
+                }
                 String name = stringValue(statement.getRight(), plan, environments);
-                if (name != null && IDENTIFIER.matcher(name).matches())
-                    renames.add(new Rename(statement, name,
-                        unconditional(statement, owner) ? oldName(statement.getLeft()) : null));
+                if (name == null || !IDENTIFIER.matcher(name).matches())
+                    continue;
+                String oldName = oldName(statement.getLeft());
+                if (oldName != null && released != null)
+                {
+                    released.add(oldName);
+                    released.remove(name);
+                }
+                changes.add(new ColumnChange(statement.getRight(), name, oldName, keepOriginal));
             }
-            if (renames.isEmpty())
+            if (changes.isEmpty())
                 return types;
             List<TypeItem> result = new ArrayList<>(types.size());
             for (TypeItem item : types)
             {
                 Type copy = null;
                 if (isTable(item))
-                    for (Rename rename : renames)
+                    for (ColumnChange change : changes)
                     {
                         if (copy == null)
                             copy = EcoreUtil2.cloneWithProxies((Type)EcoreUtil.resolve(item, variable));
-                        add(copy, rename.name(), rename.oldName(), rename.statement(), owner);
+                        applyChange(copy, change, owner);
                     }
                 result.add(copy == null ? item : copy);
             }
@@ -3984,14 +4012,27 @@ public final class BslStructureInsertCommentTypes
             return item instanceof Type && ("ValueTable".equals(name) || "ValueTree".equals(name)); //$NON-NLS-1$ //$NON-NLS-2$
         }
 
-        /** Строго одно обращение к колонке после Колонки; произвольные свойства Имя не подходят. */
+        private static StatementPlan statementPlan(Method method)
+        {
+            return BOUND_PLANS.get(new StatementPlanKey(method), method.eResource(),
+                () -> new StatementPlan(PLANS.get(method, method.eResource(),
+                    () -> EcoreUtil2.getAllContentsOfType(method, SimpleStatement.class))));
+        }
+
+        private static boolean hasRenameBefore(Method method, Expression collection, int offset)
+        {
+            Variable variable = collection instanceof StaticFeatureAccess ? sourceVariable(collection) : null;
+            return variable != null && statementPlan(method).columnChanges.getOrDefault(variable, List.of()).stream()
+                .anyMatch(statement -> end(statement) <= offset && columnAddition(statement) == null);
+        }
+
         private record StatementPlanKey(Method method) {}
 
-        /** Разрешение ссылок и поиск переименований — один раз на метод, а не для каждого значения. */
+        /** Переименования и последующие добавления по переменной в порядке операторов. */
         private static final class StatementPlan
         {
             final java.util.Map<Variable, List<SimpleStatement>> assignments = new java.util.IdentityHashMap<>();
-            final java.util.Map<Variable, List<SimpleStatement>> renames = new java.util.IdentityHashMap<>();
+            final java.util.Map<Variable, List<SimpleStatement>> columnChanges = new java.util.IdentityHashMap<>();
 
             StatementPlan(List<SimpleStatement> statements)
             {
@@ -4005,11 +4046,31 @@ public final class BslStructureInsertCommentTypes
                     }
                     Variable renamed = renameVariable(statement.getLeft());
                     if (renamed != null)
-                        renames.computeIfAbsent(renamed, key -> new ArrayList<>()).add(statement);
+                        columnChanges.computeIfAbsent(renamed, key -> new ArrayList<>()).add(statement);
+                    else
+                    {
+                        Invocation addition = columnAddition(statement);
+                        if (addition == null)
+                            continue;
+                        var access = (DynamicFeatureAccess)addition.getMethodAccess();
+                        List<SimpleStatement> changes = columnChanges.get(columnVariable(access.getSource()));
+                        if (changes != null)
+                            changes.add(statement);
+                    }
                 }
             }
         }
 
+        private static Invocation columnAddition(SimpleStatement statement)
+        {
+            Expression expression = statement.getRight() == null ? statement.getLeft() : statement.getRight();
+            return expression instanceof Invocation call && call.getMethodAccess() instanceof DynamicFeatureAccess access
+                && isColumnCollection(access.getSource()) && (isInsert(access.getName())
+                    || "Добавить".equalsIgnoreCase(access.getName()) || "Add".equalsIgnoreCase(access.getName())) //$NON-NLS-1$ //$NON-NLS-2$
+                ? call : null;
+        }
+
+        /** Строго одно обращение к колонке после Колонки; произвольные свойства Имя не подходят. */
         private static Variable renameVariable(Expression expression)
         {
             if (!(expression instanceof DynamicFeatureAccess name)
@@ -4019,11 +4080,14 @@ public final class BslStructureInsertCommentTypes
                 : name.getSource() instanceof IndexAccess index ? index.getSource()
                 : name.getSource() instanceof Invocation call && isColumnFind(call)
                     ? ((DynamicFeatureAccess)call.getMethodAccess()).getSource() : null;
-            if (!(collection instanceof DynamicFeatureAccess columns)
-                || !("Колонки".equalsIgnoreCase(columns.getName()) || "Columns".equalsIgnoreCase(columns.getName())) //$NON-NLS-1$ //$NON-NLS-2$
-                || !(columns.getSource() instanceof StaticFeatureAccess))
-                return null;
-            return sourceVariable(columns.getSource());
+            return columnVariable(collection);
+        }
+
+        private static Variable columnVariable(Expression collection)
+        {
+            return isColumnCollection(collection)
+                && ((DynamicFeatureAccess)collection).getSource() instanceof StaticFeatureAccess access
+                ? sourceVariable(access) : null;
         }
 
         private static boolean isColumnFind(Invocation call)
@@ -4033,17 +4097,42 @@ public final class BslStructureInsertCommentTypes
                 && call.getParams().size() == 1;
         }
 
-        /** Грубо и быстро: не вложено ни в ветвление, ни в цикл, ни в Попытку, ни в #Если. */
-        private static boolean unconditional(EObject statement, Method method)
+        private static boolean outsideLoopsAndTry(EObject statement, Method method)
         {
             for (EObject container = statement.eContainer(); container != null && container != method;
                 container = container.eContainer())
-                if (container instanceof com._1c.g5.v8.dt.bsl.model.IfStatement
-                    || container instanceof com._1c.g5.v8.dt.bsl.model.LoopStatement
+                if (container instanceof com._1c.g5.v8.dt.bsl.model.LoopStatement
                     || container instanceof com._1c.g5.v8.dt.bsl.model.TryExceptStatement
                     || container instanceof com._1c.g5.v8.dt.bsl.model.IfPreprocessor)
                     return false;
             return true;
+        }
+
+        /** Операторы «Иначе» лежат прямо в IfStatement, у остальных веток есть свой Conditional. */
+        private static List<Branch> branchPath(EObject object, Method method)
+        {
+            List<Branch> path = new ArrayList<>();
+            for (EObject child = object; child != null && child != method; child = child.eContainer())
+                if (child.eContainer() instanceof IfStatement statement)
+                    path.add(new Branch(statement, child instanceof Conditional arm ? arm : null));
+            java.util.Collections.reverse(path);
+            return path;
+        }
+
+        private static List<Branch> branchPathAt(Method method, int offset)
+        {
+            ICompositeNode node = NodeModelUtils.findActualNodeFor(method);
+            ILeafNode leaf = node == null ? null : BslNodeLookup.leafAt(node, offset);
+            return leaf == null ? List.of() : branchPath(NodeModelUtils.findActualSemanticObjectFor(leaf), method);
+        }
+
+        private static boolean conflicts(List<Branch> mutationPath, List<Branch> readPath)
+        {
+            for (Branch mutation : mutationPath)
+                for (Branch read : readPath)
+                    if (mutation.statement() == read.statement() && mutation.arm() != read.arm())
+                        return true;
+            return false;
         }
 
         /** Прежнее имя колонки: Колонки.Имя.Имя или Колонки["Имя"].Имя; иначе {@code null}. */
@@ -4136,14 +4225,20 @@ public final class BslStructureInsertCommentTypes
             return def;
         }
 
-        /** {@code oldName} — безусловное переименование: свойство прежнего имени переименовываем на месте. */
-        private static void add(Type table, String name, String oldName, SimpleStatement statement, Method method)
+        private static TypeContainer rows(Type table)
+        {
+            return "ValueTree".equals(McoreUtil.getTypeName(table)) //$NON-NLS-1$
+                ? ValueTreeDynamicContextDefProvider.getValueTreeCollectionElementType(table)
+                : table.getCollectionElementTypes();
+        }
+
+        private static void applyChange(Type table, ColumnChange change, Method method)
         {
             boolean tree = "ValueTree".equals(McoreUtil.getTypeName(table)); //$NON-NLS-1$
-            TypeContainer rows = tree ? ValueTreeDynamicContextDefProvider.getValueTreeCollectionElementType(table)
-                : table.getCollectionElementTypes();
+            TypeContainer rows = rows(table);
             TypeContainer columns = tree ? ValueTreeDynamicContextDefProvider.getColumnCollectionType(table)
                 : ValueTableDynamicContextDefProvider.getColumnCollectionType(table);
+            Invocation addition = change.source() instanceof Invocation call ? call : null;
             if (rows == null || columns == null)
                 return;
             // У копии платформенной таблицы строка и коллекция колонок — ссылки на общие типы платформы:
@@ -4158,36 +4253,134 @@ public final class BslStructureInsertCommentTypes
             });
             if (rows == null || columns == null)
                 return;
+            String name = change.name();
+            String oldName = change.oldName();
+            boolean keepOriginal = change.keepOriginal();
+            EObject source = addition == null ? change.source() : insertedKeyLiteral(addition);
+            List<TypeItem> valueTypes = addition == null ? List.of() : addedColumnTypes(addition);
             for (TypeItem row : rows.allTypes())
-                if (row instanceof Type type && !renameProperty(table, type, oldName, name))
-                    addProperty(type, name, statement, method, true, List.of());
-            Collection<TypeItem> columnTypes = TypeSystemUtil.getCollectionElementTypes(columns.allTypes(), statement);
+                if (row instanceof Type type && !renameProperty(type, oldName, name, source, method, keepOriginal))
+                    addProperty(type, name, source, method, true, valueTypes, addition != null, keepOriginal);
+            Collection<TypeItem> columnTypes = TypeSystemUtil.getCollectionElementTypes(columns.allTypes(), source);
             for (TypeItem column : columns.allTypes())
-                if (column instanceof Type type && !renameProperty(table, type, oldName, name))
-                    addProperty(type, name, statement, method, false, columnTypes == null ? List.of() : columnTypes);
+                if (column instanceof Type type && !renameProperty(type, oldName, name, source, method, keepOriginal))
+                    addProperty(type, name, source, method, false, columnTypes == null ? List.of() : columnTypes,
+                        addition != null, keepOriginal);
         }
 
-        /** Только свойство внутри копии таблицы: общий тип EDT менять нельзя. */
-        private static boolean renameProperty(Type table, Type type, String oldName, String name)
+        /** ОписаниеТипов в повторном добавлении разбираем так же, как при первом добавлении в EDT. */
+        private static List<TypeItem> addedColumnTypes(Invocation call)
+        {
+            int index = isInsert(call.getMethodAccess().getName()) ? 2 : 1;
+            if (call.getParams().size() <= index
+                || call.getParams().get(index) instanceof com._1c.g5.v8.dt.bsl.model.EmptyExpression)
+            {
+                XtextResource resource = (XtextResource)call.eResource();
+                var versions = resource.getResourceServiceProvider().get(IRuntimeVersionSupport.class);
+                Version version = versions == null ? Version.LATEST : versions.getRuntimeVersionOrDefault(call, Version.LATEST);
+                var platform = IEObjectProvider.Registry.INSTANCE.get(McorePackage.Literals.TYPE_ITEM, version);
+                return platform != null && platform.getProxy("Arbitrary") instanceof TypeItem arbitrary //$NON-NLS-1$
+                    ? List.of(arbitrary) : List.of();
+            }
+            if (!(call.getParams().get(index) instanceof OperatorStyleCreator creator)
+                || creator.getType() == null || !"TypeDescription".equals(McoreUtil.getTypeName(creator.getType())) //$NON-NLS-1$
+                || creator.getParams().isEmpty() || !(creator.getParams().get(0) instanceof StringLiteral literal))
+                return List.of();
+            List<TypeItem> types = new ArrayList<>();
+            for (String line : literal.lines(false))
+                for (var part : BslCommentUtils.split(line, ",")) //$NON-NLS-1$
+                {
+                    String name = BslCommentUtils.trim(part.getFirst()).getFirst();
+                    if (!name.isEmpty())
+                    {
+                        TypeItem type = TypeOfBranchNarrowing.typeByName(literal, name);
+                        if (type != null)
+                            types.add(type);
+                    }
+                }
+            return types;
+        }
+
+        private static boolean renameProperty(Type type, String oldName, String name, EObject definition, Method method,
+            boolean keepOriginal)
         {
             if (oldName == null || type.getContextDef() == null)
                 return false;
-            for (com._1c.g5.v8.dt.mcore.Property property : type.getContextDef().getProperties())
-                if ((oldName.equalsIgnoreCase(property.getName()) || oldName.equalsIgnoreCase(property.getNameRu()))
-                    && EcoreUtil.isAncestor(table, property))
-                {
-                    property.setName(name);
-                    property.setNameRu(name);
-                    return true;
-                }
-            return false;
+            List<Property> matches = columnProperties(type, oldName).stream()
+                .filter(property -> !declaredAfter(property, definition, method)).toList();
+            if (matches.isEmpty())
+                return false;
+            Property original = matches.stream().filter(property -> !property.getTypes().isEmpty())
+                .findFirst().orElse(matches.get(0));
+            Property renamed = EcoreUtil2.cloneWithProxies(original);
+            renamed.setName(name);
+            renamed.setNameRu(name);
+            List<TypeItem> types = new ArrayList<>();
+            for (Property property : matches)
+                types.addAll(property.getTypes());
+            List<Property> replaced = new ArrayList<>(columnProperties(type, name));
+            if (keepOriginal)
+                for (Property existing : replaced)
+                    types.addAll(existing.getTypes());
+            else if (!name.equalsIgnoreCase(oldName))
+                replaced.addAll(matches);
+            setColumnTypes(renamed, types);
+            putColumnProperty(type, replaced, renamed);
+            return true;
         }
 
-        private static void addProperty(Type type, String name, SimpleStatement statement, Method method,
-            boolean writable, Collection<TypeItem> valueTypes)
+        /** Свойство из более позднего добавления уже относится к другой колонке. */
+        private static boolean declaredAfter(Property property, EObject definition, Method method)
         {
-            if (type.getContextDef() == null || type.getContextDef().allProperties().stream()
-                .anyMatch(property -> name.equalsIgnoreCase(property.getName()) || name.equalsIgnoreCase(property.getNameRu())))
+            if (!(property instanceof DerivedProperty derived)
+                || !(derived.getSource() instanceof BslDerivedPropertySource source)
+                || method.getName() == null || !method.getName().equalsIgnoreCase(source.getMethodName()))
+                return false;
+            Module module = EcoreUtil2.getContainerOfType(method, Module.class);
+            ICompositeNode node = NodeModelUtils.findActualNodeFor(method);
+            return module != null && node != null && (java.util.Objects.equals(module.getUniqueName(), source.getModuleUri())
+                || method.eResource().getURI().toString().equals(source.getModuleUri()))
+                && source.getLocalOffset() > end(definition) - node.getTotalOffset();
+        }
+
+        private static List<Property> columnProperties(Type type, String name)
+        {
+            return type.getContextDef().allProperties().stream()
+                .filter(property -> name.equalsIgnoreCase(property.getName()) || name.equalsIgnoreCase(property.getNameRu()))
+                .toList();
+        }
+
+        private static void putColumnProperty(Type type, List<Property> replaced, Property property)
+        {
+            ContextDef context = type.getContextDef();
+            if (replaced.stream().allMatch(old -> old.eContainer() == context))
+            {
+                context.getProperties().removeAll(replaced);
+                context.getProperties().add(property);
+                return;
+            }
+            // Ссылочные свойства могут принадлежать общей модели EDT. Собираем контекст копии
+            // без вытесненных свойств, сохраняя принадлежность остальных членов.
+            ContextDefWithRefItem replacement = McoreFactory.eINSTANCE.createContextDefWithRefItem();
+            replacement.setEnvironments(context.getEnvironments());
+            replacement.getRefMethods().addAll(context.allMethods().stream()
+                .filter(method -> method.eContainer() != context).toList());
+            replacement.getRefProperties().addAll(context.allProperties().stream()
+                .filter(old -> old.eContainer() != context && !replaced.contains(old)).toList());
+            replacement.getMethods().addAll(new ArrayList<>(context.getMethods()));
+            replacement.getProperties().addAll(context.getProperties().stream()
+                .filter(old -> !replaced.contains(old)).toList());
+            replacement.getProperties().add(property);
+            type.setContextDef(replacement);
+        }
+
+        private static void addProperty(Type type, String name, EObject definition, Method method,
+            boolean writable, Collection<TypeItem> valueTypes, boolean replace, boolean keepOriginal)
+        {
+            if (type.getContextDef() == null)
+                return;
+            List<Property> existing = columnProperties(type, name);
+            if (!replace && !existing.isEmpty())
                 return;
             DerivedProperty property = McoreFactory.eINSTANCE.createDerivedProperty();
             property.setName(name);
@@ -4195,16 +4388,27 @@ public final class BslStructureInsertCommentTypes
             property.setReadable(true);
             property.setWritable(writable);
             property.setEnvironments(Environments.ALL);
-            TypeContainerRef container = McoreFactory.eINSTANCE.createTypeContainerRef();
-            container.getTypes().addAll(valueTypes);
-            property.setTypeContainer(container);
+            List<TypeItem> types = new ArrayList<>();
+            if (keepOriginal)
+                for (Property previous : existing)
+                    types.addAll(previous.getTypes());
+            types.addAll(valueTypes);
+            setColumnTypes(property, types);
             BslDerivedPropertySource source = BslFactory.eINSTANCE.createBslDerivedPropertySource();
             source.setMethodName(method.getName());
             source.setModuleUri(EcoreUtil.getURI(method.eResource().getContents().get(0)).trimFragment().toString());
-            source.setLocalOffset(NodeModelUtils.findActualNodeFor(statement.getRight()).getOffset()
+            source.setLocalOffset(NodeModelUtils.findActualNodeFor(definition).getOffset()
                 - NodeModelUtils.findActualNodeFor(method).getTotalOffset());
             property.setSource(source);
-            type.getContextDef().getProperties().add(property);
+            putColumnProperty(type, existing, property);
+        }
+
+        private static void setColumnTypes(Property property, List<TypeItem> types)
+        {
+            dropRepeatedTypes(types);
+            TypeContainerRef container = McoreFactory.eINSTANCE.createTypeContainerRef();
+            container.getTypes().addAll(types);
+            property.setTypeContainer(container);
         }
     }
 
@@ -5752,10 +5956,25 @@ public final class BslStructureInsertCommentTypes
                     continue;
                 List<TypeItem> elements = new ArrayList<>();
                 List<TypeItem> otherElements = new ArrayList<>();
-                boolean refinedStructure = false;
+                boolean refinedElements = false;
+                Method method = EcoreUtil2.getContainerOfType(loop, Method.class);
+                boolean renamedColumns = method != null
+                    && ColumnRenames.hasRenameBefore(method, loop.getCollection(), collectionNode.getOffset());
                 for (TypeItem item : computer.computeTypes(loop.getCollection(), environments))
                 {
-                    if (!(item instanceof Type collection) || collection.getCollectionElementTypes() == null)
+                    if (!(item instanceof Type collection))
+                        continue;
+                    if (renamedColumns && ColumnRenames.isTable(collection))
+                    {
+                        TypeContainer rows = ColumnRenames.rows(collection);
+                        if (rows != null && !rows.allTypes().isEmpty())
+                        {
+                            elements.addAll(rows.allTypes());
+                            refinedElements = true;
+                        }
+                        continue;
+                    }
+                    if (collection.getCollectionElementTypes() == null)
                         continue;
                     List<TypeItem> refined = isStructure(collection)
                         ? structureElements(collection, loop.getCollection(), environments, computer::computeTypes)
@@ -5763,14 +5982,14 @@ public final class BslStructureInsertCommentTypes
                     if (!refined.isEmpty())
                     {
                         elements.addAll(refined);
-                        refinedStructure = true;
+                        refinedElements = true;
                     }
                     else if (supports(collection))
                         elements.addAll(collection.getCollectionElementTypes().allTypes());
                     else
                         otherElements.addAll(collection.getCollectionElementTypes().allTypes());
                 }
-                if (refinedStructure)
+                if (refinedElements)
                     elements.addAll(otherElements);
                 if (!elements.isEmpty())
                     return elements;

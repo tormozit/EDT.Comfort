@@ -25,6 +25,7 @@ import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.jface.dialogs.MessageDialog;
 import org.eclipse.xtext.nodemodel.INode;
+import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.scoping.IScope;
 import org.eclipse.xtext.naming.QualifiedName;
 import org.eclipse.swt.widgets.Shell;
@@ -46,6 +47,7 @@ import com._1c.g5.v8.dt.bsl.documentation.comment.BslDocumentationComment.Return
 import com._1c.g5.v8.dt.bsl.documentation.comment.TypeSection;
 import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.Block;
+import com._1c.g5.v8.dt.bsl.model.BinaryExpression;
 import com._1c.g5.v8.dt.bsl.model.BinaryOperation;
 import com._1c.g5.v8.dt.bsl.model.BinaryPreprocessorExpression;
 import com._1c.g5.v8.dt.bsl.model.BracketPreprocessorExpression;
@@ -2931,6 +2933,63 @@ public final class BslDocCommentComputedTypes
     }
 
     /**
+     * В правом операнде «Или» равенство из левого операнда ложно. Используем штатное
+     * исключение типа EDT и переносим положительное состояние к началу ветки «Тогда».
+     */
+    public static int beforePredicateTypeState(Object creator, Object rawFeature, Environmental environment,
+        List<TypeItem> types, int offset, int branchOffset, TypeSystemMode mode)
+    {
+        if (offset >= branchOffset || !(rawFeature instanceof StaticFeatureAccess feature)
+            || feature.eContainer() == null
+            || !(feature.eContainer().eContainer() instanceof BinaryExpression comparison)
+            || comparison.getOperation() != BinaryOperation.EQ
+            || !(comparison.eContainer() instanceof BinaryExpression firstOr)
+            || firstOr.getOperation() != BinaryOperation.OR || firstOr.getLeft() != comparison)
+            return offset;
+
+        BinaryExpression predicate = firstOr;
+        while (predicate.eContainer() instanceof BinaryExpression outer
+            && outer.getOperation() == BinaryOperation.OR && outer.getLeft() == predicate)
+            predicate = outer;
+        if (!(predicate.eContainer() instanceof Conditional branch) || branch.getPredicate() != predicate
+            || !(branch.eContainer() instanceof IfStatement statement))
+            return offset;
+
+        try
+        {
+            INode right = firstOr.getRight() == null ? null : NodeModelUtils.findActualNodeFor(firstOr.getRight());
+            INode before = NodeModelUtils.findActualNodeFor(statement);
+            if (right == null || before == null || right.getOffset() <= offset || right.getOffset() >= branchOffset)
+                return offset;
+            java.util.Set<String> excluded = new java.util.HashSet<>();
+            for (TypeItem item : types)
+            {
+                String name = McoreUtil.getTypeName(item);
+                if (name != null && !name.isEmpty())
+                    excluded.add(name);
+            }
+            Object found = Global.invoke(CreatorTreeState.class, "getVariableByFeature", feature,
+                environment.environments());
+            if (excluded.isEmpty() || !(found instanceof List<?> variables) || variables.isEmpty())
+                return offset;
+
+            int rightOffset = right.getOffset();
+            boolean applied = true;
+            for (Object candidate : variables)
+            {
+                VariableTypeStateProvider provider = TypeSystemUtil.getOrInitVariableProvider((Variable)candidate, mode);
+                applied &= Global.invokeVoid(creator, "createSkipTypesByPredicate", before.getTotalOffset() - 1,
+                    rightOffset, rightOffset, excluded, provider);
+            }
+            return applied ? branchOffset : offset;
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+            return offset;
+        }
+    }
+
+    /**
      * Инструментализация {@code CreatorTreeState}: начальные состояния неявных переменных; в хвост
      * {@code isReplaceTypesByDocumentationComment} добавляется наш ответ, который умеет
      * отменить замещение при знаке {@code ^} в боковом комментарии.
@@ -2950,6 +3009,35 @@ public final class BslDocCommentComputedTypes
                 String signature, String[] exceptions)
             {
                 MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                String creator = TARGET_CREATOR.replace('.', '/');
+                String predicateInfo = creator + "$PredicateTypeInformation";
+                if (mv != null && "createTypeStateByPredicate".equals(name)
+                    && ("(Lcom/_1c/g5/v8/dt/mcore/Environmental;L" + predicateInfo
+                        + ";Ljava/util/List;II)V").equals(descriptor))
+                    return new MethodVisitor(Opcodes.ASM9, mv)
+                    {
+                        @Override
+                        public void visitCode()
+                        {
+                            super.visitCode();
+                            visitVarInsn(Opcodes.ALOAD, 0);
+                            visitVarInsn(Opcodes.ALOAD, 2);
+                            visitMethodInsn(Opcodes.INVOKEVIRTUAL, predicateInfo, "getFeatureAccess",
+                                "()Lcom/_1c/g5/v8/dt/bsl/model/StaticFeatureAccess;", false);
+                            visitVarInsn(Opcodes.ALOAD, 1);
+                            visitVarInsn(Opcodes.ALOAD, 3);
+                            visitVarInsn(Opcodes.ILOAD, 4);
+                            visitVarInsn(Opcodes.ILOAD, 5);
+                            visitVarInsn(Opcodes.ALOAD, 0);
+                            String mode = "Lcom/_1c/g5/v8/dt/bsl/model/typesytem/TypeSystemMode;";
+                            visitFieldInsn(Opcodes.GETFIELD, creator, "mode", mode);
+                            visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL, "beforePredicateTypeState",
+                                "(Ljava/lang/Object;Ljava/lang/Object;Lcom/_1c/g5/v8/dt/mcore/Environmental;"
+                                    + "Ljava/util/List;II" + mode + ")I", false);
+                            visitVarInsn(Opcodes.ISTORE, 4);
+                            touched.set(true);
+                        }
+                    };
                 if (mv != null && "computeVariableStateInTreeStatement".equals(name)
                     && ("(Lcom/_1c/g5/v8/dt/bsl/typesystem/util/TypeSystemUtil$TreeStatementPosition;"
                         + "Ljava/util/Set;Lcom/_1c/g5/v8/dt/mcore/util/Environments;)V").equals(descriptor))
@@ -3061,7 +3149,6 @@ public final class BslDocCommentComputedTypes
                         {
                             if (opcode == Opcodes.RETURN)
                             {
-                                String creator = TARGET_CREATOR.replace('.', '/');
                                 String[] fields = { "block", "typeScope", "ownerComputerService", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                                     "mode", "blockNode", "allComputedState" }; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                                 String[] types = { "Lcom/_1c/g5/v8/dt/bsl/model/Block;", //$NON-NLS-1$

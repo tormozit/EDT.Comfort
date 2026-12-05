@@ -66,6 +66,7 @@ public final class BslExpectedTypeQuickFix
             + "при необходимости создаётся боковой комментарий.";
 
     private static final String CHECK_ID = ComfortCheckIds.BSL_VALUE_TYPE;
+    private static final String LOG_TOPIC = "expected-type-quick-fix"; //$NON-NLS-1$
     private static final String CHECK_BUNDLE = "tormozit.comfort.checks"; //$NON-NLS-1$
     private static final String FIX_MODEL_BUNDLE = "com.e1c.g5.v8.dt.bsl.check"; //$NON-NLS-1$
     private static final String FIX_MODEL_API =
@@ -110,12 +111,19 @@ public final class BslExpectedTypeQuickFix
             return null;
         try
         {
-            return ContentAssistSessionReloader.readOnlyPeekAst(xtext,
-                resource -> resource != null && isThisCheck(issue, resource) ? locate(issue, resource) : null);
+            return ContentAssistSessionReloader.readOnlyPeekAst(xtext, resource ->
+            {
+                if (resource == null || !isThisCheck(issue, resource))
+                    return null;
+                Target target = locate(issue, resource);
+                Global.tempLog(LOG_TOPIC, "problem=" + issue.getUriToProblem() + " offset=" + issue.getOffset()
+                    + " target=" + (target == null ? null : target.uri() + "@" + target.offset() + "+" + target.length()));
+                return target;
+            });
         }
         catch (RuntimeException e)
         {
-            // Документ или аннотация уже недоступны — исправление не предлагается.
+            Global.tempLog(LOG_TOPIC, "problem=" + issue.getUriToProblem() + " error=" + e);
             return null;
         }
     }
@@ -347,7 +355,7 @@ public final class BslExpectedTypeQuickFix
         }
     }
 
-    /** Диапазон явного типа в комментарии параметра; пусто, если тип в модуле не задан. */
+    /** Диапазон типа или ссылки на него в комментарии параметра. */
     private static Target commentTarget(Method method, FormalParam parameter)
     {
         Module module = EcoreUtil2.getContainerOfType(method, Module.class);
@@ -387,9 +395,31 @@ public final class BslExpectedTypeQuickFix
                 names.append(name);
             }
         }
-        if (end < 0)
+        if (end >= 0)
+            return new Target(EcoreUtil.getURI(method), start, end - start, names.toString());
+
+        int line = definition.getLineNumber();
+        if (lines == null || line < 0 || line >= lines.length)
             return null;
-        return new Target(EcoreUtil.getURI(method), start, end - start, names.toString());
+        String name = definition.getName();
+        int nameStart = methodNode.getTotalOffset() + lines[line] + definition.getNameOffset();
+        if (!source.regionMatches(true, nameStart, name, 0, name.length()))
+        {
+            Global.tempLog(LOG_TOPIC, "parameter=" + name + " line=" + line + " nameOffset=" + nameStart
+                + " nameMatches=false");
+            return null;
+        }
+        int nameEnd = nameStart + name.length();
+        int lineEnd = source.indexOf('\n', nameEnd);
+        if (lineEnd < 0)
+            lineEnd = source.length();
+        var link = DeclareExpressionTypeHandler.linkTypeEdit(source.substring(nameEnd, lineEnd), nameEnd);
+        Global.tempLog(LOG_TOPIC, "parameter=" + name + " line=" + line + " nameOffset=" + nameStart
+            + " linkOffset=" + (link == null ? -1 : link.selection()));
+        if (link == null)
+            return null;
+        String text = source.substring(link.selection(), link.selection() + link.length());
+        return new Target(EcoreUtil.getURI(method), link.selection(), link.length(), text);
     }
 
     private static final class Proposal implements ICompletionProposal

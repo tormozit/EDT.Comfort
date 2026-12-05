@@ -88,6 +88,33 @@ public final class DeclareExpressionTypeHandler
         }
     }
 
+    /**
+     * Тип, заданный ссылкой «см. Цель» сразу после имени параметра. Выделяем ссылку целиком.
+     * suffix — остаток строки после имени параметра, offset — начало этого остатка в документе.
+     */
+    static Edit linkTypeEdit(String suffix, int offset)
+    {
+        int pos = 0;
+        while (pos < suffix.length() && (suffix.charAt(pos) == '-' || suffix.charAt(pos) == '['
+            || Character.isWhitespace(suffix.charAt(pos))))
+            pos++;
+        String rest = suffix.substring(pos);
+        String lower = rest.toLowerCase(java.util.Locale.ROOT);
+        int keyword = lower.startsWith("см.") ? 3 : lower.startsWith("see ") ? 4 : 0;
+        if (keyword == 0)
+            return null;
+        int end = keyword;
+        while (end < rest.length() && Character.isWhitespace(rest.charAt(end)))
+            end++;
+        int targetStart = end;
+        while (end < rest.length() && !Character.isWhitespace(rest.charAt(end)) && rest.charAt(end) != ']'
+            && rest.charAt(end) != ',')
+            end++;
+        if (end == targetStart)
+            return null;
+        return new Edit(0, "", offset + pos, end);
+    }
+
     public static void declareExpressionType(BslXtextEditor editor)
     {
         if (editor == null)
@@ -556,7 +583,7 @@ public final class DeclareExpressionTypeHandler
                     int limit = line.getOffset() + line.getLength();
                     while (offset < limit && Character.isWhitespace(document.getChar(offset)))
                         offset++;
-                    Edit link = linkTypeEdit(document, offset, limit);
+                    Edit link = linkTypeEdit(document.get(offset, limit - offset), offset);
                     if (link != null)
                         return link;
                     if (!old)
@@ -649,33 +676,6 @@ public final class DeclareExpressionTypeHandler
                 selection++;
             }
             return new Edit(end, text, selection, 0);
-        }
-
-        /**
-         * Тип, заданный ссылкой «см. Цель» сразу после имени параметра: у поля нет своей TypeSection,
-         * поэтому он не виден через {@link #targetType}. Выделяем ссылку целиком как старый тип.
-         */
-        private static Edit linkTypeEdit(IDocument document, int offset, int limit) throws BadLocationException
-        {
-            int pos = offset;
-            while (pos < limit && (document.getChar(pos) == '-' || document.getChar(pos) == '['
-                || Character.isWhitespace(document.getChar(pos))))
-                pos++;
-            String rest = document.get(pos, limit - pos);
-            String lower = rest.toLowerCase(java.util.Locale.ROOT);
-            int keyword = lower.startsWith("см.") ? 3 : lower.startsWith("see ") ? 4 : 0;
-            if (keyword == 0)
-                return null;
-            int end = keyword;
-            while (end < rest.length() && Character.isWhitespace(rest.charAt(end)))
-                end++;
-            int targetStart = end;
-            while (end < rest.length() && !Character.isWhitespace(rest.charAt(end)) && rest.charAt(end) != ']'
-                && rest.charAt(end) != ',')
-                end++;
-            if (end == targetStart)
-                return null;
-            return new Edit(0, "", pos, end);
         }
 
         /**

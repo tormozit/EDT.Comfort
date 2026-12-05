@@ -8,6 +8,7 @@ import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -1412,7 +1413,7 @@ final class BslExpectedTypePremiums
             statisticsContext = TYPE_NAME_CONTEXT;
         Map<String, String> memberNames = new LinkedHashMap<>();
         Map<String, Integer> frequencies = comment || typeName || context.parent().isEmpty()
-            ? Collections.emptyMap() : memberFrequencies(resource, context, memberNames);
+            ? Collections.emptyMap() : memberFrequencies(resource, context, list, memberNames);
         excludeKnownProcedures(resource, parentTypes, memberNames);
         Map<String, List<String>> memberTypes = detailed && !memberNames.isEmpty()
             ? collectMemberTypes(resource, context, memberNames, list) : Map.of();
@@ -3250,10 +3251,10 @@ final class BslExpectedTypePremiums
 
     /**
      * Частота {@code Родитель.Член} в тексте метода ({@code ЗаполнитьТаблицуСловИзТекста} с родительским
-     * контекстом), без комментариев, строк и вхождения у каретки.
+     * контекстом), без комментариев и строк. Текущее вхождение вычитается только для слова из текста.
      */
     private static Map<String, Integer> memberFrequencies(XtextResource resource, Context context,
-        Map<String, String> names)
+        ICompletionProposal[] list, Map<String, String> names)
     {
         Map<String, Integer> result = new HashMap<>();
         com._1c.g5.v8.dt.bsl.model.Method method = methodAt(resource, context.start());
@@ -3278,7 +3279,7 @@ final class BslExpectedTypePremiums
             result.merge(key, 1, Integer::sum);
             names.putIfAbsent(key, matcher.group(1));
         }
-        // Само вводимое слово не считается
+        // ИР вычитает текущее вхождение только у строк с определением «Статистический».
         try
         {
             IDocument document = context.document();
@@ -3290,9 +3291,18 @@ final class BslExpectedTypePremiums
                 int next = end;
                 while (next < document.getLength() && Character.isWhitespace(document.getChar(next)))
                     next++;
-                boolean method1 = next < document.getLength() && document.getChar(next) == '(';
-                String key = (method1 ? "m:" : "p:") + lower(document.get(context.anchor(), end - context.anchor())); //$NON-NLS-1$ //$NON-NLS-2$
-                result.computeIfPresent(key, (k, count) -> count.intValue() > 1 ? Integer.valueOf(count.intValue() - 1) : null);
+                boolean currentIsMethod = next < document.getLength() && document.getChar(next) == '(';
+                String name = document.get(context.anchor(), end - context.anchor());
+                String key = (currentIsMethod ? "m:" : "p:") + lower(name); //$NON-NLS-1$ //$NON-NLS-2$
+                if (result.containsKey(key) && Arrays.stream(list).noneMatch(proposal ->
+                    !(SmartContentAssistProcessor.unwrapProposal(proposal) instanceof BslAddedWordProposal)
+                        && name.equalsIgnoreCase(SmartContentAssistProcessor.filterMatchName(proposal))
+                        && currentIsMethod == IrBslExpressionHtmlSupport.KIND_METHOD.equals(
+                            BslCompletionSideHintResolver.resolveElementKind(proposal))))
+                {
+                    result.computeIfPresent(key,
+                        (k, count) -> count.intValue() > 1 ? Integer.valueOf(count.intValue() - 1) : null);
+                }
             }
         }
         catch (Exception ignored)
@@ -3415,7 +3425,7 @@ final class BslExpectedTypePremiums
             return result;
         }
         // ИР: ЗаполнитьЛокальныеСвойстваИМетодыПоТексту → ЗаполнитьТаблицуСловИзТекста.
-        // Частота уже собрана по всему методу, без строк, комментариев и слова у каретки.
+        // Частота уже собрана по всему методу, без строк, комментариев и текущего вхождения слова из текста.
         for (Map.Entry<String, String> member : scene.memberNames().entrySet())
         {
             String key = member.getKey().substring(2);
