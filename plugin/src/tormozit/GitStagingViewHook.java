@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Map;
 import java.util.HashMap;
+import java.util.Objects;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -32,11 +33,15 @@ import org.eclipse.egit.ui.UIUtils;
 import org.eclipse.egit.ui.internal.dialogs.CommitDialog;
 import org.eclipse.egit.ui.internal.operations.DeletePathsOperationUI;
 import org.eclipse.egit.ui.internal.staging.StagingEntry;
+import org.eclipse.egit.ui.internal.staging.StagingFolderEntry;
 import org.eclipse.egit.ui.internal.staging.StagingView;
 import org.eclipse.jface.action.Action;
 import org.eclipse.jface.action.IAction;
 import org.eclipse.jface.viewers.IStructuredSelection;
+import org.eclipse.jface.viewers.ITreeContentProvider;
+import org.eclipse.jface.viewers.StructuredSelection;
 import org.eclipse.jface.viewers.TreeViewer;
+import org.eclipse.jface.viewers.ViewerFilter;
 import org.eclipse.ui.actions.ActionFactory;
 import org.eclipse.core.runtime.IPath;
 import java.util.Collection;
@@ -75,6 +80,7 @@ import org.eclipse.swt.widgets.Display;
 import org.eclipse.swt.widgets.Event;
 import org.eclipse.swt.widgets.Listener;
 import org.eclipse.swt.widgets.Shell;
+import org.eclipse.swt.widgets.TreeItem;
 import org.eclipse.ui.IPartListener2;
 import org.eclipse.ui.IStartup;
 import org.eclipse.ui.IViewPart;
@@ -109,7 +115,7 @@ import org.eclipse.xtext.resource.IResourceServiceProvider;
 import org.eclipse.xtext.naming.QualifiedName;
 
 /**
- * Доработки панели «Индексирование Git»: выбор репозитория и проверка состава индекса перед фиксацией.
+ * Доработки панели «Индексирование Git»: выбор репозитория, восстановление файла и проверка состава индекса.
  * Поля currentRepository, commitButton, commitAndPushButton подтверждены в StagingView EGit.
  * Собственный источник читает blob непосредственно из индекса/HEAD, без записи в Git и копирования файлов.
  * Без удаления штатный импорт EDT получает только файлы коммита и цели их сохранённых ссылок.
@@ -793,6 +799,7 @@ public final class GitStagingViewHook implements IStartup
         private final Button control;
         private final Runnable observe = this::observe;
         private String remembered;
+        private FileSelection files;
 
         private RepositorySelection(StagingView view, Button control)
         {
@@ -856,9 +863,19 @@ public final class GitStagingViewHook implements IStartup
             if (control.isDisposed())
                 return;
             remember(false);
-            // В панели нет события смены репозитория. Читаем подтверждённое поле,
-            // не заменяя штатные провайдеры деревьев и обработчики меню EGit.
-            control.getDisplay().timerExec(500, observe);
+            try
+            {
+                if (files == null)
+                    files = FileSelection.install(view);
+                if (files != null)
+                    files.restore();
+            }
+            finally
+            {
+                // В панели нет события смены репозитория.
+                if (!control.isDisposed())
+                    control.getDisplay().timerExec(500, observe);
+            }
         }
 
         private void remember(boolean closing)
@@ -878,6 +895,144 @@ public final class GitStagingViewHook implements IStartup
                 }
             }
             catch (Exception error) { Global.tempLogException(DIAGNOSTICS, "remember failed", error); }
+        }
+    }
+
+    /** EDT и EGit передают обоим деревьям один StagingViewUpdate с полями repository и indexDiff. */
+    private static final class FileSelection
+    {
+        private static final String FILE_KEY = "selectedFile:";
+        private final StagingView view;
+        private final TreeViewer staged;
+        private final TreeViewer unstaged;
+        private String activeRepository;
+        private boolean restorePending;
+
+        private FileSelection(StagingView view, TreeViewer staged, TreeViewer unstaged)
+        {
+            this.view = view;
+            this.staged = staged;
+            this.unstaged = unstaged;
+            staged.getTree().addListener(SWT.Selection, event -> remember(staged, event));
+            unstaged.getTree().addListener(SWT.Selection, event -> remember(unstaged, event));
+        }
+
+        static FileSelection install(StagingView view)
+        {
+            Object staged = Global.getField(view, "stagedViewer");
+            Object unstaged = Global.getField(view, "unstagedViewer");
+            if (staged instanceof TreeViewer stagedTree && !stagedTree.getTree().isDisposed()
+                && unstaged instanceof TreeViewer unstagedTree && !unstagedTree.getTree().isDisposed())
+                return new FileSelection(view, stagedTree, unstagedTree);
+            return null;
+        }
+
+        private void remember(TreeViewer viewer, Event event)
+        {
+            IStructuredSelection selection = viewer.getStructuredSelection();
+            Object item = event.item instanceof TreeItem treeItem ? treeItem.getData() : null;
+            Object current = item != null && selection.toList().contains(item) ? item : selection.getFirstElement();
+            if (!(current instanceof StagingEntry entry))
+                return;
+            String repository = repositoryPath(entry.getRepository());
+            if (repository == null)
+                return;
+
+            boolean indexed = viewer == staged;
+            RepositorySelection.settings().put(FILE_KEY + repository,
+                new String[] { entry.getPath(), Boolean.toString(indexed) });
+            if (repository.equals(currentRepository()))
+            {
+                activeRepository = repository;
+                restorePending = false;
+            }
+        }
+
+        private void restore()
+        {
+            if (staged.getTree().isDisposed() || unstaged.getTree().isDisposed())
+                return;
+            String repository = currentRepository();
+            if (!Objects.equals(repository, activeRepository))
+            {
+                activeRepository = repository;
+                restorePending = repository != null;
+            }
+            if (!restorePending)
+                return;
+
+            String[] saved = RepositorySelection.settings().getArray(FILE_KEY + repository);
+            if (saved == null || saved.length != 2 || saved[0] == null || saved[0].isEmpty())
+            {
+                restorePending = false;
+                return;
+            }
+
+            Object input = staged.getInput();
+            Object inputRepository = Global.getField(input, "repository");
+            boolean sharedInput = input != null && input == unstaged.getInput();
+            boolean ready = Global.getField(input, "indexDiff") instanceof IndexDiffData;
+            String inputPath = repositoryPath(inputRepository);
+            if (!sharedInput || !ready || !repository.equals(inputPath))
+                return;
+
+            restorePending = false;
+            boolean indexed = Boolean.parseBoolean(saved[1]);
+            TreeViewer preferred = indexed ? staged : unstaged;
+            TreeViewer alternate = indexed ? unstaged : staged;
+            if (!select(preferred, saved[0]))
+                select(alternate, saved[0]);
+        }
+
+        private String currentRepository()
+        {
+            return repositoryPath(Global.getField(view, "currentRepository"));
+        }
+
+        private static String repositoryPath(Object value)
+        {
+            return value instanceof Repository repository && repository.getDirectory() != null
+                ? repository.getDirectory().getAbsolutePath() : null;
+        }
+
+        private boolean select(TreeViewer viewer, String path)
+        {
+            if (!(viewer.getContentProvider() instanceof ITreeContentProvider provider))
+                return false;
+            Object input = viewer.getInput();
+            StagingEntry entry = find(viewer, viewer.getFilters(), input, provider.getElements(input), path);
+            if (entry == null)
+                return false;
+            viewer.setSelection(new StructuredSelection(entry), true);
+            return viewer.getStructuredSelection().getFirstElement() == entry;
+        }
+
+        private static StagingEntry find(TreeViewer viewer, ViewerFilter[] filters, Object parent,
+            Object[] elements, String path)
+        {
+            for (Object element : elements)
+            {
+                if (element instanceof StagingEntry entry && path.equals(entry.getPath())
+                    && visible(viewer, filters, parent, entry))
+                    return entry;
+                if (element instanceof StagingFolderEntry folder
+                    && path.startsWith(folder.getPath().toString() + "/")
+                    && visible(viewer, filters, parent, folder))
+                {
+                    StagingEntry entry = find(viewer, filters, folder, folder.getChildren(), path);
+                    if (entry != null)
+                        return entry;
+                }
+            }
+            return null;
+        }
+
+        private static boolean visible(TreeViewer viewer, ViewerFilter[] filters, Object parent, Object element)
+        {
+            for (ViewerFilter filter : filters)
+                if (!filter.select(viewer, parent, element))
+                    return false;
+            return true;
         }
     }
 

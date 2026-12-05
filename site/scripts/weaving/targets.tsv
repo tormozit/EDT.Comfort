@@ -63,9 +63,11 @@ early	com._1c.g5.v8.dt.dcs.ui	com._1c.g5.v8.dt.dcs.ui.datasets.fields.DataSetsFi
 early	com._1c.g5.v8.dt.dcs.ui	com._1c.g5.v8.dt.dcs.ui.parameters.ParametersEditingSupport	tormozit.early.Activator$EarlyWeaving
 early	com._1c.g5.v8.dt.dcs.ui	com._1c.g5.v8.dt.dcs.ui.valueeditors.LocalStringEditor	tormozit.early.Activator$EarlyWeaving
 early	com._1c.g5.v8.dt.debug.core	com._1c.g5.v8.dt.internal.debug.core.model.RuntimeDebugClientTarget	tormozit.early.Activator$DebugBreakpointsWeaving
+early	com._1c.g5.v8.dt.debug.core	com._1c.g5.v8.dt.internal.debug.core.model.RuntimeDebugTargetThread	tormozit.early.Activator$DebugValueWeaving
 early	com._1c.g5.v8.dt.debug.core	com._1c.g5.v8.dt.internal.debug.core.model.values.BslContextValue	tormozit.early.Activator$DebugValueWeaving
 early	com._1c.g5.v8.dt.debug.core	com._1c.g5.v8.dt.internal.debug.core.model.values.BslIndexedValue	tormozit.early.Activator$DebugValueWeaving
 early	com._1c.g5.v8.dt.debug.core	com._1c.g5.v8.dt.internal.debug.core.model.values.BslValue	tormozit.early.Activator$DebugValueWeaving
+early	com._1c.g5.v8.dt.debug.ui	com._1c.g5.v8.dt.debug.ui.viewers.BslWatchExpressionModelProxyContainer	tormozit.early.Activator$DebugValueWeaving
 early	com._1c.g5.v8.dt.debug.ui	com._1c.g5.v8.dt.debug.ui.viewers.BslWatchExpressionModelProxyContainer$WatchExpressionResultListener	tormozit.early.Activator$DebugValueWeaving
 early	com._1c.g5.v8.dt.debug.ui	com._1c.g5.v8.dt.internal.debug.ui.values.modify.BslValueEditorDialog	tormozit.early.Activator$DebugValueEditorDialogWeaving
 early	com._1c.g5.v8.dt.form	com._1c.g5.v8.dt.form.resource.FormImplicitRefInferrer|com._1c.g5.v8.dt.internal.form.resource.FormImplicitRefInferrer	tormozit.early.Activator$TypeComputationWeaving
@@ -125,6 +127,10 @@ early	com.e1c.v8codestyle.bsl	com.e1c.v8codestyle.bsl.check.EmptyExceptStatement
 early	com.e1c.v8codestyle.bsl	com.e1c.v8codestyle.bsl.check.NstrStringLiteralFormatCheck	tormozit.early.Activator$NstrEmptyLanguageWeaving
 early	com.e1c.v8codestyle.bsl	com.e1c.v8codestyle.bsl.check.RollbackTransactionCheck	tormozit.early.Activator$RollbackTransactionWeaving
 early	org.eclipse.compare	org.eclipse.compare.CompareEditorInput	tormozit.early.Activator$CompareSideOrderWeaving
+early	org.eclipse.compare	org.eclipse.compare.internal.ChangePropertyAction	tormozit.early.Activator$CompareWhitespaceWeaving
+early	org.eclipse.compare	org.eclipse.compare.internal.ComparePreferencePage	tormozit.early.Activator$CompareWhitespaceWeaving
+early	org.eclipse.compare	org.eclipse.compare.internal.DocLineComparator	tormozit.early.Activator$CompareWhitespaceWeaving
+early	org.eclipse.compare	org.eclipse.compare.internal.merge.DocumentMerger	tormozit.early.Activator$CompareWhitespaceWeaving
 early	org.eclipse.debug.ui	org.eclipse.debug.internal.ui.viewers.model.InternalTreeModelViewer	tormozit.early.Activator$DebugValueWeaving
 early	org.eclipse.e4.ui.workbench.renderers.swt	org.eclipse.e4.ui.internal.workbench.renderers.swt.AbstractTableInformationControl	tormozit.early.Activator$EarlyWeaving
 early	org.eclipse.equinox.p2.operations	org.eclipse.equinox.p2.operations.InstallOperation	tormozit.early.Activator$P2InstallOperationWeaving

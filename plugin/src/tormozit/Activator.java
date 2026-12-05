@@ -137,14 +137,11 @@ public class Activator extends AbstractUIPlugin
 
     /** Метка сборки для проверки, что реально загружен новый код (не берётся из кэша/старого JAR). */
     private static final String BUILD_MARKER = "20260713-perf-diag-v6"; //$NON-NLS-1$
-    private static final String DEBUG_EVALUATION_LOG_SINK = "tormozit.debug.evaluationDiagnostic.sink"; //$NON-NLS-1$
-    private static final String DEBUG_EVALUATION_TOPIC = "debug-evaluation"; //$NON-NLS-1$
 
     @Override
     public void start(BundleContext context) throws Exception
     {
         Global.clearTempLogs();
-        connectDebugEvaluationLog();
         Global.cleanOrphanedFormNativeTempDirs();
 
         super.start(context);
@@ -363,24 +360,10 @@ public class Activator extends AbstractUIPlugin
         if (mgr != null)
             mgr.stop();
 
-        System.getProperties().remove(DEBUG_EVALUATION_LOG_SINK);
         Global.stopTempLogFlusher();
 
         instance = null;
         super.stop(context);
-    }
-
-    private static void connectDebugEvaluationLog()
-    {
-        var properties = System.getProperties();
-        Consumer<String> sink = line -> Global.tempLog(DEBUG_EVALUATION_TOPIC, line);
-        synchronized (properties)
-        {
-            // Ранний бандл мог записать события загрузки классов до очистки временных логов.
-            if (properties.remove("tormozit.debug.evaluationDiagnostic.pending") instanceof StringBuilder pending) //$NON-NLS-1$
-                pending.toString().lines().forEach(sink);
-            properties.put(DEBUG_EVALUATION_LOG_SINK, sink);
-        }
     }
 
     /** #1025: одно уведомление за сеанс, включая запросы до запуска основного бандла. */

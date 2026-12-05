@@ -1341,6 +1341,7 @@ public final class CompareEditorCurrentLinesHook
         toolBarManager.add(showInModuleAction);
 
         toolBarManager.add(panel.createVisibilityToggleAction());
+        CompareWhitespaceSupport.addIgnoreWhitespaceAction(toolBarManager, viewer.getControl(), config);
         toolBarManager.add(OccurrencesToggleHook.createToggleAction());
         toolBarManager.add(new Separator());
         for (IContributionItem item : existingItems)

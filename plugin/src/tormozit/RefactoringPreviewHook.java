@@ -2607,7 +2607,7 @@ public final class RefactoringPreviewHook
             applyHeaderLabels(config, viewer, semanticLeft, semanticRight);
             scheduleHeaderLabelRefresh(config, viewer, semanticLeft, semanticRight);
 
-            addToolbarActions(pane, panel, shell);
+            addToolbarActions(pane, panel, shell, viewerControl, config);
 
             TwoSideCurrentLinesSync.hook(panel, leftText, rightText, viewer, config, semanticLeft, semanticRight);
             CompareWhitespaceSupport.installTwoWay(viewer);
@@ -2680,7 +2680,8 @@ public final class RefactoringPreviewHook
          * чужие {@code ToolItem} не сохраняет — поэтому шелл помечаем обслуженным для универсального
          * скана {@link OccurrencesToggleHook}, а уже добавленное им убираем.
          */
-        private static void addToolbarActions(CompareViewerPane pane, CompareCurrentLinesPanel panel, Shell shell)
+        private static void addToolbarActions(CompareViewerPane pane, CompareCurrentLinesPanel panel, Shell shell,
+            Control viewerControl, CompareConfiguration config)
         {
             IToolBarManager toolBarManager = CompareViewerPane.getToolBarManager(pane);
             if (toolBarManager == null)
@@ -2690,6 +2691,7 @@ public final class RefactoringPreviewHook
             toolBarManager.removeAll();
 
             toolBarManager.add(panel.createVisibilityToggleAction());
+            CompareWhitespaceSupport.addIgnoreWhitespaceAction(toolBarManager, viewerControl, config);
             toolBarManager.add(OccurrencesToggleHook.createToggleAction());
             toolBarManager.add(new Separator());
             for (IContributionItem item : existingItems)

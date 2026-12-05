@@ -66,6 +66,7 @@ public final class Activator
         DocCommentLinkWeaving.install(context);
         CheckSchedulerWeaving.install(context);
         CompareSideOrderWeaving.install(context);
+        context.registerService(WeavingHook.class, new CompareWhitespaceWeaving(), null);
         ComparisonFailureWeaving.install(context);
         AssistLeafLookupWeaving.install(context);
         ApplicationResetDiagnostics.install(context);
@@ -108,9 +109,7 @@ public final class Activator
         FullRebuildContainmentChecksWeaving.install(context);
         MarkerCreationDateWeaving.install(context);
         DebugBreakpointsWeaving.install(context);
-        DebugEvaluationDiagnostics.installCallback();
         DebugValueWeaving.install(context);
-        DebugEvaluationDiagnostics.install(context);
         FormAttributeSelectionWeaving.install(context);
     }
 
@@ -1329,14 +1328,10 @@ public final class Activator
                         };
                     }
                 }, 0);
-                if (WATCH_RESULT_LISTENER.equals(woven.getClassName()))
+                if (WATCH_RESULT_LISTENER.equals(woven.getClassName()) && patched[0] != 1)
                 {
-                    DebugEvaluationDiagnostics.record(patched[0] == 1, "WatchExpressionResultListener.nullReevaluation.woven");
-                    if (patched[0] != 1)
-                    {
-                        WeavingFailures.unmatched(woven, getClass());
-                        return;
-                    }
+                    WeavingFailures.unmatched(woven, getClass());
+                    return;
                 }
                 if (WATCH_CONTAINER.equals(woven.getClassName()) && patched[0] != 2)
                 {
@@ -1390,11 +1385,7 @@ public final class Activator
                     if (opcode == Opcodes.INVOKEINTERFACE && (DEBUG_MODEL + "values/IBslValue").equals(owner)
                         && "reevaluate".equals(name)
                         && ("()L" + DEBUG_MODEL + "evaluation/IEvaluationChain;").equals(descriptor))
-                    {
                         readReevaluation = true;
-                        super.visitInsn(Opcodes.DUP);
-                        DebugEvaluationDiagnostics.emitProbe(mv, "WatchExpressionResultListener.reevaluate.return");
-                    }
                 }
 
                 @Override
@@ -1435,24 +1426,19 @@ public final class Activator
             private static synchronized void stopped(Object thread)
             {
                 stops.put(thread, ++sequence);
-                DebugEvaluationDiagnostics.record(thread, "WatchSuspensions.stopped sequence=" + sequence);
             }
 
             private static synchronized void evaluating(Object container, Object thread)
             {
                 long stop = stops.getOrDefault(thread, 0L);
                 evaluations.put(container, stop);
-                DebugEvaluationDiagnostics.record(container, "WatchSuspensions.evaluating sequence=" + stop);
             }
 
             private static synchronized boolean changed(Object container, Object thread)
             {
                 long stop = stops.getOrDefault(thread, 0L);
                 long evaluated = evaluations.getOrDefault(container, 0L);
-                boolean changed = stop != 0 && stop != evaluated;
-                DebugEvaluationDiagnostics.record(container, "WatchSuspensions.compare sequence=" + stop
-                    + " evaluated=" + evaluated + " changed=" + changed);
-                return changed;
+                return stop != 0 && stop != evaluated;
             }
 
             private static MethodVisitor threadSuspended(MethodVisitor mv, int[] patched)
@@ -1549,210 +1535,6 @@ public final class Activator
                 mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, FRAME, "getThread",
                     "()L" + DEBUG_MODEL + "IRuntimeDebugTargetThread;", true);
             }
-        }
-    }
-
-    /** Временная диагностика общего пути вычисления выражений в EDT 2026.1.3. */
-    private static final class DebugEvaluationDiagnostics implements WeavingHook
-    {
-        private static final String CALLBACK = "tormozit.debug.evaluationDiagnostic";
-        private static final String LOG_SINK = CALLBACK + ".sink";
-        private static final String PENDING_LOG = CALLBACK + ".pending";
-        private static final String CORE = "com._1c.g5.v8.dt.debug.core";
-        private static final String VERSION = "19.0.1.v202609041212";
-        private static final String MODEL = "com._1c.g5.v8.dt.internal.debug.core.model.";
-        private static final String RUNTIME_CLIENT = "com/_1c/g5/v8/dt/debug/core/runtime/client/IRuntimeDebugClient";
-        private static final Set<String> TRANSPORT_METHODS =
-            Set.of("evaluateExpression", "evaluateExpressions", "evaluateVariables");
-        private static final Map<String, Set<String>> TARGETS = Map.of(
-            MODEL + "BslWatchExpressionDelegate", Set.of("evaluateExpression", "evaluate", "lambda$0",
-                "createWatchExpressionResult"),
-            CORE + ".model.evaluation.EvaluationJob", Set.of("run"),
-            MODEL + "evaluation.RuntimeEvaluationEngine", Set.of("evaluateExpression", "evaluateExpressions",
-                "evaluateVariables", "addEvaluationListener", "removeEvaluationListener", "notifyEvaluated",
-                "notifySuspended", "shouldEvaluate"),
-            MODEL + "RuntimeEventDispatchJob", Set.of("processExpressionEvaluationEvent"),
-            MODEL + "values.BslValue", Set.of("valueStateChanged", "valueContextChanged"));
-
-        static void installCallback()
-        {
-            System.getProperties().put(CALLBACK, (BiConsumer<Object, String>) DebugEvaluationDiagnostics::record);
-        }
-
-        static void install(BundleContext context)
-        {
-            context.registerService(WeavingHook.class, new DebugEvaluationDiagnostics(), null);
-            record(VERSION, "registered debug.core");
-        }
-
-        @SuppressWarnings("unchecked")
-        private static void record(Object value, String phase)
-        {
-            try
-            {
-                String detail;
-                if (value instanceof Throwable failure)
-                {
-                    var stack = new java.io.StringWriter();
-                    failure.printStackTrace(new java.io.PrintWriter(stack));
-                    detail = stack.toString();
-                }
-                else if (value == null || value instanceof java.util.UUID || value instanceof Boolean
-                    || value instanceof String)
-                    detail = String.valueOf(value);
-                else
-                    detail = value.getClass().getName() + "@" + Integer.toHexString(System.identityHashCode(value));
-                String line = "[" + Thread.currentThread().getName() + "] " + phase + " "
-                    + detail.replace('\r', ' ').replace('\n', ' ');
-                var properties = System.getProperties();
-                synchronized (properties)
-                {
-                    if (properties.get(LOG_SINK) instanceof Consumer<?> sink)
-                        ((Consumer<String>) sink).accept(line);
-                    else
-                    {
-                        var pending = (StringBuilder) properties.computeIfAbsent(PENDING_LOG,
-                            key -> new StringBuilder());
-                        pending.append(java.time.Instant.now()).append(' ').append(line).append('\n');
-                    }
-                }
-            }
-            catch (RuntimeException | LinkageError ignored)
-            {
-                // Сбой записи диагностики не должен прерывать вычисление.
-            }
-        }
-
-        @Override
-        public void weave(WovenClass woven)
-        {
-            String type = woven.getClassName();
-            Set<String> methods = TARGETS.get(type);
-            if (woven.getState() != WovenClass.TRANSFORMING || methods == null)
-                return;
-            var bundle = woven.getBundleWiring().getBundle();
-            if (!CORE.equals(bundle.getSymbolicName()) || !VERSION.equals(bundle.getVersion().toString()))
-            {
-                record(bundle.getVersion().toString(), type + " skipped: bundle version");
-                return;
-            }
-            Set<String> matched = new HashSet<>();
-            try
-            {
-                var reader = new ClassReader(woven.getBytes());
-                var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
-                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
-                {
-                    @Override
-                    public MethodVisitor visitMethod(int access, String name, String descriptor,
-                        String signature, String[] exceptions)
-                    {
-                        MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
-                        if (!methods.contains(name))
-                            return mv;
-                        matched.add(name);
-                        String phase = type.substring(type.lastIndexOf('.') + 1) + "." + name;
-                        return new MethodVisitor(Opcodes.ASM9, mv)
-                        {
-                            @Override
-                            public void visitCode()
-                            {
-                                super.visitCode();
-                                int slot = switch (name)
-                                {
-                                    case "addEvaluationListener", "removeEvaluationListener", "notifyEvaluated" -> 1;
-                                    case "evaluate" -> 2;
-                                    case "lambda$0" -> 6;
-                                    default -> 0;
-                                };
-                                super.visitVarInsn(Opcodes.ALOAD, slot);
-                                emitProbe(mv, phase + ".enter");
-                            }
-
-                            @Override
-                            public void visitInsn(int opcode)
-                            {
-                                if (opcode == Opcodes.ATHROW)
-                                    logTop(phase + ".throw");
-                                else if (opcode == Opcodes.IRETURN && "shouldEvaluate".equals(name))
-                                    logBoolean(phase + ".return");
-                                else if (opcode == Opcodes.RETURN && "valueStateChanged".equals(name))
-                                {
-                                    // Существующий guard возвращается при null до штатной рассылки события.
-                                    super.visitVarInsn(Opcodes.ALOAD, 0);
-                                    super.visitFieldInsn(Opcodes.GETFIELD, type.replace('.', '/'), "contextVariables",
-                                        "[Lcom/_1c/g5/v8/dt/debug/core/model/IBslVariable;");
-                                    emitProbe(mv, phase + ".return contextVariables");
-                                }
-                                super.visitInsn(opcode);
-                            }
-
-                            @Override
-                            public void visitMethodInsn(int opcode, String owner, String called, String desc,
-                                boolean isInterface)
-                            {
-                                boolean transport = RUNTIME_CLIENT.equals(owner) && TRANSPORT_METHODS.contains(called);
-                                boolean callback = "evaluationComplete".equals(called)
-                                    || "watchEvaluationFinished".equals(called);
-                                boolean listenerLookup = "notifyEvaluated".equals(name) && "java/util/Map".equals(owner)
-                                    && "remove".equals(called);
-                                if (callback)
-                                    logTop(phase + "." + called + ".before");
-                                if ("log".equals(called) && "(Ljava/lang/Throwable;)V".equals(desc))
-                                    logTop(phase + ".caught");
-                                if (transport)
-                                {
-                                    super.visitVarInsn(Opcodes.ALOAD, 0);
-                                    emitProbe(mv, phase + ".transport.before");
-                                }
-                                super.visitMethodInsn(opcode, owner, called, desc, isInterface);
-                                if (transport || listenerLookup || "getExpressionResultID".equals(called)
-                                    || "getErrorOccurred".equals(called) || "getResultValueInfo".equals(called)
-                                    || "getResult".equals(called))
-                                    logTop(phase + "." + called + ".return");
-                                else if ("()Z".equals(desc) && ("isEnabled".equals(called) || "isSuspended".equals(called)))
-                                    logBoolean(phase + "." + called + ".return");
-                                else if (callback)
-                                {
-                                    super.visitVarInsn(Opcodes.ALOAD, 0);
-                                    emitProbe(mv, phase + "." + called + ".returned");
-                                }
-                            }
-
-                            private void logBoolean(String step)
-                            {
-                                super.visitInsn(Opcodes.DUP);
-                                super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Boolean", "valueOf",
-                                    "(Z)Ljava/lang/Boolean;", false);
-                                emitProbe(mv, step);
-                            }
-
-                            private void logTop(String step)
-                            {
-                                super.visitInsn(Opcodes.DUP);
-                                emitProbe(mv, step);
-                            }
-                        };
-                    }
-                }, 0);
-                if (!matched.isEmpty())
-                    woven.setBytes(writer.toByteArray());
-                record(matched.toString(), type + " instrumented; expected " + methods);
-            }
-            catch (RuntimeException | LinkageError failure)
-            {
-                record(failure, type + " instrumentation failed");
-            }
-        }
-
-        /** Забирает объект с вершины стека; остальные операнды штатного метода остаются на месте. */
-        private static void emitProbe(MethodVisitor mv, String phase)
-        {
-            EarlyWeaving.emitGetProperty(mv, CALLBACK, "java/util/function/BiConsumer");
-            mv.visitInsn(Opcodes.SWAP);
-            mv.visitLdcInsn(phase);
-            mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer", "accept",
-                "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
         }
     }
 
@@ -2009,6 +1791,188 @@ public final class Activator
             mv.visitLdcInsn(key);
             mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/Properties", "get", "(Ljava/lang/Object;)Ljava/lang/Object;", false);
             mv.visitTypeInsn(Opcodes.CHECKCAST, type);
+        }
+    }
+
+    /** Штатный IGNORE_WHITESPACE управляет построчным и посимвольным сравнением. */
+    private static final class CompareWhitespaceWeaving implements WeavingHook
+    {
+        private static final String LINE = "org/eclipse/compare/internal/DocLineComparator"; //$NON-NLS-1$
+        private static final String MERGER = "org/eclipse/compare/internal/merge/DocumentMerger"; //$NON-NLS-1$
+        private static final String DIFF = MERGER + "$Diff"; //$NON-NLS-1$
+        private static final String PROPERTY_ACTION = "org/eclipse/compare/internal/ChangePropertyAction"; //$NON-NLS-1$
+        private static final String PREFERENCES = "org/eclipse/compare/internal/ComparePreferencePage"; //$NON-NLS-1$
+        private static final String ADD_CHECK_BOX_DESC =
+            "(Lorg/eclipse/swt/widgets/Composite;Ljava/lang/String;Ljava/lang/String;I)Lorg/eclipse/swt/widgets/Button;"; //$NON-NLS-1$
+        private static final String INPUT = MERGER + "$IDocumentMergerInput"; //$NON-NLS-1$
+        private static final String DOCUMENT = "Lorg/eclipse/jface/text/IDocument;"; //$NON-NLS-1$
+        private static final String SUPPORT = "tormozit/CompareWhitespaceSupport"; //$NON-NLS-1$
+        private static final String TOKEN_DESC =
+            "(Ljava/lang/String;)Lorg/eclipse/compare/contentmergeviewer/ITokenComparator;"; //$NON-NLS-1$
+        private static final String LINE_DESC = "(Ljava/lang/String;Ljava/lang/String;IIL" + LINE + ";)Z"; //$NON-NLS-1$ //$NON-NLS-2$
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            if (woven.getState() != WovenClass.TRANSFORMING)
+                return;
+            String target = woven.getClassName().replace('.', '/');
+            if (!LINE.equals(target) && !MERGER.equals(target) && !PROPERTY_ACTION.equals(target) && !PREFERENCES.equals(target))
+                return;
+            try
+            {
+                byte[] bytes = transform(woven.getBytes(), target);
+                if (bytes == null)
+                {
+                    WeavingFailures.unmatched(woven, getClass());
+                    return;
+                }
+                woven.getDynamicImports().add("tormozit"); //$NON-NLS-1$
+                woven.setBytes(bytes);
+            }
+            catch (Throwable failure)
+            {
+                WeavingFailures.failed(woven, getClass(), failure);
+            }
+        }
+
+        private static byte[] transform(byte[] bytes, String target)
+        {
+            ClassReader reader = new ClassReader(bytes);
+            ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+            boolean[] replaced = { false };
+            reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+            {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor,
+                    String signature, String[] exceptions)
+                {
+                    MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                    boolean fullDiff = "doDiff".equals(name) && "()V".equals(descriptor); //$NON-NLS-1$ //$NON-NLS-2$
+                    boolean findDiff = "findDiff".equals(name) && ("(CI)L" + DIFF + ";").equals(descriptor); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    if (MERGER.equals(target) && (fullDiff || findDiff))
+                    {
+                        return new MethodVisitor(Opcodes.ASM9, mv)
+                        {
+                            @Override
+                            public void visitMethodInsn(int opcode, String owner, String method, String desc, boolean itf)
+                            {
+                                if (MERGER.equals(owner) && "isIgnoreWhitespace".equals(method) && "()Z".equals(desc)) //$NON-NLS-1$ //$NON-NLS-2$
+                                {
+                                    // Блоки строятся по исходному тексту. Расчёт токенов остаётся отдельным.
+                                    super.visitInsn(Opcodes.POP);
+                                    super.visitInsn(Opcodes.ICONST_0);
+                                    replaced[0] = true;
+                                    return;
+                                }
+                                if (fullDiff && MERGER.equals(owner) && "useChange".equals(method) //$NON-NLS-1$
+                                    && ("(L" + DIFF + ";)Z").equals(desc)) //$NON-NLS-1$ //$NON-NLS-2$
+                                {
+                                    super.visitInsn(Opcodes.DUP);
+                                    super.visitInsn(Opcodes.DUP);
+                                    super.visitVarInsn(Opcodes.ALOAD, 0);
+                                    super.visitFieldInsn(Opcodes.GETFIELD, MERGER, "fInput", "L" + INPUT + ";"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                                    // Документы уже получены в начале doDiff, до вложенного цикла SWT.
+                                    super.visitVarInsn(Opcodes.ALOAD, 1);
+                                    super.visitVarInsn(Opcodes.ALOAD, 2);
+                                    super.visitVarInsn(Opcodes.ALOAD, 5);
+                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, SUPPORT, "isIgnoredWhitespaceBlock", //$NON-NLS-1$
+                                        "(L" + DIFF + ";L" + INPUT + ";" + DOCUMENT + DOCUMENT + DOCUMENT + ")Z", false); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+                                    super.visitFieldInsn(Opcodes.PUTFIELD, DIFF, "fIsWhitespace", "Z"); //$NON-NLS-1$ //$NON-NLS-2$
+                                }
+                                super.visitMethodInsn(opcode, owner, method, desc, itf);
+                            }
+                        };
+                    }
+                    if (PROPERTY_ACTION.equals(target) && "setChecked".equals(name) && "(Z)V".equals(descriptor)) //$NON-NLS-1$ //$NON-NLS-2$
+                    {
+                        replaced[0] = true;
+                        return new MethodVisitor(Opcodes.ASM9, mv)
+                        {
+                            @Override
+                            public void visitInsn(int opcode)
+                            {
+                                if (opcode == Opcodes.RETURN)
+                                {
+                                    // Eclipse заново задаёт старый текст при каждом изменении состояния.
+                                    super.visitVarInsn(Opcodes.ALOAD, 0);
+                                    super.visitVarInsn(Opcodes.ALOAD, 0);
+                                    super.visitFieldInsn(Opcodes.GETFIELD, PROPERTY_ACTION, "fPropertyKey", "Ljava/lang/String;"); //$NON-NLS-1$ //$NON-NLS-2$
+                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, SUPPORT, "updateIgnoreWhitespaceActionTooltip", //$NON-NLS-1$
+                                        "(Lorg/eclipse/jface/action/IAction;Ljava/lang/String;)V", false); //$NON-NLS-1$
+                                }
+                                super.visitInsn(opcode);
+                            }
+                        };
+                    }
+                    if (PREFERENCES.equals(target) && "addCheckBox".equals(name) && ADD_CHECK_BOX_DESC.equals(descriptor)) //$NON-NLS-1$
+                    {
+                        replaced[0] = true;
+                        return new MethodVisitor(Opcodes.ASM9, mv)
+                        {
+                            @Override
+                            public void visitInsn(int opcode)
+                            {
+                                if (opcode == Opcodes.ARETURN)
+                                {
+                                    super.visitInsn(Opcodes.DUP);
+                                    super.visitVarInsn(Opcodes.ALOAD, 3);
+                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, SUPPORT, "updateIgnoreWhitespacePreferenceTooltip", //$NON-NLS-1$
+                                        "(Lorg/eclipse/swt/widgets/Button;Ljava/lang/String;)V", false); //$NON-NLS-1$
+                                }
+                                super.visitInsn(opcode);
+                            }
+                        };
+                    }
+                    if (LINE.equals(target) && "compareIgnoreWhitespace".equals(name) && LINE_DESC.equals(descriptor)) //$NON-NLS-1$
+                    {
+                        mv.visitCode();
+                        mv.visitVarInsn(Opcodes.ALOAD, 1);
+                        mv.visitVarInsn(Opcodes.ALOAD, 2);
+                        mv.visitMethodInsn(Opcodes.INVOKESTATIC, SUPPORT, "equalIgnoringWhitespace", //$NON-NLS-1$
+                            "(Ljava/lang/String;Ljava/lang/String;)Z", false); //$NON-NLS-1$
+                        mv.visitInsn(Opcodes.IRETURN);
+                    }
+                    else if (MERGER.equals(target) && "createTokenComparator".equals(name) && TOKEN_DESC.equals(descriptor)) //$NON-NLS-1$
+                    {
+                        mv.visitCode();
+                        writeTokenComparator(mv);
+                    }
+                    else
+                        return mv;
+
+                    replaced[0] = true;
+                    mv.visitMaxs(0, 0);
+                    mv.visitEnd();
+                    return null;
+                }
+            }, 0);
+            return replaced[0] ? writer.toByteArray() : null;
+        }
+
+        private static void writeTokenComparator(MethodVisitor mv)
+        {
+            Label stock = new Label();
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, MERGER, "isIgnoreWhitespace", "()Z", false); //$NON-NLS-1$ //$NON-NLS-2$
+            mv.visitJumpInsn(Opcodes.IFEQ, stock);
+            loadInputAndText(mv);
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, SUPPORT, "createWhitespaceTokenComparator", //$NON-NLS-1$
+                "(L" + INPUT + ";" + TOKEN_DESC.substring(1), false); //$NON-NLS-1$ //$NON-NLS-2$
+            mv.visitInsn(Opcodes.ARETURN);
+
+            mv.visitLabel(stock);
+            mv.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+            loadInputAndText(mv);
+            mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, INPUT, "createTokenComparator", TOKEN_DESC, true); //$NON-NLS-1$
+            mv.visitInsn(Opcodes.ARETURN);
+        }
+
+        private static void loadInputAndText(MethodVisitor mv)
+        {
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitFieldInsn(Opcodes.GETFIELD, MERGER, "fInput", "L" + INPUT + ";"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            mv.visitVarInsn(Opcodes.ALOAD, 1);
         }
     }
 

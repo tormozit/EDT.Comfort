@@ -671,7 +671,6 @@ public final class DebugVariablePresentationHook implements IStartup
 
     private static final class ExpressionValueFreshness
     {
-        private static final String LOG = "debug-expressions-freshness"; //$NON-NLS-1$
         private static final int BACKGROUND_WEIGHT = 35;
         private static final char[] TREE_THEME = "TREEVIEW\0".toCharArray(); //$NON-NLS-1$
         private static final List<ExpressionValueFreshness> VIEWS = new CopyOnWriteArrayList<>();
@@ -725,7 +724,6 @@ public final class DebugVariablePresentationHook implements IStartup
                         stale.remove(expression);
                     return true;
                 });
-                Global.tempLog(LOG, "model-delta before=" + before + " remaining=" + stale.size());
                 if (before != stale.size())
                     restoreFreshRows();
             });
@@ -741,13 +739,8 @@ public final class DebugVariablePresentationHook implements IStartup
                     if (tree.isDisposed() || update.isCanceled() || !(update.getElement() instanceof IWatchExpression watch))
                         return;
                     IValue requested = pendingLabels.remove(watch);
-                    if (requested != null)
-                    {
-                        boolean current = watch.getValue() == requested;
-                        Global.tempLog(LOG, "direct-label-complete current=" + current);
-                        if (current && stale.remove(watch))
-                            restoreFreshRows();
-                    }
+                    if (requested != null && watch.getValue() == requested && stale.remove(watch))
+                        restoreFreshRows();
                     if (stale.contains(watch) && viewer.findItem(update.getElementPath()) instanceof TreeItem item)
                         shadeRow(item);
                 }
@@ -762,13 +755,12 @@ public final class DebugVariablePresentationHook implements IStartup
             {
                 if (!(expression instanceof IWatchExpression watch) || !(watch.getValue() instanceof IBslValue value))
                     return;
-                Global.tempLog(LOG, "direct-label-published views=" + VIEWS.size());
                 for (ExpressionValueFreshness view : VIEWS)
                     view.display.asyncExec(() -> view.requestPublishedLabel(watch, value));
             }
             catch (RuntimeException failure)
             {
-                Global.tempLogException(LOG, "direct-label-publish", failure);
+                DebugVariablePresentationDebug.problem("publish watch label: " + failure);
             }
         }
 
@@ -783,7 +775,6 @@ public final class DebugVariablePresentationHook implements IStartup
                 && viewer.getLabelProvider() instanceof ITreeModelLabelProvider labels && labels.update(path);
             if (requested)
                 pendingLabels.put(watch, value);
-            Global.tempLog(LOG, "direct-label-request scheduled=" + requested);
         }
 
         private void updateSuspension(IRuntimeDebugTargetThread thread, int kind)
@@ -817,7 +808,6 @@ public final class DebugVariablePresentationHook implements IStartup
                 pendingLabels.clear();
                 restoreFreshRows();
             }
-            Global.tempLog(LOG, "debug-event kind=" + kind + " active=" + active + " stale=" + stale.size());
         }
 
         private void shadeRow(TreeItem item)
@@ -843,7 +833,6 @@ public final class DebugVariablePresentationHook implements IStartup
                 Color muted = mutedColor(base, item.getBackground(i));
                 colors[i] = new CellColors(original, muted);
                 item.setForeground(i, muted);
-                Global.tempLog(LOG, "native-color column=" + column + " from=" + base.getRGB() + " to=" + muted.getRGB());
             }
             shadedRows.put(item, colors);
         }
@@ -924,7 +913,6 @@ public final class DebugVariablePresentationHook implements IStartup
             }
             event.gc.setForeground(foreground);
             event.detail &= ~(SWT.SELECTED | SWT.HOT | SWT.BACKGROUND);
-            Global.tempLog(LOG, "native-selected-color column=" + event.index + " color=" + foreground.getRGB());
         }
 
         private static RECT pixelBounds(Rectangle bounds)

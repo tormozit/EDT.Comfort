@@ -91,7 +91,6 @@ public final class DebugViewHook implements IStartup, IAdapterFactory
     private static final Set<Class<?>> REGISTERED_SESSION_TYPES = ConcurrentHashMap.newKeySet();
     private static final AtomicBoolean DEBUG_DIAGNOSTICS_INSTALLED = new AtomicBoolean();
     private static final Set<UUID> DELETING_SESSIONS = ConcurrentHashMap.newKeySet();
-    private static final String GENERATION_REFRESH_LOG = "debug-generation-refresh"; //$NON-NLS-1$
     private static final Set<GenerationRefresh> PENDING_GENERATION_REFRESHES = new LinkedHashSet<>();
     private static final Job GENERATION_REFRESH_JOB = Job.createSystem(
         "Комфорт: обновление поколений сеансов отладки", monitor -> //$NON-NLS-1$
@@ -270,7 +269,6 @@ public final class DebugViewHook implements IStartup, IAdapterFactory
             return;
         debug.addDebugEventListener(events ->
         {
-            long started = System.nanoTime();
             Set<GenerationRefresh> requests = new LinkedHashSet<>();
             for (DebugEvent event : events)
             {
@@ -296,8 +294,6 @@ public final class DebugViewHook implements IStartup, IAdapterFactory
             }
             if (queued)
                 GENERATION_REFRESH_JOB.schedule();
-            Global.tempLog(GENERATION_REFRESH_LOG, "debug-events count=" + events.length + " requests=" + requests.size()
-                + " elapsedUs=" + (System.nanoTime() - started) / 1_000);
         });
         for (var launch : debug.getLaunchManager().getLaunches())
             for (var target : launch.getDebugTargets())
@@ -309,7 +305,6 @@ public final class DebugViewHook implements IStartup, IAdapterFactory
     {
         void run()
         {
-            long started = System.nanoTime();
             try
             {
                 if (!target.isTerminated())
@@ -322,12 +317,7 @@ public final class DebugViewHook implements IStartup, IAdapterFactory
             }
             catch (RuntimeException failure)
             {
-                Global.tempLogException(GENERATION_REFRESH_LOG, "generation-refresh", failure);
-            }
-            finally
-            {
-                Global.tempLog(GENERATION_REFRESH_LOG, "generation-refresh singleSession=" + (session != null)
-                    + " elapsedUs=" + (System.nanoTime() - started) / 1_000);
+                // Отладочный сеанс мог закрыться до выполнения фоновой проверки.
             }
         }
     }

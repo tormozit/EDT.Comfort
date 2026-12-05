@@ -385,6 +385,7 @@ public final class PasteWithCompareActions
             toolBarManager.add(showInModuleAction);
 
             toolBarManager.add(currentLinesPanel.createVisibilityToggleAction());
+            CompareWhitespaceSupport.addIgnoreWhitespaceAction(toolBarManager, lastHookedViewer.getControl(), getCompareConfiguration());
             toolBarManager.add(new Separator());
             for (IContributionItem item : existingItems)
                 toolBarManager.add(item);

@@ -6,20 +6,17 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
-import org.eclipse.core.runtime.IAdaptable;
 import org.eclipse.debug.core.DebugEvent;
 import org.eclipse.debug.core.DebugPlugin;
 import org.eclipse.debug.core.IDebugEventSetListener;
+import org.eclipse.core.runtime.IAdaptable;
 import org.eclipse.debug.core.ILaunch;
 import org.eclipse.debug.core.model.IDebugElement;
 import org.eclipse.debug.core.model.IExpression;
 import org.eclipse.debug.core.model.IWatchExpression;
-import org.eclipse.debug.internal.ui.viewers.model.ITreeModelContentProvider;
-import org.eclipse.debug.internal.ui.viewers.model.provisional.TreeModelViewer;
 import org.eclipse.debug.ui.AbstractDebugView;
 import org.eclipse.debug.ui.DebugUITools;
 import org.eclipse.debug.ui.IDebugUIConstants;
-import org.eclipse.debug.ui.contexts.IDebugContextListener;
 import org.eclipse.jface.preference.IPreferenceStore;
 import org.eclipse.jface.util.IPropertyChangeListener;
 import org.eclipse.jface.util.PropertyChangeEvent;
@@ -69,12 +66,10 @@ import com._1c.g5.v8.dt.debug.core.model.values.IBslValue;
  *
  * <p>Только при {@link ComfortSettings#isImproveDebuggerWindowsEnabled()}.
  */
-@SuppressWarnings("restriction")
 public final class DebugExpressionsChangeValueHook implements IStartup
 {
     private static final String EXPRESSIONS_VIEW_ID =
         "com._1c.g5.v8.dt.debug.ui.variables.BslExpressionsView"; //$NON-NLS-1$
-    private static final String EXPRESSIONS_REFRESH_LOG = "debug-expressions-refresh"; //$NON-NLS-1$
     private static final String HOOK_VIEWER_KEY = "tormozit.expressionsChangeValueHook"; //$NON-NLS-1$
     private static final String INLINE_CELL_WATCH_KEY = "tormozit.expressionsInlineCellWatch"; //$NON-NLS-1$
     private static final String INLINE_SESSION_COOLDOWN_KEY = "tormozit.expressionsInlineCooldown"; //$NON-NLS-1$
@@ -241,52 +236,9 @@ public final class DebugExpressionsChangeValueHook implements IStartup
             return;
         viewer.setData(HOOK_VIEWER_KEY, Boolean.TRUE);
         if (isExpressionsView(debugView))
-        {
             installExpressionsPermanentGuard(debugView, viewer);
-            installExpressionsRefreshDiagnostics(debugView, viewer);
-        }
         scheduleInlineCellEditWatch(debugView, viewer);
         DebugExpressionsDebug.step("hook", viewId(debugView)); //$NON-NLS-1$
-    }
-
-    private static void installExpressionsRefreshDiagnostics(AbstractDebugView debugView, Viewer viewer)
-    {
-        String view = diagnosticId(viewer);
-        IContentProvider contentProvider = viewer instanceof AbstractTreeViewer tree ? tree.getContentProvider() : null;
-        String providerId = diagnosticId(contentProvider);
-        Global.tempLog(EXPRESSIONS_REFRESH_LOG, "attach viewer=" + view + " provider=" + providerId);
-        if (viewer instanceof TreeModelViewer model && contentProvider instanceof ITreeModelContentProvider provider)
-        {
-            model.addModelChangedListener((delta, proxy) ->
-            {
-                StringBuilder nodes = new StringBuilder();
-                delta.accept((node, depth) ->
-                {
-                    if (depth == 0 || node.getElement() instanceof IWatchExpression)
-                        nodes.append(' ').append(diagnosticId(node.getElement())).append(':').append(node.getFlags());
-                    return true;
-                });
-                Global.tempLog(EXPRESSIONS_REFRESH_LOG, "delta viewer=" + view + " provider=" + providerId
-                    + " proxy=" + diagnosticId(proxy) + " mask=" + provider.getModelDeltaMask() + " nodes=" + nodes);
-            });
-        }
-
-        var contexts = DebugUITools.getDebugContextManager().getContextService(debugView.getSite().getWorkbenchWindow());
-        IDebugContextListener listener = event ->
-        {
-            Object context = event.getContext() instanceof IStructuredSelection selection
-                ? selection.getFirstElement() : event.getContext();
-            Global.tempLog(EXPRESSIONS_REFRESH_LOG, "context viewer=" + view + " flags=" + event.getFlags()
-                + " source=" + diagnosticId(context));
-        };
-        contexts.addDebugContextListener(listener);
-        viewer.getControl().addDisposeListener(event -> contexts.removeDebugContextListener(listener));
-    }
-
-    private static String diagnosticId(Object object)
-    {
-        return object == null ? "null" : object.getClass().getName() + '@'
-            + Integer.toHexString(System.identityHashCode(object));
     }
 
     /**
@@ -321,7 +273,6 @@ public final class DebugExpressionsChangeValueHook implements IStartup
             return;
         runOnViewerDisplay(viewer, () ->
         {
-            Global.tempLog(EXPRESSIONS_REFRESH_LOG, "recalculate-all viewer=" + diagnosticId(viewer));
             abortPendingSessionForViewer(viewer, "recalculate-all"); //$NON-NLS-1$
             restoreExpressionsStockModelDeltaMask(viewer);
             int evaluated = reevaluateAllWatchExpressions(debugView);
@@ -814,19 +765,13 @@ public final class DebugExpressionsChangeValueHook implements IStartup
 
     private static void handleDebugEvents(DebugEvent[] events)
     {
-        if (events == null)
+        if (!ComfortSettings.isImproveDebuggerWindowsEnabled() || events == null)
             return;
-        boolean improveDebuggerWindows = ComfortSettings.isImproveDebuggerWindowsEnabled();
         for (DebugEvent event : events)
         {
-            int kind = event.getKind();
-            Object source = event.getSource();
-            if (source instanceof IWatchExpression || kind == DebugEvent.SUSPEND || kind == DebugEvent.RESUME)
-                Global.tempLog(EXPRESSIONS_REFRESH_LOG, "debug-event kind=" + kind + " detail=" + event.getDetail()
-                    + " source=" + diagnosticId(source));
-            if (!improveDebuggerWindows || kind != DebugEvent.CHANGE)
+            if (event.getKind() != DebugEvent.CHANGE)
                 continue;
-            if (!(source instanceof IBslVariable variable))
+            if (!(event.getSource() instanceof IBslVariable variable))
                 continue;
             if ((event.getDetail() & DEBUG_EVENT_DETAIL_CONTENT) == 0)
                 continue;
@@ -1341,8 +1286,6 @@ public final class DebugExpressionsChangeValueHook implements IStartup
             return;
         try
         {
-            Global.tempLog(EXPRESSIONS_REFRESH_LOG, "set-mask provider=" + diagnosticId(contentProvider)
-                + " mask=" + mask);
             Global.invoke(contentProvider, "setModelDeltaMask", mask); //$NON-NLS-1$
         }
         catch (Exception e)
