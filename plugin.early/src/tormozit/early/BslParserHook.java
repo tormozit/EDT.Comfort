@@ -5,13 +5,20 @@ import java.util.BitSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 import org.antlr.runtime.Token;
 import org.eclipse.emf.ecore.EObject;
+import org.eclipse.xtext.EcoreUtil2;
+import org.eclipse.xtext.Keyword;
+import org.eclipse.xtext.ParserRule;
 import org.eclipse.xtext.TerminalRule;
 import org.eclipse.xtext.nodemodel.ICompositeNode;
 import org.eclipse.xtext.nodemodel.ILeafNode;
+import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
+import org.eclipse.xtext.parser.IParseResult;
 import org.eclipse.xtext.parser.antlr.XtextTokenStream;
+import org.eclipse.xtext.util.ReplaceRegion;
 
 /**
  * Хук разбора модулей BSL: директивы препроцессора ({@code #Если}, {@code #Вставка},
@@ -46,6 +53,11 @@ import org.eclipse.xtext.parser.antlr.XtextTokenStream;
 public final class BslParserHook
 {
     private static final ThreadLocal<ParseState> STATE = ThreadLocal.withInitial(ParseState::new);
+    private static final Pattern LINE_COMMENT_PREFIX = Pattern.compile("(?m)^([\\t ]*)//"); //$NON-NLS-1$
+    private static final Pattern PROCEDURE_BLOCK = Pattern.compile(
+        "(?isu)^[\\t ]*(?:Процедура|Procedure)[\\t ]+[^\\r\\n]+\\R.*?(?:^|\\R)[\\t ]*(?:КонецПроцедуры|EndProcedure)\\s*\\z"); //$NON-NLS-1$
+    private static final Pattern FUNCTION_BLOCK = Pattern.compile(
+        "(?isu)^[\\t ]*(?:Функция|Function)[\\t ]+[^\\r\\n]+\\R.*?(?:^|\\R)[\\t ]*(?:КонецФункции|EndFunction)\\s*\\z"); //$NON-NLS-1$
 
     private BslParserHook()
     {
@@ -74,11 +86,19 @@ public final class BslParserHook
      * Результат разбора куска в {@code reparse}. {@code null} — отказ от куска: {@code reparse}
      * тогда сама делает полный разбор, ещё не тронув старое дерево.
      */
-    public static Object afterChunkParse(Object result)
+    public static Object afterChunkParse(Object result, Object[] input)
     {
         ParseState state = STATE.get();
         if (!state.cut)
-            return result;
+        {
+            if (!(result instanceof IParseResult parsed) || !parsed.hasSyntaxErrors()
+                || !(input[0] instanceof IParseResult previous) || !(input[1] instanceof ReplaceRegion edit)
+                || !(input[2] instanceof ICompositeNode oldChunk))
+                return result;
+
+            return isUncommentedMethod(previous, edit) && hasErrorOnFollowingDeclaration(parsed, oldChunk, edit)
+                ? null : result;
+        }
         state.cut = false;
         // #region agent log
         // Временная диагностика: сколько раз частичный разбор отдан на полный из-за огрызка
@@ -89,6 +109,41 @@ public final class BslParserHook
             count.incrementAndGet();
         // #endregion
         return null;
+    }
+
+    private static boolean isUncommentedMethod(IParseResult previous, ReplaceRegion edit)
+    {
+        String replacement = edit.getText();
+        if (edit.getLength() <= replacement.length()
+            || !(PROCEDURE_BLOCK.matcher(replacement).matches() || FUNCTION_BLOCK.matcher(replacement).matches())
+            || previous.hasSyntaxErrors())
+            return false;
+        String source = previous.getRootNode().getText();
+        int offset = edit.getOffset();
+        return offset >= 0 && edit.getEndOffset() <= source.length()
+            && (offset == 0 || source.charAt(offset - 1) == '\n' || source.charAt(offset - 1) == '\r')
+            && LINE_COMMENT_PREFIX.matcher(source.substring(offset, edit.getEndOffset())).replaceAll("$1") //$NON-NLS-1$
+                .equals(replacement);
+    }
+
+    /** Единственная ошибка куска попала на уже существовавшее объявление после раскомментированного блока. */
+    private static boolean hasErrorOnFollowingDeclaration(IParseResult parsed, ICompositeNode oldChunk, ReplaceRegion edit)
+    {
+        var errors = parsed.getSyntaxErrors().iterator();
+        if (!errors.hasNext())
+            return false;
+        int newOffset = oldChunk.getTotalOffset() + errors.next().getOffset();
+        int oldOffset = newOffset + edit.getLength() - edit.getText().length();
+        if (errors.hasNext() || oldOffset < edit.getEndOffset() || oldOffset >= oldChunk.getTotalEndOffset())
+            return false;
+
+        ILeafNode leaf = NodeModelUtils.findLeafNodeAtOffset(oldChunk, oldOffset);
+        if (leaf == null || leaf.getOffset() != oldOffset || !(leaf.getGrammarElement() instanceof Keyword keyword))
+            return false;
+        ParserRule rule = EcoreUtil2.getContainerOfType(keyword, ParserRule.class);
+        Integer token = Analyzer.KEYWORDS.get(keyword.getValue().toLowerCase(Locale.ROOT));
+        return rule != null && ("Procedure".equals(rule.getName()) && Integer.valueOf(Analyzer.K_OPEN_PROC).equals(token) //$NON-NLS-1$
+            || "Function".equals(rule.getName()) && Integer.valueOf(Analyzer.K_OPEN_FUNC).equals(token)); //$NON-NLS-1$
     }
 
     // ---- Для проверки «Комфорт» ----

@@ -487,7 +487,7 @@ public final class BslXtextDocumentHook implements IStartup
                     if (!state.baseline || resource.getParseResult() == null || state.edits > 1 && previousHeader == null)
                         return;
                     var leaf = BslNodeLookup.leafAt(root, offset);
-                    if (leaf == null || leaf.getText().stripLeading().startsWith("//"))
+                    if (leaf == null)
                         return;
                     Method method = EcoreUtil2.getContainerOfType(NodeModelUtils.findActualSemanticObjectFor(leaf), Method.class);
                     // При неполном операторе semantic object может отсутствовать; родительский
@@ -508,12 +508,9 @@ public final class BslXtextDocumentHook implements IStartup
                         if (closing != null)
                             range = new BodyRange(methodNode.getOffset(), signature.getEndOffset(), parsedEnd, currentHeader, closing.getText());
                     }
-                    boolean verified = range != null && range.matches(methodNode, signature, currentHeader, root.getText());
-                    int end = range == null ? -1 : range.end();
-                    if (!verified || end < 0 || offset < range.signatureEnd() || offset + removed > end)
-                        return;
-                    String deleted = root.getText().substring(offset, offset + removed);
-                    if (directives(inserted) || directives(deleted))
+                    boolean insideBody = range != null && offset >= range.signatureEnd() && offset + removed <= range.end()
+                        && range.matches(methodNode, signature, currentHeader, root.getText());
+                    if (!insideBody)
                         return;
                     int methodStart = methodNode.getOffset();
                     if (state.edits > 1 && (!java.util.Objects.equals(previousHeader, currentHeader) || state.methodStart != methodStart))
@@ -537,11 +534,6 @@ public final class BslXtextDocumentHook implements IStartup
             }
         }
 
-        private static boolean directives(String text)
-        {
-            return text.indexOf('#') >= 0 || text.indexOf('&') >= 0 || text.contains("//");
-        }
-
         /** Вызывается только для нового адаптера, созданного самой BslValidationJob. */
         private static void mark(Object candidate, Object target)
         {
@@ -556,19 +548,22 @@ public final class BslXtextDocumentHook implements IStartup
                 {
                     long stamp = resource.getTimeStamp();
                     Method method = resource.getReparseMethod();
+                    IParseResult parse = resource.getParseResult();
+                    boolean syntaxErrors = parse != null && parse.hasSyntaxErrors();
                     boolean unchanged = state.edits == 0 && state.validatedParse != null
-                        && state.validatedParse.get() == resource.getParseResult() && state.validatedHeader != null
+                        && state.validatedParse.get() == parse && state.validatedHeader != null
                         && method != null && state.validatedHeader.equals(header(method));
                     String expectedHeader = unchanged ? state.validatedHeader : state.header;
                     String reason = !patchesReady() ? "patches" : !state.baseline ? "baseline"
                         : expectedHeader == null ? "outside-body"
                         : stamp != 0 && stamp != -1 ? "persisted-resource"
                         : resource.getResourceSet() == null || BslUtil.isBuildOperationResourceSet(resource.getResourceSet()) ? "build"
-                        : !resource.isOnlyMethodReparse() || method == null ? "full-parse"
+                        : parse == null || !resource.isOnlyMethodReparse() || method == null ? "full-parse"
+                        : syntaxErrors ? "syntax-errors"
                         : state.edits > 0 && state.originalMethodCount >= 0
-                            && resource.getParseResult().getRootASTElement() instanceof Module module
+                            && parse.getRootASTElement() instanceof Module module
                             && module.allMethods().size() != state.originalMethodCount ? "method-set"
-                        : resource.getParseResult().getRootASTElement() instanceof Module module && !module.getStatements().isEmpty() ? "module-statements"
+                        : parse.getRootASTElement() instanceof Module module && !module.getStatements().isEmpty() ? "module-statements"
                         : !expectedHeader.equals(header(method)) ? "signature" : unchanged ? "unchanged-model" : "body";
                     java.util.Set<Method> methods = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
                     boolean partial = "body".equals(reason) || "unchanged-model".equals(reason);
@@ -578,12 +573,12 @@ public final class BslXtextDocumentHook implements IStartup
                             if (block instanceof Method dependent) methods.add(dependent);
                         methods.addAll(method.getCallees());
                         methods.add(method);
-                        if (resource.getParseResult().getRootASTElement() instanceof Module module)
+                        if (parse.getRootASTElement() instanceof Module module)
                             for (Method candidateMethod : module.allMethods())
                                 if ((unchanged ? state.validatedNames : state.affectedNames).contains(methodKey(candidateMethod)))
                                     methods.add(candidateMethod);
                     }
-                    Session session = new Session(resource, resource.getParseResult(), state.edits, partial, methods,
+                    Session session = new Session(resource, parse, state.edits, partial, methods,
                         unchanged ? 0 : Math.max(0, state.changePosition), unchanged ? 0 : state.changeShift);
                     state.active = session;
                     holder.getContext().put(SESSION, session);

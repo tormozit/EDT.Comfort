@@ -10354,7 +10354,7 @@ public final class Activator
             System.getProperties().put(PROP_BEFORE_CREATE_PARSER,
                 (Consumer<Object>) stream -> BslParserHook.beforeCreateParser(stream));
             System.getProperties().put(PROP_AFTER_CHUNK_PARSE,
-                (Function<Object, Object>) result -> BslParserHook.afterChunkParse(result));
+                (BiFunction<Object, Object[], Object>) BslParserHook::afterChunkParse);
             // Не «//…» бывает только скрытая нами директива: для разбора подавлений — пустой комментарий.
             System.getProperties().put(PROP_SUPPRESSION_COMMENT,
                 (Function<Object, Object>) text -> text instanceof String s && !s.startsWith("//") ? "//" : text); //$NON-NLS-1$ //$NON-NLS-2$
@@ -11367,7 +11367,7 @@ public final class Activator
                                 super.visitMethodInsn(opcode, owner, mname, mdesc, isInterface);
                                 if (opcode == Opcodes.INVOKEINTERFACE && IPARSER.equals(owner) && "parse".equals(mname)) //$NON-NLS-1$
                                 {
-                                    emitResultFilter(this, PROP_AFTER_CHUNK_PARSE);
+                                    emitChunkResultFilter(this);
                                     touched[0]++;
                                 }
                             }
@@ -11764,10 +11764,28 @@ public final class Activator
                 "(Ljava/lang/Object;)V", true); //$NON-NLS-1$
         }
 
-        /** Стек {@code [result]} → {@code [(IParseResult) ((Function) prop).apply(result)]}. */
-        private static void emitResultFilter(MethodVisitor mv, String prop)
+        /** Параметры 2 и 3 — старое дерево и замена, локальная 8 — oldCompositeNode. */
+        private static void emitChunkResultFilter(MethodVisitor mv)
         {
-            emitFilter(mv, prop, IPARSE_RESULT);
+            emitGetProperty(mv, PROP_AFTER_CHUNK_PARSE, "java/util/function/BiFunction"); //$NON-NLS-1$
+            mv.visitInsn(Opcodes.SWAP);
+            mv.visitInsn(Opcodes.ICONST_3);
+            mv.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object"); //$NON-NLS-1$
+            mv.visitInsn(Opcodes.DUP);
+            mv.visitInsn(Opcodes.ICONST_0);
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitInsn(Opcodes.AASTORE);
+            mv.visitInsn(Opcodes.DUP);
+            mv.visitInsn(Opcodes.ICONST_1);
+            mv.visitVarInsn(Opcodes.ALOAD, 3);
+            mv.visitInsn(Opcodes.AASTORE);
+            mv.visitInsn(Opcodes.DUP);
+            mv.visitInsn(Opcodes.ICONST_2);
+            mv.visitVarInsn(Opcodes.ALOAD, 8);
+            mv.visitInsn(Opcodes.AASTORE);
+            mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiFunction", "apply", //$NON-NLS-1$ //$NON-NLS-2$
+                "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", true); //$NON-NLS-1$
+            mv.visitTypeInsn(Opcodes.CHECKCAST, IPARSE_RESULT);
         }
 
         /** Временная диагностика: только наблюдение, без чтения модели через readOnly. */
