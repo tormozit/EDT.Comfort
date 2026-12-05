@@ -36,6 +36,8 @@ import org.eclipse.jface.text.hyperlink.IHyperlink;
 import org.eclipse.jface.text.hyperlink.IHyperlinkDetector;
 import org.eclipse.jface.text.hyperlink.IHyperlinkDetectorExtension;
 import org.eclipse.jface.text.hyperlink.IHyperlinkDetectorExtension2;
+import org.eclipse.jface.viewers.LabelProvider;
+import org.eclipse.jface.window.Window;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.custom.StyledText;
 import org.eclipse.swt.graphics.GC;
@@ -54,6 +56,7 @@ import org.eclipse.ui.IWorkbenchPage;
 import org.eclipse.ui.IWorkbenchWindow;
 import org.eclipse.ui.PlatformUI;
 import org.eclipse.ui.commands.ICommandService;
+import org.eclipse.ui.dialogs.ElementListSelectionDialog;
 import org.eclipse.xtext.naming.IQualifiedNameConverter;
 import org.eclipse.xtext.EcoreUtil2;
 import org.eclipse.xtext.nodemodel.ILeafNode;
@@ -82,6 +85,7 @@ import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
 import com._1c.g5.v8.dt.core.platform.IResourceLookup;
 import com._1c.g5.v8.dt.core.platform.IV8Project;
 import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
+import com._1c.g5.v8.dt.form.model.FormParameter;
 import com._1c.g5.v8.dt.mcore.DerivedProperty;
 import com._1c.g5.v8.dt.mcore.FieldSource;
 import com._1c.g5.v8.dt.mcore.McorePackage;
@@ -164,6 +168,12 @@ public final class BslEditorHyperlinkHook implements IStartup
                 // getSelectedRange — координаты модели (не виджета), см. правило про folding.
                 int offset = viewer.getSelectedRange().x;
                 IHyperlink property = propertyLink(editor, page, viewer, offset);
+                if (property == null)
+                {
+                    IHyperlink[] parameters = formParameterLinks(editor, page, viewer, offset);
+                    if (parameters != null)
+                        property = chooseFormParameterLink(editor, parameters);
+                }
                 if (property != null)
                 {
                     Command command = event.getCommand();
@@ -566,6 +576,89 @@ public final class BslEditorHyperlinkHook implements IStartup
             link = query == null ? null : new HistoryHyperlink(query, editor, page);
         }
         return link;
+    }
+
+    private static IHyperlink[] formParameterLinks(BslXtextEditor editor, IWorkbenchPage page,
+        ITextViewer viewer, int offset)
+    {
+        if (!(viewer.getDocument() instanceof IXtextDocument document))
+            return null;
+        try
+        {
+            return ContentAssistSessionReloader.readOnlyPeekAst(document, resource -> BslNodeLookup.read(parsed ->
+            {
+                if (parsed == null || parsed.getParseResult() == null)
+                    return null;
+                ILeafNode leaf = literalLeaf(parsed, offset);
+                if (leaf == null)
+                    return null;
+                String text = leaf.getText();
+                int start = offset - leaf.getOffset();
+                int end = start;
+                while (start > 0 && isTypeNameChar(text.charAt(start - 1)))
+                    start--;
+                while (end < text.length() && isTypeNameChar(text.charAt(end)))
+                    end++;
+                if (start == end)
+                    return null;
+                IRegion region = new Region(leaf.getOffset() + start, end - start);
+                StringLiteral literal = (StringLiteral)NodeModelUtils.findActualSemanticObjectFor(leaf);
+                List<IHyperlink> links = new ArrayList<>();
+                BslLiteralValues.formParameterTargets(parsed, literal, text.substring(start, end)).forEach((form, target) ->
+                {
+                    String label = "Параметр формы " + form;
+                    if (target instanceof FormParameter)
+                        links.add(new FormElementHyperlink(region, target, editor, page, label));
+                    else if (target.eResource() != null)
+                    {
+                        var source = new BslStructureInsertCommentTypes.PropertySourceTarget(
+                            EcoreUtil.getURI(target), -1, 0);
+                        links.add(new PropertyHyperlink(region, source, editor, page, label));
+                    }
+                });
+                return links.isEmpty() ? null : links.toArray(IHyperlink[]::new);
+            }, resource));
+        }
+        catch (OperationCanceledException canceled)
+        {
+            throw canceled;
+        }
+        catch (RuntimeException | LinkageError ignored)
+        {
+            return null;
+        }
+    }
+
+    /** При одиночном переходе к общему параметру выбор формы откладывается до открытия ссылки. */
+    private static IHyperlink chooseFormParameterLink(BslXtextEditor editor, IHyperlink[] links)
+    {
+        if (links.length == 1)
+            return links[0];
+        return new IHyperlink()
+        {
+            @Override public IRegion getHyperlinkRegion() { return links[0].getHyperlinkRegion(); }
+            @Override public String getTypeLabel() { return null; }
+            @Override public String getHyperlinkText() { return "Перейти к параметру формы"; } //$NON-NLS-1$
+
+            @Override
+            public void open()
+            {
+                ElementListSelectionDialog dialog = new ElementListSelectionDialog(editor.getSite().getShell(),
+                    new LabelProvider()
+                    {
+                        @Override
+                        public String getText(Object element)
+                        {
+                            return ((IHyperlink)element).getHyperlinkText();
+                        }
+                    });
+                dialog.setTitle(Global.withPluginWindowTitle("Переход к параметру формы"));
+                dialog.setMessage("Выберите форму");
+                dialog.setElements(links);
+                if (dialog.open() == Window.OK && dialog.getFirstResult() instanceof IHyperlink selected)
+                    selected.open();
+            }
+        };
     }
 
     /** Ссылка из закомментированного вызова досчитывается в фоне вместе с остальными ссылками. */
@@ -1045,17 +1138,25 @@ public final class BslEditorHyperlinkHook implements IStartup
         private final BslXtextEditor source;
         private final IWorkbenchPage page;
 
+        private final String text;
+
         FormElementHyperlink(IRegion region, EObject target, BslXtextEditor source, IWorkbenchPage page)
+        {
+            this(region, target, source, page, "Перейти к реквизиту формы"); //$NON-NLS-1$
+        }
+
+        FormElementHyperlink(IRegion region, EObject target, BslXtextEditor source, IWorkbenchPage page, String text)
         {
             this.region = region;
             this.target = target;
             this.source = source;
             this.page = page;
+            this.text = text;
         }
 
         @Override public IRegion getHyperlinkRegion() { return region; }
         @Override public String getTypeLabel() { return null; }
-        @Override public String getHyperlinkText() { return "Перейти к реквизиту формы"; } //$NON-NLS-1$
+        @Override public String getHyperlinkText() { return text; }
 
         @Override
         public void open()
@@ -2151,6 +2252,12 @@ public final class BslEditorHyperlinkHook implements IStartup
             IHyperlink property = region == null ? null : propertyLink(source, page, viewer, region.getOffset());
             if (property != null)
                 return new IHyperlink[] { property };
+            if (region != null)
+            {
+                IHyperlink[] parameters = formParameterLinks(source, page, viewer, region.getOffset());
+                if (parameters != null)
+                    return multiple ? parameters : new IHyperlink[] { chooseFormParameterLink(source, parameters) };
+            }
             BslNodeLookup.checkCanceled();
             // Штатные ссылки литерала («ПолучитьФорму») ведут на имя целиком: на «Обработка1»
             // в имени формы предложили бы форму.

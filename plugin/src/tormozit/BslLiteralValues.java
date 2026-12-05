@@ -1409,6 +1409,29 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         return types != null ? types : List.of();
     }
 
+    /** Цели перехода для одного ключа из того же поиска, что заполняет список параметров форм. */
+    static Map<String, EObject> formParameterTargets(XtextResource resource, StringLiteral literal, String key)
+    {
+        EObject call = literal.eContainer();
+        if (!(call instanceof OperatorStyleCreator)
+            && !(call instanceof Invocation invocation && invocation.getMethodAccess() instanceof DynamicFeatureAccess access
+                && in(access.getName(), "Вставить", "Insert"))) //$NON-NLS-1$ //$NON-NLS-2$
+            return Map.of();
+        List<Expression> args = argumentsOf(call);
+        if (args.isEmpty() || args.get(0) != literal)
+            return Map.of();
+        Analysis analysis = new Analysis(resource, false, isRussian(resource), "", offsetOf(literal)); //$NON-NLS-1$
+        analysis.formParameterKey = key;
+        analysis.formParameterTargets = new LinkedHashMap<>();
+        analysis.canceled = () ->
+        {
+            BslNodeLookup.checkCanceled();
+            return false;
+        };
+        analysis.call(call, args, 0, ""); //$NON-NLS-1$
+        return analysis.formParameterTargets;
+    }
+
     /** Сужение обобщённого типа параметра до типа поля; остальные типы сигнатуры сохраняются. */
     public static List<TypeItem> dataLockFieldTypes(XtextResource resource, List<TypeItem> sourceTypes, String field,
         List<TypeItem> parameterTypes)
@@ -1753,6 +1776,9 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         /** Типы значений по имени в нижнем регистре; запоминаются и для имён, ещё не попавших в список. */
         final Map<String, List<TypeItem>> valueTypes = new HashMap<>();
         final Map<String, Property> valueProperties = new HashMap<>();
+        /** Заполняются только при переходе из литерала к параметру формы. */
+        String formParameterKey;
+        Map<String, EObject> formParameterTargets;
         Map<String, List<TypeItem>> jsonMapKeys = Map.of();
         /** Значение — имя метода модуля: боковая подсказка показывает обычное описание метода. */
         final Map<String, Method> valueMethods = new HashMap<>();
@@ -3565,6 +3591,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         {
             if (scope == null)
                 return false;
+            boolean formParameters = creator != null || !fromForm.isEmpty();
+            Set<Form> forms = new HashSet<>();
             for (EObject object : contents(scope, Invocation.class))
             {
                 if (!(object instanceof Invocation invocation) || invocation.getMethodAccess() == null
@@ -3575,16 +3603,25 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 Expression passed = invocation.getParams().get(1);
                 if (creator != null ? passed != creator : !matches(passed, formVariable))
                     continue;
-                Form form = formByName(literalText(invocation.getParams().get(0)));
-                branch("formParameters"); //$NON-NLS-1$
-                if (form != null)
+                String formName = literalText(invocation.getParams().get(0));
+                Form form = formByName(formName);
+                if (!formParameters)
                 {
-                    if (creator != null || !fromForm.isEmpty())
-                        addFormParameters(form);
-                    else if (mdOfForm(form) != null)
-                        addAll(mdFields(mdOfForm(form)));
+                    branch("formParameters"); //$NON-NLS-1$
+                    MdObject md = form != null ? mdOfForm(form) : null;
+                    if (md != null)
+                        addAll(mdFields(md));
+                    full = form != null;
+                    return true;
                 }
-                full = form != null;
+                if (forms.add(form) && form != null)
+                    addFormParameters(form, formName);
+            }
+            if (!forms.isEmpty())
+            {
+                branch("formParameters"); //$NON-NLS-1$
+                // Неизвестная форма может принимать другие параметры, которых в собранном списке нет.
+                full = !forms.contains(null);
                 return true;
             }
             if (!in(structureType, STRUCTURE, "ФиксированнаяСтруктура")) //$NON-NLS-1$
@@ -4194,8 +4231,11 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
          * в её коде. Системные — свойства {@code Параметры} контекста формы: туда EDT кладёт параметры формы вместе с
          * параметрами расширения ({@code Отбор}, {@code ТекущаяСтрока} у формы списка и т. п.).
          */
-        void addFormParameters(Form form)
+        void addFormParameters(Form form, String formName)
         {
+            if (formParameterKey != null)
+                for (FormParameter parameter : form.getParameters())
+                    rememberFormParameterTarget(formName, nameOf(parameter), parameter);
             boolean fromContext = false;
             ContextDef context = form.getFormContext();
             if (context != null)
@@ -4284,12 +4324,26 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                         && invocation.getMethodAccess() instanceof DynamicFeatureAccess access
                         && in(access.getName(), "Свойство", "Property") && isFormParameters(access.getSource()) //$NON-NLS-1$ //$NON-NLS-2$
                         && !invocation.getParams().isEmpty())
-                        add(literalText(invocation.getParams().get(0)));
+                    {
+                        Expression key = invocation.getParams().get(0);
+                        String name = literalText(key);
+                        add(name);
+                        rememberFormParameterTarget(formName, name, key);
+                    }
                     else if (object instanceof DynamicFeatureAccess access && isFormParameters(access.getSource())
                         && !(access.eContainer() instanceof Invocation invocation && invocation.getMethodAccess() == access))
+                    {
                         add(access.getName());
+                        rememberFormParameterTarget(formName, access.getName(), access);
+                    }
                 }
             }
+        }
+
+        private void rememberFormParameterTarget(String formName, String name, EObject target)
+        {
+            if (formParameterKey != null && formParameterKey.equalsIgnoreCase(name))
+                formParameterTargets.putIfAbsent(formName, target);
         }
 
         boolean isFormParameters(Expression expression)

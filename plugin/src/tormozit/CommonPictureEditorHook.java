@@ -1,6 +1,5 @@
 package tormozit;
 
-import java.net.URL;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
@@ -75,7 +74,6 @@ public final class CommonPictureEditorHook implements IStartup
         "com._1c.g5.v8.dt.md.ui.wizards.CommonPictureWizard"; //$NON-NLS-1$
     private static final String WIZARD_SHELL_KEY = "tormozit.commonPictureWizardEnhance"; //$NON-NLS-1$
     private static final String LOG_TAG = "CommonPictureEditorHook"; //$NON-NLS-1$
-    private static final String VARIANTS_LOG = "common-picture-variants"; //$NON-NLS-1$
 
     private final Map<IWorkbenchWindow, IPartListener2> partListeners = new WeakHashMap<>();
 
@@ -95,7 +93,6 @@ public final class CommonPictureEditorHook implements IStartup
         CommonPictureContentEditComponent component, boolean template)
     {
         Boolean previous = enabled.get();
-        Global.tempLog(VARIANTS_LOG, "set " + previous + " -> " + value); //$NON-NLS-1$ //$NON-NLS-2$
         ICommonPictureContentEditModel model = component.getModel();
         if (!Boolean.FALSE.equals(previous) || !Boolean.TRUE.equals(value) || model == null
             || model.getPictureSetEnabled() != enabled || !component.isEnabled() || !model.isEditable())
@@ -106,7 +103,6 @@ public final class CommonPictureEditorHook implements IStartup
 
         var grid = model.getGridModel();
         var entries = grid.getElements();
-        Global.tempLog(VARIANTS_LOG, "entries before enabling: " + entries.length + ", template: " + template); //$NON-NLS-1$ //$NON-NLS-2$
         if (entries.length != 0)
         {
             if (template)
@@ -119,12 +115,11 @@ public final class CommonPictureEditorHook implements IStartup
         try
         {
             byte[] image = model.getSelectedImageData();
-            Global.tempLog(VARIANTS_LOG, "single image bytes before enabling: " + (image == null ? 0 : image.length)); //$NON-NLS-1$
             first = image == null || image.length == 0 ? null : prepareFirstVariant(model, image, template);
         }
         catch (RuntimeException | LinkageError ex)
         {
-            Global.tempLogException(VARIANTS_LOG, "first variant preparation failed", ex); //$NON-NLS-1$
+            Global.logError(LOG_TAG, "first variant preparation failed", ex); //$NON-NLS-1$
             component.getScene().queueEvent(CommonPictureContentTypeCheckableComponent.COMPONENT_ID,
                 new CommonPicturesContentTypeChangeEvent(false));
             return;
@@ -141,13 +136,10 @@ public final class CommonPictureEditorHook implements IStartup
             else
                 grid.getSelectedElementModel().set(first);
             component.queueEvent(new GridRefreshEvent(null));
-            CommonPictureManifestEntryData data = grid.getManifestEntryData(first);
-            int bytes = data == null || data.getImageData() == null ? 0 : data.getImageData().length;
-            Global.tempLog(VARIANTS_LOG, "first variant: " + first.getName() + ", image bytes: " + bytes); //$NON-NLS-1$ //$NON-NLS-2$
         }
         catch (RuntimeException | LinkageError ex)
         {
-            Global.tempLogException(VARIANTS_LOG, "automatic add failed", ex); //$NON-NLS-1$
+            Global.logError(LOG_TAG, "automatic add failed", ex); //$NON-NLS-1$
         }
     }
 
@@ -162,8 +154,6 @@ public final class CommonPictureEditorHook implements IStartup
         Object extension = Global.getField(model, "singleImageExtension"); //$NON-NLS-1$
         Object entries = Global.getField(model, "zipEntries"); //$NON-NLS-1$
         Object images = Global.getField(model, "zippedImages"); //$NON-NLS-1$
-        Global.tempLog(VARIANTS_LOG, "source extension: " + extension + ", entry list found: " //$NON-NLS-1$ //$NON-NLS-2$
-            + (entries instanceof List<?>) + ", image map found: " + (images instanceof Map<?, ?>)); //$NON-NLS-1$
         if (!(extension instanceof String suffix) || !(entries instanceof List<?> list)
             || !(images instanceof Map<?, ?> map))
             throw new IllegalStateException("EDT common picture data is unavailable"); //$NON-NLS-1$
@@ -194,30 +184,6 @@ public final class CommonPictureEditorHook implements IStartup
             refreshTemplateHeader(component);
     }
 
-    public static void logPicturePreview(URL url, CommonPictureContentEditComponent component)
-    {
-        try
-        {
-            var model = component.getModel();
-            if (!Boolean.TRUE.equals(model.getPictureSetEnabled().get()))
-            {
-                Global.tempLog(VARIANTS_LOG, "preview for single picture, URL present: " + (url != null)); //$NON-NLS-1$
-                return;
-            }
-
-            var selected = model.getGridModel().getSelectedElementModel().get();
-            byte[] image = model.getSelectedImageData();
-            Object checksum = Global.getField(model, "zipPictureContentChecksum"); //$NON-NLS-1$
-            Global.tempLog(VARIANTS_LOG, "preview variant: " + (selected == null ? null : selected.getName()) //$NON-NLS-1$
-                + ", image bytes: " + (image == null ? 0 : image.length) + ", ZIP checksum: " + checksum //$NON-NLS-1$ //$NON-NLS-2$
-                + ", URL present: " + (url != null)); //$NON-NLS-1$
-        }
-        catch (RuntimeException | LinkageError ex)
-        {
-            Global.tempLogException(VARIANTS_LOG, "picture preview diagnostics failed", ex); //$NON-NLS-1$
-        }
-    }
-
     public static void refreshPictureGrid(StructuredViewer viewer, boolean updateLabels)
     {
         refreshPictureGrid(viewer, null, updateLabels);
@@ -234,14 +200,8 @@ public final class CommonPictureEditorHook implements IStartup
         else
             viewer.refresh(item, updateLabels);
 
-        if (before.getFirstElement() instanceof CommonPictureContentGridItemViewModel)
-        {
-            boolean lost = viewer.getSelection().isEmpty();
-            if (lost)
-                viewer.setSelection(before, false);
-            Global.tempLog(VARIANTS_LOG, "picture grid refresh: item=" + (item != null) + ", selection lost=" //$NON-NLS-1$ //$NON-NLS-2$
-                + lost + ", selected after refresh=" + !viewer.getSelection().isEmpty()); //$NON-NLS-1$
-        }
+        if (before.getFirstElement() instanceof CommonPictureContentGridItemViewModel && viewer.getSelection().isEmpty())
+            viewer.setSelection(before, false);
     }
 
     private static void refreshTemplateHeader(CommonPictureContentEditComponent component)
@@ -259,7 +219,7 @@ public final class CommonPictureEditorHook implements IStartup
         }
         catch (RuntimeException | LinkageError ex)
         {
-            Global.tempLogException(VARIANTS_LOG, "template header refresh failed", ex); //$NON-NLS-1$
+            Global.logError(LOG_TAG, "template header refresh failed", ex); //$NON-NLS-1$
         }
     }
 
@@ -308,7 +268,6 @@ public final class CommonPictureEditorHook implements IStartup
             super.createComponents();
             var model = owner.getModel();
             shownValue = commonTemplate(model);
-            Global.tempLog(VARIANTS_LOG, "build template header: " + shownValue); //$NON-NLS-1$
             if (shownValue != null)
             {
                 var value = new PojoValue<>(shownValue, model.isEditable());
@@ -332,7 +291,6 @@ public final class CommonPictureEditorHook implements IStartup
 
             Boolean next = commonTemplate(owner.getModel());
             boolean visibilityChanged = (shownValue == null) != (next == null);
-            Global.tempLog(VARIANTS_LOG, "sync template header: " + shownValue + " -> " + next); //$NON-NLS-1$ //$NON-NLS-2$
             shownValue = next;
             if (visibilityChanged)
                 refreshChildren();
@@ -348,7 +306,6 @@ public final class CommonPictureEditorHook implements IStartup
             var model = owner.getModel();
             Boolean current = commonTemplate(model);
             boolean requested = Boolean.TRUE.equals(source.get());
-            Global.tempLog(VARIANTS_LOG, "template checkbox: " + current + " -> " + requested); //$NON-NLS-1$ //$NON-NLS-2$
             if (current == null || current == requested || !model.isEditable() || !owner.isEnabled())
                 return;
 
@@ -374,7 +331,7 @@ public final class CommonPictureEditorHook implements IStartup
             }
             catch (RuntimeException | LinkageError ex)
             {
-                Global.tempLogException(VARIANTS_LOG, "template change failed", ex); //$NON-NLS-1$
+                Global.logError(LOG_TAG, "template change failed", ex); //$NON-NLS-1$
             }
             sync();
         }
@@ -412,11 +369,10 @@ public final class CommonPictureEditorHook implements IStartup
                     woven.getDynamicImports().add("tormozit"); //$NON-NLS-1$
                     woven.setBytes(transformed);
                 }
-                Global.tempLog(VARIANTS_LOG, "picture set hook for " + target + ": " + (transformed != null)); //$NON-NLS-1$ //$NON-NLS-2$
             }
             catch (RuntimeException | LinkageError ex)
             {
-                Global.tempLogException(VARIANTS_LOG, "picture set event hook failed", ex); //$NON-NLS-1$
+                Global.logError(LOG_TAG, "picture set event hook failed", ex); //$NON-NLS-1$
             }
         }
 
@@ -430,7 +386,6 @@ public final class CommonPictureEditorHook implements IStartup
             {
                 int replacements;
                 int additions;
-                int previewHooks;
 
                 Visitor()
                 {
@@ -491,26 +446,6 @@ public final class CommonPictureEditorHook implements IStartup
                             };
                         }
                         return method;
-                    }
-
-                    if ("sendPreviewRefreshEvent".equals(name) && "()V".equals(descriptor)) //$NON-NLS-1$ //$NON-NLS-2$
-                    {
-                        return new MethodVisitor(Opcodes.ASM9, method)
-                        {
-                            @Override
-                            public void visitTypeInsn(int opcode, String type)
-                            {
-                                super.visitTypeInsn(opcode, type);
-                                if (opcode == Opcodes.CHECKCAST && "java/net/URL".equals(type)) //$NON-NLS-1$
-                                {
-                                    super.visitInsn(Opcodes.DUP);
-                                    super.visitVarInsn(Opcodes.ALOAD, 0);
-                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOK, "logPicturePreview", //$NON-NLS-1$
-                                        "(Ljava/net/URL;L" + COMPONENT + ";)V", false); //$NON-NLS-1$ //$NON-NLS-2$
-                                    previewHooks++;
-                                }
-                            }
-                        };
                     }
 
                     if ("createComponents".equals(name) && "()V".equals(descriptor)) //$NON-NLS-1$ //$NON-NLS-2$
@@ -585,8 +520,6 @@ public final class CommonPictureEditorHook implements IStartup
 
             Visitor visitor = new Visitor();
             reader.accept(visitor, 0);
-            if (!modelClass && !gridViewClass)
-                Global.tempLog(VARIANTS_LOG, "picture preview hooks: " + visitor.previewHooks); //$NON-NLS-1$
             boolean complete = gridViewClass ? visitor.replacements == 2
                 : modelClass ? visitor.additions == 1 : visitor.replacements == 1 && visitor.additions == 2;
             return complete ? writer.toByteArray() : null;

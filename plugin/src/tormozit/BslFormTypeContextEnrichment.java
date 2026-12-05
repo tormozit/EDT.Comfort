@@ -18,6 +18,7 @@ import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.xtext.EcoreUtil2;
 import org.eclipse.xtext.naming.QualifiedName;
+import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.resource.EObjectDescription;
 import org.eclipse.xtext.resource.IEObjectDescription;
 import org.eclipse.xtext.resource.XtextResource;
@@ -56,7 +57,6 @@ import com._1c.g5.v8.dt.mcore.ContextDef;
 import com._1c.g5.v8.dt.mcore.DerivedProperty;
 import com._1c.g5.v8.dt.mcore.McoreFactory;
 import com._1c.g5.v8.dt.mcore.McorePackage;
-import com._1c.g5.v8.dt.mcore.Property;
 import com._1c.g5.v8.dt.mcore.Type;
 import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.form.model.FormAttribute;
@@ -213,48 +213,34 @@ public final class BslFormTypeContextEnrichment
         return List.of((TypeItem)provider.getProxy("Arbitrary")); //$NON-NLS-1$
     }
 
-    /** Тип произвольного реквизита в точке чтения — по предшествующему безусловному присваиванию. */
+    /** Тип произвольного реквизита уточняется в точке чтения и по присваиваниям в модуле формы. */
     private static Object afterAttributeAccessTypes(Object[] args)
     {
         StaticFeatureAccess access = (StaticFeatureAccess)args[1];
-        if (access.getFeatureEntries().size() != 1
+        if (access.getFeatureEntries().isEmpty()
             || !(access.getFeatureEntries().get(0).getFeature() instanceof DerivedProperty property)
             || !(property.getSource() instanceof FormAttribute attribute)
-            || attribute.getValueType() == null)
+            || attribute.getValueType() == null
+            || !access.getFeatureEntries().stream().allMatch(entry -> sameProperty(entry.getFeature(), property)))
             return args[0];
         for (TypeItem item : attribute.getValueType().getTypes())
-            if (!"Arbitrary".equals(McoreUtil.getTypeName(item))) //$NON-NLS-1$
+            if (!isArbitrary(item))
                 return args[0];
-        Method method = EcoreUtil2.getContainerOfType(access, Method.class);
-        if (method == null)
-            return args[0];
         Set<StaticFeatureAccess> visiting = ATTRIBUTE_ACCESS_VISITING.get();
         if (!visiting.add(access))
             return args[0];
         try
         {
-            Expression assigned = null;
-            boolean reached = false;
-            for (Statement statement : method.getStatements())
-            {
-                if (EcoreUtil.isAncestor(statement, access))
-                {
-                    reached = true;
-                    if (writesAttribute(statement, property))
-                        assigned = null;
-                    break;
-                }
-                if (statement instanceof SimpleStatement simple && refersToAttribute(simple.getLeft(), property))
-                    assigned = simple.getRight();
-                else if (writesAttribute(statement, property))
-                    assigned = null;
-            }
-            if (!reached || assigned == null)
-            {
-                return args[0];
-            }
             TypesComputer computer = (TypesComputer)args[3];
-            List<TypeItem> computed = computer.computeTypes(assigned, (Environments)args[4]);
+            Environments environments = (Environments)args[4];
+            Method method = EcoreUtil2.getContainerOfType(access, Method.class);
+            Expression assigned = precedingAssignment(method, access, property);
+            List<TypeItem> computed = assigned == null ? List.of() : computer.computeTypes(assigned, environments);
+            Module module = EcoreUtil2.getContainerOfType(access, Module.class);
+            var node = NodeModelUtils.findActualNodeFor(access);
+            computed = BslStructureInsertCommentTypes.moduleAssignmentTypes(module, property, computed,
+                node == null ? -1 : node.getOffset(), environments, access.getName(), property.getName(),
+                property.getNameRu());
             return computed.isEmpty() ? args[0] : new ArrayList<>(computed);
         }
         finally
@@ -265,7 +251,29 @@ public final class BslFormTypeContextEnrichment
         }
     }
 
-    private static boolean writesAttribute(Statement statement, Property property)
+    private static boolean isArbitrary(TypeItem type)
+    {
+        return "Arbitrary".equals(McoreUtil.getTypeName(type)); //$NON-NLS-1$
+    }
+
+    private static Expression precedingAssignment(Method method, StaticFeatureAccess access, DerivedProperty property)
+    {
+        if (method == null)
+            return null;
+        Expression assigned = null;
+        for (Statement statement : method.getStatements())
+        {
+            if (EcoreUtil.isAncestor(statement, access))
+                return writesAttribute(statement, property) ? null : assigned;
+            if (statement instanceof SimpleStatement simple && refersToAttribute(simple.getLeft(), property))
+                assigned = simple.getRight();
+            else if (writesAttribute(statement, property))
+                assigned = null;
+        }
+        return null;
+    }
+
+    private static boolean writesAttribute(Statement statement, DerivedProperty property)
     {
         if (statement instanceof SimpleStatement simple && refersToAttribute(simple.getLeft(), property))
             return true;
@@ -275,24 +283,33 @@ public final class BslFormTypeContextEnrichment
         return false;
     }
 
-    private static boolean refersToAttribute(Expression expression, Property property)
+    static boolean refersToAttribute(Expression expression, DerivedProperty property)
     {
-        try
-        {
-            if (expression instanceof StaticFeatureAccess access)
-                for (var entry : access.getFeatureEntries())
-                    if (entry.getFeature() == property || entry.getFeature() != null
-                        && EcoreUtil.getURI(entry.getFeature()).equals(EcoreUtil.getURI(property)))
-                        return true;
-            // Запись через объект формы тоже отменяет ранее установленный тип.
-            return expression instanceof DynamicFeatureAccess access
-                && access.getName() != null && (access.getName().equalsIgnoreCase(property.getName())
-                    || access.getName().equalsIgnoreCase(property.getNameRu()));
-        }
-        catch (RuntimeException failure)
-        {
-            throw failure;
-        }
+        if (expression instanceof StaticFeatureAccess access)
+            return access.getFeatureEntries().stream().anyMatch(entry -> sameProperty(entry.getFeature(), property));
+        if (expression instanceof DynamicFeatureAccess access && access.getSource() instanceof StaticFeatureAccess source
+            && isCurrentFormName(source.getName()))
+            return access.getFeatureEntries().stream().anyMatch(entry -> sameProperty(entry.getFeature(), property));
+        return false;
+    }
+
+    private static boolean sameProperty(EObject feature, DerivedProperty property)
+    {
+        if (feature == property)
+            return true;
+        if (!(feature instanceof DerivedProperty derived)
+            || !(derived.getSource() instanceof FormAttribute source)
+            || !(property.getSource() instanceof FormAttribute attribute))
+            return false;
+        return source == attribute || (source.eResource() != null || source.eIsProxy())
+            && (attribute.eResource() != null || attribute.eIsProxy())
+            && EcoreUtil.getURI(source).equals(EcoreUtil.getURI(attribute));
+    }
+
+    private static boolean isCurrentFormName(String name)
+    {
+        return "ЭтотОбъект".equalsIgnoreCase(name) || "ЭтаФорма".equalsIgnoreCase(name) //$NON-NLS-1$ //$NON-NLS-2$
+            || "ThisObject".equalsIgnoreCase(name) || "ThisForm".equalsIgnoreCase(name); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     private static boolean isFormInferrer(String className)

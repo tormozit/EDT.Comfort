@@ -3675,6 +3675,115 @@ public final class BslStructureInsertCommentTypes
         return null;
     }
 
+    private static final BslSourceModelCache MODULE_ASSIGNMENTS = new BslSourceModelCache();
+    private static final ThreadLocal<Set<EObject>> MODULE_MEMBER_VISITING =
+        ThreadLocal.withInitial(() -> java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()));
+
+    /** Индекс хранит операторы. Привязка левой части и тип правой проверяются при обращении. */
+    private static Map<String, List<SimpleStatement>> indexModuleAssignments(Module module)
+    {
+        Map<String, List<SimpleStatement>> result = new HashMap<>();
+        for (var contents = module.eAllContents(); contents.hasNext();)
+        {
+            BslNodeLookup.checkCanceled();
+            EObject object = contents.next();
+            if (object instanceof Expression || object instanceof SimpleStatement)
+                contents.prune();
+            if (object instanceof SimpleStatement statement && statement.getRight() != null
+                && statement.getLeft() instanceof FeatureAccess target && target.getName() != null)
+                result.computeIfAbsent(target.getName().toLowerCase(Locale.ROOT), key -> new ArrayList<>())
+                    .add(statement);
+        }
+        return result;
+    }
+
+    private static List<TypeItem> moduleVariableAssignmentTypes(List<TypeItem> basis, Variable variable, int offset,
+        Environments environments)
+    {
+        if (!(variable instanceof ExplicitVariable) || EcoreUtil2.getContainerOfType(variable, Method.class) != null)
+            return basis;
+        return moduleAssignmentTypes(EcoreUtil2.getContainerOfType(variable, Module.class), variable, basis, offset,
+            environments, variable.getName());
+    }
+
+    /** Общий расчёт типов по присваиваниям реквизиту формы или переменной модуля. */
+    static List<TypeItem> moduleAssignmentTypes(Module module, EObject target, List<TypeItem> basis, int offset,
+        Environments environments, String... names)
+    {
+        if (module == null || !(module.eResource() instanceof XtextResource resource))
+            return basis;
+        boolean formAttribute = target instanceof DerivedProperty;
+        EObject identity = formAttribute ? ((DerivedProperty)target).getSource() : target;
+        Set<EObject> visiting = MODULE_MEMBER_VISITING.get();
+        if (!visiting.add(identity))
+            return basis;
+        try
+        {
+            if (basis.stream().anyMatch(BslStructureInsertCommentTypes::hasDefinedType))
+                return basis;
+            Map<String, List<SimpleStatement>> index = MODULE_ASSIGNMENTS.get(module, resource,
+                () -> indexModuleAssignments(module));
+            Set<SimpleStatement> candidates = new LinkedHashSet<>();
+            for (String name : names)
+                if (name != null)
+                    candidates.addAll(index.getOrDefault(name.toLowerCase(Locale.ROOT), List.of()));
+            List<TypeItem> inferred = new ArrayList<>();
+            TypesComputer computer = resource.getResourceServiceProvider().get(TypesComputer.class);
+            for (SimpleStatement candidate : candidates)
+            {
+                BslNodeLookup.checkCanceled();
+                Expression left = candidate.getLeft();
+                boolean matches = target instanceof DerivedProperty property
+                    ? BslFormTypeContextEnrichment.refersToAttribute(left, property)
+                    : left instanceof StaticFeatureAccess && sourceVariable(left) == target;
+                if (!matches)
+                    continue;
+                ICompositeNode node = NodeModelUtils.findActualNodeFor(candidate);
+                if (node != null && node.getOffset() <= offset && offset < node.getEndOffset())
+                    continue;
+                Environmental owner = EcoreUtil2.getContainerOfType(candidate, Environmental.class);
+                Environments writer = owner != null ? owner.environments() : null;
+                // У формы общее состояние реквизита доступно на клиенте и на сервере.
+                // Модульная переменная хранит раздельные значения в разных средах.
+                if (!formAttribute && writer != null && environments != null)
+                {
+                    if (!writer.containsAny(environments))
+                        continue;
+                    writer = writer.intersect(environments);
+                }
+                List<TypeItem> types = computer.computeTypes(candidate.getRight(),
+                    writer != null ? writer : environments);
+                for (TypeItem item : types)
+                    if (item != null)
+                        inferred.add(item);
+            }
+            if (inferred.stream().noneMatch(BslStructureInsertCommentTypes::hasDefinedType))
+                return basis;
+            for (TypeItem item : basis)
+                if ("Undefined".equals(moduleTypeName(item))) //$NON-NLS-1$
+                    inferred.add(item);
+            dropRepeatedTypes(inferred);
+            return inferred;
+        }
+        finally
+        {
+            visiting.remove(identity);
+            if (visiting.isEmpty())
+                MODULE_MEMBER_VISITING.remove();
+        }
+    }
+
+    private static boolean hasDefinedType(TypeItem item)
+    {
+        String name = moduleTypeName(item);
+        return name != null && !"Arbitrary".equals(name) && !"Undefined".equals(name); //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
+    private static String moduleTypeName(TypeItem item)
+    {
+        return item == null ? null : McoreUtil.getTypeName(item);
+    }
+
     /** Тот же проверенный тип, когда обращение уже разрешено: строка «Родитель» списка автодополнения. */
     static List<TypeItem> narrowFor(List<TypeItem> types, Expression occurrence)
     {
@@ -3718,12 +3827,15 @@ public final class BslStructureInsertCommentTypes
     {
         try
         {
-            if (types == null || variable == null || offset < 0
-                || !BslDocCommentComputedTypes.isExtendedTypesEnabled(variable))
+            if (types == null || variable == null || offset < 0)
                 return types;
-            List<TypeItem> comment = BslDocCommentComputedTypes.iteratorCommentTypes(variable);
+            boolean extended = BslDocCommentComputedTypes.isExtendedTypesEnabled(variable);
+            List<TypeItem> comment = extended ? BslDocCommentComputedTypes.iteratorCommentTypes(variable) : List.of();
             if (!comment.isEmpty())
                 return filterTypesByCommentMask(types, comment);
+            types = moduleVariableAssignmentTypes(types, variable, offset, environments);
+            if (!extended)
+                return types;
             if (types.stream().anyMatch(type -> "Array".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
                 types = ArrayElementTypes.infer(types, variable, offset, environments);
             types = CollectionValueTypes.infer(types, variable, offset, environments);
@@ -5155,6 +5267,8 @@ public final class BslStructureInsertCommentTypes
                 if (moduleVariable)
                 {
                     List<TypeItem> nativeBasis = variableNative(variable, offset, environments, provided);
+                    if (provided != null)
+                        nativeBasis = moduleVariableAssignmentTypes(nativeBasis, variable, offset, environments);
                     // У переменной модуля расчёт EDT может читать состояние вне текущего метода.
                     // Вставки связываем с присваиванием коллекции только внутри этого метода.
                     if (assignment == null || !plan.changes.containsKey(variable))
