@@ -183,6 +183,7 @@ public class Activator extends AbstractUIPlugin
         ConfigSearchDialogHook.installWeavingHook();
         BslReferenceSearchTableHook.installSearchResultCallbacks();
         DtGranularEditorHook.installWeavingHook();
+        CommonPictureEditorHook.installWeavingHook(context);
         MdEditorTreeHook.installWeavingHook();
         ValidationChecksFilterHook.installWeavingHook(context);
         NavigatorFilterHook.installProblemSeverityWeaving();

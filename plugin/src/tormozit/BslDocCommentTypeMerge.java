@@ -357,13 +357,10 @@ public final class BslDocCommentTypeMerge
 
         private static TypeItem qualifiedType(String formType, String sourceName, EObject context)
         {
-            String convertedName = null;
-            String status = "disabled"; //$NON-NLS-1$
             try
             {
                 if (!BslDocCommentComputedTypes.isExtendedTypesEnabled(context))
                     return null;
-                status = "unresolved"; //$NON-NLS-1$
                 var services = IResourceServiceProvider.Registry.INSTANCE
                     .getResourceServiceProvider(context.eResource().getURI());
                 var scopes = services == null ? null : services.get(IScopeProvider.class);
@@ -375,24 +372,11 @@ public final class BslDocCommentTypeMerge
                     instanceof Type source) || source.eIsProxy())
                     return null;
                 TypeItem converted = (TypeItem)convert(List.of(source), context).iterator().next();
-                convertedName = McoreUtil.getTypeName(converted);
-                if (converted == source || !hasName(converted, formType))
-                {
-                    status = "no matching conversion"; //$NON-NLS-1$
-                    return null;
-                }
-                status = "converted"; //$NON-NLS-1$
-                return converted;
+                return converted != source && hasName(converted, formType) ? converted : null;
             }
             catch (RuntimeException | LinkageError failure)
             {
-                status = failure.toString();
                 return null;
-            }
-            finally
-            {
-                Global.tempLog("form-data-comment", formType + ": " + sourceName + " status=" + status //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    + " converted=" + convertedName); //$NON-NLS-1$
             }
         }
 

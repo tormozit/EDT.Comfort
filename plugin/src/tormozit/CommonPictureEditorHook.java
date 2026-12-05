@@ -1,5 +1,7 @@
 package tormozit;
 
+import java.net.URL;
+import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 
@@ -7,6 +9,9 @@ import org.eclipse.core.commands.ExecutionEvent;
 import org.eclipse.core.commands.ExecutionException;
 import org.eclipse.core.commands.IExecutionListener;
 import org.eclipse.core.commands.NotHandledException;
+import org.eclipse.jface.viewers.IStructuredSelection;
+import org.eclipse.jface.viewers.StructuredSelection;
+import org.eclipse.jface.viewers.StructuredViewer;
 import org.eclipse.jface.wizard.IWizard;
 import org.eclipse.jface.wizard.IWizardContainer;
 import org.eclipse.jface.wizard.IWizardPage;
@@ -24,12 +29,39 @@ import org.eclipse.ui.IWorkbenchPartReference;
 import org.eclipse.ui.IWorkbenchWindow;
 import org.eclipse.ui.PlatformUI;
 import org.eclipse.ui.commands.ICommandService;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+import org.osgi.framework.BundleContext;
+import org.osgi.framework.hooks.weaving.WeavingHook;
+import org.osgi.framework.hooks.weaving.WovenClass;
 
+import com._1c.g5.aef2.components.IComponent;
+import com._1c.g5.aef2.components.IParameterization;
+import com._1c.g5.aef2.events.IEvent;
+import com._1c.g5.aef2.models.IModel;
+import com._1c.g5.aef2.models.pojo.PojoValue;
+import com._1c.g5.aef2.models.value.IValue;
+import com._1c.g5.aef2.standard.components.CompositeComponent;
+import com._1c.g5.aef2.standard.layout.AefGridLayoutFactory;
+import com._1c.g5.aef2.standard.models.EmptyModel;
+import com._1c.g5.aef2.standard.parameterization.LabeledParameterization;
 import com._1c.g5.v8.dt.common.ui.controls.ImageViewer;
+import com._1c.g5.v8.dt.md.ui.aef.components.commonpicture.CommonPictureContentEditComponent;
+import com._1c.g5.v8.dt.md.ui.aef.components.commonpicture.CommonPictureContentTypeCheckableComponent;
+import com._1c.g5.v8.dt.md.ui.aef.components.commonpicture.CommonPicturesContentTypeChangeEvent;
+import com._1c.g5.v8.dt.md.ui.aef.models.commonpicture.CommonPictureManifestEntryData;
+import com._1c.g5.v8.dt.md.ui.aef.models.commonpicture.ICommonPictureContentEditModel;
+import com._1c.g5.v8.dt.md.ui.aef.viewModels.CommonPictureContentGridItemViewModel;
+import com._1c.g5.v8.dt.platform.pictures.PictureVariantScreenDensity;
+import com._1c.g5.v8.dt.platform.pictures.zip.ZipPictureManifestEntry;
+import com._1c.g5.v8.dt.ui.aef.events.grid.GridRefreshEvent;
 
 /**
  * Редактор и мастер общей картинки: единый {@link PictureFieldEnhance} на каждом
- * {@link ImageViewer}, refresh превью после «Загрузить из файла».
+ * {@link ImageViewer}, обновление превью и первый вариант при включении пустого набора в редакторе.
  */
 public final class CommonPictureEditorHook implements IStartup
 {
@@ -43,8 +75,523 @@ public final class CommonPictureEditorHook implements IStartup
         "com._1c.g5.v8.dt.md.ui.wizards.CommonPictureWizard"; //$NON-NLS-1$
     private static final String WIZARD_SHELL_KEY = "tormozit.commonPictureWizardEnhance"; //$NON-NLS-1$
     private static final String LOG_TAG = "CommonPictureEditorHook"; //$NON-NLS-1$
+    private static final String VARIANTS_LOG = "common-picture-variants"; //$NON-NLS-1$
 
     private final Map<IWorkbenchWindow, IPartListener2> partListeners = new WeakHashMap<>();
+
+    static void installWeavingHook(BundleContext context)
+    {
+        context.registerService(WeavingHook.class, new PictureSetWeavingHook(), null);
+    }
+
+    /** Вызов из штатного обработчика смены типа картинки. */
+    public static void updatePictureSet(IValue<Boolean> enabled, Boolean value,
+        CommonPictureContentEditComponent component)
+    {
+        updatePictureSet(enabled, value, component, false);
+    }
+
+    private static void updatePictureSet(IValue<Boolean> enabled, Boolean value,
+        CommonPictureContentEditComponent component, boolean template)
+    {
+        Boolean previous = enabled.get();
+        Global.tempLog(VARIANTS_LOG, "set " + previous + " -> " + value); //$NON-NLS-1$ //$NON-NLS-2$
+        ICommonPictureContentEditModel model = component.getModel();
+        if (!Boolean.FALSE.equals(previous) || !Boolean.TRUE.equals(value) || model == null
+            || model.getPictureSetEnabled() != enabled || !component.isEnabled() || !model.isEditable())
+        {
+            enabled.set(value);
+            return;
+        }
+
+        var grid = model.getGridModel();
+        var entries = grid.getElements();
+        Global.tempLog(VARIANTS_LOG, "entries before enabling: " + entries.length + ", template: " + template); //$NON-NLS-1$ //$NON-NLS-2$
+        if (entries.length != 0)
+        {
+            if (template)
+                setTemplate(entries, true);
+            enabled.set(value);
+            return;
+        }
+
+        ZipPictureManifestEntry first;
+        try
+        {
+            byte[] image = model.getSelectedImageData();
+            Global.tempLog(VARIANTS_LOG, "single image bytes before enabling: " + (image == null ? 0 : image.length)); //$NON-NLS-1$
+            first = image == null || image.length == 0 ? null : prepareFirstVariant(model, image, template);
+        }
+        catch (RuntimeException | LinkageError ex)
+        {
+            Global.tempLogException(VARIANTS_LOG, "first variant preparation failed", ex); //$NON-NLS-1$
+            component.getScene().queueEvent(CommonPictureContentTypeCheckableComponent.COMPONENT_ID,
+                new CommonPicturesContentTypeChangeEvent(false));
+            return;
+        }
+
+        enabled.set(value);
+        try
+        {
+            if (first == null)
+            {
+                first = grid.addNewZipManifestEntry();
+                first.setTemplate(template);
+            }
+            else
+                grid.getSelectedElementModel().set(first);
+            component.queueEvent(new GridRefreshEvent(null));
+            CommonPictureManifestEntryData data = grid.getManifestEntryData(first);
+            int bytes = data == null || data.getImageData() == null ? 0 : data.getImageData().length;
+            Global.tempLog(VARIANTS_LOG, "first variant: " + first.getName() + ", image bytes: " + bytes); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+        catch (RuntimeException | LinkageError ex)
+        {
+            Global.tempLogException(VARIANTS_LOG, "automatic add failed", ex); //$NON-NLS-1$
+        }
+    }
+
+    /**
+     * Слушатель pictureSetEnabled сохраняет ZIP синхронно. Заполняем обе коллекции модели
+     * до смены флажка, чтобы EDT записала исходное изображение уже при первом сохранении.
+     */
+    @SuppressWarnings("unchecked")
+    private static ZipPictureManifestEntry prepareFirstVariant(ICommonPictureContentEditModel model, byte[] image,
+        boolean template)
+    {
+        Object extension = Global.getField(model, "singleImageExtension"); //$NON-NLS-1$
+        Object entries = Global.getField(model, "zipEntries"); //$NON-NLS-1$
+        Object images = Global.getField(model, "zippedImages"); //$NON-NLS-1$
+        Global.tempLog(VARIANTS_LOG, "source extension: " + extension + ", entry list found: " //$NON-NLS-1$ //$NON-NLS-2$
+            + (entries instanceof List<?>) + ", image map found: " + (images instanceof Map<?, ?>)); //$NON-NLS-1$
+        if (!(extension instanceof String suffix) || !(entries instanceof List<?> list)
+            || !(images instanceof Map<?, ?> map))
+            throw new IllegalStateException("EDT common picture data is unavailable"); //$NON-NLS-1$
+
+        var density = PictureVariantScreenDensity.LDPI;
+        String name = suffix.isEmpty() ? density.getShortName() : density.getShortName() + "." + suffix; //$NON-NLS-1$
+        var first = new ZipPictureManifestEntry(name, density, template, null, null, null, null, 0, 0, 0);
+        var data = new CommonPictureManifestEntryData(image, model.getDirection());
+        ((Map<ZipPictureManifestEntry, CommonPictureManifestEntryData>) map).put(first, data);
+        ((List<ZipPictureManifestEntry>) list).add(first);
+        return first;
+    }
+
+    public static IComponent<?> createTemplateHeader(CommonPictureContentEditComponent component)
+    {
+        return new TemplateHeader(component);
+    }
+
+    public static void refreshTemplateAfterSave(IModel model)
+    {
+        if (model.getComponent() instanceof CommonPictureContentEditComponent component)
+            refreshTemplateHeader(component);
+    }
+
+    public static void refreshTemplateAfterEvent(CommonPictureContentEditComponent component, IEvent event)
+    {
+        if (event instanceof GridRefreshEvent)
+            refreshTemplateHeader(component);
+    }
+
+    public static void logPicturePreview(URL url, CommonPictureContentEditComponent component)
+    {
+        try
+        {
+            var model = component.getModel();
+            if (!Boolean.TRUE.equals(model.getPictureSetEnabled().get()))
+            {
+                Global.tempLog(VARIANTS_LOG, "preview for single picture, URL present: " + (url != null)); //$NON-NLS-1$
+                return;
+            }
+
+            var selected = model.getGridModel().getSelectedElementModel().get();
+            byte[] image = model.getSelectedImageData();
+            Object checksum = Global.getField(model, "zipPictureContentChecksum"); //$NON-NLS-1$
+            Global.tempLog(VARIANTS_LOG, "preview variant: " + (selected == null ? null : selected.getName()) //$NON-NLS-1$
+                + ", image bytes: " + (image == null ? 0 : image.length) + ", ZIP checksum: " + checksum //$NON-NLS-1$ //$NON-NLS-2$
+                + ", URL present: " + (url != null)); //$NON-NLS-1$
+        }
+        catch (RuntimeException | LinkageError ex)
+        {
+            Global.tempLogException(VARIANTS_LOG, "picture preview diagnostics failed", ex); //$NON-NLS-1$
+        }
+    }
+
+    public static void refreshPictureGrid(StructuredViewer viewer, boolean updateLabels)
+    {
+        refreshPictureGrid(viewer, null, updateLabels);
+    }
+
+    public static void refreshPictureGrid(StructuredViewer viewer, Object item, boolean updateLabels)
+    {
+        IStructuredSelection before = viewer.getStructuredSelection();
+        if (before.isEmpty() && item instanceof CommonPictureContentGridItemViewModel)
+            before = new StructuredSelection(item);
+
+        if (item == null)
+            viewer.refresh(updateLabels);
+        else
+            viewer.refresh(item, updateLabels);
+
+        if (before.getFirstElement() instanceof CommonPictureContentGridItemViewModel)
+        {
+            boolean lost = viewer.getSelection().isEmpty();
+            if (lost)
+                viewer.setSelection(before, false);
+            Global.tempLog(VARIANTS_LOG, "picture grid refresh: item=" + (item != null) + ", selection lost=" //$NON-NLS-1$ //$NON-NLS-2$
+                + lost + ", selected after refresh=" + !viewer.getSelection().isEmpty()); //$NON-NLS-1$
+        }
+    }
+
+    private static void refreshTemplateHeader(CommonPictureContentEditComponent component)
+    {
+        if (component.isDisposed())
+            return;
+
+        try
+        {
+            for (IComponent<?> child : component.getComponents())
+            {
+                if (child instanceof TemplateHeader header)
+                    header.sync();
+            }
+        }
+        catch (RuntimeException | LinkageError ex)
+        {
+            Global.tempLogException(VARIANTS_LOG, "template header refresh failed", ex); //$NON-NLS-1$
+        }
+    }
+
+    private static void setTemplate(ZipPictureManifestEntry[] entries, boolean template)
+    {
+        for (ZipPictureManifestEntry entry : entries)
+            entry.setTemplate(template);
+    }
+
+    private static Boolean commonTemplate(ICommonPictureContentEditModel model)
+    {
+        if (!Boolean.TRUE.equals(model.getPictureSetEnabled().get()))
+            return Boolean.FALSE;
+
+        var entries = model.getGridModel().getElements();
+        if (entries.length == 0)
+            return Boolean.FALSE;
+
+        boolean template = entries[0].isTemplate();
+        for (ZipPictureManifestEntry entry : entries)
+        {
+            if (entry.isTemplate() != template)
+                return null;
+        }
+        return template;
+    }
+
+    /** Перестраивает только строку над таблицей, сохраняя состояние самой таблицы. */
+    private static final class TemplateHeader extends CompositeComponent<EmptyModel, IParameterization>
+    {
+        private final CommonPictureContentEditComponent owner;
+        private Boolean shownValue;
+        private IValue<Boolean> checkbox;
+
+        TemplateHeader(CommonPictureContentEditComponent owner)
+        {
+            super(IParameterization.VOID);
+            this.owner = owner;
+            setModel(new EmptyModel());
+            setLayout(AefGridLayoutFactory.fillDefaults().margins(0, 0).create());
+        }
+
+        @Override
+        protected void createComponents()
+        {
+            super.createComponents();
+            var model = owner.getModel();
+            shownValue = commonTemplate(model);
+            Global.tempLog(VARIANTS_LOG, "build template header: " + shownValue); //$NON-NLS-1$
+            if (shownValue != null)
+            {
+                var value = new PojoValue<>(shownValue, model.isEditable());
+                checkbox = value;
+                value.addValueListener((source, origin) -> apply(source));
+                checkBox(value, new LabeledParameterization("Шаблонная")).setEnabled(owner.isEnabled()); //$NON-NLS-1$
+            }
+        }
+
+        @Override
+        protected void disposeComponents()
+        {
+            checkbox = null;
+            super.disposeComponents();
+        }
+
+        private void sync()
+        {
+            if (getContainerViewModel() == null)
+                return;
+
+            Boolean next = commonTemplate(owner.getModel());
+            boolean visibilityChanged = (shownValue == null) != (next == null);
+            Global.tempLog(VARIANTS_LOG, "sync template header: " + shownValue + " -> " + next); //$NON-NLS-1$ //$NON-NLS-2$
+            shownValue = next;
+            if (visibilityChanged)
+                refreshChildren();
+            else if (checkbox != null && next != null)
+                checkbox.set(next);
+        }
+
+        private void apply(IValue<Boolean> source)
+        {
+            if (source != checkbox)
+                return;
+
+            var model = owner.getModel();
+            Boolean current = commonTemplate(model);
+            boolean requested = Boolean.TRUE.equals(source.get());
+            Global.tempLog(VARIANTS_LOG, "template checkbox: " + current + " -> " + requested); //$NON-NLS-1$ //$NON-NLS-2$
+            if (current == null || current == requested || !model.isEditable() || !owner.isEnabled())
+                return;
+
+            try
+            {
+                IValue<Boolean> enabled = model.getPictureSetEnabled();
+                if (!Boolean.TRUE.equals(enabled.get()))
+                {
+                    updatePictureSet(enabled, true, owner, true);
+                }
+                else
+                {
+                    var grid = model.getGridModel();
+                    var entries = grid.getElements();
+                    if (entries.length != 0)
+                    {
+                        setTemplate(entries, requested);
+                        // Штатный метод сохраняет весь ZIP, достаточно одного вызова.
+                        grid.updateManifestEntry(entries[0]);
+                        owner.queueEvent(new GridRefreshEvent(null));
+                    }
+                }
+            }
+            catch (RuntimeException | LinkageError ex)
+            {
+                Global.tempLogException(VARIANTS_LOG, "template change failed", ex); //$NON-NLS-1$
+            }
+            sync();
+        }
+    }
+
+    private static final class PictureSetWeavingHook implements WeavingHook
+    {
+        private static final String COMPONENT =
+            "com/_1c/g5/v8/dt/md/ui/aef/components/commonpicture/CommonPictureContentEditComponent"; //$NON-NLS-1$
+        private static final String MODEL =
+            "com/_1c/g5/v8/dt/md/ui/aef/models/commonpicture/CommonPictureContentEditModel"; //$NON-NLS-1$
+        private static final String GRID_VIEW = "com/_1c/g5/v8/dt/ui/aef/swt/views/grid/SwtGridView"; //$NON-NLS-1$
+        private static final String GRID_VIEWER = "org/eclipse/nebula/jface/gridviewer/GridTreeViewer"; //$NON-NLS-1$
+        private static final String COMPOSITE = "com/_1c/g5/aef2/standard/components/CompositeComponent"; //$NON-NLS-1$
+        private static final String AEF_COMPONENT = "Lcom/_1c/g5/aef2/components/IComponent;"; //$NON-NLS-1$
+        private static final String EVENT = "Lcom/_1c/g5/aef2/events/IEvent;"; //$NON-NLS-1$
+        private static final String HOOK = "tormozit/CommonPictureEditorHook"; //$NON-NLS-1$
+        private static final String TYPE_EVENT =
+            "com/_1c/g5/v8/dt/md/ui/aef/components/commonpicture/CommonPicturesContentTypeChangeEvent"; //$NON-NLS-1$
+        private static final String VALUE = "com/_1c/g5/aef2/models/value/IValue"; //$NON-NLS-1$
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            String target = woven.getClassName().replace('.', '/');
+            if (woven.getState() != WovenClass.TRANSFORMING
+                || !(COMPONENT.equals(target) || MODEL.equals(target) || GRID_VIEW.equals(target)))
+                return;
+
+            try
+            {
+                byte[] transformed = transform(woven.getBytes());
+                if (transformed != null)
+                {
+                    woven.getDynamicImports().add("tormozit"); //$NON-NLS-1$
+                    woven.setBytes(transformed);
+                }
+                Global.tempLog(VARIANTS_LOG, "picture set hook for " + target + ": " + (transformed != null)); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+            catch (RuntimeException | LinkageError ex)
+            {
+                Global.tempLogException(VARIANTS_LOG, "picture set event hook failed", ex); //$NON-NLS-1$
+            }
+        }
+
+        private static byte[] transform(byte[] bytes)
+        {
+            ClassReader reader = new ClassReader(bytes);
+            ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+            boolean modelClass = MODEL.equals(reader.getClassName());
+            boolean gridViewClass = GRID_VIEW.equals(reader.getClassName());
+            class Visitor extends ClassVisitor
+            {
+                int replacements;
+                int additions;
+                int previewHooks;
+
+                Visitor()
+                {
+                    super(Opcodes.ASM9, writer);
+                }
+
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
+                    String[] exceptions)
+                {
+                    MethodVisitor method = super.visitMethod(access, name, descriptor, signature, exceptions);
+                    if ((access & Opcodes.ACC_STATIC) != 0)
+                    {
+                        if (gridViewClass && ("(Lorg/eclipse/nebula/widgets/grid/Grid;" //$NON-NLS-1$
+                            + "Lcom/_1c/g5/v8/dt/ui/aef/events/grid/IGridEvent;)V").equals(descriptor)) //$NON-NLS-1$
+                        {
+                            return new MethodVisitor(Opcodes.ASM9, method)
+                            {
+                                @Override
+                                public void visitMethodInsn(int opcode, String owner, String name, String descriptor,
+                                    boolean isInterface)
+                                {
+                                    if (opcode == Opcodes.INVOKEVIRTUAL && GRID_VIEWER.equals(owner)
+                                        && "refresh".equals(name) && ("(Z)V".equals(descriptor) //$NON-NLS-1$ //$NON-NLS-2$
+                                            || "(Ljava/lang/Object;Z)V".equals(descriptor))) //$NON-NLS-1$
+                                    {
+                                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOK, "refreshPictureGrid", //$NON-NLS-1$
+                                            "(Lorg/eclipse/jface/viewers/StructuredViewer;" + descriptor.substring(1), //$NON-NLS-1$
+                                            false);
+                                        replacements++;
+                                        return;
+                                    }
+                                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                                }
+                            };
+                        }
+                        return method;
+                    }
+
+                    if (modelClass)
+                    {
+                        if ("saveBmBinaryData".equals(name) && "()V".equals(descriptor)) //$NON-NLS-1$ //$NON-NLS-2$
+                        {
+                            return new MethodVisitor(Opcodes.ASM9, method)
+                            {
+                                @Override
+                                public void visitInsn(int opcode)
+                                {
+                                    if (opcode == Opcodes.RETURN)
+                                    {
+                                        super.visitVarInsn(Opcodes.ALOAD, 0);
+                                        super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOK, "refreshTemplateAfterSave", //$NON-NLS-1$
+                                            "(Lcom/_1c/g5/aef2/models/IModel;)V", false); //$NON-NLS-1$
+                                        additions++;
+                                    }
+                                    super.visitInsn(opcode);
+                                }
+                            };
+                        }
+                        return method;
+                    }
+
+                    if ("sendPreviewRefreshEvent".equals(name) && "()V".equals(descriptor)) //$NON-NLS-1$ //$NON-NLS-2$
+                    {
+                        return new MethodVisitor(Opcodes.ASM9, method)
+                        {
+                            @Override
+                            public void visitTypeInsn(int opcode, String type)
+                            {
+                                super.visitTypeInsn(opcode, type);
+                                if (opcode == Opcodes.CHECKCAST && "java/net/URL".equals(type)) //$NON-NLS-1$
+                                {
+                                    super.visitInsn(Opcodes.DUP);
+                                    super.visitVarInsn(Opcodes.ALOAD, 0);
+                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOK, "logPicturePreview", //$NON-NLS-1$
+                                        "(Ljava/net/URL;L" + COMPONENT + ";)V", false); //$NON-NLS-1$ //$NON-NLS-2$
+                                    previewHooks++;
+                                }
+                            }
+                        };
+                    }
+
+                    if ("createComponents".equals(name) && "()V".equals(descriptor)) //$NON-NLS-1$ //$NON-NLS-2$
+                    {
+                        return new MethodVisitor(Opcodes.ASM9, method)
+                        {
+                            @Override
+                            public void visitMethodInsn(int opcode, String owner, String name, String descriptor,
+                                boolean isInterface)
+                            {
+                                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                                if (opcode == Opcodes.INVOKESPECIAL && COMPOSITE.equals(owner)
+                                    && "createComponents".equals(name) && "()V".equals(descriptor)) //$NON-NLS-1$ //$NON-NLS-2$
+                                {
+                                    super.visitVarInsn(Opcodes.ALOAD, 0);
+                                    super.visitVarInsn(Opcodes.ALOAD, 0);
+                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOK, "createTemplateHeader", //$NON-NLS-1$
+                                        "(L" + COMPONENT + ";)" + AEF_COMPONENT, false); //$NON-NLS-1$ //$NON-NLS-2$
+                                    super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, COMPONENT, "addComponent", //$NON-NLS-1$
+                                        "(" + AEF_COMPONENT + ")" + AEF_COMPONENT, false); //$NON-NLS-1$ //$NON-NLS-2$
+                                    super.visitInsn(Opcodes.POP);
+                                    additions++;
+                                }
+                            }
+                        };
+                    }
+                    if (!("(" + EVENT + ")V").equals(descriptor)) //$NON-NLS-1$ //$NON-NLS-2$
+                        return method;
+
+                    return new MethodVisitor(Opcodes.ASM9, method)
+                    {
+                        private boolean readingPictureSetEvent;
+                        private boolean handlesPictureSet;
+
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String name, String descriptor,
+                            boolean isInterface)
+                        {
+                            if (TYPE_EVENT.equals(owner) && "isZipContentPicture".equals(name)) //$NON-NLS-1$
+                                readingPictureSetEvent = true;
+                            if (readingPictureSetEvent && opcode == Opcodes.INVOKEINTERFACE && VALUE.equals(owner)
+                                && "set".equals(name) && "(Ljava/lang/Object;)V".equals(descriptor)) //$NON-NLS-1$ //$NON-NLS-2$
+                            {
+                                super.visitVarInsn(Opcodes.ALOAD, 0);
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOK,
+                                    "updatePictureSet", "(L" + VALUE + ";Ljava/lang/Boolean;L" + COMPONENT + ";)V", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+                                    false);
+                                readingPictureSetEvent = false;
+                                handlesPictureSet = true;
+                                replacements++;
+                                return;
+                            }
+                            super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                        }
+
+                        @Override
+                        public void visitInsn(int opcode)
+                        {
+                            if (opcode == Opcodes.RETURN && handlesPictureSet)
+                            {
+                                super.visitVarInsn(Opcodes.ALOAD, 0);
+                                super.visitVarInsn(Opcodes.ALOAD, 1);
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC, HOOK, "refreshTemplateAfterEvent", //$NON-NLS-1$
+                                    "(L" + COMPONENT + ";" + EVENT + ")V", false); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                                additions++;
+                            }
+                            super.visitInsn(opcode);
+                        }
+                    };
+                }
+            }
+
+            Visitor visitor = new Visitor();
+            reader.accept(visitor, 0);
+            if (!modelClass && !gridViewClass)
+                Global.tempLog(VARIANTS_LOG, "picture preview hooks: " + visitor.previewHooks); //$NON-NLS-1$
+            boolean complete = gridViewClass ? visitor.replacements == 2
+                : modelClass ? visitor.additions == 1 : visitor.replacements == 1 && visitor.additions == 2;
+            return complete ? writer.toByteArray() : null;
+        }
+    }
 
     @Override
     public void earlyStartup()
