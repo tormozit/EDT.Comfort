@@ -14,10 +14,14 @@ import org.eclipse.core.resources.IMarker;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.debug.core.DebugPlugin;
 import org.eclipse.debug.core.model.IBreakpoint;
+import org.eclipse.debug.ui.AbstractDebugView;
+import org.eclipse.debug.ui.IDebugUIConstants;
 import org.eclipse.jface.action.ContributionItem;
 import org.eclipse.jface.action.IMenuListener;
 import org.eclipse.jface.action.IMenuManager;
 import org.eclipse.jface.text.BadLocationException;
+import org.eclipse.jface.text.IDocument;
+import org.eclipse.jface.text.ITextViewerExtension5;
 import org.eclipse.jface.text.Position;
 import org.eclipse.jface.text.source.IAnnotationModel;
 import org.eclipse.jface.text.source.IVerticalRulerInfo;
@@ -27,6 +31,10 @@ import org.eclipse.jface.dialogs.IPageChangedListener;
 import org.eclipse.jface.dialogs.PageChangedEvent;
 import org.eclipse.jface.text.source.ISourceViewer;
 import org.eclipse.jface.text.source.SourceViewer;
+import org.eclipse.jface.viewers.ISelection;
+import org.eclipse.jface.viewers.IStructuredSelection;
+import org.eclipse.jface.viewers.StructuredSelection;
+import org.eclipse.jface.viewers.Viewer;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.custom.StyledText;
 import org.eclipse.swt.events.MenuAdapter;
@@ -42,6 +50,7 @@ import org.eclipse.ui.IEditorPart;
 import org.eclipse.ui.IEditorReference;
 import org.eclipse.ui.IPartListener2;
 import org.eclipse.ui.IStartup;
+import org.eclipse.ui.IViewPart;
 import org.eclipse.ui.IWindowListener;
 import org.eclipse.ui.IWorkbenchPage;
 import org.eclipse.ui.IWorkbenchPartReference;
@@ -58,7 +67,7 @@ import com._1c.g5.v8.dt.md.ui.editor.base.DtGranularEditorXtextEditorPage;
 
 /**
  * Доработки контекстных меню BSL-редактора EDT: команды работы с текстом
- * и копирование/вставка настроек остановок в меню левой полосы.
+ * и работа с точками останова.
  *
  * <p>Поддерживает оба варианта открытия BSL-редактора:
  * <ul>
@@ -288,11 +297,16 @@ public class BSLEditorMenuHook implements IStartup
             return;
         EmbeddedBslXtextContextHook.attach(editor, textWidget);
         TextEditorIdentifierSelectionHook.attachToTextEditor(editor, textWidget);
-        BreakpointRulerMenu.attach(editor, textWidget);
+        EditorBreakpoints.attach(editor, textWidget);
     }
 
-    /** Меню левой полосы: снимок настроек общий для всех модулей до закрытия EDT. */
-    private static final class BreakpointRulerMenu
+    static void selectBreakpointOnViewShow(IViewPart view, Viewer breakpoints)
+    {
+        EditorBreakpoints.selectOnViewShow(view, breakpoints);
+    }
+
+    /** Меню левой полосы и выделение точки текущей строки в панели «Точки останова». */
+    private static final class EditorBreakpoints
     {
         private static final String HOOKED = "tormozit.breakpointRulerMenu"; //$NON-NLS-1$
         // Только настройки: расположение, сигнатура метода, регистрация и текущий
@@ -318,6 +332,17 @@ public class BSLEditorMenuHook implements IStartup
         };
         private static Map<String, Object> copiedSettings;
 
+        private final BslXtextEditor editor;
+        private final StyledText text;
+        private IDocument lastDocument;
+        private int lastLine = -1;
+
+        private EditorBreakpoints(BslXtextEditor editor, StyledText text)
+        {
+            this.editor = editor;
+            this.text = text;
+        }
+
         static void attach(BslXtextEditor editor, StyledText text)
         {
             if (Boolean.TRUE.equals(text.getData(HOOKED)))
@@ -326,6 +351,111 @@ public class BSLEditorMenuHook implements IStartup
             IMenuListener listener = menu -> populate(editor, menu);
             editor.addRulerContextMenuListener(listener);
             text.addDisposeListener(e -> editor.removeRulerContextMenuListener(listener));
+
+            EditorBreakpoints hook = new EditorBreakpoints(editor, text);
+            text.addCaretListener(event ->
+            {
+                if (text.isFocusControl())
+                    hook.selectBreakpoint(event.caretOffset);
+            });
+            text.addListener(SWT.FocusIn, event ->
+            {
+                hook.lastLine = -1;
+                hook.selectBreakpoint(text.getCaretOffset());
+            });
+            if (text.isFocusControl())
+                hook.selectBreakpoint(text.getCaretOffset());
+        }
+
+        private void selectBreakpoint(int caretOffset)
+        {
+            if (editor.getSite() == null)
+                return;
+            IWorkbenchPage page = editor.getSite().getPage();
+            if (page == null || !(page.findView(IDebugUIConstants.ID_BREAKPOINT_VIEW) instanceof AbstractDebugView view))
+                return;
+            Viewer breakpoints = view.getViewer();
+            if (breakpoints == null || breakpoints.getControl() == null || breakpoints.getControl().isDisposed())
+                return;
+            ISourceViewer viewer = editor.getInternalSourceViewer();
+
+            try
+            {
+                int line = lineAtCaret(viewer, caretOffset);
+                if (line < 0)
+                    return;
+                IDocument document = viewer.getDocument();
+                if (document == lastDocument && line == lastLine)
+                    return;
+                IBslLineBreakpoint breakpoint = findBreakpoint(viewer, line);
+                lastDocument = document;
+                lastLine = line;
+                if (breakpoint != null)
+                    breakpoints.setSelection(new StructuredSelection(breakpoint), true);
+            }
+            catch (BadLocationException ignored)
+            {
+                // После правки или свёртки видимая позиция каретки может обновиться раньше документа.
+            }
+        }
+
+        private static void selectOnViewShow(IViewPart part, Viewer breakpoints)
+        {
+            IWorkbenchPage page = part.getViewSite().getPage();
+            BslXtextEditor editor = GetRef.getActiveBslEditor(page.getActiveEditor());
+            ISourceViewer viewer = editor != null ? editor.getInternalSourceViewer() : null;
+            StyledText text = viewer != null ? viewer.getTextWidget() : null;
+            if (breakpoints == null || breakpoints.getControl() == null || breakpoints.getControl().isDisposed()
+                    || text == null || text.isDisposed())
+                return;
+            try
+            {
+                int line = lineAtCaret(viewer, text.getCaretOffset());
+                IBslLineBreakpoint breakpoint = line >= 0 ? findBreakpoint(viewer, line) : null;
+                if (breakpoint != null)
+                    selectWhileViewLoads(part, breakpoints, editor, text, line, breakpoint, 0);
+            }
+            catch (BadLocationException ignored)
+            {
+            }
+        }
+
+        private static void selectWhileViewLoads(IViewPart part, Viewer breakpoints, BslXtextEditor editor,
+                StyledText text, int line, IBslLineBreakpoint breakpoint, int attempt)
+        {
+            breakpoints.setSelection(new StructuredSelection(breakpoint), true);
+            ISelection selection = breakpoints.getSelection();
+            boolean selected = selection instanceof IStructuredSelection structured && structured.size() == 1
+                && breakpoint.equals(structured.getFirstElement());
+            if (selected || attempt >= 20)
+                return;
+            // Дерево точек загружается асинхронно. Повторяем, пока пользователь остаётся
+            // на той же строке и не выбрал другую точку.
+            breakpoints.getControl().getDisplay().timerExec(50, () ->
+            {
+                IWorkbenchPage page = part.getViewSite().getPage();
+                if (text.isDisposed() || breakpoints.getControl().isDisposed() || !page.isPartVisible(part)
+                        || GetRef.getActiveBslEditor(page.getActiveEditor()) != editor
+                        || !selection.equals(breakpoints.getSelection()))
+                    return;
+                try
+                {
+                    ISourceViewer viewer = editor.getInternalSourceViewer();
+                    if (lineAtCaret(viewer, text.getCaretOffset()) == line && breakpoint.equals(findBreakpoint(viewer, line)))
+                        selectWhileViewLoads(part, breakpoints, editor, text, line, breakpoint, attempt + 1);
+                }
+                catch (BadLocationException ignored)
+                {
+                }
+            });
+        }
+
+        private static int lineAtCaret(ISourceViewer viewer, int caretOffset) throws BadLocationException
+        {
+            if (!(viewer instanceof ITextViewerExtension5 mapping) || viewer.getDocument() == null)
+                return -1;
+            int offset = mapping.widgetOffset2ModelOffset(caretOffset);
+            return offset >= 0 ? viewer.getDocument().getLineOfOffset(offset) : -1;
         }
 
         private static void populate(BslXtextEditor editor, IMenuManager menu)

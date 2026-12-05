@@ -101,12 +101,22 @@ public final class BreakpointListHook implements IStartup
             if (page == null)
                 continue;
             for (IViewReference ref : page.getViewReferences())
-                tryInstallDoubleClick(ref.getView(false));
+            {
+                IViewPart view = ref.getView(false);
+                tryInstallDoubleClick(view);
+                if (view != null && page.isPartVisible(view))
+                    syncEditorBreakpoint(view);
+            }
         }
         window.getPartService().addPartListener(new IPartListener2()
         {
             @Override public void partOpened(IWorkbenchPartReference ref) { tryFromRef(ref); }
-            @Override public void partVisible(IWorkbenchPartReference ref) { tryFromRef(ref); }
+            @Override
+            public void partVisible(IWorkbenchPartReference ref)
+            {
+                tryFromRef(ref);
+                syncEditorBreakpoint(ref.getPart(false));
+            }
             @Override public void partBroughtToTop(IWorkbenchPartReference ref) {}
             @Override public void partActivated(IWorkbenchPartReference ref) {}
             @Override public void partClosed(IWorkbenchPartReference ref) {}
@@ -119,6 +129,13 @@ public final class BreakpointListHook implements IStartup
                 tryInstallDoubleClick(ref != null ? ref.getPart(false) : null);
             }
         });
+    }
+
+    private static void syncEditorBreakpoint(IWorkbenchPart part)
+    {
+        if (part instanceof IViewPart view && IDebugUIConstants.ID_BREAKPOINT_VIEW.equals(view.getViewSite().getId())
+                && view instanceof IDebugView debugView)
+            BSLEditorMenuHook.selectBreakpointOnViewShow(view, debugView.getViewer());
     }
 
     private static void tryInstallDoubleClick(IWorkbenchPart part)

@@ -147,6 +147,16 @@ public final class DebugViewsMenuHook implements IStartup
                 if (suspended && DebugObjectSnapshotsView.canCapture(element))
                     addedItems.add(DebugObjectSnapshotsView.addSaveMenuItem(menu,
                         () -> DebugObjectSnapshotsView.capture(element)));
+                if (kind == ViewKind.INSPECTOR && suspended && supported)
+                {
+                    MenuItem conditionItem = new MenuItem(menu, SWT.PUSH);
+                    conditionItem.setText(CreateDebuggerBreakpoints.ADD_CONDITION);
+                    ComfortSubmenuHelper.setMenuItemTooltip(conditionItem,
+                        "Добавить проверку текущего значения в точку останова на строке отладки"); //$NON-NLS-1$
+                    conditionItem.addListener(SWT.Selection,
+                        event -> CreateDebuggerBreakpoints.addInspectorCondition(element, tree));
+                    addedItems.add(conditionItem);
+                }
             }
 
             @Override

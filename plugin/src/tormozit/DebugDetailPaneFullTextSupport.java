@@ -185,18 +185,22 @@ final class DebugDetailPaneFullTextSupport
      */
     static void fetchFullText(IBslVariable variable, Consumer<String> callback)
     {
-        IBslValue bsl;
+        IValue value;
         try
         {
-            IValue value = variable.getValue();
-            if (!(value instanceof IBslValue b) || !DebugStringValueFormat.isStringValue(b))
-            {
-                callback.accept(null);
-                return;
-            }
-            bsl = b;
+            value = variable.getValue();
         }
         catch (Exception e)
+        {
+            callback.accept(null);
+            return;
+        }
+        fetchFullText(value instanceof IBslValue bsl ? bsl : null, callback);
+    }
+
+    static void fetchFullText(IBslValue bsl, Consumer<String> callback)
+    {
+        if (bsl == null || !DebugStringValueFormat.isStringValue(bsl))
         {
             callback.accept(null);
             return;
@@ -288,7 +292,7 @@ final class DebugDetailPaneFullTextSupport
             CalculationResultBaseData data = result.getResult();
             BaseValueInfoData info = data != null ? data.getResultValueInfo() : null;
             byte[] bytes = info != null ? info.getValueString() : null;
-            if (bytes == null || bytes.length == 0)
+            if (bytes == null)
                 return null;
             return new String(bytes, StandardCharsets.UTF_8);
         }

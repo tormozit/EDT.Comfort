@@ -2042,6 +2042,26 @@ final class DebugInspectorTreeEnhancement
             tree.setFocus();
     }
 
+    static void runWithModalGuard(Tree tree, Runnable openDialog)
+    {
+        if (tree.isDisposed())
+            return;
+        if (!(tree.getData(ENHANCED_KEY) instanceof DebugInspectorTreeEnhancement enhancement))
+        {
+            openDialog.run();
+            return;
+        }
+        enhancement.beginTextEditModalGuard();
+        try
+        {
+            openDialog.run();
+        }
+        finally
+        {
+            enhancement.endTextEditModalGuard();
+        }
+    }
+
     /**
      * Suppress автозакрытия попапа инспектора на время фонового вызова внешнего приложения ИР
      * ({@code TextPropertyEditMenuHook.openInIrEditor}) — без таймера {@link #attachChangeValueGuardRelease},

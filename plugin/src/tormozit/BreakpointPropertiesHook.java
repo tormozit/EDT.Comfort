@@ -25,7 +25,10 @@ import org.eclipse.core.resources.IResource;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.jface.dialogs.IDialogConstants;
 import org.eclipse.jface.dialogs.IDialogSettings;
+import org.eclipse.jface.preference.IPreferenceNode;
 import org.eclipse.jface.preference.PreferenceDialog;
+import org.eclipse.jface.preference.PreferenceManager;
+import org.eclipse.jface.window.Window;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.jface.text.BadLocationException;
 import org.eclipse.jface.text.Document;
@@ -55,6 +58,7 @@ import org.eclipse.swt.widgets.Label;
 import org.eclipse.swt.widgets.Link;
 import org.eclipse.swt.widgets.Listener;
 import org.eclipse.swt.widgets.ScrollBar;
+import org.eclipse.swt.widgets.Sash;
 import org.eclipse.swt.widgets.Shell;
 import org.eclipse.swt.widgets.Text;
 import org.eclipse.swt.widgets.Combo;
@@ -62,6 +66,7 @@ import org.eclipse.jface.viewers.ISelection;
 import org.eclipse.jface.viewers.IPostSelectionProvider;
 import org.eclipse.jface.viewers.ISelectionChangedListener;
 import org.eclipse.jface.viewers.IStructuredSelection;
+import org.eclipse.jface.viewers.StructuredSelection;
 import org.eclipse.debug.ui.AbstractDebugView;
 import org.eclipse.debug.ui.IDebugUIConstants;
 import org.eclipse.jface.viewers.Viewer;
@@ -119,6 +124,7 @@ public final class BreakpointPropertiesHook implements IStartup
     private static final String AUTO_CONTINUE_KEY = "tormozit.breakpointAutoContinue"; //$NON-NLS-1$
     private static final String WHEEL_SCROLL_KEY = "tormozit.breakpointWheelScroll"; //$NON-NLS-1$
     private static final String PERSIST_KEY = "tormozit.breakpointPersistUnchecked"; //$NON-NLS-1$
+    private static final String DETAIL_TEXT_PERSIST_KEY = "tormozit.breakpointDetailPersistUnchecked"; //$NON-NLS-1$
     /**
      * Текст условия при снятом флажке «Условный». Штатный {@code doSave} пишет в этом
      * случае пустую строку, а признака «условие выключено» у точки останова нет
@@ -136,6 +142,7 @@ public final class BreakpointPropertiesHook implements IStartup
     private static final String MARKER_SAVED_CONSOLE_OUTPUT = "tormozit.savedConsoleOutput"; //$NON-NLS-1$
     private static final String CONSOLE_MASTER_KEY = "tormozit.breakpointConsoleMaster"; //$NON-NLS-1$
     private static final String BREAKPOINTS_VIEW_HOOKED_KEY = "tormozit.breakpointsViewConsoleMaster"; //$NON-NLS-1$
+    private static final String COMPACT_WIDTHS_KEY = "tormozit.breakpointCompactWidths"; //$NON-NLS-1$
     private static final String BSL_LINE_BREAKPOINT_DETAIL_PANE =
             "com._1c.g5.v8.dt.internal.debug.ui.breakpoints.BslLineBreakpointDetailPane"; //$NON-NLS-1$
     private static final String CONSOLE_MASTER_FALLBACK_TEXT = "Вывести в консоль процесса отладки при попадании"; //$NON-NLS-1$
@@ -163,12 +170,13 @@ public final class BreakpointPropertiesHook implements IStartup
     private static final int EDITOR_PANE_MIN_HEIGHT = 48;
     private static final int EDITOR_PANE_HEIGHT_HINT = 64;
     private static final int COMBO_FIELD_MAX_WIDTH = 200;
-    private static final String DIALOG_TITLE_PREFIX = "Свойства для"; //$NON-NLS-1$
     private static final String BUTTON_TEXT = "Выводить ИР"; //$NON-NLS-1$
     private static final String BUTTON_TOOLTIP =
             "Вставить вывод значений выражений из выделенного фрагмента или текущей строки модуля."; //$NON-NLS-1$
     private static final String BSL_BREAKPOINT_PAGE =
             "com._1c.g5.v8.dt.internal.debug.ui.breakpoints.BslBreakpointPage"; //$NON-NLS-1$
+    private static final String BSL_BREAKPOINT_PAGE_ID =
+            "com._1c.g5.v8.dt.debug.ui.propertypages.LineBreakpoints"; //$NON-NLS-1$
     private static final String ACTIONS_EDITOR =
             "com._1c.g5.v8.dt.internal.debug.ui.breakpoints.BslBreakpointActionsEditor"; //$NON-NLS-1$
     private static final String CONDITION_EDITOR =
@@ -193,7 +201,8 @@ public final class BreakpointPropertiesHook implements IStartup
 
     /**
      * Панель «Точки останова»: её панель деталей ({@code BslLineBreakpointDetailPane}) строит те же
-     * редакторы условия и действий, что и диалог: подключаем автодополнение и общий флажок вывода.
+     * редакторы условия и действий, что и диалог: восстанавливаем выключенные выражения
+     * и подключаем автодополнение и общий флажок вывода.
      * Редактор один на панель, при выборе другой точки EDT зовёт его {@code setInput}, поэтому сверяемся после
      * каждой смены выделения.
      */
@@ -281,6 +290,14 @@ public final class BreakpointPropertiesHook implements IStartup
     /** {@code VariablesView.fDetailPane} → {@code DetailPaneProxy.fCurrentPane} → редакторы точки останова. */
     private static void patchBreakpointsViewDetailPane(AbstractDebugView view)
     {
+        patchBreakpointsViewDetailPane(view, null);
+    }
+
+    private static void patchBreakpointsViewDetailPane(AbstractDebugView view, IBslLineBreakpoint savedBreakpoint)
+    {
+        Viewer viewer = view.getViewer();
+        if (viewer == null || viewer.getControl() == null || viewer.getControl().isDisposed())
+            return;
         Object proxy = Global.getField(view, "fDetailPane"); //$NON-NLS-1$
         Object pane = proxy != null ? Global.getField(proxy, "fCurrentPane") : null; //$NON-NLS-1$
         if (pane == null || !BSL_LINE_BREAKPOINT_DETAIL_PANE.equals(pane.getClass().getName()))
@@ -288,7 +305,7 @@ public final class BreakpointPropertiesHook implements IStartup
         Object breakpointEditor = Global.getField(pane, "breakpointEditor"); //$NON-NLS-1$
         Object conditionEditor = findSubEditor(breakpointEditor, CONDITION_EDITOR);
         Object actionsEditor = findSubEditor(breakpointEditor, ACTIONS_EDITOR);
-        ISelection selection = view.getViewer().getSelection();
+        ISelection selection = viewer.getSelection();
         Object selected = selection instanceof IStructuredSelection structured && structured.size() == 1
             ? structured.getFirstElement() : null;
         Object current = Global.getField(pane, "current"); //$NON-NLS-1$
@@ -298,10 +315,54 @@ public final class BreakpointPropertiesHook implements IStartup
             && conditionInput == selected && actionsInput == selected;
         if (!inputMatches)
             return;
-        if (actionsEditor != null)
-            installConsoleMasterCheckbox(actionsEditor, true);
+        if (savedBreakpoint != null)
+        {
+            if (savedBreakpoint != selected || Boolean.TRUE.equals(Global.invoke(pane, "isDirty"))) //$NON-NLS-1$
+                return;
+            // При неизменном выделении EDT оставляет в редакторах прежние значения.
+            try
+            {
+                if (!Global.invokeVoid(breakpointEditor, "setInput", savedBreakpoint)) //$NON-NLS-1$
+                    return;
+            }
+            catch (RuntimeException ignored)
+            {
+                return;
+            }
+        }
+        IBslLineBreakpoint breakpoint = (IBslLineBreakpoint) selected;
+        prepareDetailText(conditionEditor, "conditionButton", "conditionPane", breakpoint, true); //$NON-NLS-1$ //$NON-NLS-2$
+        prepareDetailText(actionsEditor, "evaluateExpressionButton", "expressionPane", breakpoint, false); //$NON-NLS-1$ //$NON-NLS-2$
+        installAlwaysEnabledPanes(conditionEditor, actionsEditor);
+        installConsoleMasterCheckbox(actionsEditor, true);
+        installIrOutputLink(actionsEditor);
+        installCompactEditorWidths(conditionEditor, actionsEditor);
         expandGroupsWithContent(conditionEditor, actionsEditor);
         tryPatchContentAssist(conditionEditor, actionsEditor);
+    }
+
+    private static void prepareDetailText(Object editor, String buttonField, String paneField,
+            IBslLineBreakpoint breakpoint, boolean conditionField)
+    {
+        Object checkbox = Global.getField(editor, buttonField);
+        Object pane = Global.getField(editor, paneField);
+        if (!(checkbox instanceof Button button) || button.isDisposed() || pane == null)
+            return;
+        if (button.getData(DETAIL_TEXT_PERSIST_KEY) == null)
+        {
+            button.setData(DETAIL_TEXT_PERSIST_KEY, Boolean.TRUE);
+            button.addListener(SWT.Selection, event ->
+            {
+                // Смена точки в списке автоматически сохраняет панель. При снятом флажке
+                // штатное сохранение записывает пустое выражение, поэтому запоминаем текст здесь.
+                saveUncheckedFieldText(editor, buttonField, paneField, conditionField);
+            });
+        }
+        boolean unchecked = !button.getSelection();
+        String saved = unchecked ? readSavedText(breakpoint, conditionField) : null;
+        Object current = saved != null ? Global.invoke(pane, "getText") : null; //$NON-NLS-1$
+        if (current instanceof String text && text.isBlank())
+            initializeBreakpointExpressionPane(pane, breakpoint, saved, true);
     }
 
     static void install(Display display)
@@ -330,14 +391,15 @@ public final class BreakpointPropertiesHook implements IStartup
 
     private static boolean isBreakpointPropertiesShell(Shell shell)
     {
-        String title = shell.getText();
-        if (title == null || !title.startsWith(DIALOG_TITLE_PREFIX))
-            return false;
         PreferenceDialog dialog = findPreferenceDialog(shell);
-        if (dialog == null)
+        if (dialog == null || dialog.getShell() != shell)
             return false;
         Object page = dialog.getSelectedPage();
-        return page != null && BSL_BREAKPOINT_PAGE.equals(page.getClass().getName());
+        if (page != null && BSL_BREAKPOINT_PAGE.equals(page.getClass().getName()))
+            return true;
+        Object selection = Global.invoke(dialog, "getSelection"); //$NON-NLS-1$
+        return selection instanceof IStructuredSelection structured && structured.size() == 1
+            && structured.getFirstElement() instanceof IBslLineBreakpoint;
     }
 
     /**
@@ -532,6 +594,21 @@ public final class BreakpointPropertiesHook implements IStartup
 
     private static boolean tryPatch(Shell shell)
     {
+        PreferenceDialog dialog = findPreferenceDialog(shell);
+        if (dialog == null)
+            return false;
+        Object page = dialog.getSelectedPage();
+        if (page == null || !BSL_BREAKPOINT_PAGE.equals(page.getClass().getName()))
+        {
+            for (IPreferenceNode node : dialog.getPreferenceManager().getElements(PreferenceManager.PRE_ORDER))
+            {
+                if (BSL_BREAKPOINT_PAGE_ID.equals(node.getId()))
+                {
+                    dialog.getTreeViewer().setSelection(new StructuredSelection(node), true);
+                    break;
+                }
+            }
+        }
         Object actionsEditor = resolveActionsEditor(shell);
         if (actionsEditor == null)
             return false;
@@ -540,30 +617,80 @@ public final class BreakpointPropertiesHook implements IStartup
         if (evaluateButton == null || evaluateButton.isDisposed())
             return false;
 
-        if (Boolean.TRUE.equals(evaluateButton.getData(LINK_ROW_KEY)))
-        {
-            installEditorPanesVerticalStretch(shell, actionsEditor);
-            installAlwaysEnabledPanes(shell, actionsEditor);
-            installConsoleMasterCheckbox(actionsEditor);
-            installMouseWheelScroll(shell);
-            installUncheckedTextPersistence(shell);
-            shell.setData(PATCHED_KEY, Boolean.TRUE);
-            return true;
-        }
-
         installEditorPanesVerticalStretch(shell, actionsEditor);
         // Только после installAlwaysEnabledPanes: там в поля подставляется текст,
         // запомненный при снятом флажке, и он тоже должен раскрыть свою группу.
-        installAlwaysEnabledPanes(shell, actionsEditor);
+        Object conditionEditor = resolveBreakpointSubEditor(shell, CONDITION_EDITOR);
+        installAlwaysEnabledPanes(conditionEditor, actionsEditor);
         installConsoleMasterCheckbox(actionsEditor);
         expandGroupsWithContent(shell, actionsEditor);
         installMouseWheelScroll(shell);
         installUncheckedTextPersistence(shell);
-        if (!installIrOutputLink(actionsEditor, evaluateButton))
+        if (!installIrOutputLink(actionsEditor))
             return false;
+        installCompactEditorWidths(conditionEditor, actionsEditor);
+        hideBreakpointPropertyTree(dialog);
+        hideBreakpointModuleRow(conditionEditor);
 
         shell.setData(PATCHED_KEY, Boolean.TRUE);
         return true;
+    }
+
+    private static void hideBreakpointPropertyTree(PreferenceDialog dialog)
+    {
+        Object dialogArea = Global.invoke(dialog, "getDialogArea"); //$NON-NLS-1$
+        if (!(dialogArea instanceof Composite area) || !(area.getLayout() instanceof GridLayout layout)
+                || dialog.getTreeViewer() == null)
+            return;
+        Control treeArea = dialog.getTreeViewer().getControl();
+        while (treeArea != null && treeArea.getParent() != area)
+            treeArea = treeArea.getParent();
+        Control[] children = area.getChildren();
+        if (children.length != 4 || children[0] != treeArea || !(children[1] instanceof Sash)
+                || !(children[2] instanceof Label separator)
+                || (separator.getStyle() & SWT.SEPARATOR) == 0)
+            return;
+        excludeFromGrid(treeArea);
+        excludeFromGrid(children[1]);
+        excludeFromGrid(separator);
+        layout.numColumns = 1;
+        area.layout(true, true);
+    }
+
+    private static void hideBreakpointModuleRow(Object conditionEditor)
+    {
+        Object conditionPane = Global.getField(conditionEditor, "conditionPane"); //$NON-NLS-1$
+        if (!(conditionPane instanceof Control control))
+            return;
+        ScrolledComposite scrolled = enclosingScrolled(control);
+        if (scrolled == null)
+            return;
+        for (Control sibling : scrolled.getParent().getChildren())
+        {
+            if (sibling == scrolled || !(sibling instanceof Composite header))
+                continue;
+            Control[] fields = header.getChildren();
+            for (int i = 0; i + 1 < fields.length; i++)
+            {
+                if (fields[i] instanceof Label label
+                        && ("Модуль:".equals(label.getText()) || "Module:".equals(label.getText())) //$NON-NLS-1$ //$NON-NLS-2$
+                        && fields[i + 1] instanceof Text module && (module.getStyle() & SWT.READ_ONLY) != 0)
+                {
+                    excludeFromGrid(label);
+                    excludeFromGrid(module);
+                    scrolled.getParent().layout(true, true);
+                    return;
+                }
+            }
+        }
+    }
+
+    private static void excludeFromGrid(Control control)
+    {
+        GridData data = control.getLayoutData() instanceof GridData current ? current : new GridData();
+        data.exclude = true;
+        control.setLayoutData(data);
+        control.setVisible(false);
     }
 
     /**
@@ -588,12 +715,16 @@ public final class BreakpointPropertiesHook implements IStartup
         shell.setData(PERSIST_KEY, Boolean.TRUE);
 
         Display display = shell.getDisplay();
+        IWorkbenchWindow window = PlatformUI.getWorkbench().getActiveWorkbenchWindow();
+        IBslLineBreakpoint[] saving = { null };
         Listener beforeOk = event ->
         {
             if (event.widget != okButton || shell.isDisposed())
                 return;
-            saveUncheckedFieldText(resolveBreakpointSubEditor(shell, CONDITION_EDITOR),
-                "conditionButton", "conditionPane", true); //$NON-NLS-1$ //$NON-NLS-2$
+            Object conditionEditor = resolveBreakpointSubEditor(shell, CONDITION_EDITOR);
+            Object breakpoint = Global.getField(conditionEditor, "breakpoint"); //$NON-NLS-1$
+            saving[0] = breakpoint instanceof IBslLineBreakpoint lineBreakpoint ? lineBreakpoint : null;
+            saveUncheckedFieldText(conditionEditor, "conditionButton", "conditionPane", true); //$NON-NLS-1$ //$NON-NLS-2$
             Object actionsEditor = resolveActionsEditor(shell);
             saveUncheckedFieldText(actionsEditor,
                 "evaluateExpressionButton", "expressionPane", false); //$NON-NLS-1$ //$NON-NLS-2$
@@ -603,7 +734,19 @@ public final class BreakpointPropertiesHook implements IStartup
         shell.addDisposeListener(e ->
         {
             if (!display.isDisposed())
+            {
                 display.removeFilter(SWT.Selection, beforeOk);
+                if (saving[0] != null && dialog.getReturnCode() == Window.OK && window != null)
+                {
+                    IBslLineBreakpoint breakpoint = saving[0];
+                    display.asyncExec(() ->
+                    {
+                        IWorkbenchPage page = window.getActivePage();
+                        if (page != null && page.findView(IDebugUIConstants.ID_BREAKPOINT_VIEW) instanceof AbstractDebugView view)
+                            patchBreakpointsViewDetailPane(view, breakpoint);
+                    });
+                }
+            }
         });
     }
 
@@ -622,10 +765,6 @@ public final class BreakpointPropertiesHook implements IStartup
         if (checkbox == null || checkbox.isDisposed() || pane == null
                 || !(bpObject instanceof IBslLineBreakpoint breakpoint))
             return;
-        IMarker marker = breakpoint.getMarker();
-        if (marker == null || !marker.exists())
-            return;
-
         String value = null;
         if (!checkbox.getSelection())
         {
@@ -633,6 +772,14 @@ public final class BreakpointPropertiesHook implements IStartup
             if (text instanceof String s && !s.isBlank())
                 value = s;
         }
+        writeSavedText(breakpoint, conditionField, value);
+    }
+
+    private static void writeSavedText(IBslLineBreakpoint breakpoint, boolean conditionField, String value)
+    {
+        IMarker marker = breakpoint.getMarker();
+        if (marker == null || !marker.exists())
+            return;
         try
         {
             marker.setAttribute(savedTextAttribute(conditionField), value);
@@ -684,9 +831,8 @@ public final class BreakpointPropertiesHook implements IStartup
      */
     private static boolean restoringSavedText;
 
-    private static void installAlwaysEnabledPanes(Shell shell, Object actionsEditor)
+    private static void installAlwaysEnabledPanes(Object conditionEditor, Object actionsEditor)
     {
-        Object conditionEditor = resolveBreakpointSubEditor(shell, CONDITION_EDITOR);
         if (conditionEditor != null)
         {
             Button conditionButton = (Button) Global.getField(conditionEditor, "conditionButton"); //$NON-NLS-1$
@@ -1145,14 +1291,14 @@ public final class BreakpointPropertiesHook implements IStartup
     {
         if (checkbox == null || checkbox.isDisposed() || pane == null)
             return;
+        // Панель деталей использует те же поля для разных точек. Каждый setInput
+        // заново задаёт им доступность и переинициализирует документ.
+        forcePaneEnabled(pane);
+        ensureBreakpointExpressionWrap(pane, breakpointHolder, conditionField, null);
         if (Boolean.TRUE.equals(checkbox.getData(ALWAYS_ENABLED_KEY)))
             return;
         checkbox.setData(ALWAYS_ENABLED_KEY, Boolean.TRUE);
 
-        forcePaneEnabled(pane);
-        // Пустое условие/выражение: EDT делает initializeEmptyModel без обёртки.
-        // Поле уже доступно — нужна ensureInitialized до ввода, иначе синтаксис как у инструкций.
-        ensureBreakpointExpressionWrap(pane, breakpointHolder, conditionField, null);
         Display display = checkbox.getDisplay();
         if (display == null || display.isDisposed())
             return;
@@ -1160,6 +1306,9 @@ public final class BreakpointPropertiesHook implements IStartup
         // Текст мог появиться только сейчас — тогда и группу раскрывать здесь.
         Runnable retry = () ->
         {
+            if (checkbox.isDisposed())
+                return;
+            forcePaneEnabled(pane);
             ensureBreakpointExpressionWrap(pane, breakpointHolder, conditionField, null);
             expandGroupIfHasContent(pane);
         };
@@ -1210,18 +1359,25 @@ public final class BreakpointPropertiesHook implements IStartup
             @Override
             public void documentChanged(DocumentEvent event)
             {
-                if (checkbox.isDisposed() || restoringSavedText)
+                // Штатный setInput обновляет документ при initialized=false. Это смена
+                // выбранной точки, поэтому её текст не включает флажок как пользовательский ввод.
+                if (checkbox.isDisposed() || restoringSavedText
+                        || !Boolean.TRUE.equals(Global.getField(pane, "initialized"))) //$NON-NLS-1$
                     return;
                 Object text = Global.invoke(pane, "getText"); //$NON-NLS-1$
-                if (!(text instanceof String s) || s.isBlank())
+                if (!(text instanceof String s))
                     return;
-                // setSelection не шлёт Selection — штатный ensureInitialized не вызывается.
-                // Обёртку — только async: updateModel внутри documentChanged реентрантен.
-                if (!documentHasBreakpointExpressionWrap(pane))
+                if (s.isBlank())
                 {
-                    String typed = s;
-                    display.asyncExec(() -> ensureBreakpointExpressionWrap(
-                            pane, breakpointHolder, conditionField, typed));
+                    if (checkbox.getData(DETAIL_TEXT_PERSIST_KEY) != null
+                            && Global.getField(breakpointHolder, "breakpoint") instanceof IBslLineBreakpoint breakpoint //$NON-NLS-1$
+                            && readSavedText(breakpoint, conditionField) != null)
+                    {
+                        // Штатное значение отключённого поля уже пустое. EDT не считает
+                        // очистку сохранённого текста изменением и не вызовет сохранение.
+                        writeSavedText(breakpoint, conditionField, null);
+                    }
+                    return;
                 }
                 if (!checkbox.getSelection())
                 {
@@ -1283,24 +1439,23 @@ public final class BreakpointPropertiesHook implements IStartup
             }
         }
 
-        // initializeEmptyModel мог оставить initialized=true без обёртки — сбросить флаг.
-        Object initialized = Global.getField(pane, "initialized"); //$NON-NLS-1$
-        if (Boolean.TRUE.equals(initialized))
-            Global.invoke(pane, "setNotInitialized"); //$NON-NLS-1$
+        initializeBreakpointExpressionPane(pane, breakpoint, editable, fromSaved);
+    }
 
-        if (!fromSaved)
-        {
-            Global.invoke(pane, "ensureInitialized", breakpoint, editable); //$NON-NLS-1$
-            return;
-        }
-        restoringSavedText = true;
+    private static void initializeBreakpointExpressionPane(Object pane, IBslLineBreakpoint breakpoint,
+            String editable, boolean fromSaved)
+    {
+        if (Boolean.TRUE.equals(Global.getField(pane, "initialized"))) //$NON-NLS-1$
+            Global.invoke(pane, "setNotInitialized"); //$NON-NLS-1$
+        boolean wasRestoring = restoringSavedText;
+        restoringSavedText |= fromSaved;
         try
         {
             Global.invoke(pane, "ensureInitialized", breakpoint, editable); //$NON-NLS-1$
         }
         finally
         {
-            restoringSavedText = false;
+            restoringSavedText = wasRestoring;
         }
     }
 
@@ -1437,8 +1592,13 @@ public final class BreakpointPropertiesHook implements IStartup
     }
 
     /** Гиперссылка «Выводить ИР» справа от флажка «Значение выражения» (вторая колонка строки EDT). */
-    private static boolean installIrOutputLink(Object actionsEditor, Button evaluateButton)
+    private static boolean installIrOutputLink(Object actionsEditor)
     {
+        Object checkbox = Global.getField(actionsEditor, "evaluateExpressionButton"); //$NON-NLS-1$
+        if (!(checkbox instanceof Button evaluateButton) || evaluateButton.isDisposed())
+            return false;
+        if (Boolean.TRUE.equals(evaluateButton.getData(LINK_ROW_KEY)))
+            return true;
         Composite parent = evaluateButton.getParent();
         if (parent == null || parent.isDisposed())
             return false;
@@ -1454,7 +1614,9 @@ public final class BreakpointPropertiesHook implements IStartup
 
         Link link = new Link(parent, SWT.NONE);
         link.setText("<a>" + BUTTON_TEXT + "</a>"); //$NON-NLS-1$ //$NON-NLS-2$
-        link.setToolTipText(BUTTON_TOOLTIP);
+        String tooltip = findPreferenceDialog(link.getShell()) == null
+            ? BUTTON_TOOLTIP + Global.pluginSignForTooltip() : BUTTON_TOOLTIP;
+        link.setToolTipText(TooltipText.wrap(link, tooltip));
         GridData linkData;
         if (layoutData instanceof GridData existing)
             linkData = existing;
@@ -1691,6 +1853,60 @@ public final class BreakpointPropertiesHook implements IStartup
         gd.verticalAlignment = SWT.CENTER;
     }
 
+    private static void installCompactEditorWidths(Object conditionEditor, Object actionsEditor)
+    {
+        Object condition = Global.getField(conditionEditor, "conditionPane"); //$NON-NLS-1$
+        Object expression = Global.getField(actionsEditor, "expressionPane"); //$NON-NLS-1$
+        if (!(condition instanceof Composite conditionPane) || !(expression instanceof Composite expressionPane))
+            return;
+        ScrolledComposite scrolled = enclosingScrolled(conditionPane);
+        if (scrolled == null || !(scrolled.getContent() instanceof Composite content) || content.isDisposed())
+            return;
+        if (Boolean.TRUE.equals(scrolled.getData(COMPACT_WIDTHS_KEY)))
+            return;
+        scrolled.setData(COMPACT_WIDTHS_KEY, Boolean.TRUE);
+
+        constrainEditorWidths(content, conditionPane, expressionPane);
+        relayoutScrolledComposite(scrolled);
+        for (Control child : content.getChildren())
+        {
+            if (child instanceof ExpandableComposite group)
+                group.addExpansionListener(new ExpansionAdapter()
+                {
+                    @Override
+                    public void expansionStateChanged(ExpansionEvent event)
+                    {
+                        relayoutScrolledComposite(scrolled);
+                    }
+                });
+        }
+    }
+
+    private static void constrainEditorWidths(Composite parent, Composite conditionPane, Composite expressionPane)
+    {
+        for (Control child : parent.getChildren())
+        {
+            if (child == conditionPane || child == expressionPane)
+            {
+                constrainEditorWidth(child, COMBO_FIELD_MAX_WIDTH);
+                replaceWithNarrowComboLayout((Composite) child);
+            }
+            else if (child instanceof Text || child instanceof Combo)
+                constrainEditorWidth(child, 120);
+            else if (child instanceof Composite composite)
+                constrainEditorWidths(composite, conditionPane, expressionPane);
+        }
+    }
+
+    private static void constrainEditorWidth(Control control, int maxPreferredWidth)
+    {
+        if (!(control.getLayoutData() instanceof GridData data))
+            return;
+        int preferredWidth = data.widthHint == SWT.DEFAULT
+            ? control.computeSize(SWT.DEFAULT, SWT.DEFAULT).x : data.widthHint;
+        data.widthHint = Math.min(preferredWidth, maxPreferredWidth);
+    }
+
     private static void replaceWithNarrowComboLayout(Composite composite)
     {
         if (!(composite.getLayout() instanceof GridLayout gl))
@@ -1756,7 +1972,7 @@ public final class BreakpointPropertiesHook implements IStartup
                     int cw;
                     int ch = cs.y;
                     if (child instanceof Combo)
-                        cw = Math.min(cs.x, COMBO_FIELD_MAX_WIDTH);
+                        cw = Math.min(innerWidth, Math.min(cs.x, COMBO_FIELD_MAX_WIDTH));
                     else
                     {
                         cw = innerWidth;
@@ -1930,6 +2146,49 @@ public final class BreakpointPropertiesHook implements IStartup
         return null;
     }
 
+    static boolean insertCondition(Shell shell, IBslLineBreakpoint breakpoint, String condition)
+    {
+        Object editor = resolveBreakpointSubEditor(shell, CONDITION_EDITOR);
+        Object pane = Global.getField(editor, "conditionPane"); //$NON-NLS-1$
+        Object modelAccess = Global.invoke(pane, "getModelAccess"); //$NON-NLS-1$
+        SourceViewer viewer = resolveEmbeddedViewer(pane);
+        Object conditionButton = Global.getField(editor, "conditionButton"); //$NON-NLS-1$
+        if (!(conditionButton instanceof Button button) || viewer == null || modelAccess == null)
+            return false;
+
+        ensureBreakpointExpressionWrap(pane, editor, true, null);
+        setCheckedWithNotify(button, true);
+        String oldText = (String) Global.invoke(pane, "getText"); //$NON-NLS-1$
+        if (oldText == null)
+            return false;
+        oldText = oldText.strip();
+        if (oldText.isEmpty())
+        {
+            String saved = readSavedText(breakpoint, true);
+            if (saved != null)
+                oldText = saved.strip();
+        }
+        String prefix = oldText.isEmpty() ? "" : oldText + '\n'; //$NON-NLS-1$
+        String appended = prefix.isEmpty() ? condition.strip() : "И " + condition.strip(); //$NON-NLS-1$
+        String merged = prefix + appended;
+        if (!Global.invokeVoid(modelAccess, "updateEditablePart", merged) //$NON-NLS-1$
+            || !merged.equals(Global.invoke(pane, "getText"))) //$NON-NLS-1$
+            return false;
+        expandGroupIfHasContent(pane);
+
+        shell.addListener(SWT.Show, event -> shell.getDisplay().asyncExec(() ->
+        {
+            StyledText text = viewer.getTextWidget();
+            if (text == null || text.isDisposed())
+                return;
+            int offset = viewer.getVisibleRegion().getOffset() + prefix.length();
+            text.setFocus();
+            viewer.setSelectedRange(offset, appended.length());
+            viewer.revealRange(offset, appended.length());
+        }));
+        return true;
+    }
+
     private static void onInsertFromIr(Object actionsEditor)
     {
         Object breakpointObj = Global.getField(actionsEditor, "breakpoint"); //$NON-NLS-1$
@@ -1961,7 +2220,7 @@ public final class BreakpointPropertiesHook implements IStartup
         if (irSession == null || irSession.executor == null)
             return;
 
-        String oldExpressionText = readCurrentExpressionText(actionsEditor, pane, breakpoint);
+        String oldExpressionText = readCurrentExpressionText(pane, breakpoint);
         SelectionRange syncRange = resolveSyncRange(editor, breakpoint);
 
         irSession.syncCodeEditorToIR(editor, syncRange.offset, syncRange.endOffset);
@@ -1983,8 +2242,7 @@ public final class BreakpointPropertiesHook implements IStartup
                 Display display = Display.getDefault();
                 if (display == null || display.isDisposed())
                     return;
-                display.asyncExec(() -> insertExpressionFragment(actionsEditor, pane, breakpoint,
-                        oldExpressionText, fragment));
+                display.asyncExec(() -> insertExpressionFragment(actionsEditor, pane, breakpoint, fragment));
             }
             catch (Exception e)
             {
@@ -1997,15 +2255,11 @@ public final class BreakpointPropertiesHook implements IStartup
         });
     }
 
-    private static String readCurrentExpressionText(Object actionsEditor, Object pane, IBslLineBreakpoint breakpoint)
+    private static String readCurrentExpressionText(Object pane, IBslLineBreakpoint breakpoint)
     {
-        Button evaluateButton = (Button) Global.getField(actionsEditor, "evaluateExpressionButton"); //$NON-NLS-1$
-        if (evaluateButton != null && evaluateButton.getSelection())
-        {
-            Object text = Global.invoke(pane, "getText"); //$NON-NLS-1$
-            if (text instanceof String s)
-                return s.trim();
-        }
+        Object text = Global.invoke(pane, "getText"); //$NON-NLS-1$
+        if (text instanceof String s)
+            return s.trim();
         try
         {
             String stored = breakpoint.getExpressionForEvaluation();
@@ -2018,8 +2272,11 @@ public final class BreakpointPropertiesHook implements IStartup
     }
 
     private static void insertExpressionFragment(Object actionsEditor, Object pane, IBslLineBreakpoint breakpoint,
-            String oldExpressionText, String fragment)
+            String fragment)
     {
+        if (!(pane instanceof Control control) || control.isDisposed()
+                || Global.getField(actionsEditor, "breakpoint") != breakpoint) //$NON-NLS-1$
+            return;
         setEvaluateExpressionEnabled(actionsEditor, pane, breakpoint, true);
 
         String current = ""; //$NON-NLS-1$
