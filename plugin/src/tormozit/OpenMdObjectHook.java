@@ -40,12 +40,21 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import org.eclipse.jface.viewers.LabelProvider;
 import org.eclipse.jface.viewers.StyledString;
 import org.eclipse.swt.graphics.Image;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+import org.osgi.framework.BundleContext;
+import org.osgi.framework.hooks.weaving.WeavingHook;
+import org.osgi.framework.hooks.weaving.WovenClass;
 
 import java.lang.reflect.Field;
 
@@ -59,6 +68,76 @@ public class OpenMdObjectHook implements IStartup {
 
     private static final String OBJECT_PAIR_CLASS =
             "com._1c.g5.v8.dt.md.ui.dialogs.OpenMdObjectSelectionDialog$ObjectDescriptionPair"; //$NON-NLS-1$
+
+    static void installNameLocalization(BundleContext context)
+    {
+        context.registerService(WeavingHook.class, new FullNameWeavingHook(), null);
+    }
+
+    /** EDT возвращает исходный путь целиком, если не знает перевода для Column. */
+    public static String localizeDocumentJournalPath(String path)
+    {
+        if (!(path.startsWith("DocumentJournal.") || path.startsWith("ЖурналДокументов.")) //$NON-NLS-1$
+                || !Locale.getDefault().getLanguage().equals("ru")) //$NON-NLS-1$
+            return path;
+
+        String[] parts = path.split("\\.", -1); //$NON-NLS-1$
+        return parts.length == 4 && "Column".equals(parts[2]) //$NON-NLS-1$
+                ? MdTypeMapping.bmFqnToRuFullName(path) : path;
+    }
+
+    private static final class FullNameWeavingHook implements WeavingHook
+    {
+        private static final String TARGET =
+                "com._1c.g5.v8.dt.md.ui.dialogs.OpenMdObjectSelectionDialog$MdObjectsEngine"; //$NON-NLS-1$
+        private static final String LOCALIZER_DESCRIPTOR = "(Ljava/lang/String;Lorg/eclipse/emf/ecore/EObject;" //$NON-NLS-1$
+                + "Lorg/eclipse/emf/ecore/EStructuralFeature;Lcom/_1c/g5/v8/dt/core/format/Locale;)Ljava/lang/String;"; //$NON-NLS-1$
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            if (woven.getState() != WovenClass.TRANSFORMING || !TARGET.equals(woven.getClassName()))
+                return;
+
+            ClassReader reader = new ClassReader(woven.getBytes());
+            ClassWriter writer = new ClassWriter(reader, 0);
+            boolean[] changed = { false };
+            reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+            {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor,
+                        String signature, String[] exceptions)
+                {
+                    MethodVisitor delegate = super.visitMethod(access, name, descriptor, signature, exceptions);
+                    if (!"getFullName".equals(name) //$NON-NLS-1$
+                            || !"(Lorg/eclipse/xtext/resource/IEObjectDescription;)Ljava/lang/String;".equals(descriptor)) //$NON-NLS-1$
+                        return delegate;
+
+                    return new MethodVisitor(Opcodes.ASM9, delegate)
+                    {
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String name,
+                                String descriptor, boolean isInterface)
+                        {
+                            super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                            if ("com/_1c/g5/v8/dt/core/naming/ISymbolicLinkLocalizer".equals(owner) //$NON-NLS-1$
+                                    && "localizeSymbolicLink".equals(name) && LOCALIZER_DESCRIPTOR.equals(descriptor)) //$NON-NLS-1$
+                            {
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC, "tormozit/OpenMdObjectHook", //$NON-NLS-1$
+                                        "localizeDocumentJournalPath", "(Ljava/lang/String;)Ljava/lang/String;", false); //$NON-NLS-1$ //$NON-NLS-2$
+                                changed[0] = true;
+                            }
+                        }
+                    };
+                }
+            }, 0);
+            if (changed[0])
+            {
+                woven.getDynamicImports().add("tormozit"); //$NON-NLS-1$
+                woven.setBytes(writer.toByteArray());
+            }
+        }
+    }
 
     @Override
     public void earlyStartup()

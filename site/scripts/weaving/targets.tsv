@@ -156,6 +156,7 @@ main	com._1c.g5.v8.dt.md	com._1c.g5.v8.dt.internal.md.copy.ModelObjectCopySuppor
 main	com._1c.g5.v8.dt.md.ui	com._1c.g5.v8.dt.internal.md.ui.editors.pages.characteristics.CharacteristicsTableComponent	tormozit.MdEditorTreeHook$TreeStyleWeavingHook
 main	com._1c.g5.v8.dt.md.ui	com._1c.g5.v8.dt.md.ui.aef.components.ColorComponent	tormozit.MoxelEditorHook$ColorResetSupport
 main	com._1c.g5.v8.dt.md.ui	com._1c.g5.v8.dt.md.ui.aef.components.type.TypeDescriptionComponent$6	tormozit.TypeDescriptionPresentationHook$PresentationWeavingHook
+main	com._1c.g5.v8.dt.md.ui	com._1c.g5.v8.dt.md.ui.dialogs.OpenMdObjectSelectionDialog$MdObjectsEngine	tormozit.OpenMdObjectHook$FullNameWeavingHook
 main	com._1c.g5.v8.dt.md.ui	com._1c.g5.v8.dt.md.ui.editor.base.DtGranularEditor	tormozit.DtGranularEditorHook$EditorWeavingHook
 main	com._1c.g5.v8.dt.moxel	com._1c.g5.v8.dt.moxel.sheet.SheetAccessor	tormozit.MoxelEditorHook$DetachedSheetProjectSupport
 main	com._1c.g5.v8.dt.moxel.ui	com._1c.g5.v8.dt.moxel.ui.editor.MoxelControl	tormozit.MoxelEditorHook$DetachedSheetProjectSupport

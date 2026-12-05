@@ -164,6 +164,7 @@ public class Activator extends AbstractUIPlugin
         CheckThreadPriority.start();
         FunctionReturnTypes.installLocalContextInvalidation();
         TypeDescriptionPresentationHook.install(context);
+        OpenMdObjectHook.installNameLocalization(context);
         PropertySheetUiContext.installSelectionCallbacks();
         FormEditorHook.installPreviewCallbacks();
         CommonNodeAlphabeticSorter.installGlobally();

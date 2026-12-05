@@ -14,10 +14,13 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.common.notify.impl.AdapterImpl;
 import org.eclipse.emf.ecore.util.EcoreUtil;
+import org.eclipse.xtext.naming.QualifiedName;
+import org.eclipse.xtext.scoping.IScopeProvider;
 import org.eclipse.xtext.util.Tuples;
 import org.eclipse.xtext.resource.IResourceServiceProvider;
 import org.objectweb.asm.ClassReader;
@@ -32,12 +35,15 @@ import org.osgi.framework.hooks.weaving.WeavingHook;
 import org.osgi.framework.hooks.weaving.WovenClass;
 
 import com._1c.g5.v8.dt.bsl.model.BslFactory;
+import com._1c.g5.v8.dt.bsl.documentation.comment.BslDocumentationComment;
+import com._1c.g5.v8.dt.bsl.documentation.comment.TextPart;
 import com._1c.g5.v8.dt.bsl.documentation.comment.TypeSection;
 import com._1c.g5.v8.dt.bsl.model.ExtendedType;
 import com._1c.g5.v8.dt.mcore.ContextDef;
 import com._1c.g5.v8.dt.mcore.ContextDefWithRefItem;
 import com._1c.g5.v8.dt.mcore.DerivedProperty;
 import com._1c.g5.v8.dt.mcore.McoreFactory;
+import com._1c.g5.v8.dt.mcore.McorePackage;
 import com._1c.g5.v8.dt.mcore.Method;
 import com._1c.g5.v8.dt.mcore.Property;
 import com._1c.g5.v8.dt.mcore.Type;
@@ -159,6 +165,7 @@ public final class BslDocCommentTypeMerge
                 return;
             collectInParameters(comment);
             collectInReturn(comment);
+            FormAttributeTypes.collectQualifiedReturn((BslDocumentationComment)comment);
         }
         catch (Throwable ignored)
         {
@@ -238,14 +245,18 @@ public final class BslDocCommentTypeMerge
         }
     }
 
-    /** Типы реквизита виртуальной формы — до объединения контекстов одной строки. */
+    /** Типы данных формы из комментария — до объединения контекстов одной строки. */
     public static Collection<?> afterComputeFormAttributeTypes(Collection<?> types, Object section,
         EObject context)
     {
-        if (types == null || types.isEmpty() || context == null || context.eResource() == null)
+        if (context == null || context.eResource() == null)
             return types;
         try
         {
+            if (section instanceof TypeSection typeSection)
+                types = FormAttributeTypes.qualify(types, typeSection, context);
+            if (types == null || types.isEmpty())
+                return types;
             // Единственная точка расчёта типов комментария, где есть объект модуля.
             types = PlatformTemplateTypes.emptySetsToTemplates(types, context);
             // Поле без своей TypeSection EDT считает через getTypesFromLinkParts,
@@ -289,6 +300,108 @@ public final class BslDocCommentTypeMerge
 
     private static final class FormAttributeTypes
     {
+        private static final Pattern QUALIFIED_FORM_TYPE = Pattern.compile(
+            "(?:^|,)\\h*\\[?\\h*((?:FormData|ДанныеФормы)\\p{L}+)\\h*:\\h*" //$NON-NLS-1$
+                + "([\\p{L}_][\\p{L}\\p{N}_]*(?:\\.[\\p{L}_][\\p{L}\\p{N}_]*)*)" //$NON-NLS-1$
+                + "(?=\\h*(?:[,\\]]|$))", //$NON-NLS-1$
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+
+        /** В новом формате EDT может оставить строку типа в описании возврата. */
+        static void collectQualifiedReturn(BslDocumentationComment comment)
+        {
+            var result = comment.getReturnSection();
+            if (result == null || !result.getReturnTypes().isEmpty())
+                return;
+            var parts = result.getDescription().getParts();
+            if (parts.size() != 1 || !(parts.get(0) instanceof TextPart text))
+                return;
+            String source = text.getText();
+            int explanation = source.indexOf(" -"); //$NON-NLS-1$
+            if (explanation >= 0)
+                source = source.substring(0, explanation).stripTrailing();
+            if (!QUALIFIED_FORM_TYPE.matcher(source).matches())
+                return;
+            var section = new TypeSection(result, text.getLineNumber());
+            var description = section.getSourceDescription();
+            description.addPart(new TextPart(description, text.getLineNumber(), text.getOffset(), source));
+            result.addTypeSection(section);
+        }
+
+        static Collection<?> qualify(Collection<?> types, TypeSection section, EObject context)
+        {
+            List<Object> result = null;
+            List<TypeItem> specialized = new ArrayList<>();
+            for (var part : section.getSourceDescription().getParts())
+            {
+                if (!(part instanceof TextPart text) || text.getText().indexOf(':') < 0)
+                    continue;
+                var match = QUALIFIED_FORM_TYPE.matcher(text.getText());
+                while (match.find())
+                {
+                    String formType = match.group(1);
+                    String sourceName = match.group(2);
+                    TypeItem data = qualifiedType(formType, sourceName, context);
+                    if (data == null)
+                        continue;
+                    if (result == null)
+                        result = types == null ? new ArrayList<>() : new ArrayList<>(types);
+                    result.removeIf(item -> item instanceof TypeItem type && hasName(type, formType));
+                    specialized.add(data);
+                }
+            }
+            if (result == null)
+                return types;
+            result.addAll(specialized);
+            return result;
+        }
+
+        private static TypeItem qualifiedType(String formType, String sourceName, EObject context)
+        {
+            String convertedName = null;
+            String status = "disabled"; //$NON-NLS-1$
+            try
+            {
+                if (!BslDocCommentComputedTypes.isExtendedTypesEnabled(context))
+                    return null;
+                status = "unresolved"; //$NON-NLS-1$
+                var services = IResourceServiceProvider.Registry.INSTANCE
+                    .getResourceServiceProvider(context.eResource().getURI());
+                var scopes = services == null ? null : services.get(IScopeProvider.class);
+                if (scopes == null)
+                    return null;
+                var scope = scopes.getScope(context, McorePackage.Literals.TYPE_DESCRIPTION__TYPES);
+                var description = scope.getSingleElement(QualifiedName.create(sourceName.split("\\."))); //$NON-NLS-1$
+                if (description == null || !(EcoreUtil.resolve(description.getEObjectOrProxy(), context)
+                    instanceof Type source) || source.eIsProxy())
+                    return null;
+                TypeItem converted = (TypeItem)convert(List.of(source), context).iterator().next();
+                convertedName = McoreUtil.getTypeName(converted);
+                if (converted == source || !hasName(converted, formType))
+                {
+                    status = "no matching conversion"; //$NON-NLS-1$
+                    return null;
+                }
+                status = "converted"; //$NON-NLS-1$
+                return converted;
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                status = failure.toString();
+                return null;
+            }
+            finally
+            {
+                Global.tempLog("form-data-comment", formType + ": " + sourceName + " status=" + status //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    + " converted=" + convertedName); //$NON-NLS-1$
+            }
+        }
+
+        private static boolean hasName(TypeItem type, String formType)
+        {
+            return formType.equalsIgnoreCase(McoreUtil.getTypeName(type))
+                || formType.equalsIgnoreCase(McoreUtil.getTypeNameRu(type));
+        }
+
         static void convertFormProperties(Collection<?> types, EObject context)
         {
             for (Object raw : types)

@@ -163,6 +163,7 @@ public final class MdTypeMapping
         add("Макет",               "Template",        null);
         add("ТабличнаяЧасть",      "TabularSection",  "TabularSections");
         add("Реквизит",            "Attribute",       "Attributes");
+        add("Графа",               "Column",          null);
         add("Измерение",           "Dimension",       null);
         add("Ресурс",              "Resource",        null);
         add("Перерасчет",          "Recalculation",   null);
@@ -170,6 +171,7 @@ public final class MdTypeMapping
         add("ЗначениеПеречисления", "EnumValue",       null);
 
         SUB_OBJECT_TO_EMF_FEATURE.put("Attribute",      "attributes");
+        SUB_OBJECT_TO_EMF_FEATURE.put("Column",         "columns");
         SUB_OBJECT_TO_EMF_FEATURE.put("TabularSection", "tabularSections");
         SUB_OBJECT_TO_EMF_FEATURE.put("Form",           "forms");
         SUB_OBJECT_TO_EMF_FEATURE.put("Template",       "templates");

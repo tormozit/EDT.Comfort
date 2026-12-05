@@ -32,9 +32,7 @@ import com._1c.g5.v8.dt.mcore.DerivedProperty;
 import com._1c.g5.v8.dt.mcore.Property;
 import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
-import com._1c.g5.v8.dt.metadata.mdclass.Configuration;
 import com._1c.g5.v8.dt.metadata.mdclass.CommonModule;
-import com._1c.g5.v8.dt.metadata.mdclass.MdObject;
 import com._1c.g5.v8.dt.md.resource.MdTypeUtil;
 
 /** Основа типов данных настоящих форм EDT и виртуальных реквизитов из комментариев. */
@@ -196,24 +194,13 @@ public final class BslFormDataTypes
 
     private static Origin origin(TypeItem source)
     {
-        if (source == null || source.eIsProxy())
+        if (source == null || source.eIsProxy() || MdTypeUtil.getTypeProducer(source) == null)
             return null;
-        MdObject producer = MdTypeUtil.getTypeProducer(source);
         String typeName = McoreUtil.getTypeName(source);
-        if (producer == null || typeName == null)
+        if (typeName == null || typeName.isBlank())
             return null;
-        List<String> path = new ArrayList<>();
-        for (EObject object = producer; object != null; object = object.eContainer())
-        {
-            if (object instanceof Configuration)
-                break;
-            if (!(object instanceof MdObject md))
-                continue;
-            String kind = MdTypeMapping.anyToRu(md.eClass().getName());
-            if (kind != null && md.getName() != null && !md.getName().isBlank())
-                path.add(0, kind + "." + md.getName()); //$NON-NLS-1$
-        }
-        return path.isEmpty() ? null : new Origin(typeName, String.join(".", path)); //$NON-NLS-1$
+        String label = McoreUtil.getTypeNameRu(source);
+        return new Origin(typeName, label == null || label.isBlank() ? typeName : label);
     }
 
     /** Слияние и перенос контекстов не должны терять порождающие объекты. */
