@@ -159,12 +159,107 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         Method method = EcoreUtil2.getContainerOfType(invocation, Method.class);
         Plan plan = session == null || method == null ? null : session.plans.get(method);
         List<TypeItem> planned = plan == null ? null : plan.types.get(invocation);
+        boolean unload = invocation.getMethodAccess() instanceof DynamicFeatureAccess access
+            && ("unload".equalsIgnoreCase(access.getName()) || "выгрузить".equalsIgnoreCase(access.getName())); //$NON-NLS-1$ //$NON-NLS-2$
+        List<TypeItem> result;
         if (planned != null)
-            return planned;
-        List<TypeItem> onDemand = plannedOnDemand(invocation, session, method);
-        if (onDemand != null)
-            return onDemand;
-        return method == null || !TYPE_WITHOUT_PLAN ? List.of() : queryResultWithoutPlan(method, invocation);
+            result = planned;
+        else
+        {
+            List<TypeItem> onDemand = plannedOnDemand(invocation, session, method);
+            result = onDemand != null ? onDemand
+                : method == null || !TYPE_WITHOUT_PLAN ? List.of() : queryResultWithoutPlan(method, invocation);
+        }
+        if (unload)
+        {
+            // Вариант 2 + источник (1): запомнить синтезированный ValueTable для Колонки-обращений к нему.
+            for (TypeItem item : result)
+                if (item instanceof com._1c.g5.v8.dt.mcore.Type type && !type.eIsProxy()
+                    && "ValueTable".equalsIgnoreCase(com._1c.g5.v8.dt.mcore.util.McoreUtil.getTypeName(item))) //$NON-NLS-1$
+                SYNTHESIZED_UNLOAD_TABLES.put(invocation, item);
+        }
+        return result;
+    }
+
+    /**
+     * Вариант 2 + источник (1): реестр синтезированных нами {@code ValueTable} (как в {@code valueTableType}),
+     * ключ — узел вызова {@code Выгрузить()}/{@code Unload}. Из него hook {@code partTypes} берёт
+     * синтезированный {@code Колонки}/{@code ValueTableColumnCollection} с колонками запроса.
+     * Ключ слабый: после выгрузки модуля (или пересборки проекта) запись исчезает и не держит
+     * узел и весь модуль. Значение ссылок на ключ не содержит, поэтому достаточно слабого ключа.
+     * Ключи EMF сравниваются по идентичности (не переопределяют {@code equals}); {@code source}
+     * при чтении — тот же экземпляр, что положили при записи.
+     */
+    private static final java.util.Map<org.eclipse.emf.ecore.EObject, com._1c.g5.v8.dt.mcore.TypeItem>
+        SYNTHESIZED_UNLOAD_TABLES =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    /** Синтезированный {@code ValueTableColumnCollection} для обращения {@code Колонки}/{@code Columns}; {@code null} если нет. */
+    public static com._1c.g5.v8.dt.mcore.TypeItem synthesizedColumnsType(DynamicFeatureAccess access)
+    {
+        try
+        {
+            org.eclipse.emf.ecore.EObject source = access.getSource();
+            if (source == null)
+                return null;
+            com._1c.g5.v8.dt.mcore.TypeItem table = SYNTHESIZED_UNLOAD_TABLES.get(source);
+            if (!(table instanceof com._1c.g5.v8.dt.mcore.Type type) || type.getContextDef() == null)
+                return null;
+            for (com._1c.g5.v8.dt.mcore.Property property : type.getContextDef().getProperties())
+            {
+                if (!("Columns".equalsIgnoreCase(property.getName()) || "Колонки".equalsIgnoreCase(property.getName()))) //$NON-NLS-1$ //$NON-NLS-2$
+                    continue;
+                if (property.getTypeContainer() != null && !property.getTypeContainer().allTypes().isEmpty())
+                    return property.getTypeContainer().allTypes().get(0);
+            }
+            return null;
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+            return null;
+        }
+    }
+
+    /** Состав результата {@code getTypes}: имя типа, его свойства, свойство Columns и экземпляр. */
+    private static String describeTypeItems(List<TypeItem> items)
+    {
+        java.util.List<String> described = new java.util.ArrayList<>();
+        for (TypeItem item : items)
+        {
+            String name = com._1c.g5.v8.dt.mcore.util.McoreUtil.getTypeName(item);
+            if (item instanceof com._1c.g5.v8.dt.mcore.Type type && !type.eIsProxy()
+                && type.getContextDef() != null)
+            {
+                // Синтезированная нами таблица и платформенный прокси ValueTable различаются
+                // только типом свойства Columns: у синтезированного там колонки запроса.
+                String columns = type.getContextDef().getProperties().stream()
+                    .filter(property -> "Columns".equalsIgnoreCase(property.getName())) //$NON-NLS-1$
+                    .findFirst()
+                    .map(property -> {
+                        if (property.getTypeContainer() == null)
+                            return "no-container"; //$NON-NLS-1$
+                        java.util.List<String> inner = new java.util.ArrayList<>();
+                        for (var item2 : property.getTypeContainer().allTypes())
+                        {
+                            String innerName = com._1c.g5.v8.dt.mcore.util.McoreUtil.getTypeName(item2);
+                            if (item2 instanceof com._1c.g5.v8.dt.mcore.Type innerType && !innerType.eIsProxy()
+                                && innerType.getContextDef() != null)
+                                innerName += innerType.getContextDef().getProperties().stream()
+                                    .map(com._1c.g5.v8.dt.mcore.Property::getName).toList();
+                            inner.add(innerName);
+                        }
+                        return inner.toString();
+                    })
+                    .orElse("absent"); //$NON-NLS-1$
+                described.add(name + "@" + Integer.toHexString(System.identityHashCode(type)) //$NON-NLS-1$
+                    + type.getContextDef().getProperties().stream()
+                        .map(com._1c.g5.v8.dt.mcore.Property::getName).toList()
+                    + ";Columns->" + columns); //$NON-NLS-1$
+            }
+            else
+                described.add(name);
+        }
+        return described.toString();
     }
 
     /**

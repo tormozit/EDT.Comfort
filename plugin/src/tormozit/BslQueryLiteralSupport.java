@@ -1753,16 +1753,15 @@ final class BslQueryLiteralSupport
             Set<String> seen = new java.util.HashSet<>();
             for (int i = 0; raw != null && i < raw.length; i++)
             {
-                // QlDcsProposalProvider.createProposalsForSelectWhereDcs/Characteristics:
-                // конструкции СКД начинаются с «{» и не могут продолжать обращение через точку.
-                // Поля (в том числе с именами ключевых слов) вставляются без этой скобки.
-                if (!scope.rootLevel && raw[i] instanceof ConfigurableCompletionProposal extension
-                    && extension.getReplacementString().stripLeading().startsWith("{")) //$NON-NLS-1$
-                {
+                if (!(raw[i] instanceof ConfigurableCompletionProposal cp))
                     continue;
-                }
-                if (raw[i] instanceof ConfigurableCompletionProposal cp
-                    && seen.add(cp.getDisplayString() + '\u0000' + cp.getReplacementString()))
+                // После точки выбирается поле. Конструкции СКД и псевдонимы выражений
+                // в этой позиции оставили бы обращение к полю без имени.
+                String replacement = cp.getReplacementString().stripLeading();
+                if (!scope.rootLevel && (replacement.startsWith("{") //$NON-NLS-1$
+                    || replacement.startsWith("КАК ") || replacement.startsWith("AS "))) //$NON-NLS-1$ //$NON-NLS-2$
+                    continue;
+                if (seen.add(cp.getDisplayString() + '\u0000' + cp.getReplacementString()))
                 {
                     result.add(new QueryLiteralProposal(cp, lit, lineBreak, sourceEditor, project, query,
                         fieldHover.getHoverControlCreator(), expectedType, tempTables));

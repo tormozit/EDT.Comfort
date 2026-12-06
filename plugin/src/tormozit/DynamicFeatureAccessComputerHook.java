@@ -311,14 +311,41 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                     access, null);
                 if ("Columns".equalsIgnoreCase(access.getName()) || "Колонки".equalsIgnoreCase(access.getName())) //$NON-NLS-1$ //$NON-NLS-2$
                 {
-                    ICompositeNode node = NodeModelUtils.findActualNodeFor(access);
-                    Global.tempLog("query-result-columns", "access; module=" + access.eResource().getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                        + "; offset=" + (node == null ? -1 : node.getOffset()) //$NON-NLS-1$
-                        + "; edt=" + describeMemberTypes((java.util.List<TypeItem>)types) //$NON-NLS-1$
-                        + "; comfort=" + describeMemberTypes(computed)); //$NON-NLS-1$
+                    // Вариант 2 + источник (1): добить синтезированный Колонки, убрать ValueTree и платформенный дубль.
+                    TypeItem synthesizedColumns = BslQueryResultTypes.synthesizedColumnsType(access);
+                    java.util.List<TypeItem> comfort = new java.util.ArrayList<>(computed);
+                    if (synthesizedColumns != null)
+                        comfort.add(synthesizedColumns);
+                    comfort.removeIf(item ->
+                    {
+                        String n = com._1c.g5.v8.dt.mcore.util.McoreUtil.getTypeName(item);
+                        if (n == null)
+                            return false;
+                        if ("ValueTreeColumnCollection".equalsIgnoreCase(n)) //$NON-NLS-1$
+                            return true;
+                        return synthesizedColumns != null
+                            && "ValueTableColumnCollection".equalsIgnoreCase(n) //$NON-NLS-1$
+                            && item != synthesizedColumns;
+                    });
+                    result = comfort;
                 }
-                result = computed;
+                else
+                    result = computed;
             }
+            else if (result instanceof java.util.List<?> types && args[1] instanceof java.util.List<?> parts
+                && args[2] instanceof Integer index && index >= 0 && index < parts.size()
+                && parts.get(index) instanceof com._1c.g5.v8.dt.bsl.model.IndexAccess indexAccess)
+            {
+                // Убрать платформенный ValueTable/ValueTableRow и заменить нашим синтезированным (как Новый ТаблицаЗначений).
+                java.util.List<TypeItem> augmented = new java.util.ArrayList<>((java.util.List<TypeItem>)types);
+                TypeItem synthesizedRow = synthesizedValueTableRow(indexAccess,
+                    args.length > 3 && args[3] instanceof com._1c.g5.v8.dt.mcore.util.Environments env ? env : null);
+                if (synthesizedRow != null)
+                    augmented.add(synthesizedRow);
+                result = preferSynthesized(augmented);
+            }
+            if (result instanceof java.util.List<?> list)
+                result = preferSynthesized(new java.util.ArrayList<>((java.util.List<TypeItem>)list));
         }
         catch (RuntimeException | LinkageError failure)
         {
@@ -327,15 +354,118 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         return result;
     }
 
+    /** `[0]` → синтезированный `ValueTableRow` нашего `ValueTable`, если есть. */
+    private static TypeItem synthesizedValueTableRow(com._1c.g5.v8.dt.bsl.model.IndexAccess indexAccess,
+        com._1c.g5.v8.dt.mcore.util.Environments environments)
+    {
+        try
+        {
+            org.eclipse.emf.ecore.EObject source = indexAccess.getSource();
+            com._1c.g5.v8.dt.bsl.resource.TypesComputer computer = typesComputer(indexAccess);
+            if (source == null || computer == null)
+                return null;
+            java.util.List<TypeItem> left = computer.computeTypes(source,
+                environments != null ? environments : com._1c.g5.v8.dt.mcore.util.Environments.ALL);
+            for (TypeItem item : left)
+            {
+                if (item instanceof Type type && !type.eIsProxy()
+                    && "ValueTable".equalsIgnoreCase(com._1c.g5.v8.dt.mcore.util.McoreUtil.getTypeName(item)))
+                {
+                    // предпочитаем синтезированный (больше свойств/колонок)
+                    TypeItem best = type;
+                    for (TypeItem other : left)
+                        if (other instanceof Type o && !o.eIsProxy()
+                            && "ValueTable".equalsIgnoreCase(com._1c.g5.v8.dt.mcore.util.McoreUtil.getTypeName(other))
+                            && propCount(o) > propCount(best))
+                            best = other;
+                    Type bestType = (Type) best;
+                    if (bestType.getCollectionElementTypes() != null
+                        && !bestType.getCollectionElementTypes().allTypes().isEmpty())
+                        return bestType.getCollectionElementTypes().allTypes().get(0);
+                }
+            }
+            return null;
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+            return null;
+        }
+    }
+
+    private static int propCount(TypeItem item)
+    {
+        if (item instanceof Type type && !type.eIsProxy() && type.getContextDef() != null)
+            return type.getContextDef().getProperties().size();
+        return 0;
+    }
+
+    /**
+     * Убрать платформенные `ValueTable`/`ValueTableColumnCollection`/`ValueTableRow`/`ValueTree*`,
+     * если есть более богатый синтезированный тип с тем же именем; снять дубли.
+     */
+    private static java.util.List<TypeItem> preferSynthesized(java.util.List<TypeItem> types)
+    {
+        if (types.size() < 2)
+            return types;
+        java.util.List<TypeItem> out = new java.util.ArrayList<>();
+        for (TypeItem item : types)
+        {
+            String name = java.util.Objects.toString(com._1c.g5.v8.dt.mcore.util.McoreUtil.getTypeName(item), ""); //$NON-NLS-1$
+            boolean duplicatePlatform = false;
+            for (TypeItem other : types)
+            {
+                if (other == item)
+                    continue;
+                if (!name.equalsIgnoreCase(com._1c.g5.v8.dt.mcore.util.McoreUtil.getTypeName(other)))
+                    continue;
+                if (propCount(other) > propCount(item))
+                {
+                    duplicatePlatform = true; // у нас есть более богатый/синтезированный того же имени
+                    break;
+                }
+            }
+            if (!duplicatePlatform)
+                out.add(item);
+        }
+        // ValueTree-альтернатива для Колонки/строки не нужна, когда есть ValueTable-версия
+        boolean hasValueTable = out.stream().anyMatch(t ->
+        {
+            String n = com._1c.g5.v8.dt.mcore.util.McoreUtil.getTypeName(t);
+            return n != null && (n.startsWith("ValueTable") || "ValueTable".equalsIgnoreCase(n)); //$NON-NLS-1$
+        });
+        if (hasValueTable)
+            out.removeIf(t ->
+            {
+                String n = com._1c.g5.v8.dt.mcore.util.McoreUtil.getTypeName(t);
+                return n != null && n.startsWith("ValueTree"); //$NON-NLS-1$
+            });
+        // снять полные дубли
+        java.util.List<TypeItem> deduped = new java.util.ArrayList<>();
+        for (TypeItem item : out)
+            if (!deduped.contains(item))
+                deduped.add(item);
+        return deduped;
+    }
+
     private static java.util.List<String> describeMemberTypes(java.util.List<TypeItem> types)
     {
         return types.stream().map(item ->
         {
             String name = com._1c.g5.v8.dt.mcore.util.McoreUtil.getTypeName(item);
-            return item instanceof Type type && !type.eIsProxy() && type.getContextDef() != null
-                ? name + type.getContextDef().getProperties().stream().map(Property::getName).toList()
-                : name;
+            if (item instanceof Type type && !type.eIsProxy() && type.getContextDef() != null)
+                return name + "@" + Integer.toHexString(System.identityHashCode(type)) //$NON-NLS-1$
+                    + type.getContextDef().getProperties().stream().map(Property::getName).toList();
+            return name + "@" + Integer.toHexString(System.identityHashCode(item)); //$NON-NLS-1$
         }).toList();
+    }
+
+    /** Смещение узла части цепочки для временного лога {@code access;}; -1 если узла нет. */
+    private static int nodeOf(Object part)
+    {
+        if (!(part instanceof org.eclipse.emf.ecore.EObject object))
+            return -1;
+        ICompositeNode node = NodeModelUtils.findActualNodeFor(object);
+        return node == null ? -1 : node.getOffset();
     }
 
     /**
@@ -852,13 +982,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                     if (!ABSTRACT_TYPE.equals(owner.getName()))
                     {
                         Triple<?, ?, ?> filtered = withoutForeignMembers(triple, owner);
-                        if ("ValueTableRow".equals(owner.getName()) //$NON-NLS-1$
-                            || "ValueTableColumnCollection".equals(owner.getName())) //$NON-NLS-1$
-                        {
-                            Global.tempLog("query-result-columns", "members; owner=" //$NON-NLS-1$ //$NON-NLS-2$
-                                + describeMemberTypes(java.util.List.of(owner))
-                                + "; edt=" + propertyNames(triple) + "; comfort=" + propertyNames(filtered)); //$NON-NLS-1$ //$NON-NLS-2$
-                        }
                         output.add(filtered);
                         changed |= filtered != triple;
                         continue;
@@ -926,6 +1049,30 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 ? properties.stream().filter(Property.class::isInstance).map(Property.class::cast)
                     .map(Property::getName).toList()
                 : java.util.List.of();
+        }
+
+        private static java.util.List<String> methodNames(Triple<?, ?, ?> members)
+        {
+            return members.getFirst() instanceof Collection<?> methods
+                ? methods.stream().filter(Method.class::isInstance).map(Method.class::cast)
+                    .map(Method::getName).toList()
+                : java.util.List.of();
+        }
+
+        private static java.util.List<String> contextPropertyNames(ContextDef context, boolean all)
+        {
+            if (context == null)
+                return java.util.List.of();
+            var properties = all ? context.allProperties() : context.getProperties();
+            return properties.stream().map(Property::getName).toList();
+        }
+
+        private static java.util.List<String> contextMethodNames(ContextDef context, boolean all)
+        {
+            if (context == null)
+                return java.util.List.of();
+            var methods = all ? context.allMethods() : context.getMethods();
+            return methods.stream().map(Method::getName).toList();
         }
 
         /** У конкретного получателя сохраняются собственный и штатные ссылочные контексты EDT. */

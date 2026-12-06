@@ -214,13 +214,6 @@ public final class BslDocCommentTypeMerge
                     result = out;
                 }
             }
-            // Временная диагностика: проверить, что для computeParameterTypes альтернативы не склеиваются.
-            Global.tempLog("invocation-parameter-type-intersect", //$NON-NLS-1$
-                "mergeContexts=" + mergeContexts //$NON-NLS-1$
-                    + "; contexts=" + contexts.size() //$NON-NLS-1$
-                    + "; rest=" + rest.size() //$NON-NLS-1$
-                    + "; expanded=" + (expanded == null ? -1 : expanded.size()) //$NON-NLS-1$
-                    + "; result=" + (result == null ? -1 : result.size())); //$NON-NLS-1$
             BslFormTypeContextEnrichment.enrichTypes(result);
             return result;
         }
