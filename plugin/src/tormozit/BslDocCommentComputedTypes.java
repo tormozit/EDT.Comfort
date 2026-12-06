@@ -1601,11 +1601,7 @@ public final class BslDocCommentComputedTypes
             if (entry == null || entry.computed() == null)
                 return false;
             List<?> cachedComputed = entry.computed().get();
-            boolean result = cachedComputed == computed && entry.declared().equals(declared);
-            Global.tempLog("fruitless-fills-weak",
-                "cachedNull=" + (cachedComputed == null) + " identity=" + (cachedComputed == computed)
-                    + " result=" + result);
-            return result;
+            return cachedComputed == computed && entry.declared().equals(declared);
         }
 
         static void remember(EObject method, List<?> computed, String declared)

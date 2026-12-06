@@ -1089,7 +1089,6 @@ public final class ProblemViewHook implements IStartup
         {
             java.util.Set<Object> set = relatedIds.computeIfAbsent(key, ignored -> new java.util.LinkedHashSet<>());
             set.addAll(related);
-            int beforeSize = set.size();
             while (set.size() > RELATED_PER_ID_MAX)
             {
                 java.util.Iterator<Object> it = set.iterator();
@@ -1098,10 +1097,6 @@ public final class ProblemViewHook implements IStartup
                 it.next();
                 it.remove();
             }
-            if (set.size() != beforeSize)
-                Global.tempLog("marker-related-cap",
-                    "key=" + key + " before=" + beforeSize + " after=" + set.size()
-                        + " max=" + RELATED_PER_ID_MAX);
         }
 
         /** Снимок отбора панели: объекты и проекты снимаются и учитываются вместе. */

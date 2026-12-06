@@ -306,14 +306,36 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             if (result instanceof java.util.List<?> types && args[1] instanceof java.util.List<?> parts
                 && args[2] instanceof Integer index && index >= 0 && index < parts.size()
                 && parts.get(index) instanceof DynamicFeatureAccess access)
-                result = BslStructureInsertCommentTypes.arrayExpressionTypes((java.util.List<TypeItem>)types, access,
-                    null);
+            {
+                var computed = BslStructureInsertCommentTypes.arrayExpressionTypes((java.util.List<TypeItem>)types,
+                    access, null);
+                if ("Columns".equalsIgnoreCase(access.getName()) || "Колонки".equalsIgnoreCase(access.getName())) //$NON-NLS-1$ //$NON-NLS-2$
+                {
+                    ICompositeNode node = NodeModelUtils.findActualNodeFor(access);
+                    Global.tempLog("query-result-columns", "access; module=" + access.eResource().getURI() //$NON-NLS-1$ //$NON-NLS-2$
+                        + "; offset=" + (node == null ? -1 : node.getOffset()) //$NON-NLS-1$
+                        + "; edt=" + describeMemberTypes((java.util.List<TypeItem>)types) //$NON-NLS-1$
+                        + "; comfort=" + describeMemberTypes(computed)); //$NON-NLS-1$
+                }
+                result = computed;
+            }
         }
         catch (RuntimeException | LinkageError failure)
         {
             // Остаётся штатный тип части.
         }
         return result;
+    }
+
+    private static java.util.List<String> describeMemberTypes(java.util.List<TypeItem> types)
+    {
+        return types.stream().map(item ->
+        {
+            String name = com._1c.g5.v8.dt.mcore.util.McoreUtil.getTypeName(item);
+            return item instanceof Type type && !type.eIsProxy() && type.getContextDef() != null
+                ? name + type.getContextDef().getProperties().stream().map(Property::getName).toList()
+                : name;
+        }).toList();
     }
 
     /**
@@ -830,6 +852,13 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                     if (!ABSTRACT_TYPE.equals(owner.getName()))
                     {
                         Triple<?, ?, ?> filtered = withoutForeignMembers(triple, owner);
+                        if ("ValueTableRow".equals(owner.getName()) //$NON-NLS-1$
+                            || "ValueTableColumnCollection".equals(owner.getName())) //$NON-NLS-1$
+                        {
+                            Global.tempLog("query-result-columns", "members; owner=" //$NON-NLS-1$ //$NON-NLS-2$
+                                + describeMemberTypes(java.util.List.of(owner))
+                                + "; edt=" + propertyNames(triple) + "; comfort=" + propertyNames(filtered)); //$NON-NLS-1$ //$NON-NLS-2$
+                        }
                         output.add(filtered);
                         changed |= filtered != triple;
                         continue;
@@ -889,6 +918,14 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             {
                 return result;
             }
+        }
+
+        private static java.util.List<String> propertyNames(Triple<?, ?, ?> members)
+        {
+            return members.getSecond() instanceof Collection<?> properties
+                ? properties.stream().filter(Property.class::isInstance).map(Property.class::cast)
+                    .map(Property::getName).toList()
+                : java.util.List.of();
         }
 
         /** У конкретного получателя сохраняются собственный и штатные ссылочные контексты EDT. */

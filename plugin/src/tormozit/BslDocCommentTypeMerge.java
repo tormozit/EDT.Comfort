@@ -80,7 +80,7 @@ public final class BslDocCommentTypeMerge
     private static final String TEXT_PART =
         "com._1c.g5.v8.dt.bsl.documentation.comment.TextPart"; //$NON-NLS-1$
     private static final String AFTER_COMPUTE_DESC =
-        "(Ljava/util/Collection;)Ljava/util/Collection;"; //$NON-NLS-1$
+        "(Ljava/util/Collection;Z)Ljava/util/Collection;"; //$NON-NLS-1$
     private static final String SELF_INTERNAL = "tormozit/BslDocCommentTypeMerge"; //$NON-NLS-1$
 
     private static final AtomicBoolean installed = new AtomicBoolean();
@@ -103,8 +103,15 @@ public final class BslDocCommentTypeMerge
             return;
 
         System.getProperties().put("tormozit.formData.comment", //$NON-NLS-1$
-            (java.util.function.Function<Object[], Object>) args -> afterComputeTypes(
-                afterComputeFormAttributeTypes((Collection<?>)args[0], args[1], (EObject)args[2])));
+            (java.util.function.Function<Object[], Object>) args -> {
+                Collection<?> adjusted = afterComputeFormAttributeTypes((Collection<?>)args[0], args[1],
+                    (EObject)args[2]);
+                // computeTypes получает TypeSection; computeParameterTypes — нет. Для параметров функции
+                // оставляем альтернативные типы отдельными TypeItem, иначе проверки пересечения типов
+                // сравнивают ожидаемый тип со склеенным именем "Тип1, Тип2".
+                boolean mergeContexts = args[1] instanceof TypeSection;
+                return afterComputeTypes(adjusted, mergeContexts);
+            });
         System.getProperties().put("tormozit.formData.docDependency", //$NON-NLS-1$
             (java.util.function.Function<Object[], Object>) args -> {
                 BslDocCommentComputedTypes.rememberDocReturnDependency(args[0], args[1]);
@@ -131,6 +138,8 @@ public final class BslDocCommentTypeMerge
         BundleContext context = bundle != null ? bundle.getBundleContext() : null;
         if (context != null && !BslFormDataTypes.earlyWeavingActive())
             context.registerService(WeavingHook.class, new ComputeTypesWeavingHook(), null);
+        if (context != null)
+            context.registerService(WeavingHook.class, new InvocationIntersectWeaving(), null);
     }
 
     public static void install()
@@ -178,6 +187,11 @@ public final class BslDocCommentTypeMerge
      */
     public static Collection<?> afterComputeTypes(Collection<?> types)
     {
+        return afterComputeTypes(types, true);
+    }
+
+    public static Collection<?> afterComputeTypes(Collection<?> types, boolean mergeContexts)
+    {
         try
         {
             Collection<?> expanded = expandTypeSets(types);
@@ -185,7 +199,7 @@ public final class BslDocCommentTypeMerge
             List<TypeItem> rest = new ArrayList<>();
             collectContextAndRest(expanded, contexts, rest);
             Collection<?> result;
-            if (contexts.size() < 2)
+            if (!mergeContexts || contexts.size() < 2)
                 result = expanded == null ? types : expanded;
             else
             {
@@ -200,6 +214,13 @@ public final class BslDocCommentTypeMerge
                     result = out;
                 }
             }
+            // Временная диагностика: проверить, что для computeParameterTypes альтернативы не склеиваются.
+            Global.tempLog("invocation-parameter-type-intersect", //$NON-NLS-1$
+                "mergeContexts=" + mergeContexts //$NON-NLS-1$
+                    + "; contexts=" + contexts.size() //$NON-NLS-1$
+                    + "; rest=" + rest.size() //$NON-NLS-1$
+                    + "; expanded=" + (expanded == null ? -1 : expanded.size()) //$NON-NLS-1$
+                    + "; result=" + (result == null ? -1 : result.size())); //$NON-NLS-1$
             BslFormTypeContextEnrichment.enrichTypes(result);
             return result;
         }
@@ -1008,6 +1029,19 @@ public final class BslDocCommentTypeMerge
         return List.of(type);
     }
 
+    public static List<TypeItem> flattenAlternatives(Collection<?> types)
+    {
+        List<TypeItem> result = new ArrayList<>();
+        if (types == null)
+            return result;
+        for (Object raw : types)
+        {
+            if (raw instanceof TypeItem item)
+                result.addAll(alternatives(item));
+        }
+        return result;
+    }
+
     private static final class MergedAlternatives extends AdapterImpl
     {
         final List<TypeItem> types;
@@ -1259,6 +1293,7 @@ public final class BslDocCommentTypeMerge
                                     "(Ljava/util/Collection;Ljava/lang/Object;Lorg/eclipse/emf/ecore/EObject;)Ljava/util/Collection;", //$NON-NLS-1$
                                     false);
                             }
+                            visitInsn("computeTypes".equals(name) ? Opcodes.ICONST_1 : Opcodes.ICONST_0); //$NON-NLS-1$
                             visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL,
                                 "afterComputeTypes", AFTER_COMPUTE_DESC, false); //$NON-NLS-1$
                             touched.set(true);
@@ -1319,6 +1354,63 @@ public final class BslDocCommentTypeMerge
                 }
             }
             catch (Throwable t)
+            {
+            }
+        }
+    }
+
+    private static final class InvocationIntersectWeaving implements WeavingHook
+    {
+        private static final String TARGET = "com.e1c.v8codestyle.bsl.strict.check.AbstractTypeCheck"; //$NON-NLS-1$
+        private static final String FLATTEN_DESC = "(Ljava/util/Collection;)Ljava/util/List;"; //$NON-NLS-1$
+        private static final String METHOD_DESC =
+            "(Ljava/util/Collection;Ljava/util/Collection;Lorg/eclipse/emf/ecore/EObject;)Z"; //$NON-NLS-1$
+
+        @Override
+        public void weave(WovenClass wovenClass)
+        {
+            if (!TARGET.equals(wovenClass.getClassName()) || wovenClass.getState() != WovenClass.TRANSFORMING)
+                return;
+            try
+            {
+                ClassReader reader = new ClassReader(wovenClass.getBytes());
+                ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                AtomicBoolean touched = new AtomicBoolean();
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
+                        String[] exceptions)
+                    {
+                        MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        if (mv == null || !"intersectTypeItem".equals(name) || !METHOD_DESC.equals(descriptor)) //$NON-NLS-1$
+                            return mv;
+                        touched.set(true);
+                        return new MethodVisitor(Opcodes.ASM9, mv)
+                        {
+                            @Override
+                            public void visitCode()
+                            {
+                                super.visitCode();
+                                visitVarInsn(Opcodes.ALOAD, 1);
+                                visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL, "flattenAlternatives", //$NON-NLS-1$
+                                    FLATTEN_DESC, false);
+                                visitVarInsn(Opcodes.ASTORE, 1);
+                                visitVarInsn(Opcodes.ALOAD, 2);
+                                visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL, "flattenAlternatives", //$NON-NLS-1$
+                                    FLATTEN_DESC, false);
+                                visitVarInsn(Opcodes.ASTORE, 2);
+                            }
+                        };
+                    }
+                }, 0);
+                if (touched.get())
+                {
+                    wovenClass.getDynamicImports().add("tormozit"); //$NON-NLS-1$
+                    wovenClass.setBytes(writer.toByteArray());
+                }
+            }
+            catch (Throwable ignored)
             {
             }
         }
