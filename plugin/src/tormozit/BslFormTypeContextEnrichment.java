@@ -57,6 +57,7 @@ import com._1c.g5.v8.dt.mcore.ContextDef;
 import com._1c.g5.v8.dt.mcore.DerivedProperty;
 import com._1c.g5.v8.dt.mcore.McoreFactory;
 import com._1c.g5.v8.dt.mcore.McorePackage;
+import com._1c.g5.v8.dt.mcore.Property;
 import com._1c.g5.v8.dt.mcore.Type;
 import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.form.model.FormAttribute;
@@ -159,10 +160,16 @@ public final class BslFormTypeContextEnrichment
     private static Object afterAttributeTypes(Object[] args)
     {
         Object result = args[0];
-        DerivedProperty property = result instanceof DerivedProperty derived ? derived
-            : args[1] instanceof DerivedProperty derived ? derived : null;
+        Property namedProperty = args[1] instanceof Property prop ? prop : null;
+        DerivedProperty property = namedProperty instanceof DerivedProperty derived ? derived
+            : result instanceof DerivedProperty derived ? derived : null;
+        Property commandBarProperty = namedProperty != null ? namedProperty : property;
         FormAttribute attribute = args[1] instanceof FormAttribute formAttribute ? formAttribute
             : property != null && property.getSource() instanceof FormAttribute formAttribute ? formAttribute : null;
+        // КоманднаяПанель/CommandBar: дополняем FormGroup расширением командной панели.
+        if (commandBarProperty != null)
+            result = FormItemTypes.withCommandBarExtension(result, commandBarProperty.getName(),
+                commandBarProperty.getNameRu());
         if (property == null || attribute == null || attribute.eIsProxy())
             return result;
         if (!property.getTypes().isEmpty() || attribute.getValueType() == null
@@ -217,18 +224,20 @@ public final class BslFormTypeContextEnrichment
     private static Object afterAttributeAccessTypes(Object[] args)
     {
         StaticFeatureAccess access = (StaticFeatureAccess)args[1];
+        // КоманднаяПанель/CommandBar: дополняем FormGroup расширением командной панели.
+        Object commandBarResult = FormItemTypes.withCommandBarExtension(args[0], access.getName());
         if (access.getFeatureEntries().isEmpty()
             || !(access.getFeatureEntries().get(0).getFeature() instanceof DerivedProperty property)
             || !(property.getSource() instanceof FormAttribute attribute)
             || attribute.getValueType() == null
             || !access.getFeatureEntries().stream().allMatch(entry -> sameProperty(entry.getFeature(), property)))
-            return args[0];
+            return commandBarResult;
         for (TypeItem item : attribute.getValueType().getTypes())
             if (!isArbitrary(item))
-                return args[0];
+                return commandBarResult;
         Set<StaticFeatureAccess> visiting = ATTRIBUTE_ACCESS_VISITING.get();
         if (!visiting.add(access))
-            return args[0];
+            return commandBarResult;
         try
         {
             TypesComputer computer = (TypesComputer)args[3];
@@ -241,7 +250,7 @@ public final class BslFormTypeContextEnrichment
             computed = BslStructureInsertCommentTypes.moduleAssignmentTypes(module, property, computed,
                 node == null ? -1 : node.getOffset(), environments, access.getName(), property.getName(),
                 property.getNameRu());
-            return computed.isEmpty() ? args[0] : new ArrayList<>(computed);
+            return computed.isEmpty() ? commandBarResult : new ArrayList<>(computed);
         }
         finally
         {

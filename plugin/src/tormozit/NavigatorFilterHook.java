@@ -530,11 +530,18 @@ public final class NavigatorFilterHook implements IStartup
                     {
                         if (tree.isDisposed() || PlatformUI.getWorkbench().isClosing())
                             return;
-                        List<Object> elements = new ArrayList<>();
-                        IResourceLookup lookup = Global.getOsgiService(IResourceLookup.class);
-                        collect(tree.getItems(), changed, lookup, elements);
-                        if (!elements.isEmpty())
-                            viewer.update(elements.toArray(), null);
+                        try
+                        {
+                            List<Object> elements = new ArrayList<>();
+                            IResourceLookup lookup = Global.getOsgiService(IResourceLookup.class);
+                            collect(tree.getItems(), changed, lookup, elements);
+                            if (!elements.isEmpty())
+                                viewer.update(elements.toArray(), null);
+                        }
+                        catch (IllegalStateException ignored)
+                        {
+                            // BM-оркестратор может быть не в RUNNING; пропускаем лишнее обновление декораций.
+                        }
                     });
             };
             decorators.addListener(listener);
@@ -555,14 +562,16 @@ public final class NavigatorFilterHook implements IStartup
 
         private static boolean needsUpdate(Object element, Object[] changed, IResourceLookup lookup)
         {
+            if (!(element instanceof EObject object) || !(element instanceof IBmObject bm)
+                || bm.bmGetId() < 0)
+                return false;
             if (changed == null)
                 return true;
             // Штатный viewer сам обработает событие со своим экземпляром — не запускаем повторный расчёт.
             for (Object candidate : changed)
                 if (candidate == element)
                     return false;
-            if (!(element instanceof EObject object) || !(element instanceof IBmObject bm)
-                || bm.bmGetId() < 0 || lookup == null)
+            if (lookup == null)
                 return false;
             for (Object candidate : changed)
                 if (candidate instanceof IBmObject other && candidate instanceof EObject otherObject

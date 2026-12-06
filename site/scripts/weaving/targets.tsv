@@ -1,4 +1,16 @@
 # stage	bundle	class (alternatives separated by |)	hook
+early	org.eclipse.xtext.ui	org.eclipse.xtext.ui.editor.formatting2.ContentFormatter	tormozit.early.Activator$StockTimingWeaving
+early	org.eclipse.xtext.ui	org.eclipse.xtext.ui.editor.formatting2.ContentFormatter$FormattingUnitOfWork	tormozit.early.Activator$StockTimingWeaving
+early	com.e1c.g5.v8.dt.formatter.bsl.ui	com.e1c.g5.v8.dt.formatter.bsl.ui.BslContentFormatter	tormozit.early.Activator$StockTimingWeaving
+early	org.eclipse.xtext	org.eclipse.xtext.formatting2.AbstractFormatter2	tormozit.early.Activator$StockTimingWeaving
+early	com.e1c.g5.v8.dt.formatter.bsl	com.e1c.g5.v8.dt.formatter.bsl.BslFormatter2	tormozit.early.Activator$StockTimingWeaving
+early	org.eclipse.handly.xtext.ui	org.eclipse.handly.xtext.ui.editor.HandlyXtextDocument	tormozit.early.Activator$StockTimingWeaving
+early	org.eclipse.handly.xtext.ui	org.eclipse.handly.xtext.ui.editor.HandlyXtextDocument$PendingChange	tormozit.early.Activator$StockTimingWeaving
+early	org.eclipse.handly.xtext.ui	org.eclipse.handly.xtext.ui.editor.HandlyXtextDocument$DocumentListener	tormozit.early.Activator$StockTimingWeaving
+early	org.eclipse.handly	org.eclipse.handly.snapshot.NonExpiringSnapshot	tormozit.early.Activator$StockTimingWeaving
+early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.linking.BslLinkingDiagnosticMessageProvider	tormozit.early.Activator$FormModuleDiagnostics
+early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.scoping.ContextPropertiesScope	tormozit.early.Activator$FormModuleDiagnostics
+early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.scoping.ContextItemsScope	tormozit.early.Activator$FormModuleDiagnostics
 early	org.eclipse.text	org.eclipse.jface.text.FindReplaceDocumentAdapter	tormozit.early.Activator$FindReplaceWordBoundaryWeaving
 early	org.eclipse.ui.workbench.texteditor	org.eclipse.ui.texteditor.FindNextAction	tormozit.early.Activator$FindNextWeaving
 early	com._1c.g5.v8.bm.core	com._1c.g5.v8.bm.core.internal.lifecycle.CriticalErrorHandler	tormozit.early.Activator$ApplicationResetDiagnostics
@@ -139,6 +151,7 @@ early	org.eclipse.swt.win32.win32.x86_64	org.eclipse.swt.custom.CTabFolder	tormo
 early	org.eclipse.xtext.ui	org.eclipse.xtext.ui.editor.folding.DefaultFoldingStructureProvider	tormozit.early.Activator$EarlyWeaving
 early	org.eclipse.xtext.ui	org.eclipse.xtext.ui.editor.model.XtextDocument	tormozit.early.Activator$EarlyWeaving
 early	org.eclipse.xtext.ui	org.eclipse.xtext.ui.editor.validation.AnnotationIssueProcessor	tormozit.early.Activator$EarlyWeaving
+main	com.e1c.v8codestyle.bsl	com.e1c.v8codestyle.bsl.strict.check.AbstractTypeCheck	tormozit.BslDocCommentTypeMerge$InvocationIntersectWeaving
 main	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.BslDerivedStateComputer$StaticFeatureAccessInstaller	tormozit.BslDocCommentComputedTypes$ParseWeavingHook
 main	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.BslResource$StaticFeatureAccessResolver	tormozit.BslDocCommentComputedTypes$ParseWeavingHook
 main	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer$TypeSetMethodProvider	tormozit.DynamicFeatureAccessComputerHook$ProviderWeavingHook
@@ -153,6 +166,9 @@ main	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.internal.bsl.ui.documentation.page
 main	com._1c.g5.v8.dt.dcs.ui	com._1c.g5.v8.dt.dcs.ui.valueeditors.ValueEditorBase	tormozit.TypeDescriptionPresentationHook$PresentationWeavingHook
 main	com._1c.g5.v8.dt.eventhandlers.ui	com._1c.g5.v8.dt.eventhandlers.ui.sections.SubSection	tormozit.MdEventHandlersPageHook$SubSectionStyleWeavingHook
 main	com._1c.g5.v8.dt.md	com._1c.g5.v8.dt.internal.md.copy.ModelObjectCopySupport	tormozit.MdEditorTreeHook$TreeStyleWeavingHook
+main	com._1c.g5.v8.dt.md.ui	com._1c.g5.v8.dt.md.ui.aef.components.commonpicture.CommonPictureContentEditComponent	tormozit.CommonPictureEditorHook$PictureSetWeavingHook
+main	com._1c.g5.v8.dt.md.ui	com._1c.g5.v8.dt.md.ui.aef.models.commonpicture.CommonPictureContentEditModel	tormozit.CommonPictureEditorHook$PictureSetWeavingHook
+main	com._1c.g5.v8.dt.ui	com._1c.g5.v8.dt.ui.aef.swt.views.grid.SwtGridView	tormozit.CommonPictureEditorHook$PictureSetWeavingHook
 main	com._1c.g5.v8.dt.md.ui	com._1c.g5.v8.dt.internal.md.ui.editors.pages.characteristics.CharacteristicsTableComponent	tormozit.MdEditorTreeHook$TreeStyleWeavingHook
 main	com._1c.g5.v8.dt.md.ui	com._1c.g5.v8.dt.md.ui.aef.components.ColorComponent	tormozit.MoxelEditorHook$ColorResetSupport
 main	com._1c.g5.v8.dt.md.ui	com._1c.g5.v8.dt.md.ui.aef.components.type.TypeDescriptionComponent$6	tormozit.TypeDescriptionPresentationHook$PresentationWeavingHook

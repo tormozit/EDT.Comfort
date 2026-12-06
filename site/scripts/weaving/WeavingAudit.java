@@ -193,6 +193,10 @@ public final class WeavingAudit {
         for (Target target : registry) {
             if (!target.stage().equals(stage))
                 continue;
+            // FindReplaceWordBoundaryWeaving регистрируется только на Java 19+ (см. plugin.early).
+            if (target.hook().equals("tormozit.early.Activator$FindReplaceWordBoundaryWeaving")
+                && Runtime.version().feature() < 19)
+                continue;
             expectedHooks.add(target.hook());
             if (!hooks.containsKey(target.hook())) {
                 failure("НЕТ ОБРАБОТЧИКА", target.hook(), target.classes().toString());

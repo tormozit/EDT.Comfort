@@ -46,6 +46,11 @@ public final class FormItemTypes
         "FormGroup", new String[] {"FormGroupExtensionFor"}, //$NON-NLS-1$ //$NON-NLS-2$
         "FormDecoration", new String[] {"FormDecorationExtensionFor"}); //$NON-NLS-1$ //$NON-NLS-2$
     private static final String EXTENSION_MARK = "ExtensionFor"; //$NON-NLS-1$
+    /** Тип-расширение группы-командной панели: {@code FormGroupExtensionForACommandBar}. */
+    private static final String COMMAND_BAR_EXTENSION = "FormGroupExtensionForACommandBar"; //$NON-NLS-1$
+    /** Системное свойство формы/элемента «КоманднаяПанель». */
+    private static final String COMMAND_BAR_NAME = "CommandBar"; //$NON-NLS-1$
+    private static final String COMMAND_BAR_NAME_RU = "КоманднаяПанель"; //$NON-NLS-1$
     private static final String MANAGED_FORM = "ManagedForm"; //$NON-NLS-1$
     private static final String FORM_BASE = "ClientApplicationForm"; //$NON-NLS-1$
     /** Расширения по URI базового типа без фрагмента. */
@@ -259,6 +264,67 @@ public final class FormItemTypes
         {
             return raw;
         }
+    }
+
+    /**
+     * Для системного свойства {@code КоманднаяПанель}/{@code CommandBar} тип {@code ГруппаФормы}
+     * ({@code FormGroup}) заменяется типом-расширением {@code РасширениеГруппыФормыКоманднаяПанель}
+     * ({@code FormGroupExtensionForACommandBar}); базовый тип поглощается единственным расширением,
+     * как в {@link #displayTypes}. Прочие типы и имена — без изменений. Возвращается тот же объект,
+     * если добавлять нечего.
+     */
+    public static Object withCommandBarExtension(Object result, String... names)
+    {
+        if (!(result instanceof List<?> raw) || raw.isEmpty() || !isCommandBarName(names))
+            return result;
+        List<TypeItem> input = new ArrayList<>();
+        for (Object item : raw)
+            if (item instanceof TypeItem typeItem)
+                input.add(typeItem);
+        if (input.isEmpty())
+            return result;
+        boolean formGroup = false;
+        for (TypeItem item : input)
+            if ("FormGroup".equals(McoreUtil.getTypeName(item)) || "FormGroup".equals(segmentOf(item))) //$NON-NLS-1$ //$NON-NLS-2$
+                formGroup = true;
+        if (!formGroup)
+            return result;
+        List<TypeItem> output = new ArrayList<>(input);
+        for (TypeItem item : expand(input))
+            if (COMMAND_BAR_EXTENSION.equals(McoreUtil.getTypeName(item)) && !hasTypeName(output, COMMAND_BAR_EXTENSION))
+                output.add(item);
+        if (!hasTypeName(output, COMMAND_BAR_EXTENSION))
+        {
+            TypeItem commandBar = platformType(COMMAND_BAR_EXTENSION);
+            if (commandBar != null)
+                output.add(commandBar);
+        }
+        // Базовый тип поглощается единственным расширением командной панели, как в FormItemTypes.displayTypes.
+        if (hasTypeName(output, COMMAND_BAR_EXTENSION))
+            output.removeIf(item -> "FormGroup".equals(McoreUtil.getTypeName(item)) //$NON-NLS-1$
+                || "FormGroup".equals(segmentOf(item))); //$NON-NLS-1$
+        if (!hasTypeName(output, COMMAND_BAR_EXTENSION) || output.equals(input))
+            return result;
+        return output;
+    }
+
+    /** Имя {@code КоманднаяПанель}/{@code CommandBar} в любом регистре. */
+    static boolean isCommandBarName(String... names)
+    {
+        if (names == null)
+            return false;
+        for (String name : names)
+            if (name != null && (COMMAND_BAR_NAME.equalsIgnoreCase(name) || COMMAND_BAR_NAME_RU.equalsIgnoreCase(name)))
+                return true;
+        return false;
+    }
+
+    private static boolean hasTypeName(Collection<? extends TypeItem> types, String name)
+    {
+        for (TypeItem item : types)
+            if (name.equals(McoreUtil.getTypeName(item)))
+                return true;
+        return false;
     }
 
     /** Тип-расширение семейства {@code base}: {@code FormFieldExtensionForATextBox} для {@code FormField}. */
