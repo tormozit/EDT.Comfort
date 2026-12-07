@@ -164,6 +164,16 @@ public final class BslFormTypeContextEnrichment
         DerivedProperty property = namedProperty instanceof DerivedProperty derived ? derived
             : result instanceof DerivedProperty derived ? derived : null;
         Property commandBarProperty = namedProperty != null ? namedProperty : property;
+        if (result instanceof List<?> && namedProperty != null)
+        {
+            Object keyType = DynamicFeatureAccessComputerHook.correctInformationRegisterKeyType(result,
+                namedProperty.getName());
+            if (keyType == result)
+                keyType = DynamicFeatureAccessComputerHook.correctInformationRegisterKeyType(result,
+                    namedProperty.getNameRu());
+            if (keyType != result)
+                return keyType;
+        }
         FormAttribute attribute = args[1] instanceof FormAttribute formAttribute ? formAttribute
             : property != null && property.getSource() instanceof FormAttribute formAttribute ? formAttribute : null;
         // КоманднаяПанель/CommandBar: дополняем FormGroup расширением командной панели.
@@ -199,6 +209,13 @@ public final class BslFormTypeContextEnrichment
             || !(args[1] instanceof com._1c.g5.v8.dt.bsl.model.IndexAccess access)
             || access.getSource() == null || access.getIndex() == null)
             return args[0];
+        // Список после точки у [0] берёт этот результат, а не разбор цепочки.
+        // У переменной с выгрузкой здесь платформенная строка без колонок запроса.
+        if (BslQueryResultTypes.hasUnloadedRow(
+            result.stream().filter(TypeItem.class::isInstance).map(TypeItem.class::cast).toList()))
+            return BslQueryResultTypes.withRichRow(
+                result.stream().filter(TypeItem.class::isInstance).map(TypeItem.class::cast).toList(),
+                access.getSource());
         if (!result.isEmpty())
         {
             for (Object item : result)

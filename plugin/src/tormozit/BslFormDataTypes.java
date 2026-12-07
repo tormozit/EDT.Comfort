@@ -118,7 +118,7 @@ public final class BslFormDataTypes
             return display;
         try
         {
-            String result = display;
+            String result = withRecordKeyType(display, property);
             Map<String, String> contents = contentLabels(property, null);
             for (TypeItem type : property.getTypes())
             {
@@ -166,6 +166,45 @@ public final class BslFormDataTypes
         {
             return display;
         }
+    }
+
+    /**
+     * Строка списка читает типы свойства как есть. У «Ключ» там запись регистра;
+     * в подписи её имя заменяется именем ключа записи.
+     */
+    private static String withRecordKeyType(String display, Property property)
+    {
+        Object types = property.getTypes();
+        Object corrected = DynamicFeatureAccessComputerHook.correctInformationRegisterKeyType(types, property.getName());
+        if (corrected == types)
+            corrected = DynamicFeatureAccessComputerHook.correctInformationRegisterKeyType(types, property.getNameRu());
+        if (!(corrected instanceof List<?> list) || corrected == types || !(types instanceof List<?> original))
+            return display;
+        TypeItem dropped = null;
+        for (Object item : original)
+            if (item instanceof TypeItem type && !list.contains(type))
+            {
+                dropped = type;
+                break;
+            }
+        TypeItem added = null;
+        for (Object item : list)
+            if (item instanceof TypeItem type && !original.contains(type))
+            {
+                added = type;
+                break;
+            }
+        if (dropped == null || added == null)
+            return display;
+        display = replaceTypeName(display, McoreUtil.getTypeNameRu(dropped), McoreUtil.getTypeNameRu(added));
+        return replaceTypeName(display, McoreUtil.getTypeName(dropped), McoreUtil.getTypeName(added));
+    }
+
+    private static String replaceTypeName(String display, String from, String to)
+    {
+        if (from == null || to == null || from.isBlank() || from.equals(to))
+            return display;
+        return display.replace(from, to);
     }
 
     /** Результат штатного конвертера: связь фиксируется и для натуральных форм, включая вложенные типы. */
@@ -247,6 +286,9 @@ public final class BslFormDataTypes
     public static Property documentationProperty(Property property, EObject context)
     {
         Property original = PROPERTY_DOCUMENTATION.getOrDefault(property, property);
+        Property lineNumber = formCollectionLineNumberDocumentation(original, context);
+        if (lineNumber != null)
+            original = lineNumber;
         if (original.getCode() == -1)
         {
             Property resolved = original == property
@@ -258,7 +300,7 @@ public final class BslFormDataTypes
         }
         Map<String, TypeItem> contents = contentTypes(original, context);
         if (contents.isEmpty())
-            return original;
+            return recordKeyDocumentation(original);
         Property copy = org.eclipse.xtext.EcoreUtil2.cloneWithProxies(original);
         var container = com._1c.g5.v8.dt.mcore.McoreFactory.eINSTANCE.createTypeContainerRef();
         for (TypeItem item : original.getTypes())
@@ -274,7 +316,56 @@ public final class BslFormDataTypes
             }
         }
         copy.setTypeContainer(container);
-        return copy;
+        return recordKeyDocumentation(copy);
+    }
+
+    /** Свойство с кодом -1 до этого шага подменяется близнецом, у которого тип записи ещё старый. */
+    private static Property recordKeyDocumentation(Property property)
+    {
+        Property replaced = DynamicFeatureAccessComputerHook.propertyWithRecordKey(property);
+        return replaced == null ? property : replaced;
+    }
+
+    /**
+     * {@code НомерСтроки} на клоне {@code ДанныеФормыЭлементКоллекции} хранит код 3005 свойства
+     * {@code СтрокаТабличнойЧасти}, а тип-владелец — 1629. Страница документации есть только у
+     * пары 271+3005 ({@code 00060O00271A03005} в 8.3.27, {@code 00063O00271A03005} в 8.5.1).
+     * Подсказки берут свойство платформенного типа {@code LineOfATabularSection}.
+     */
+    private static Property formCollectionLineNumberDocumentation(Property property, EObject context)
+    {
+        if (property.getCode() != 3005 || !"LineNumber".equals(property.getName())) //$NON-NLS-1$
+            return null;
+        var owner = org.eclipse.xtext.EcoreUtil2.getContainerOfType(property,
+            com._1c.g5.v8.dt.mcore.Type.class);
+        if (owner == null || !"FormDataCollectionItem".equals(owner.getName())) //$NON-NLS-1$
+            return null;
+        try
+        {
+            Object provider = BslSyntaxAssist.documentationProvider();
+            Object resource = context != null && context.eResource() != null ? context.eResource()
+                : property.eResource();
+            if (provider == null || resource == null)
+                return null;
+            Object template = Global.invoke(provider, "getTypeItemByName", "LineOfATabularSection", resource); //$NON-NLS-1$ //$NON-NLS-2$
+            if (template instanceof EObject object && object.eIsProxy())
+                template = EcoreUtil.resolve(object, (Resource)resource);
+            if (!(template instanceof com._1c.g5.v8.dt.mcore.Type line) || line.getContextDef() == null
+                || line.getCode() <= 0)
+                return null;
+            for (Property candidate : line.getContextDef().allProperties())
+            {
+                if (candidate.getCode() != 3005 || !"LineNumber".equals(candidate.getName())) //$NON-NLS-1$
+                    continue;
+                PROPERTY_DOCUMENTATION.put(property, candidate);
+                return candidate;
+            }
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+            // Остаётся штатная страница: подстановка только улучшает её.
+        }
+        return null;
     }
 
     /**

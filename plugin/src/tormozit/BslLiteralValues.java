@@ -2796,19 +2796,17 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             {
                 branch("columns"); //$NON-NLS-1$
                 ColumnComposition composition = columnComposition(objectTypes, call.source);
-                addAll(composition.names());
+                Map<String, List<TypeItem>> queryColumns = call.source == null ? null
+                    : BslQueryResultTypes.columnNamesOf(call.source);
+                if (queryColumns != null)
+                    queryColumns.forEach(this::add);
+                else
+                    addAll(composition.names());
                 // Колонка с неизвестным именем (Колонки.Добавить(Колонка.Имя)) EDT в тип не заносит — набор неполный.
                 if (!composition.complete() || hasColumnAddWithUnknownName(call))
                 {
                     incompleteColumns = true;
                     full = false;
-                }
-                // Колонки результата запроса знает только план запроса (у типа РезультатЗапроса их нет).
-                if (hasType(objectTypes, "QueryResult") && call.source != null) //$NON-NLS-1$
-                {
-                    Map<String, List<TypeItem>> resultColumns = BslQueryResultTypes.resultColumnsOf(call.source);
-                    if (resultColumns != null)
-                        resultColumns.forEach(this::add);
                 }
             }
             else if (containsAny(parameterLower, "ключ", "индекс", "колонк", "сортировк") //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
@@ -3645,6 +3643,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 int before = values.size();
                 branch("structureFilter"); //$NON-NLS-1$
                 List<TypeItem> ownerTypes = typesOf(owner);
+                Map<String, List<TypeItem>> queryColumns = BslQueryResultTypes.columnNamesOf(owner);
+                boolean fromQuery = queryColumns != null;
                 for (TypeItem item : ownerTypes)
                 {
                     Type type = resolve(item);
@@ -3666,13 +3666,19 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                         addAll(properties(propertyTypes(one, "ТекущиеДанные"))); //$NON-NLS-1$
                         continue;
                     }
+                    // Колонки выгрузки — из плана запроса. Свойства строки дерева («Родитель», «Строки»)
+                    // именами колонок не являются.
+                    if (fromQuery || isTableType(one))
+                    {
+                        if (!fromQuery)
+                            addAll(columns(one));
+                        continue;
+                    }
                     // ИР: метаданные типа — Структура (у структуры, выборки запроса и т. п.) → её ключи. В EDT —
                     // свойства, добавленные сверх платформенного типа, у типа с любым именем.
                     List<String> added = structureKeyNames(one);
                     if (!added.isEmpty())
                         addAll(added);
-                    else if (isTableType(one))
-                        addAll(columns(one));
                     else if (hasType(one, "FormDataCollection", "FormDataStructureAndCollection")) //$NON-NLS-1$ //$NON-NLS-2$
                     {
                         formAttributesSource();
@@ -3681,6 +3687,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     else if (mdOf(type) != null)
                         addAll(mdChildren(mdOf(type), en.contains("Manager") ? "dimensions" : "attributes")); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 }
+                if (fromQuery)
+                    queryColumns.forEach(this::add);
                 // В ИР первое место передачи решает: пусто — Неопределено, и поиск идёт дальше.
                 if (isTableType(ownerTypes))
                 {
@@ -3721,7 +3729,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     continue;
                 Set<String> platform = platformPropertyNames(type);
                 for (Property property : type.getContextDef().allProperties())
-                    if (!isPropertyNameTemplate(property) && !platform.contains(lower(property.getName())))
+                    if (!isPropertyNameTemplate(property) && !platformName(platform, property))
                     {
                         addUnique(names, dualName(property));
                         rememberProperty(property);
@@ -4086,7 +4094,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     Set<String> platform = platformPropertyNames(row);
                     if (row.getContextDef() != null)
                         for (Property property : row.getContextDef().allProperties())
-                            if (!isPropertyNameTemplate(property) && !platform.contains(lower(property.getName())))
+                            if (!isPropertyNameTemplate(property) && !platformName(platform, property))
                             {
                                 calculated.add(property);
                             }
@@ -4115,12 +4123,20 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 // нет, все его свойства платформенные (у «Структура» — шаблонное «ИмяКлюча»).
                 if (resolved instanceof Type platform && !platform.eIsProxy() && platform.getContextDef() != null)
                     for (Property property : platform.getContextDef().allProperties())
+                    {
                         names.add(lower(property.getName()));
+                        names.add(lower(property.getNameRu()));
+                    }
             }
             catch (RuntimeException e)
             {
             }
             return names;
+        }
+
+        private static boolean platformName(Set<String> platform, Property property)
+        {
+            return platform.contains(lower(property.getName())) || platform.contains(lower(property.getNameRu()));
         }
 
         // ---- Форма ----

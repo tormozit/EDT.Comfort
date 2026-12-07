@@ -55,6 +55,8 @@ import com._1c.g5.v8.bm.core.event.BmEvent;
 import com._1c.g5.v8.bm.integration.IBmModel;
 import com._1c.g5.v8.bm.integration.event.BmEventFilter;
 import com._1c.g5.v8.bm.integration.event.IBmAsyncEventListener;
+import com._1c.g5.v8.dt.bsl.model.BinaryExpression;
+import com._1c.g5.v8.dt.bsl.model.BinaryOperation;
 import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
 import com._1c.g5.v8.dt.bsl.common.DefaultStringLiteralTextProvider;
 import com._1c.g5.v8.dt.bsl.model.BslDerivedPropertySource;
@@ -71,6 +73,8 @@ import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.Statement;
 import com._1c.g5.v8.dt.bsl.model.StringLiteral;
+import com._1c.g5.v8.dt.bsl.model.UnaryExpression;
+import com._1c.g5.v8.dt.bsl.model.UnaryOperation;
 import com._1c.g5.v8.dt.bsl.model.Variable;
 import com._1c.g5.v8.dt.bsl.typesystem.IInvocationTypesComputerExtension;
 import com._1c.g5.v8.dt.bsl.typesystem.util.TypeSystemUtil;
@@ -152,72 +156,542 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
     @Override
     public List<TypeItem> getTypes(Invocation invocation)
     {
-        if (!BslDocCommentComputedTypes.isExtendedTypesEnabled(invocation))
+        return typesOf(invocation);
+    }
+
+    /** Тип вызова из плана метода. Без {@code TypesComputer}: тот подмешивает платформенные перегрузки. */
+    static List<TypeItem> typesOf(Invocation invocation)
+    {
+        if (invocation == null || !BslDocCommentComputedTypes.isExtendedTypesEnabled(invocation))
             return List.of();
         Resource resource = invocation.eResource();
         Session session = session(resource, false);
         Method method = EcoreUtil2.getContainerOfType(invocation, Method.class);
         Plan plan = session == null || method == null ? null : session.plans.get(method);
         List<TypeItem> planned = plan == null ? null : plan.types.get(invocation);
-        boolean unload = invocation.getMethodAccess() instanceof DynamicFeatureAccess access
-            && ("unload".equalsIgnoreCase(access.getName()) || "выгрузить".equalsIgnoreCase(access.getName())); //$NON-NLS-1$ //$NON-NLS-2$
-        List<TypeItem> result;
         if (planned != null)
-            result = planned;
-        else
+            return planned;
+        List<TypeItem> onDemand = plannedOnDemand(invocation, session, method);
+        if (onDemand != null)
+            return onDemand;
+        return method == null || !TYPE_WITHOUT_PLAN ? List.of() : queryResultWithoutPlan(method, invocation);
+    }
+
+    /**
+     * Убрать из уже посчитанного списка типов чужое семейство выгрузки.
+     * План метода сюда не подменяется: переменная по-прежнему получает дерево из плана.
+     * Список короче двух типов или без литерала обхода возвращается как был.
+     */
+    static List<TypeItem> narrowIteration(List<TypeItem> types, DynamicFeatureAccess access)
+    {
+        if (types == null || types.size() < 2 || access == null)
+            return types;
+        Invocation invocation = iterationInvocation(access);
+        String kind = invocation == null ? null : iterationKindOf(invocation);
+        if (kind == null)
+            return types;
+        String drop = "ValueTree".equals(kind) ? "ValueTable" : "ValueTree"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        boolean found = false;
+        for (TypeItem item : types)
         {
-            List<TypeItem> onDemand = plannedOnDemand(invocation, session, method);
-            result = onDemand != null ? onDemand
-                : method == null || !TYPE_WITHOUT_PLAN ? List.of() : queryResultWithoutPlan(method, invocation);
+            String name = McoreUtil.getTypeName(item);
+            if (name != null && name.startsWith(drop))
+            {
+                found = true;
+                break;
+            }
         }
-        if (unload)
+        if (!found)
+            return types;
+        List<TypeItem> kept = new ArrayList<>();
+        for (TypeItem item : types)
         {
-            // Вариант 2 + источник (1): запомнить синтезированный ValueTable для Колонки-обращений к нему.
-            for (TypeItem item : result)
-                if (item instanceof com._1c.g5.v8.dt.mcore.Type type && !type.eIsProxy()
-                    && "ValueTable".equalsIgnoreCase(com._1c.g5.v8.dt.mcore.util.McoreUtil.getTypeName(item))) //$NON-NLS-1$
-                SYNTHESIZED_UNLOAD_TABLES.put(invocation, item);
+            String name = McoreUtil.getTypeName(item);
+            if (name != null && name.startsWith(drop))
+                continue;
+            kept.add(item);
+        }
+        // Подсказка и автодополнение читают найденные методы/свойства, а не возвращённый список типов.
+        retainFeatures(access, drop);
+        return kept;
+    }
+
+    /** Снять привязки чужого семейства. У метода с обоими возвратами оставить только нужные. */
+    private static void retainFeatures(DynamicFeatureAccess access, String drop)
+    {
+        var entries = access.getFeatureEntries();
+        if (entries == null || entries.isEmpty())
+            return;
+        List<com._1c.g5.v8.dt.bsl.model.FeatureEntry> remove = new ArrayList<>();
+        for (com._1c.g5.v8.dt.bsl.model.FeatureEntry entry : List.copyOf(entries))
+        {
+            if (entry == null || entry.getFeature() == null)
+                continue;
+            EObject feature = entry.getFeature();
+            if (droppedFeature(feature, drop))
+                remove.add(entry);
+            else if (feature instanceof com._1c.g5.v8.dt.mcore.Method method && mixedReturn(method, drop))
+                entry.setFeature(mockReturn(method, drop));
+        }
+        if (!remove.isEmpty() && remove.size() < entries.size())
+            entries.removeAll(remove);
+    }
+
+    private static boolean droppedFeature(EObject feature, String drop)
+    {
+        if (feature instanceof com._1c.g5.v8.dt.mcore.Property property)
+        {
+            String owner = ownerTypeName(property);
+            if (owner != null && owner.startsWith(drop))
+                return true;
+            var container = property.getTypeContainer();
+            List<TypeItem> types = container == null ? List.of() : container.allTypes();
+            return !types.isEmpty() && allDropped(types, drop);
+        }
+        if (feature instanceof com._1c.g5.v8.dt.mcore.Method method)
+            return !method.getRetValType().isEmpty() && allDropped(method.getRetValType(), drop);
+        return false;
+    }
+
+    private static boolean mixedReturn(com._1c.g5.v8.dt.mcore.Method method, String drop)
+    {
+        boolean dropped = false;
+        boolean kept = false;
+        for (TypeItem type : method.getRetValType())
+        {
+            String name = McoreUtil.getTypeName(type);
+            if (name != null && name.startsWith(drop))
+                dropped = true;
+            else
+                kept = true;
+        }
+        return dropped && kept;
+    }
+
+    private static boolean allDropped(List<? extends TypeItem> types, String drop)
+    {
+        for (TypeItem type : types)
+        {
+            String name = McoreUtil.getTypeName(type);
+            if (name == null || !name.startsWith(drop))
+                return false;
+        }
+        return true;
+    }
+
+    private static String ownerTypeName(EObject feature)
+    {
+        for (EObject container = feature.eContainer(); container != null; container = container.eContainer())
+            if (container instanceof Type type && type.getName() != null)
+                return type.getName();
+        return null;
+    }
+
+    /** Копия метода только с возвратами нужного семейства. Платформенный метод не меняется. */
+    private static com._1c.g5.v8.dt.mcore.Method mockReturn(com._1c.g5.v8.dt.mcore.Method method, String drop)
+    {
+        var mock = com._1c.g5.v8.dt.bsl.model.BslContextDefFactory.eINSTANCE.createBslContextDefMockMethod();
+        mock.setName(method.getName());
+        String russian = method.getNameRu();
+        mock.setNameRu(russian == null || russian.isBlank() ? method.getName() : russian);
+        mock.setRetVal(true);
+        if (method.environments() != null)
+            mock.setEnvironments(method.environments());
+        if (!method.getParamSet().isEmpty())
+            mock.getParamSet().add(EcoreUtil.copy(method.getParamSet().get(0)));
+        for (TypeItem type : method.getRetValType())
+        {
+            String name = McoreUtil.getTypeName(type);
+            if (name != null && name.startsWith(drop))
+                continue;
+            mock.getRetValType().add(type);
+        }
+        return mock;
+    }
+
+    /** Выгрузка результата запроса с литералом обхода: сам вызов или член сразу после него. */
+    private static Invocation iterationInvocation(DynamicFeatureAccess access)
+    {
+        if (access.eContainer() instanceof Invocation invocation && invocation.getMethodAccess() == access
+            && iterationKindOf(invocation) != null)
+            return invocation;
+        if (access.getSource() instanceof Invocation invocation && iterationKindOf(invocation) != null)
+            return invocation;
+        return null;
+    }
+
+    private static String iterationKindOf(Invocation invocation)
+    {
+        if (!(invocation.getMethodAccess() instanceof DynamicFeatureAccess access))
+            return null;
+        String name = lower(access.getName());
+        if (!name.equals("unload") && !name.equals("выгрузить") //$NON-NLS-1$ //$NON-NLS-2$
+            || invocation.getParams().isEmpty() || !queryResultCall(access.getSource()))
+            return null;
+        return iterationKind(Plan.argumentText(invocation.getParams().get(0)));
+    }
+
+    /** Приёмник выгрузки — вызов, который возвращает результат запроса, а не выборку и не табличную часть. */
+    private static boolean queryResultCall(Expression source)
+    {
+        if (!(source instanceof Invocation invocation)
+            || !(invocation.getMethodAccess() instanceof DynamicFeatureAccess access))
+            return false;
+        String name = lower(access.getName());
+        return name.equals("execute") || name.equals("выполнить") //$NON-NLS-1$ //$NON-NLS-2$
+            || name.equals("getdata") || name.equals("получитьданные"); //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
+    /** Литерал обхода без пробелов: таблица, дерево или {@code null}, если это не он. */
+    private static String iterationKind(String text)
+    {
+        if (text.equalsIgnoreCase("ОбходРезультатаЗапроса.Прямой") //$NON-NLS-1$
+            || text.equalsIgnoreCase("QueryResultIteration.Linear")) //$NON-NLS-1$
+            return "ValueTable"; //$NON-NLS-1$
+        if (text.equalsIgnoreCase("ОбходРезультатаЗапроса.ПоГруппировкам") //$NON-NLS-1$
+            || text.equalsIgnoreCase("ОбходРезультатаЗапроса.ПоГруппировкамСИерархией") //$NON-NLS-1$
+            || text.equalsIgnoreCase("QueryResultIteration.ByGroups") //$NON-NLS-1$
+            || text.equalsIgnoreCase("QueryResultIteration.ByGroupsWithHierarchy")) //$NON-NLS-1$
+            return "ValueTree"; //$NON-NLS-1$
+        return null;
+    }
+
+    /**
+     * Тип члена после вызова: только по типу из плана, без остальных возвратов сигнатуры.
+     * Пустой список — плана нет, остаётся штатный набор.
+     */
+    static List<TypeItem> memberTypes(Invocation invocation, String name)
+    {
+        List<TypeItem> owners = typesOf(invocation);
+        if (owners.isEmpty() || name == null || name.isBlank())
+            return List.of();
+        List<TypeItem> result = new ArrayList<>();
+        for (TypeItem item : owners)
+        {
+            EObject resolved = EcoreUtil.resolve(item, invocation);
+            if (!(resolved instanceof Type type) || type.eIsProxy() || type.getContextDef() == null)
+                continue;
+            for (var property : type.getContextDef().allProperties())
+            {
+                if (property == null || property.eIsProxy()
+                    || (!name.equalsIgnoreCase(property.getName()) && !name.equalsIgnoreCase(property.getNameRu()))
+                    || property.getTypeContainer() == null)
+                    continue;
+                result.addAll(property.getTypeContainer().allTypes());
+            }
+            for (var method : type.getContextDef().allMethods())
+            {
+                if (method == null || method.eIsProxy()
+                    || (!name.equalsIgnoreCase(method.getName()) && !name.equalsIgnoreCase(method.getNameRu())))
+                    continue;
+                result.addAll(method.getRetValType());
+            }
         }
         return result;
     }
 
     /**
-     * Вариант 2 + источник (1): реестр синтезированных нами {@code ValueTable} (как в {@code valueTableType}),
-     * ключ — узел вызова {@code Выгрузить()}/{@code Unload}. Из него hook {@code partTypes} берёт
-     * синтезированный {@code Колонки}/{@code ValueTableColumnCollection} с колонками запроса.
-     * Ключ слабый: после выгрузки модуля (или пересборки проекта) запись исчезает и не держит
-     * узел и весь модуль. Значение ссылок на ключ не содержит, поэтому достаточно слабого ключа.
-     * Ключи EMF сравниваются по идентичности (не переопределяют {@code equals}); {@code source}
-     * при чтении — тот же экземпляр, что положили при записи.
+     * Синтезированная коллекция {@code Колонки}/{@code Columns}: у выгрузки — колонки таблицы,
+     * у результата запроса — колонки {@code QueryResultColumnsCollection}. {@code null}, если их нет.
+     * Тип живёт в плане ресурса и уходит вместе с моделью модуля.
      */
-    private static final java.util.Map<org.eclipse.emf.ecore.EObject, com._1c.g5.v8.dt.mcore.TypeItem>
-        SYNTHESIZED_UNLOAD_TABLES =
-            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
-
-    /** Синтезированный {@code ValueTableColumnCollection} для обращения {@code Колонки}/{@code Columns}; {@code null} если нет. */
-    public static com._1c.g5.v8.dt.mcore.TypeItem synthesizedColumnsType(DynamicFeatureAccess access)
+    public static TypeItem synthesizedColumnsType(DynamicFeatureAccess access)
     {
+        EObject source = access == null ? null : access.getSource();
+        Type table = richestUnloadedTable(source);
+        TypeItem columns = table == null ? null : columnCollection(table);
+        if (derivedPropertyCount(columns) > 0)
+            return columns;
+        return queryResultColumns(source);
+    }
+
+    /**
+     * Колонки {@code Колонки}/{@code Columns} из готового плана: результат запроса, таблица или дерево выгрузки.
+     * Схему здесь не считаем: в потоке подсказки план уже подготовлен, промах кэша оставляет штатную коллекцию.
+     * Сужение {@code Выгрузить(обход)} до дерева само полей запроса не содержит.
+     */
+    private static Type queryResultColumns(EObject source)
+    {
+        if (!(source instanceof Expression expression))
+            return null;
+        Method method = EcoreUtil2.getContainerOfType(expression, Method.class);
+        Session session = session(expression.eResource(), false);
+        Plan plan = session == null || method == null ? null : session.plans.get(method);
+        if (plan == null)
+            return null;
+        QUERY_CACHE_ONLY.set(Boolean.TRUE);
         try
         {
-            org.eclipse.emf.ecore.EObject source = access.getSource();
-            if (source == null)
-                return null;
-            com._1c.g5.v8.dt.mcore.TypeItem table = SYNTHESIZED_UNLOAD_TABLES.get(source);
-            if (!(table instanceof com._1c.g5.v8.dt.mcore.Type type) || type.getContextDef() == null)
-                return null;
-            for (com._1c.g5.v8.dt.mcore.Property property : type.getContextDef().getProperties())
-            {
-                if (!("Columns".equalsIgnoreCase(property.getName()) || "Колонки".equalsIgnoreCase(property.getName()))) //$NON-NLS-1$ //$NON-NLS-2$
-                    continue;
-                if (property.getTypeContainer() != null && !property.getTypeContainer().allTypes().isEmpty())
-                    return property.getTypeContainer().allTypes().get(0);
-            }
-            return null;
+            Shape shape = plan.shape(expression, Collections.newSetFromMap(new IdentityHashMap<>()));
+            return plan.namedColumns(shape);
         }
         catch (RuntimeException | LinkageError failure)
         {
             return null;
         }
+        finally
+        {
+            QUERY_CACHE_ONLY.remove();
+        }
+    }
+
+    /**
+     * Колонки запроса для строкового литерала ({@code НайтиСтроки(Новый Структура("…"))}):
+     * имя → типы значения, как у колонки обычной таблицы. {@code Строки}/{@code Колонки} снимаются
+     * до таблицы. {@code null} — плана нет. Схему в потоке подсказки не считаем.
+     */
+    static Map<String, List<TypeItem>> columnNamesOf(Expression expression)
+    {
+        Expression target = columnSource(expression);
+        if (target == null)
+            return null;
+        Method method = EcoreUtil2.getContainerOfType(target, Method.class);
+        Session session = session(target.eResource(), false);
+        Plan plan = session == null || method == null ? null : session.plans.get(method);
+        if (plan == null)
+            return null;
+        QUERY_CACHE_ONLY.set(Boolean.TRUE);
+        try
+        {
+            Shape shape = plan.shape(target, Collections.newSetFromMap(new IdentityHashMap<>()));
+            if (shape == null || shape.results.isEmpty()
+                || (!shape.kind.equals("QueryResult") && !shape.kind.equals("ValueTable") //$NON-NLS-1$ //$NON-NLS-2$
+                    && !shape.kind.equals("ValueTree"))) //$NON-NLS-1$
+                return null;
+            Result result = shape.results.get(0);
+            if (!result.ordinary)
+                return null;
+            Map<String, List<TypeItem>> names = new java.util.LinkedHashMap<>();
+            for (Field field : result.fields)
+            {
+                String name = field.nameRu != null && !field.nameRu.isBlank() ? field.nameRu : field.name;
+                if (name != null && !name.isBlank())
+                    names.putIfAbsent(name, field.types != null ? field.types : List.of());
+            }
+            return names;
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+            return null;
+        }
+        finally
+        {
+            QUERY_CACHE_ONLY.remove();
+        }
+    }
+
+    /** Таблица или дерево, чьи колонки читает обращение к {@code Строки} или {@code Колонки}. */
+    private static Expression columnSource(Expression expression)
+    {
+        if (expression instanceof DynamicFeatureAccess access && access.getSource() != null)
+        {
+            String name = lower(access.getName());
+            if (name.equals("rows") || name.equals("строки") || name.equals("columns") || name.equals("колонки")) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+                return access.getSource();
+        }
+        return expression;
+    }
+
+    /**
+     * Строка выгруженной таблицы с колонками запроса. Платформенная строка того же имени их не содержит:
+     * индекс, {@code Найти} и {@code Получить} берут её из сигнатуры метода. Статического кэша нет —
+     * тип живёт в плане ресурса и уходит вместе с моделью модуля.
+     */
+    public static List<TypeItem> withRichRow(List<? extends TypeItem> types, org.eclipse.emf.ecore.EObject source)
+    {
+        Type rich = richestRow(source);
+        if (rich == null)
+            return types == null ? List.of() : new java.util.ArrayList<>(types);
+        String name = McoreUtil.getTypeName(rich);
+        int score = derivedPropertyCount(rich);
+        List<TypeItem> result = new java.util.ArrayList<>();
+        boolean present = false;
+        if (types != null)
+            for (TypeItem item : types)
+            {
+                if (item != null && name.equalsIgnoreCase(McoreUtil.getTypeName(item)))
+                {
+                    if (derivedPropertyCount(item) >= score)
+                    {
+                        result.add(item);
+                        present = true;
+                    }
+                    continue;
+                }
+                if (item != null)
+                    result.add(item);
+            }
+        if (!present)
+            result.add(rich);
+        return result;
+    }
+
+    public static boolean hasUnloadedRow(List<? extends TypeItem> types)
+    {
+        if (types == null)
+            return false;
+        for (TypeItem item : types)
+        {
+            String name = item == null ? null : McoreUtil.getTypeName(item);
+            if ("ValueTableRow".equalsIgnoreCase(name) || "ValueTreeRow".equalsIgnoreCase(name)) //$NON-NLS-1$ //$NON-NLS-2$
+                return true;
+        }
+        return false;
+    }
+
+    /** {@code Найти}/{@code Find}, {@code Получить}/{@code Get}, {@code ВыбратьСтроку}/{@code ChooseRow}. */
+    public static boolean returnsUnloadedRow(String name)
+    {
+        return name != null && (name.equalsIgnoreCase("Find") || name.equalsIgnoreCase("Найти") //$NON-NLS-1$ //$NON-NLS-2$
+            || name.equalsIgnoreCase("Get") || name.equalsIgnoreCase("Получить") //$NON-NLS-1$ //$NON-NLS-2$
+            || name.equalsIgnoreCase("ChooseRow") || name.equalsIgnoreCase("ВыбратьСтроку")); //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
+    private static final ThreadLocal<java.util.Set<org.eclipse.emf.ecore.EObject>> TABLE_LOOKUP =
+        ThreadLocal.withInitial(() -> java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()));
+
+    /**
+     * Таблица или дерево выгрузки, у строки или колонок которого есть поля запроса.
+     * Для вызова читается план, а не {@code TypesComputer}: у {@code Выгрузить} без нашего типа
+     * штатный расчёт возвращает платформенные таблицу и дерево, и колонки запроса пропадают.
+     */
+    private static Type richestUnloadedTable(org.eclipse.emf.ecore.EObject source)
+    {
+        java.util.Set<org.eclipse.emf.ecore.EObject> visiting = TABLE_LOOKUP.get();
+        if (source == null || !visiting.add(source))
+            return null;
+        try
+        {
+            java.util.List<TypeItem> types;
+            if (source instanceof Invocation invocation)
+                types = typesOf(invocation);
+            else
+            {
+                Invocation assigned = unloadInvocation(source);
+                if (assigned != null)
+                    types = typesOf(assigned);
+                else
+                {
+                    TypesComputer computer = source.eResource() instanceof org.eclipse.xtext.resource.XtextResource resource
+                        && resource.getResourceServiceProvider() != null
+                            ? resource.getResourceServiceProvider().get(TypesComputer.class) : null;
+                    types = computer == null ? java.util.List.of() : computer.computeTypes(source, Environments.ALL);
+                }
+            }
+            Type best = null;
+            int bestScore = 0;
+            if (types != null)
+                for (TypeItem item : types)
+                {
+                    if (!(item instanceof Type type) || type.eIsProxy())
+                        continue;
+                    String name = McoreUtil.getTypeName(type);
+                    if (!"ValueTable".equalsIgnoreCase(name) && !"ValueTree".equalsIgnoreCase(name)) //$NON-NLS-1$ //$NON-NLS-2$
+                        continue;
+                    int score = Math.max(derivedPropertyCount(rowOf(type)), derivedPropertyCount(columnCollection(type)));
+                    if (score > bestScore)
+                    {
+                        best = type;
+                        bestScore = score;
+                    }
+                }
+            return best;
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+            return null;
+        }
+        finally
+        {
+            visiting.remove(source);
+            if (visiting.isEmpty())
+                TABLE_LOOKUP.remove();
+        }
+    }
+
+    /**
+     * {@code Таблица = Запрос.Выполнить().Выгрузить()} — выгрузка, чья таблица сейчас в переменной.
+     * Штатный тип переменной этой таблицы не содержит.
+     */
+    private static Invocation unloadInvocation(org.eclipse.emf.ecore.EObject source)
+    {
+        if (!(source instanceof Expression expression))
+            return null;
+        Method method = EcoreUtil2.getContainerOfType(expression, Method.class);
+        Session session = session(expression.eResource(), false);
+        Plan plan = session == null || method == null ? null : session.plans.get(method);
+        if (plan == null)
+            return null;
+        return plan.unloadInvocation(expression,
+            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()));
+    }
+
+    /** Вызов выгрузки, который общий проход плана не запомнил: посчитать его схему и сохранить. */
+    private static List<TypeItem> rememberUnload(Plan plan, Invocation invocation)
+    {
+        if (!(invocation.getMethodAccess() instanceof DynamicFeatureAccess access))
+            return null;
+        String name = lower(access.getName());
+        if (!name.equals("unload") && !name.equals("выгрузить")) //$NON-NLS-1$ //$NON-NLS-2$
+            return null;
+        Shape shape = plan.shape(invocation, java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()));
+        if (shape == null || shape.kind.equals("ValueTableRow")) //$NON-NLS-1$
+            return null;
+        Type type = plan.resultType(shape);
+        if (type == null)
+            return null;
+        List<TypeItem> types = List.of(type);
+        plan.types.put(invocation, types);
+        return types;
+    }
+
+    private static Type richestRow(org.eclipse.emf.ecore.EObject source)
+    {
+        Type table = richestUnloadedTable(source);
+        Type row = table == null ? null : rowOf(table);
+        return derivedPropertyCount(row) > 0 ? row : null;
+    }
+
+    private static Type rowOf(Type table)
+    {
+        String name = McoreUtil.getTypeName(table);
+        if ("ValueTable".equalsIgnoreCase(name) && table.getCollectionElementTypes() != null //$NON-NLS-1$
+            && !table.getCollectionElementTypes().allTypes().isEmpty()
+            && table.getCollectionElementTypes().allTypes().get(0) instanceof Type row)
+            return row;
+        if ("ValueTree".equalsIgnoreCase(name)) //$NON-NLS-1$
+        {
+            var elements = ValueTreeDynamicContextDefProvider.getValueTreeCollectionElementType(table);
+            if (elements != null && !elements.allTypes().isEmpty() && elements.allTypes().get(0) instanceof Type row)
+                return row;
+        }
+        return null;
+    }
+
+    private static Type columnCollection(Type table)
+    {
+        if (table.getContextDef() == null)
+            return null;
+        for (com._1c.g5.v8.dt.mcore.Property property : table.getContextDef().getProperties())
+        {
+            if (!"Columns".equalsIgnoreCase(property.getName()) && !"Колонки".equalsIgnoreCase(property.getName())) //$NON-NLS-1$ //$NON-NLS-2$
+                continue;
+            if (property.getTypeContainer() != null && !property.getTypeContainer().allTypes().isEmpty()
+                && property.getTypeContainer().allTypes().get(0) instanceof Type columns)
+                return columns;
+        }
+        return null;
+    }
+
+    private static int derivedPropertyCount(TypeItem item)
+    {
+        if (!(item instanceof Type type) || type.eIsProxy() || type.getContextDef() == null)
+            return 0;
+        int count = 0;
+        for (com._1c.g5.v8.dt.mcore.Property property : type.getContextDef().getProperties())
+            if (property instanceof DerivedProperty derived && derived.getSource() instanceof BslDerivedPropertySource)
+                count++;
+        return count;
     }
 
     /** Состав результата {@code getTypes}: имя типа, его свойства, свойство Columns и экземпляр. */
@@ -272,6 +746,9 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
     /** Идёт расчёт плана по требованию: вложенный запрос типов не запускает второй расчёт. */
     private static final ThreadLocal<Boolean> PLAN_ON_DEMAND = new ThreadLocal<>();
 
+    /** Подсказка читает уже посчитанный план и не запускает разбор схемы запроса. */
+    private static final ThreadLocal<Boolean> QUERY_CACHE_ONLY = new ThreadLocal<>();
+
     /**
      * План метода по требованию (#1028): проверки и валидация идут на своём экземпляре ресурса, где плана
      * редактора нет, и без него поле выгрузки запроса остаётся нетипизированным. Считается только для вызова,
@@ -310,6 +787,8 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 target.plans.put(method, plan);
             }
             List<TypeItem> types = plan.types.get(invocation);
+            if (types == null)
+                types = rememberUnload(plan, invocation);
             return types == null ? List.of() : types;
         }
         catch (RuntimeException | LinkageError failure)
@@ -1542,6 +2021,8 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         final long metadataGeneration = METADATA_GENERATION.get();
         final Map<Invocation, List<TypeItem>> types = new IdentityHashMap<>();
         final Map<StringLiteral, List<Result>> queries = new IdentityHashMap<>();
+        /** Коллекции колонок по виду результата. Ключ — результат из кэша плана, не модуль. */
+        final Map<Result, Map<String, Type>> namedColumnCollections = new IdentityHashMap<>();
         final Map<String, BslStructureInsertCommentTypes.PropertySourceTarget> sources = new java.util.HashMap<>();
         final List<SimpleStatement> assignments;
         private Map<SimpleStatement, AssignmentRange> validationAssignmentRanges;
@@ -1673,7 +2154,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 if (BslTempTableSessions.isTempTableExpression(expression))
                     return tempTable(expression);
                 if (expression instanceof IndexAccess index)
-                    return indexed(shape(index.getSource(), visiting), index.getIndex());
+                    return indexed(shape(index.getSource(), visiting), index.getIndex(), visiting);
                 // Вложенное поле выборки — результат запроса, строки выгруженной таблицы — таблица значений.
                 if (expression instanceof DynamicFeatureAccess fieldAccess && fieldAccess.getName() != null)
                 {
@@ -1721,7 +2202,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 if (source == null)
                     return null;
                 if ((name.equals("get") || name.equals("получить")) && invocation.getParams().size() == 1) //$NON-NLS-1$ //$NON-NLS-2$
-                    return indexed(source, invocation.getParams().get(0));
+                    return indexed(source, invocation.getParams().get(0), visiting);
                 if ((name.equals("getdata") || name.equals("получитьданные")) && invocation.getParams().isEmpty() //$NON-NLS-1$ //$NON-NLS-2$
                     && source.kind.equals("QueryTempTable")) //$NON-NLS-1$
                     return new Shape("QueryResult", source.results); //$NON-NLS-1$
@@ -1729,8 +2210,12 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 {
                     if (name.equals("select") || name.equals("выбрать")) //$NON-NLS-1$ //$NON-NLS-2$
                         return new Shape("QueryResultSelection", source.results); //$NON-NLS-1$
-                    if ((name.equals("unload") || name.equals("выгрузить")) && invocation.getParams().isEmpty()) //$NON-NLS-1$ //$NON-NLS-2$
-                        return new Shape("ValueTable", source.results); //$NON-NLS-1$
+                    if (name.equals("unload") || name.equals("выгрузить")) //$NON-NLS-1$ //$NON-NLS-2$
+                    {
+                        String kind = unloadKind(invocation, source.kind);
+                        if (kind != null)
+                            return new Shape(kind, source.results);
+                    }
                 }
                 return null;
             }
@@ -1760,26 +2245,157 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             return new Shape("QueryTempTable", List.of(new Result(List.copyOf(fields), true, false, List.of(), true))); //$NON-NLS-1$
         }
 
-        private Shape indexed(Shape source, Expression index)
+        /**
+         * {@code ВычислитьРезультатЗапросаВыгрузить} ИР: без параметра и
+         * {@code ОбходРезультатаЗапроса.Прямой} — таблица значений, иначе дерево.
+         * У выборки параметра обхода нет.
+         */
+        private static String unloadKind(Invocation invocation, String sourceKind)
         {
-            if (source == null || !(index instanceof NumberLiteral number))
+            if (!"QueryResult".equals(sourceKind) || invocation.getParams().isEmpty()) //$NON-NLS-1$
+                return invocation.getParams().isEmpty() ? "ValueTable" : null; //$NON-NLS-1$
+            String first = argumentText(invocation.getParams().get(0));
+            if (first.isEmpty()
+                || first.equalsIgnoreCase("ОбходРезультатаЗапроса.Прямой") //$NON-NLS-1$
+                || first.equalsIgnoreCase("QueryResultIteration.Linear")) //$NON-NLS-1$
+                return "ValueTable"; //$NON-NLS-1$
+            return "ValueTree"; //$NON-NLS-1$
+        }
+
+        private static String argumentText(Expression expression)
+        {
+            ICompositeNode node = NodeModelUtils.findActualNodeFor(expression);
+            return node == null ? "" : node.getText().replaceAll("\\s+", ""); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+
+        private Shape indexed(Shape source, Expression index, Set<EObject> visiting)
+        {
+            if (source == null)
+                return null;
+            Integer position = integerValue(index, visiting);
+            if (position == null)
+                return null;
+            if (source.kind.equals("ValueTable") && position >= 0) //$NON-NLS-1$
+                return new Shape("ValueTableRow", source.results); //$NON-NLS-1$
+            if (!source.kind.equals("Array")) //$NON-NLS-1$
+                return null;
+            // Происхождение поля не зависит от номера запроса: размер пакета здесь фиктивный.
+            if (originsOnly)
+                return single(source.results.get(0));
+            return position < 0 || position >= source.results.size() ? null
+                : single(source.results.get(position));
+        }
+
+        /**
+         * Номер запроса в пакете (issue 1159): литерал, {@code Количество()}/{@code ВГраница()}
+         * массива результатов и арифметика из этих значений, в том числе через переменную
+         * ({@code РезультатПакета[КоличествоРезультатов - 2]}). Размер — число запросов текста,
+         * включая {@code ПОМЕСТИТЬ} и {@code УНИЧТОЖИТЬ}.
+         */
+        private Integer integerValue(Expression expression, Set<EObject> visiting)
+        {
+            if (expression == null || !visiting.add(expression))
                 return null;
             try
             {
-                int position = Integer.parseInt(String.join("", number.getValue())); //$NON-NLS-1$
-                if (source.kind.equals("ValueTable") && position >= 0) //$NON-NLS-1$
-                    return new Shape("ValueTableRow", source.results); //$NON-NLS-1$
-                if (!source.kind.equals("Array")) //$NON-NLS-1$
+                if (expression instanceof NumberLiteral number)
+                    return literalInteger(number);
+                if (expression instanceof UnaryExpression unary)
+                    return unaryInteger(unary, visiting);
+                if (expression instanceof BinaryExpression binary)
+                    return binaryInteger(binary, visiting);
+                Integer bound = collectionBound(expression, visiting);
+                if (bound != null)
+                    return bound;
+                Variable variable = variable(expression);
+                if (variable == null || hasLoopWrite(variable, expression, false))
                     return null;
-                if (originsOnly && position >= 0)
-                    return single(source.results.get(0));
-                return position < 0 || position >= source.results.size() ? null
-                    : single(source.results.get(position));
+                SimpleStatement assignment = lastAssignment(variable, expression, false, -1);
+                return assignment == null || !dominates(assignment, expression)
+                    ? null : integerValue(assignment.getRight(), visiting);
+            }
+            finally
+            {
+                visiting.remove(expression);
+            }
+        }
+
+        private static Integer literalInteger(NumberLiteral number)
+        {
+            try
+            {
+                long value = Long.parseLong(String.join("", number.getValue())); //$NON-NLS-1$
+                return value >= 0 && value <= Integer.MAX_VALUE ? (int)value : null;
             }
             catch (NumberFormatException ignored)
             {
                 return null;
             }
+        }
+
+        private Integer unaryInteger(UnaryExpression unary, Set<EObject> visiting)
+        {
+            Integer operand = integerValue(unary.getOperand(), visiting);
+            if (operand == null)
+                return null;
+            try
+            {
+                if (unary.getOperation() == UnaryOperation.PLUS)
+                    return operand;
+                if (unary.getOperation() == UnaryOperation.MINUS)
+                    return Math.negateExact(operand);
+            }
+            catch (ArithmeticException ignored)
+            {
+                return null;
+            }
+            return null;
+        }
+
+        private Integer binaryInteger(BinaryExpression binary, Set<EObject> visiting)
+        {
+            Integer left = integerValue(binary.getLeft(), visiting);
+            Integer right = integerValue(binary.getRight(), visiting);
+            if (left == null || right == null)
+                return null;
+            try
+            {
+                BinaryOperation operation = binary.getOperation();
+                if (operation == BinaryOperation.PLUS)
+                    return Math.addExact(left, right);
+                if (operation == BinaryOperation.MINUS)
+                    return Math.subtractExact(left, right);
+                if (operation == BinaryOperation.MULTIPLY)
+                    return Math.multiplyExact(left, right);
+                if (operation == BinaryOperation.DIVIDE)
+                    return right != 0 && left % right == 0 ? left / right : null;
+                if (operation == BinaryOperation.MODULO)
+                    return right > 0 && left >= 0 ? left % right : null;
+            }
+            catch (ArithmeticException ignored)
+            {
+                return null;
+            }
+            return null;
+        }
+
+        /** {@code Количество()}/{@code Count()} и {@code ВГраница()}/{@code UBound()} массива пакета. */
+        private Integer collectionBound(Expression expression, Set<EObject> visiting)
+        {
+            if (!(expression instanceof Invocation invocation)
+                || !(invocation.getMethodAccess() instanceof DynamicFeatureAccess access)
+                || !invocation.getParams().isEmpty())
+                return null;
+            String name = lower(access.getName());
+            boolean count = name.equals("count") || name.equals("количество"); //$NON-NLS-1$ //$NON-NLS-2$
+            boolean bound = name.equals("ubound") || name.equals("вграница"); //$NON-NLS-1$ //$NON-NLS-2$
+            if (!count && !bound)
+                return null;
+            Shape owner = shape(access.getSource(), visiting);
+            if (owner == null || !owner.kind.equals("Array")) //$NON-NLS-1$
+                return null;
+            int size = owner.results.size();
+            return bound ? size - 1 : size;
         }
 
         private Shape single(Result result)
@@ -1948,6 +2564,81 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             return false;
         }
 
+        /**
+         * Выгрузка, значение которой сейчас в этом выражении: переменная ведёт к правой части
+         * присваивания, индекс и {@code Получить}/{@code Найти} — к своей таблице.
+         */
+        private Invocation unloadInvocation(Expression expression, Set<EObject> visiting)
+        {
+            if (expression == null || !visiting.add(expression))
+                return null;
+            try
+            {
+                Variable variable = variable(expression);
+                if (variable != null && hasLoopWrite(variable, expression, false))
+                    return null;
+                if (variable != null)
+                {
+                    SimpleStatement assignment = lastAssignment(variable, expression, false, -1);
+                    if (assignment != null && dominates(assignment, expression))
+                        return unloadInvocation(assignment.getRight(), visiting);
+                }
+                if (expression instanceof StaticFeatureAccess access)
+                {
+                    SimpleStatement assignment = lastAssignmentByName(access);
+                    return assignment == null || !dominates(assignment, expression)
+                        ? null : unloadInvocation(assignment.getRight(), visiting);
+                }
+                if (expression instanceof IndexAccess index)
+                    return unloadInvocation(index.getSource(), visiting);
+                if (expression instanceof Invocation invocation
+                    && invocation.getMethodAccess() instanceof DynamicFeatureAccess access)
+                {
+                    String name = lower(access.getName());
+                    if (name.equals("unload") || name.equals("выгрузить")) //$NON-NLS-1$ //$NON-NLS-2$
+                        return invocation;
+                    if (name.equals("get") || name.equals("получить") //$NON-NLS-1$ //$NON-NLS-2$
+                        || name.equals("find") || name.equals("найти") //$NON-NLS-1$ //$NON-NLS-2$
+                        || name.equals("chooserow") || name.equals("выбратьстроку")) //$NON-NLS-1$ //$NON-NLS-2$
+                        return unloadInvocation(access.getSource(), visiting);
+                    return null;
+                }
+                if (expression instanceof DynamicFeatureAccess access)
+                    return unloadInvocation(access.getSource(), visiting);
+                return null;
+            }
+            finally
+            {
+                visiting.remove(expression);
+            }
+        }
+
+        /** То же, что {@link #lastAssignment}, когда у обращения ещё нет единственной привязки к переменной. */
+        private SimpleStatement lastAssignmentByName(StaticFeatureAccess use)
+        {
+            String name = use.getName();
+            if (name == null || name.isBlank())
+                return null;
+            SimpleStatement last = null;
+            int lastStart = -1;
+            int position = start(use);
+            for (SimpleStatement assignment : assignments)
+            {
+                if (assignment.getRight() == null || end(assignment) > position)
+                    continue;
+                if (!(assignment.getLeft() instanceof StaticFeatureAccess left)
+                    || !name.equalsIgnoreCase(left.getName()))
+                    continue;
+                int assignmentStart = start(assignment);
+                if (last == null || assignmentStart > lastStart)
+                {
+                    last = assignment;
+                    lastStart = assignmentStart;
+                }
+            }
+            return last;
+        }
+
         /** Присваивание и использование проходят через один список операторов одной ветви. */
         private boolean dominates(SimpleStatement assignment, EObject use)
         {
@@ -1971,6 +2662,8 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             {
                 return cached;
             }
+            if (Boolean.TRUE.equals(QUERY_CACHE_ONLY.get()))
+                return List.of();
             DefaultStringLiteralTextProvider textProvider = new DefaultStringLiteralTextProvider(literal);
             QuerySchema schema = literalSchema(literal, cancellation);
             if (schema == null || schema.eResource() == null)
@@ -2366,6 +3059,8 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         {
             if (shape.kind.equals("ValueTable")) //$NON-NLS-1$
                 return valueTableType(shape.results.get(0));
+            if (shape.kind.equals("ValueTree")) //$NON-NLS-1$
+                return valueTreeType(shape.results.get(0));
             Type type = baseType(shape.kind);
             if (type == null)
                 return null;
@@ -2429,6 +3124,110 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             return table;
         }
 
+        /**
+         * Имена полей запроса в коллекции {@code Колонки}: результат запроса, таблица или дерево выгрузки.
+         * Заглушка {@code ИмяКолонки} снимается, раз имена уже известны.
+         */
+        private Type namedColumns(Shape shape)
+        {
+            if (shape == null || shape.results.isEmpty())
+                return null;
+            String collectionName;
+            String columnName;
+            if (shape.kind.equals("QueryResult")) //$NON-NLS-1$
+            {
+                collectionName = "QueryResultColumnsCollection"; //$NON-NLS-1$
+                columnName = "QueryResultColumn"; //$NON-NLS-1$
+            }
+            else if (shape.kind.equals("ValueTable")) //$NON-NLS-1$
+            {
+                collectionName = "ValueTableColumnCollection"; //$NON-NLS-1$
+                columnName = "ValueTableColumn"; //$NON-NLS-1$
+            }
+            else if (shape.kind.equals("ValueTree")) //$NON-NLS-1$
+            {
+                collectionName = "ValueTreeColumnCollection"; //$NON-NLS-1$
+                columnName = "ValueTreeColumn"; //$NON-NLS-1$
+            }
+            else
+                return null;
+            Result result = shape.results.get(0);
+            if (!result.ordinary)
+                return null;
+            Map<String, Type> byKind = namedColumnCollections.computeIfAbsent(result,
+                key -> new java.util.HashMap<>());
+            Type cached = byKind.get(shape.kind);
+            if (cached != null)
+                return cached;
+            Type collection = baseType(collectionName);
+            Type columnType = platformType(columnName);
+            if (collection.getContextDef() == null)
+                return null;
+            int added = 0;
+            for (Field field : result.fields)
+            {
+                if (field.name == null || field.name.isBlank())
+                    continue;
+                DerivedProperty property = McoreFactory.eINSTANCE.createDerivedProperty();
+                property.setName(field.name);
+                property.setNameRu(field.nameRu == null || field.nameRu.isBlank() ? field.name : field.nameRu);
+                property.setReadable(true);
+                property.setWritable(false);
+                property.setEnvironments(Environments.ALL);
+                TypeContainerRef container = McoreFactory.eINSTANCE.createTypeContainerRef();
+                container.getTypes().add(columnType);
+                property.setTypeContainer(container);
+                if (field.offset >= 0 && field.length > 0)
+                {
+                    BslDerivedPropertySource source = BslFactory.eINSTANCE.createBslDerivedPropertySource();
+                    source.setMethodName(method.getName());
+                    source.setModuleUri(method.eResource().getURI().toString());
+                    ICompositeNode methodNode = NodeModelUtils.findActualNodeFor(method);
+                    source.setLocalOffset(field.offset - (methodNode == null ? 0 : methodNode.getTotalOffset()));
+                    property.setSource(source);
+                    sources.put(sourceKey(field.name, source.getLocalOffset()),
+                        new BslStructureInsertCommentTypes.PropertySourceTarget(
+                            field.literalUri, field.offset, field.length));
+                }
+                collection.getContextDef().getProperties().add(property);
+                added++;
+            }
+            if (added == 0)
+                return null;
+            if (collection.getContextDef() instanceof ContextDefWithRefItem ref)
+                ref.getRefProperties().removeIf(property -> "ColumnName".equals(property.getName())); //$NON-NLS-1$
+            byKind.put(shape.kind, collection);
+            return collection;
+        }
+
+        /** То же, что {@link #valueTableType}, для {@code Выгрузить} с обходом по группировкам. */
+        private Type valueTreeType(Result result)
+        {
+            var rsp = org.eclipse.xtext.resource.IResourceServiceProvider.Registry.INSTANCE
+                .getResourceServiceProvider(method.eResource().getURI());
+            Type tree = rsp.get(ValueTreeDynamicContextDefProvider.class)
+                .computeDerivedValueTreeType(method,
+                    EcoreUtil2.cloneWithProxies(platformType("ValueTree"))); //$NON-NLS-1$
+            Type row = (Type) ValueTreeDynamicContextDefProvider.getValueTreeCollectionElementType(tree)
+                .allTypes().get(0);
+            fillFields(row, result);
+            Type columns = (Type) ValueTreeDynamicContextDefProvider.getColumnCollectionType(tree)
+                .allTypes().get(0);
+            Type columnType = platformType("ValueTreeColumn"); //$NON-NLS-1$
+            for (var property : row.getContextDef().getProperties())
+                if (property instanceof DerivedProperty derived
+                    && derived.getSource() instanceof BslDerivedPropertySource)
+                {
+                    DerivedProperty column = EcoreUtil2.cloneWithProxies(derived);
+                    column.setWritable(false);
+                    TypeContainerRef types = McoreFactory.eINSTANCE.createTypeContainerRef();
+                    types.getTypes().add(columnType);
+                    column.setTypeContainer(types);
+                    columns.getContextDef().getProperties().add(column);
+                }
+            return tree;
+        }
+
         private Type baseType(String name)
         {
             return BslDocCommentTypeMerge.copyWithRefContext(platformType(name), method.environments(), false);
@@ -2457,12 +3256,14 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 property.setName(field.name);
                 property.setNameRu(field.nameRu == null || field.nameRu.isBlank() ? field.name : field.nameRu);
                 property.setReadable(true);
-                property.setWritable(type.getName().equals("ValueTableRow")); //$NON-NLS-1$
+                boolean unloadedRow = type.getName().equals("ValueTableRow") //$NON-NLS-1$
+                    || type.getName().equals("ValueTreeRow"); //$NON-NLS-1$
+                property.setWritable(unloadedRow);
                 property.setEnvironments(Environments.ALL);
                 TypeContainerRef container = McoreFactory.eINSTANCE.createTypeContainerRef();
                 if (field.nested != null)
                     // Выгрузка преобразует вложенные результаты на всех уровнях, сохраняя их колонки.
-                    container.getTypes().add(type.getName().equals("ValueTableRow") //$NON-NLS-1$
+                    container.getTypes().add(unloadedRow
                         ? valueTableType(field.nested) : baseType("QueryResult")); //$NON-NLS-1$
                 else
                     container.getTypes().addAll(field.types);

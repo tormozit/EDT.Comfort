@@ -294,6 +294,7 @@ public final class ContentAssistSessionReloader
             new ContentAssistSessionReloader(viewer, assistant, processor, facade);
         INSTALLED.put(viewer, reloader);
         control.setData(DATA_KEY, Boolean.TRUE);
+        control.addDisposeListener(e -> releaseDisposedViewer(viewer, assistant));
         reloader.logInstallDiagnostics(viewer);
         ContentAssistDebug.log("install completionListener"); //$NON-NLS-1$
     }
@@ -304,8 +305,18 @@ public final class ContentAssistSessionReloader
         ContentAssistSessionReloader reloader = INSTALLED.remove(viewer);
         if (reloader != null)
             reloader.detach();
-        if (viewer != null && viewer.getTextWidget() != null)
-            viewer.getTextWidget().setData(DATA_KEY, null);
+        Widget widget = viewer != null ? viewer.getTextWidget() : null;
+        if (widget instanceof Control control && !control.isDisposed())
+            control.setData(DATA_KEY, null);
+    }
+
+    /** Виджет уже уничтожен: снять релоадер и отпустить документ в истории переходов. */
+    private static void releaseDisposedViewer(SourceViewer viewer, ContentAssistant assistant)
+    {
+        IDocument document = viewer != null ? viewer.getDocument() : null;
+        uninstall(viewer, assistant);
+        if (document != null && !ContentAssistManager.openEditorHolds(document))
+            ContentAssistManager.releaseNavigationDocument(document);
     }
 
     /** Отмена отложенных timerExec/param-hint перед закрытием EDT. */
@@ -664,6 +675,16 @@ boolean inLiteral = endCaret >= 0
 
     private void detach()
     {
+        if (openSessionReloader == this)
+            openSessionReloader = null;
+        if (ACTIVE_RELOADER.get() == this)
+            ACTIVE_RELOADER.remove();
+        if (ACTIVE_VIEWER.get() == viewer)
+            ACTIVE_VIEWER.remove();
+        if (ACTIVE_ASSISTANT.get() == assistant)
+            ACTIVE_ASSISTANT.remove();
+        if (ACTIVE_PROCESSOR.get() == processor)
+            ACTIVE_PROCESSOR.remove();
         finishIrAssistCommandProcessing();
         cancelIrEvaluationIfConnected();
         uninstallCtrlSpaceFilter();
@@ -674,9 +695,20 @@ boolean inLiteral = endCaret >= 0
         uninstallCompletionAutoOpenDocumentListener();
         uninstallSessionCaretListener();
         uninstallContentAssistCommandListener();
-        ContentAssistPopupSync.cancelCaretRecompute(viewer);
-        viewer.removeVerifyKeyListener(emptyProposalKeyListener);
-        assistant.removeCompletionListener(completionListener);
+        if (viewer != null)
+        {
+            ContentAssistPopupSync.cancelCaretRecompute(viewer);
+            ContentAssistPopupSync.cancelSessionPopupSync(viewer);
+            ContentAssistPopupSync.cancelFilterBarSetup(viewer);
+            viewer.removeVerifyKeyListener(emptyProposalKeyListener);
+            NaparnikAssistRow.uninstall(viewer);
+        }
+        if (assistant != null)
+        {
+            ContentAssistPopupSync.uninstallFilterTrackerPrepend(assistant);
+            BslExpectedTypePremiums.uninstallChoiceListener(assistant);
+            assistant.removeCompletionListener(completionListener);
+        }
     }
 
     private void cancelIrEvaluationIfConnected()
@@ -839,16 +871,95 @@ boolean inLiteral = endCaret >= 0
     private void uninstallCtrlSpaceFilter()
     {
         ctrlSpaceFilterInstalled = false;
-        Control c = (Control) viewer.getTextWidget();
-        if (c == null || c.isDisposed())
-            return;
-        Display display = c.getDisplay();
+        Display display = null;
+        Widget widget = viewer == null ? null : viewer.getTextWidget();
+        if (widget instanceof Control control && !control.isDisposed())
+            display = control.getDisplay();
+        if (display == null || display.isDisposed())
+            display = Display.getCurrent();
+        if (display == null || display.isDisposed())
+            display = Display.getDefault();
         if (display == null || display.isDisposed())
             return;
         Listener installed = (Listener) display.getData(displayFilterKey);
         if (installed != null)
             display.removeFilter(SWT.KeyDown, installed);
+        else if (ctrlSpaceFilter != null)
+            display.removeFilter(SWT.KeyDown, ctrlSpaceFilter);
         display.setData(displayFilterKey, null);
+    }
+
+    /**
+     * Закрытый редактор больше не держит модель модуля: снимаются релоадер, фильтр
+     * {@link Display} и слушатели автодополнения. Виджет уже уничтожен — фильтр всё равно
+     * снимается, иначе он остаётся корнем кучи.
+     *
+     * @return документы снятых viewer-ов, чтобы вызывающий отпустил историю переходов
+     */
+    static List<IDocument> releaseClosedPart(IWorkbenchPart part)
+    {
+        if (part == null)
+            return List.of();
+        Control root = editorControl(part);
+        List<SourceViewer> drop = new ArrayList<>();
+        for (Map.Entry<SourceViewer, ContentAssistSessionReloader> entry
+                : new ArrayList<>(INSTALLED.entrySet()))
+        {
+            if (holdsClosedPart(entry.getValue(), part, root))
+                drop.add(entry.getKey());
+        }
+        List<IDocument> documents = new ArrayList<>();
+        for (SourceViewer viewer : drop)
+        {
+            ContentAssistSessionReloader reloader = INSTALLED.get(viewer);
+            IDocument document = viewer.getDocument();
+            if (document != null)
+                documents.add(document);
+            ContentAssistant assistant = reloader == null ? null : reloader.assistant;
+            uninstall(viewer, assistant);
+        }
+        return documents;
+    }
+
+    /** Документ ещё обслуживается живым релоадером (другой открытый редактор). */
+    static boolean holdsDocument(IDocument document)
+    {
+        if (document == null)
+            return false;
+        for (ContentAssistSessionReloader reloader : INSTALLED.values())
+        {
+            if (reloader.viewer != null && reloader.viewer.getDocument() == document)
+                return true;
+        }
+        return false;
+    }
+
+    private static boolean holdsClosedPart(ContentAssistSessionReloader reloader,
+                                           IWorkbenchPart part, Control root)
+    {
+        if (reloader.bslEditor == part)
+            return true;
+        StyledText text = reloader.viewer != null
+            && reloader.viewer.getTextWidget() instanceof StyledText widget ? widget : null;
+        if (text != null && text.isDisposed())
+            return true;
+        return root != null && text != null && !text.isDisposed() && isInside(text, root);
+    }
+
+    private static Control editorControl(IWorkbenchPart part)
+    {
+        Object container = Global.getField(part, "container"); //$NON-NLS-1$
+        if (container instanceof Control control && !control.isDisposed())
+            return control;
+        return null;
+    }
+
+    private static boolean isInside(Control control, Control root)
+    {
+        for (Control cursor = control; cursor != null && !cursor.isDisposed(); cursor = cursor.getParent())
+            if (cursor == root)
+                return true;
+        return false;
     }
 
     private void installStyledTextKeyListener()

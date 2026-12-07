@@ -2930,7 +2930,8 @@ public final class BslDocCommentComputedTypes
 
     /**
      * В правом операнде «Или» равенство из левого операнда ложно. Используем штатное
-     * исключение типа EDT и переносим положительное состояние к началу ветки «Тогда».
+     * исключение типа EDT. Если цепочка «Или» и есть всё условие, положительное состояние
+     * переносится к началу ветки «Тогда»: иначе оно накрывало бы следующие альтернативы одним типом.
      */
     public static int beforePredicateTypeState(Object creator, Object rawFeature, Environmental environment,
         List<TypeItem> types, int offset, int branchOffset, TypeSystemMode mode)
@@ -2947,15 +2948,17 @@ public final class BslDocCommentComputedTypes
         while (predicate.eContainer() instanceof BinaryExpression outer
             && outer.getOperation() == BinaryOperation.OR && outer.getLeft() == predicate)
             predicate = outer;
-        if (!(predicate.eContainer() instanceof Conditional branch) || branch.getPredicate() != predicate
-            || !(branch.eContainer() instanceof IfStatement statement))
-            return offset;
+        boolean wholePredicate = predicate.eContainer() instanceof Conditional conditional
+            && conditional.getPredicate() == predicate && conditional.eContainer() instanceof IfStatement;
 
         try
         {
             INode right = firstOr.getRight() == null ? null : NodeModelUtils.findActualNodeFor(firstOr.getRight());
-            INode before = NodeModelUtils.findActualNodeFor(statement);
-            if (right == null || before == null || right.getOffset() <= offset || right.getOffset() >= branchOffset)
+            INode before = wholePredicate
+                ? NodeModelUtils.findActualNodeFor((IfStatement)predicate.eContainer().eContainer()) : null;
+            if (right == null || right.getOffset() <= offset || right.getOffset() >= branchOffset)
+                return offset;
+            if (wholePredicate && before == null)
                 return offset;
             java.util.Set<String> excluded = new java.util.HashSet<>();
             for (TypeItem item : types)
@@ -2970,18 +2973,134 @@ public final class BslDocCommentComputedTypes
                 return offset;
 
             int rightOffset = right.getOffset();
+            int sourceOffset = wholePredicate ? before.getTotalOffset() - 1 : Math.max(0, offset - 1);
             boolean applied = true;
             for (Object candidate : variables)
             {
                 VariableTypeStateProvider provider = TypeSystemUtil.getOrInitVariableProvider((Variable)candidate, mode);
-                applied &= Global.invokeVoid(creator, "createSkipTypesByPredicate", before.getTotalOffset() - 1,
+                applied &= Global.invokeVoid(creator, "createSkipTypesByPredicate", sourceOffset,
                     rightOffset, rightOffset, excluded, provider);
             }
-            return applied ? branchOffset : offset;
+            return applied && wholePredicate ? branchOffset : offset;
         }
         catch (RuntimeException | LinkageError failure)
         {
             return offset;
+        }
+    }
+
+    /**
+     * {@code ТипЗнч(Х) <> Тип("…") И …} исключает тип и в правой части «И», не только в ветке «Тогда».
+     * Иначе обращение к свойству в том же условии всё ещё видит исключённый тип (#1157).
+     * Если до проверки тип уже был сужен списком допустимых, исключение вычитается из этого списка:
+     * штатный пропуск затирает список и возвращает сырой набор.
+     * <p>Слот 4 — переменная цикла {@code createTypesByPredicates} в bsl 28.0.1
+     * ({@code PredicateTypeInformation}). Чужой объект метод не трогает.
+     */
+    public static void excludeInequalityOnAndRight(Object predicate, Object creator)
+    {
+        try
+        {
+            Object rawFeature = Global.invoke(predicate, "getFeatureAccess"); //$NON-NLS-1$
+            if (!(rawFeature instanceof StaticFeatureAccess feature) || feature.eContainer() == null
+                || !(feature.eContainer().eContainer() instanceof BinaryExpression comparison)
+                || comparison.getOperation() != BinaryOperation.NE)
+                return;
+            Expression right = inequalityAndRight(comparison);
+            INode rightNode = right == null ? null : NodeModelUtils.findActualNodeFor(right);
+            String typeId = Global.getField(predicate, "typeId") instanceof String name ? name : null; //$NON-NLS-1$
+            Environmental environment = org.eclipse.xtext.EcoreUtil2.getContainerOfType(feature, Environmental.class);
+            Object mode = Global.getField(creator, "mode"); //$NON-NLS-1$
+            if (rightNode == null || typeId == null || typeId.isEmpty() || environment == null
+                || !(mode instanceof TypeSystemMode))
+                return;
+            Object found = Global.invoke(CreatorTreeState.class, "getVariableByFeature", feature, //$NON-NLS-1$
+                environment.environments());
+            if (!(found instanceof List<?> variables))
+                return;
+            int rightOffset = rightNode.getOffset();
+            // Состояние непосредственно перед правой частью уже содержит сужение внешней ветки.
+            // Копировать от начала «Если» нельзя: оно стоит раньше состояния ветки.
+            int sourceOffset = Math.max(0, rightOffset - 1);
+            for (Object candidate : variables)
+            {
+                if (!(candidate instanceof Variable variable))
+                    continue;
+                VariableTypeStateProvider provider = TypeSystemUtil.getOrInitVariableProvider(variable,
+                    (TypeSystemMode)mode);
+                java.util.Map<Object, java.util.Set<String>> allowed = allowedNames(provider, sourceOffset);
+                Global.invokeVoid(creator, "createSkipTypesByPredicate", sourceOffset, //$NON-NLS-1$
+                    Integer.valueOf(rightOffset), Integer.valueOf(rightOffset), java.util.Set.of(typeId), provider);
+                keepAllowed(provider, rightOffset, typeId, allowed);
+            }
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+        }
+    }
+
+    /** Правая часть ближайшего «И», слева от которого уже известно неравенство типа. */
+    private static Expression inequalityAndRight(EObject comparison)
+    {
+        EObject node = comparison;
+        while (node.eContainer() instanceof BinaryExpression parent && parent.getOperation() == BinaryOperation.AND)
+        {
+            if (parent.getLeft() == node)
+                return parent.getRight();
+            if (parent.getRight() != node)
+                return null;
+            node = parent;
+        }
+        return null;
+    }
+
+    private static java.util.Map<Object, java.util.Set<String>> allowedNames(VariableTypeStateProvider provider,
+        int offset)
+    {
+        java.util.Map<Object, java.util.Set<String>> names = new java.util.IdentityHashMap<>();
+        Object nearest = provider.getNearestByOffset(offset);
+        if (!(nearest instanceof List<?> states))
+            return names;
+        for (Object state : states)
+        {
+            if (!(state instanceof VariableTypeState typed))
+                continue;
+            java.util.Set<String> allowed = new java.util.LinkedHashSet<>();
+            Object values = Global.getField(state, "allowedTypes"); //$NON-NLS-1$
+            if (values instanceof java.util.Collection<?> collection)
+                for (Object value : collection)
+                    if (value instanceof String name && !name.isEmpty())
+                        allowed.add(name);
+            if (!allowed.isEmpty() && typed.getEnvironments() != null)
+                names.put(typed.getEnvironments(), allowed);
+        }
+        return names;
+    }
+
+    private static void keepAllowed(VariableTypeStateProvider provider, int offset, String excluded,
+        java.util.Map<Object, java.util.Set<String>> allowedByEnvironment)
+    {
+        Object nearest = provider.getNearestByOffset(offset);
+        if (!(nearest instanceof List<?> states))
+            return;
+        for (Object state : states)
+        {
+            if (!(state instanceof VariableTreeTypeState tree) || tree.getEnvironments() == null)
+                continue;
+            int absolute = tree.getOffset() + tree.getBlockOffset();
+            if (absolute != offset)
+                continue;
+            java.util.Set<String> allowed = allowedByEnvironment.get(tree.getEnvironments());
+            if (allowed == null || allowed.isEmpty())
+                continue;
+            java.util.Set<String> kept = new java.util.LinkedHashSet<>(allowed);
+            kept.remove(excluded);
+            if (kept.isEmpty())
+                continue;
+            Object skip = Global.getField(tree, "skipTypes"); //$NON-NLS-1$
+            if (skip instanceof java.util.Set<?> names)
+                names.clear();
+            tree.addAllowedTypes(kept);
         }
     }
 
@@ -3032,6 +3151,26 @@ public final class BslDocCommentComputedTypes
                                     + "Ljava/util/List;II" + mode + ")I", false);
                             visitVarInsn(Opcodes.ISTORE, 4);
                             touched.set(true);
+                        }
+                    };
+                if (mv != null && "createTypesByPredicates".equals(name) //$NON-NLS-1$
+                    && "(Ljava/util/List;Ljava/util/List;Lcom/_1c/g5/v8/dt/mcore/Environmental;)V".equals(descriptor)) //$NON-NLS-1$
+                    return new MethodVisitor(Opcodes.ASM9, mv)
+                    {
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String method, String desc,
+                            boolean isInterface)
+                        {
+                            if (opcode == Opcodes.INVOKEVIRTUAL && "createSkipTypesByPredicate".equals(method) //$NON-NLS-1$
+                                && "(ILjava/lang/Integer;Ljava/lang/Integer;Ljava/util/Set;Lcom/_1c/g5/v8/dt/bsl/model/typesytem/VariableTypeStateProvider;)V".equals(desc)) //$NON-NLS-1$
+                            {
+                                visitVarInsn(Opcodes.ALOAD, 4);
+                                visitVarInsn(Opcodes.ALOAD, 0);
+                                visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL, "excludeInequalityOnAndRight", //$NON-NLS-1$
+                                    "(Ljava/lang/Object;Ljava/lang/Object;)V", false); //$NON-NLS-1$
+                                touched.set(true);
+                            }
+                            super.visitMethodInsn(opcode, owner, method, desc, isInterface);
                         }
                     };
                 if (mv != null && "computeVariableStateInTreeStatement".equals(name)

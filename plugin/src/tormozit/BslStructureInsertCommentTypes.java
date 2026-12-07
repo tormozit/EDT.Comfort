@@ -1117,7 +1117,13 @@ public final class BslStructureInsertCommentTypes
         try
         {
             IProject project = projectOf(module);
-            if (project == null || !BslDocCommentComputedTypes.isExtendedTypesEnabled(project))
+            if (project == null)
+                return;
+            // Колонка без ОписаниеТипов — Произвольный в самой модели, независимо от флажка
+            // расширенных типов: подсказка читает типы свойства, а не список computeTypes (#1156).
+            EObject typed = scope != null ? scope : module;
+            runInTransaction(self, project, context -> stampUntypedColumns(typed));
+            if (!BslDocCommentComputedTypes.isExtendedTypesEnabled(project))
                 return;
 
             IScopeProvider scopeProvider = (IScopeProvider)service(self, "scopeProvider"); //$NON-NLS-1$
@@ -2932,6 +2938,12 @@ public final class BslStructureInsertCommentTypes
     private static void fillProperty(Invocation invocation, String key,
         Collection<TypeItem> commentTypes, String description)
     {
+        fillProperty(invocation, key, commentTypes, description, true);
+    }
+
+    private static void fillProperty(Invocation invocation, String key,
+        Collection<TypeItem> commentTypes, String description, boolean writeDescription)
+    {
         Variable variable = sourceVariable(
             ((DynamicFeatureAccess)invocation.getMethodAccess()).getSource());
         if (variable == null)
@@ -2981,12 +2993,73 @@ public final class BslStructureInsertCommentTypes
                 {
                     dropRepeatedTypes(ref.getTypes());
                     addMissing(ref.getTypes(), commentTypes);
+                    // Колонка без ОписаниеТипов — Произвольный. Пустой список при слиянии
+                    // с конкретной ссылкой пропадает и в подсказке (#1156).
+                    stampUntypedColumn(invocation, property, ref);
                 }
                 Module module = EcoreUtil2.getContainerOfType(invocation, Module.class);
-                if (module != null)
+                if (writeDescription && module != null)
                     PropertyDescriptions.of(module).put(property, description);
             }
         }
+    }
+
+    /**
+     * {@code Колонки.Добавить("Имя")} без {@code ОписаниеТипов}: в контейнер свойства строки
+     * дописывается «Произвольный», чтобы подсказка и объединение веток его не теряли.
+     */
+    private static void stampUntypedColumn(Invocation invocation, Property property, TypeContainerRef ref)
+    {
+        if (!(property instanceof DerivedProperty) || property.eIsProxy()
+            || !typelessColumnAdd(invocation) || !valueRowColumn(property))
+            return;
+        boolean present = false;
+        for (TypeItem item : ref.getTypes())
+            if ("Arbitrary".equals(McoreUtil.getTypeName(item))) //$NON-NLS-1$
+            {
+                present = true;
+                break;
+            }
+        if (present)
+            return;
+        TypeItem arbitrary = arbitraryType(invocation);
+        if (arbitrary != null)
+            addMissing(ref.getTypes(), List.of(arbitrary));
+    }
+
+    /** Все {@code Колонки.Добавить/Вставить} без {@code ОписаниеТипов} в области расчёта. */
+    private static void stampUntypedColumns(EObject root)
+    {
+        if (root == null)
+            return;
+        for (Invocation invocation : EcoreUtil2.getAllContentsOfType(root, Invocation.class))
+        {
+            if (!typelessColumnAdd(invocation))
+                continue;
+            String key = insertedKey(invocation);
+            if (key != null)
+                fillProperty(invocation, key, List.of(), null, false);
+        }
+    }
+
+    private static boolean typelessColumnAdd(Invocation invocation)
+    {
+        if (!(invocation.getMethodAccess() instanceof DynamicFeatureAccess access)
+            || !isColumnCollection(access.getSource()))
+            return false;
+        int index = isInsert(access.getName()) ? 2 : 1;
+        List<Expression> params = invocation.getParams();
+        return params.size() <= index
+            || params.get(index) instanceof com._1c.g5.v8.dt.bsl.model.EmptyExpression;
+    }
+
+    /** Свойство строки таблицы или дерева значений, а не коллекции колонок. */
+    private static boolean valueRowColumn(Property property)
+    {
+        EObject context = property.eContainer();
+        EObject owner = context == null ? null : context.eContainer();
+        String name = owner instanceof TypeItem item ? McoreUtil.getTypeName(item) : null;
+        return "ValueTableRow".equals(name) || "ValueTreeRow".equals(name); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     /** Переменная слева: {@code Ног.Вставить(…)} и {@code ТЗ.Колонки.Добавить(…)}. */
@@ -3461,8 +3534,109 @@ public final class BslStructureInsertCommentTypes
                     dropRepeatedTypes(types);
                 }
             }
-            return types;
+            return arbitraryUntypedValueTableColumn(types, object);
         }
+    }
+
+    /**
+     * Колонка таблицы или дерева значений без {@code ОписаниеТипов} остаётся в модели
+     * с пустым списком типов: «Произвольный» туда не записывается. При чтении колонки
+     * после ветвления пустой список ничего не добавляет к конкретному типу другой ветки,
+     * и составной тип схлопывается до простого (#1156).
+     */
+    private static List<TypeItem> arbitraryUntypedValueTableColumn(List<TypeItem> types, EObject object)
+    {
+        if (!hasEmptyValueRowColumn(object))
+            return types;
+        if (types != null)
+            for (TypeItem item : types)
+                if ("Arbitrary".equals(McoreUtil.getTypeName(item))) //$NON-NLS-1$
+                    return types;
+        TypeItem arbitrary = arbitraryType(object);
+        if (arbitrary == null)
+            return types;
+        List<TypeItem> result = types == null ? new ArrayList<>() : new ArrayList<>(types);
+        result.add(arbitrary);
+        return result;
+    }
+
+    private static boolean hasEmptyValueRowColumn(EObject object)
+    {
+        if (object instanceof DerivedProperty direct)
+            return !direct.eIsProxy() && direct.getTypes().isEmpty() && valueRowColumn(direct);
+        if (!(object instanceof DynamicFeatureAccess access))
+            return false;
+        for (FeatureEntry entry : access.getFeatureEntries())
+            if (entry.getFeature() instanceof DerivedProperty property && !property.eIsProxy()
+                && property.getTypes().isEmpty() && valueRowColumn(property))
+                return true;
+        return false;
+    }
+
+    /**
+     * Подсказка и строка «Родитель» читают уже записанные типы выражения. Пустая колонка
+     * в этот список не входит. Если среди свойств строки есть колонка без типов — это
+     * «Произвольный»; если тип уже дописан в свойство, берём его, а не устаревший список выражения.
+     */
+    static List<TypeItem> withUntypedValueColumn(List<TypeItem> types, Expression expression)
+    {
+        if (!(expression instanceof FeatureAccess access))
+            return types == null ? List.of() : types;
+        List<FeatureEntry> entries = resolvedEntries(access);
+        List<TypeItem> merged = types == null ? new ArrayList<>() : new ArrayList<>(types);
+        boolean row = false;
+        boolean emptyRow = false;
+        for (FeatureEntry entry : entries)
+        {
+            if (!(entry.getFeature() instanceof DerivedProperty property) || property.eIsProxy()
+                || !valueRowColumn(property))
+                continue;
+            row = true;
+            if (property.getTypes().isEmpty())
+                emptyRow = true;
+            else
+                addMissing(merged, property.getTypes());
+        }
+        if (!row)
+            return types == null ? List.of() : types;
+        if (emptyRow)
+        {
+            TypeItem arbitrary = arbitraryType(expression);
+            if (arbitrary != null)
+                addMissing(merged, List.of(arbitrary));
+        }
+        return merged;
+    }
+
+    private static List<FeatureEntry> resolvedEntries(FeatureAccess access)
+    {
+        if (access instanceof StaticFeatureAccess stat)
+            return stat.getFeatureEntries();
+        if (!(access instanceof DynamicFeatureAccess dynamic))
+            return List.of();
+        if (!dynamic.getFeatureEntries().isEmpty())
+            return dynamic.getFeatureEntries();
+        if (!(dynamic.eResource() instanceof XtextResource resource) || resource.getResourceServiceProvider() == null)
+            return List.of();
+        DynamicFeatureAccessComputer computer = resource.getResourceServiceProvider()
+            .get(DynamicFeatureAccessComputer.class);
+        if (computer == null)
+            return List.of();
+        List<FeatureEntry> resolved = DynamicFeatureAccessComputer.resolveDynamicFeatureAccess(dynamic, computer, true);
+        return resolved == null ? List.of() : resolved;
+    }
+
+    /** Платформенный тип «Произвольный» той же версии, что и ресурс. */
+    private static TypeItem arbitraryType(EObject object)
+    {
+        if (!(object.eResource() instanceof XtextResource resource))
+            return null;
+        IRuntimeVersionSupport versions = resource.getResourceServiceProvider().get(IRuntimeVersionSupport.class);
+        Version version = versions == null ? Version.LATEST
+            : versions.getRuntimeVersionOrDefault(object, Version.LATEST);
+        IEObjectProvider platform = IEObjectProvider.Registry.INSTANCE.get(McorePackage.Literals.TYPE_ITEM, version);
+        return platform != null && platform.getProxy("Arbitrary") instanceof TypeItem arbitrary //$NON-NLS-1$
+            ? arbitrary : null;
     }
 
     /**
@@ -3470,46 +3644,203 @@ public final class BslStructureInsertCommentTypes
      * и таким же условием тернарного оператора {@code ?(ТипЗнч(А.Б) = Тип("Х"), А.Б.Член(), …)}.
      * EDT сужает так только переменную ({@code CreatorTreeState.createTypesByPredicates}: тип из
      * {@code typeScope} по имени, разделённому точками); для {@code А.Б} внутри ветки берём тот же тип вместо
-     * вычисленных. Сравнение связано с корнем условия только через «И»; присваивание пути, его начала
-     * или корневой переменной в ветке до обращения сужение отменяет.
+     * вычисленных. Присваивание пути, его начала или корневой переменной в ветке до обращения сужение отменяет.
+     * <p>Несколько проверок одного пути через «Или» дают объединение этих типов (#1157). Проверка другого пути
+     * в той же скобке на всю ветку не переносится. «И» оставляет только типы, общие для обеих частей;
+     * {@code <>} исключает тип. В самом условии это уже действует на правый операнд: после
+     * {@code ТипЗнч(Х) <> Тип("…") И Х.Реквизит} у {@code Х} исключённого типа нет, а в правом операнде «Или»
+     * равенства левого операнда ложны.
      * <p>Самой переменной ({@code ТипЗнч(Х)}) тип сужает и EDT, но готовое состояние, которое читает подсказка
      * при наведении, приходит из LIGHT ({@code TypeSystemUtil.getVariableTypesAtOffset} предпочитает LIGHT) —
      * без состояния сужения, объединением с типом присваивания. Поэтому внутри ветки оставляем проверенный тип
      * и для обращения к переменной.
      * <p>Тернарный оператор в модели — {@link Invocation} с именем метода {@code "?"} и тремя параметрами:
-     * условие, ветка «Тогда», ветка «Иначе». Сужается только вторая — как ветка «Тогда»: ветку «Иначе»
-     * не сужает и {@code Если} (исключение типа из набора — отдельное поведение EDT, здесь не повторяется).
+     * условие, ветка «Тогда», ветка «Иначе». Сужается только вторая — как ветка «Тогда».
      */
     private static final class TypeOfBranchNarrowing
     {
+        private enum GuardKind
+        {
+            BRANCH, ASSERTED, REJECTED
+        }
+
+        private record Guard(GuardKind kind, Expression predicate, com._1c.g5.v8.dt.bsl.model.Conditional branch)
+        {
+        }
+
         static List<TypeItem> narrow(List<TypeItem> types, Expression access)
         {
+            if (types == null || types.isEmpty() || access == null
+                || !BslDocCommentComputedTypes.isExtendedTypesEnabled(access))
+                return types;
             try
             {
+                List<Guard> guards = new ArrayList<>();
                 EObject child = access;
                 for (EObject container = access.eContainer(); container != null; container = container.eContainer())
                 {
                     if (container instanceof com._1c.g5.v8.dt.bsl.model.Conditional branch
                         && branch.getPredicate() != child)
-                    {
-                        String typeName = typeNameFor(branch.getPredicate(), access);
-                        if (typeName != null)
-                            return narrowed(types, access, branch, typeName);
-                    }
+                        guards.add(new Guard(GuardKind.BRANCH, branch.getPredicate(), branch));
                     else if (container instanceof Invocation ternary && isTernary(ternary)
                         && ternary.getParams().get(1) == child)
+                        guards.add(new Guard(GuardKind.BRANCH, ternary.getParams().get(0), null));
+                    else if (container instanceof BinaryExpression binary && binary.getRight() == child)
                     {
-                        String typeName = typeNameFor(ternary.getParams().get(0), access);
-                        if (typeName != null)
-                            return narrowed(types, access, null, typeName);
+                        if (binary.getOperation() == BinaryOperation.AND)
+                            guards.add(new Guard(GuardKind.ASSERTED, binary.getLeft(), null));
+                        else if (binary.getOperation() == BinaryOperation.OR)
+                            guards.add(new Guard(GuardKind.REJECTED, binary.getLeft(), null));
                     }
                     child = container;
                 }
+                List<TypeItem> result = types;
+                for (int index = guards.size() - 1; index >= 0; index--)
+                    result = apply(result, access, guards.get(index));
+                return result.isEmpty() ? types : result;
             }
             catch (RuntimeException | LinkageError failure)
             {
             }
             return types;
+        }
+
+        private static List<TypeItem> apply(List<TypeItem> types, Expression access, Guard guard)
+        {
+            if (guard.kind == GuardKind.BRANCH && guard.branch != null && reassigned(guard.branch, access))
+                return types;
+            Set<String> positive = guard.kind == GuardKind.REJECTED ? null : positive(guard.predicate, access);
+            Set<String> excluded = guard.kind == GuardKind.REJECTED ? rejected(guard.predicate, access)
+                : excluded(guard.predicate, access);
+            List<TypeItem> result = types;
+            if (positive != null)
+            {
+                List<TypeItem> resolved = new ArrayList<>();
+                for (String name : positive)
+                {
+                    TypeItem type = typeByName(access, name);
+                    if (type != null && resolved.stream().noneMatch(item -> sameType(item, type)))
+                        resolved.add(type);
+                }
+                if (!resolved.isEmpty())
+                    result = resolved;
+            }
+            if (!excluded.isEmpty())
+            {
+                List<TypeItem> filtered = new ArrayList<>();
+                for (TypeItem item : result)
+                    if (!matchesAny(item, excluded, access))
+                        filtered.add(item);
+                if (!filtered.isEmpty())
+                    result = filtered;
+            }
+            return result;
+        }
+
+        /** Типы, которые точно есть у пути, когда выражение истинно. {@code null} — проверка путь не сужает. */
+        private static Set<String> positive(Expression expression, Expression access)
+        {
+            if (!(expression instanceof BinaryExpression binary))
+                return null;
+            if (binary.getOperation() == BinaryOperation.AND)
+            {
+                Set<String> left = positive(binary.getLeft(), access);
+                Set<String> right = positive(binary.getRight(), access);
+                if (left == null)
+                    return right;
+                if (right == null)
+                    return left;
+                Set<String> both = new LinkedHashSet<>(left);
+                both.retainAll(right);
+                return both;
+            }
+            if (binary.getOperation() == BinaryOperation.OR)
+            {
+                Set<String> left = positive(binary.getLeft(), access);
+                Set<String> right = positive(binary.getRight(), access);
+                if (left == null || right == null)
+                    return null;
+                Set<String> both = new LinkedHashSet<>(left);
+                both.addAll(right);
+                return both;
+            }
+            if (binary.getOperation() != BinaryOperation.EQ)
+                return null;
+            String name = matchedTypeName(binary, access);
+            return name == null ? null : Set.of(name);
+        }
+
+        /** Типы, которых точно нет, когда выражение истинно. */
+        private static Set<String> excluded(Expression expression, Expression access)
+        {
+            if (!(expression instanceof BinaryExpression binary))
+                return Set.of();
+            if (binary.getOperation() == BinaryOperation.AND)
+            {
+                Set<String> both = new LinkedHashSet<>(excluded(binary.getLeft(), access));
+                both.addAll(excluded(binary.getRight(), access));
+                return both;
+            }
+            if (binary.getOperation() == BinaryOperation.OR)
+            {
+                Set<String> both = new LinkedHashSet<>(excluded(binary.getLeft(), access));
+                both.retainAll(excluded(binary.getRight(), access));
+                return both;
+            }
+            if (binary.getOperation() != BinaryOperation.NE)
+                return Set.of();
+            String name = matchedTypeName(binary, access);
+            return name == null ? Set.of() : Set.of(name);
+        }
+
+        /** Равенство {@code ТипЗнч(путь) = Тип("…")} ложно в правом операнде «Или». «И» целиком ложным не бывает. */
+        private static Set<String> rejected(Expression expression, Expression access)
+        {
+            if (!(expression instanceof BinaryExpression binary))
+                return Set.of();
+            if (binary.getOperation() == BinaryOperation.OR)
+            {
+                Set<String> both = new LinkedHashSet<>(rejected(binary.getLeft(), access));
+                both.addAll(rejected(binary.getRight(), access));
+                return both;
+            }
+            if (binary.getOperation() != BinaryOperation.EQ)
+                return Set.of();
+            String name = matchedTypeName(binary, access);
+            return name == null ? Set.of() : Set.of(name);
+        }
+
+        private static String matchedTypeName(BinaryExpression comparison, Expression access)
+        {
+            String name = typeLiteral(comparison.getRight());
+            if (name != null && samePath(typeOfArgument(comparison.getLeft()), access))
+                return name;
+            name = typeLiteral(comparison.getLeft());
+            return name != null && samePath(typeOfArgument(comparison.getRight()), access) ? name : null;
+        }
+
+        private static boolean sameType(TypeItem left, TypeItem right)
+        {
+            if (left == right)
+                return true;
+            String leftName = McoreUtil.getTypeName(left);
+            String rightName = McoreUtil.getTypeName(right);
+            return leftName != null && leftName.equalsIgnoreCase(rightName);
+        }
+
+        private static boolean matchesAny(TypeItem item, Set<String> names, Expression access)
+        {
+            String name = McoreUtil.getTypeName(item);
+            String russian = McoreUtil.getTypeNameRu(item);
+            for (String literal : names)
+            {
+                if (literal.equalsIgnoreCase(name) || literal.equalsIgnoreCase(russian))
+                    return true;
+                TypeItem resolved = typeByName(access, literal);
+                if (resolved != null && sameType(item, resolved))
+                    return true;
+            }
+            return false;
         }
 
         /** Тернарный оператор {@code ?(условие, тогда, иначе)} — {@link Invocation} с методом {@code "?"}. */
@@ -3518,36 +3849,6 @@ public final class BslStructureInsertCommentTypes
             return invocation.getParams().size() == 3
                 && invocation.getMethodAccess() instanceof StaticFeatureAccess method
                 && "?".equals(method.getName()); //$NON-NLS-1$
-        }
-
-        /** @param branch ветка {@code Если} либо {@code null} — ветка «Тогда» тернарного оператора */
-        private static List<TypeItem> narrowed(List<TypeItem> types, Expression access,
-            com._1c.g5.v8.dt.bsl.model.Conditional branch, String typeName)
-        {
-            if (!BslDocCommentComputedTypes.isExtendedTypesEnabled(access)
-                || branch != null && reassigned(branch, access))
-                return types;
-            TypeItem type = typeByName(access, typeName);
-            return type == null ? types : List.of(type);
-        }
-
-        /** Имя типа из сравнения {@code ТипЗнч(путь) = Тип("…")} в условии, связанного с корнем только через «И». */
-        private static String typeNameFor(Expression predicate, Expression access)
-        {
-            if (!(predicate instanceof BinaryExpression binary))
-                return null;
-            if (binary.getOperation() == BinaryOperation.AND)
-            {
-                String left = typeNameFor(binary.getLeft(), access);
-                return left != null ? left : typeNameFor(binary.getRight(), access);
-            }
-            if (binary.getOperation() != BinaryOperation.EQ)
-                return null;
-            String name = typeLiteral(binary.getRight());
-            if (name != null && samePath(typeOfArgument(binary.getLeft()), access))
-                return name;
-            name = typeLiteral(binary.getLeft());
-            return name != null && samePath(typeOfArgument(binary.getRight()), access) ? name : null;
         }
 
         /** Присваивание в ветке до обращения: самому пути, его началу или корневой переменной. */
@@ -5192,6 +5493,18 @@ public final class BslStructureInsertCommentTypes
                 if (object instanceof DynamicFeatureAccess access)
                 {
                     result = TypeOfBranchNarrowing.narrow(result, access);
+                    // merge сохраняет штатный тип свойства. У «Ключ» это РегистрСведенийЗапись,
+                    // и он остаётся в строке «Тип:» рядом с ключом записи. Здесь штатная запись вытесняется.
+                    Object replaced = DynamicFeatureAccessComputerHook.correctInformationRegisterKeyType(
+                        result, access.getName());
+                    if (replaced instanceof List<?> corrected && replaced != result)
+                    {
+                        List<TypeItem> types = new ArrayList<>();
+                        for (Object item : corrected)
+                            if (item instanceof TypeItem type)
+                                types.add(type);
+                        result = types;
+                    }
                 }
                 else if (object instanceof StaticFeatureAccess access && sourceVariable(access) != null)
                 {
@@ -5470,6 +5783,11 @@ public final class BslStructureInsertCommentTypes
 
         private List<TypeItem> invocation(Invocation call, Environments environments, List<TypeItem> provided)
         {
+            // Иначе сигнатура Выгрузить (таблица и дерево) сливается с типом из плана,
+            // и список после точки показывает оба родителя.
+            List<TypeItem> planned = BslQueryResultTypes.typesOf(call);
+            if (!planned.isEmpty())
+                return planned;
             List<FeatureEntry> entries = List.of();
             if (call.getMethodAccess() instanceof StaticFeatureAccess access)
                 entries = access.getFeatureEntries();

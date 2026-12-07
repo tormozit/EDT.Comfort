@@ -1,20 +1,26 @@
 package tormozit;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import org.eclipse.jface.dialogs.IPageChangedListener;
 import org.eclipse.jface.dialogs.PageChangedEvent;
+import org.eclipse.jface.text.IDocument;
 import org.eclipse.jface.text.source.ISourceViewer;
 import org.eclipse.jface.text.source.SourceViewer;
 import org.eclipse.jface.util.IPropertyChangeListener;
 import org.eclipse.jface.util.PropertyChangeEvent;
 import org.eclipse.swt.widgets.Display;
 import org.eclipse.swt.widgets.Shell;
+import org.eclipse.ui.IEditorInput;
 import org.eclipse.ui.IEditorPart;
 import org.eclipse.ui.IEditorReference;
+import org.eclipse.ui.INavigationHistory;
+import org.eclipse.ui.INavigationLocation;
 import org.eclipse.ui.IPartListener2;
 import org.eclipse.ui.IWindowListener;
+import org.eclipse.ui.texteditor.IDocumentProvider;
 import org.eclipse.ui.texteditor.ITextEditor;
 import org.eclipse.ui.IWorkbenchPage;
 import org.eclipse.ui.IWorkbenchPart;
@@ -364,14 +370,124 @@ public final class ContentAssistManager
         public void partClosed(IWorkbenchPartReference ref)
         {
             IWorkbenchPart part = ref.getPart(false);
-            if (part instanceof DtGranularEditor<?>)
+            if (part instanceof DtGranularEditor<?> editor)
             {
-                DtGranularEditor<?> editor = (DtGranularEditor<?>) part;
                 IPageChangedListener pl = pageListeners.remove(editor);
                 if (pl != null)
                     editor.removePageChangedListener(pl);
             }
+            if (part != null)
+                releaseEditorHolders(part);
         }
+    }
+
+    /**
+     * Закрытый редактор не должен оставлять модель модуля: релоадер автодополнения
+     * и документ в истории переходов («Назад»).
+     */
+    private static void releaseEditorHolders(IWorkbenchPart part)
+    {
+        List<IDocument> documents = ContentAssistSessionReloader.releaseClosedPart(part);
+        if (documents != null)
+        {
+            for (IDocument document : documents)
+            {
+                // Тот же экземпляр документа у другого открытого редактора — его история остаётся.
+                if (ContentAssistSessionReloader.holdsDocument(document)
+                    || anotherOpenEditorHolds(part, document))
+                    continue;
+                releaseNavigationDocument(document);
+            }
+        }
+        releaseNavigationByInput(part);
+    }
+
+    /**
+     * Запись истории держит {@code fDocument} закрытого редактора. {@code releaseState}
+     * отпускает документ и оставляет саму запись, чтобы «Назад» открыл редактор заново.
+     */
+    static void releaseNavigationDocument(IDocument document)
+    {
+        if (document == null)
+            return;
+        forEachNavigationLocation(location -> {
+            if (Global.getField(location, "fDocument") == document) //$NON-NLS-1$
+                location.releaseState();
+        });
+    }
+
+    /**
+     * Редактор закрыт, а viewer так и не попал в карту релоадеров: запись истории
+     * с тем же входом всё равно держит документ. Чужой открытый редактор не трогаем.
+     */
+    private static void releaseNavigationByInput(IWorkbenchPart part)
+    {
+        if (!(part instanceof IEditorPart editor))
+            return;
+        IEditorInput input = editor.getEditorInput();
+        if (input == null)
+            return;
+        forEachNavigationLocation(location -> {
+            if (!input.equals(location.getInput()))
+                return;
+            Object field = Global.getField(location, "fDocument"); //$NON-NLS-1$
+            if (!(field instanceof IDocument document))
+                return;
+            if (ContentAssistSessionReloader.holdsDocument(document))
+                return;
+            if (anotherOpenEditorHolds(part, document))
+                return;
+            location.releaseState();
+        });
+    }
+
+    private static void forEachNavigationLocation(java.util.function.Consumer<INavigationLocation> action)
+    {
+        if (!PlatformUI.isWorkbenchRunning())
+            return;
+        for (IWorkbenchWindow window : PlatformUI.getWorkbench().getWorkbenchWindows())
+        {
+            for (IWorkbenchPage page : window.getPages())
+            {
+                INavigationHistory history = page.getNavigationHistory();
+                if (history == null)
+                    continue;
+                INavigationLocation[] locations = history.getLocations();
+                if (locations == null)
+                    continue;
+                for (INavigationLocation location : locations)
+                {
+                    if (location != null)
+                        action.accept(location);
+                }
+            }
+        }
+    }
+
+    /** Документ ещё у открытого редактора — историю переходов не трогаем. */
+    static boolean openEditorHolds(IDocument document)
+    {
+        return anotherOpenEditorHolds(null, document);
+    }
+
+    private static boolean anotherOpenEditorHolds(IWorkbenchPart closed, IDocument document)
+    {
+        for (IWorkbenchWindow window : PlatformUI.getWorkbench().getWorkbenchWindows())
+        {
+            for (IWorkbenchPage page : window.getPages())
+            {
+                for (IEditorReference ref : page.getEditorReferences())
+                {
+                    IEditorPart editor = ref.getEditor(false);
+                    if (editor == null || editor == closed || !(editor instanceof ITextEditor text))
+                        continue;
+                    IDocumentProvider provider = text.getDocumentProvider();
+                    if (provider != null && provider.getDocument(text.getEditorInput()) == document)
+                        return true;
+                }
+            }
+        }
+        return false;
     }
 
     private class PageChangeListener implements IPageChangedListener

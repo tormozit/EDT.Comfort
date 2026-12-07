@@ -2105,7 +2105,7 @@ final class BslExpectedTypePremiums
             List<TypeItem> deep = BslStructureInsertCommentTypes.interactiveExpressionTypes(expression,
                 environmentsOf(resource, expression));
             if (!deep.isEmpty())
-                return deep;
+                return BslStructureInsertCommentTypes.withUntypedValueColumn(deep, expression);
         }
         if (expression instanceof StaticFeatureAccess access)
         {
@@ -2120,10 +2120,11 @@ final class BslExpectedTypePremiums
             }
         }
         if (!expression.getTypes().isEmpty())
-            return new ArrayList<>(expression.getTypes());
+            return BslStructureInsertCommentTypes.withUntypedValueColumn(
+                new ArrayList<>(expression.getTypes()), expression);
         List<TypeItem> result = featureTypes(resource, expression, offset);
         if (!result.isEmpty())
-            return result;
+            return BslStructureInsertCommentTypes.withUntypedValueColumn(result, expression);
         // У незавершённого сравнения тип узла может ещё отсутствовать. Как в других
         // читателях типов плагина, запрашиваем его у штатного вычислителя EDT.
         var provider = resource.getResourceServiceProvider();
@@ -2137,7 +2138,7 @@ final class BslExpectedTypePremiums
             if (computed != null)
                 result.addAll(computed);
         }
-        return result;
+        return BslStructureInsertCommentTypes.withUntypedValueColumn(result, expression);
     }
 
     /** Типы переменной выражения {@code expression} в конце её метода (для ключей структуры). */

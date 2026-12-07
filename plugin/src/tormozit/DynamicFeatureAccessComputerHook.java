@@ -296,6 +296,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
      * разбор считает тип найденного члена, а не обращения в тексте, поэтому сужение условием
      * {@code Если ТипЗнч(А.Б) = Тип("Х") Тогда} (#1000) применяется здесь отдельно. Без этого проверка члена после
      * точки не находила {@code А.Б.Член()}, а {@code unknownLeftPart} видел суженный тип и сообщал об ошибке.
+     * Член после вызова ({@code Выгрузить(...).Строки}) берётся из типа вызова в плане, а не из всех
+     * возвратов сигнатуры метода.
      */
     @SuppressWarnings("unchecked")
     private static Object partTypes(Object[] args)
@@ -307,28 +309,50 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 && args[2] instanceof Integer index && index >= 0 && index < parts.size()
                 && parts.get(index) instanceof DynamicFeatureAccess access)
             {
-                var computed = BslStructureInsertCommentTypes.arrayExpressionTypes((java.util.List<TypeItem>)types,
-                    access, null);
+                java.util.List<TypeItem> signature = (java.util.List<TypeItem>)types;
+                if (access.eContainer() instanceof Invocation invocation && invocation.getMethodAccess() == access)
+                {
+                    java.util.List<TypeItem> narrowed = BslQueryResultTypes.typesOf(invocation);
+                    if (!narrowed.isEmpty())
+                        signature = narrowed;
+                }
+                else if (access.getSource() instanceof Invocation source)
+                {
+                    java.util.List<TypeItem> member = BslQueryResultTypes.memberTypes(source, access.getName());
+                    if (!member.isEmpty())
+                        signature = member;
+                }
+                signature = BslQueryResultTypes.narrowIteration(signature, access);
+                var computed = BslStructureInsertCommentTypes.arrayExpressionTypes(signature, access, null);
                 if ("Columns".equalsIgnoreCase(access.getName()) || "Колонки".equalsIgnoreCase(access.getName())) //$NON-NLS-1$ //$NON-NLS-2$
                 {
-                    // Вариант 2 + источник (1): добить синтезированный Колонки, убрать ValueTree и платформенный дубль.
+                    // Коллекция с полями запроса вместо платформенной того же вида.
                     TypeItem synthesizedColumns = BslQueryResultTypes.synthesizedColumnsType(access);
                     java.util.List<TypeItem> comfort = new java.util.ArrayList<>(computed);
                     if (synthesizedColumns != null)
                         comfort.add(synthesizedColumns);
+                    String synthesizedName = synthesizedColumns == null ? null
+                        : com._1c.g5.v8.dt.mcore.util.McoreUtil.getTypeName(synthesizedColumns);
                     comfort.removeIf(item ->
                     {
-                        String n = com._1c.g5.v8.dt.mcore.util.McoreUtil.getTypeName(item);
-                        if (n == null)
+                        if (item == synthesizedColumns)
                             return false;
-                        if ("ValueTreeColumnCollection".equalsIgnoreCase(n)) //$NON-NLS-1$
+                        String n = com._1c.g5.v8.dt.mcore.util.McoreUtil.getTypeName(item);
+                        if (n == null || synthesizedName == null)
+                            return false;
+                        if (synthesizedName.equalsIgnoreCase(n))
                             return true;
-                        return synthesizedColumns != null
-                            && "ValueTableColumnCollection".equalsIgnoreCase(n) //$NON-NLS-1$
-                            && item != synthesizedColumns;
+                        return "ValueTableColumnCollection".equalsIgnoreCase(synthesizedName) //$NON-NLS-1$
+                            && "ValueTreeColumnCollection".equalsIgnoreCase(n) //$NON-NLS-1$
+                            || "ValueTreeColumnCollection".equalsIgnoreCase(synthesizedName) //$NON-NLS-1$
+                            && "ValueTableColumnCollection".equalsIgnoreCase(n); //$NON-NLS-1$
                     });
                     result = comfort;
                 }
+                else if (BslQueryResultTypes.returnsUnloadedRow(access.getName())
+                    && access.eContainer() instanceof Invocation
+                    && BslQueryResultTypes.hasUnloadedRow(computed))
+                    result = BslQueryResultTypes.withRichRow(computed, access.getSource());
                 else
                     result = computed;
             }
@@ -337,15 +361,14 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 && parts.get(index) instanceof com._1c.g5.v8.dt.bsl.model.IndexAccess indexAccess)
             {
                 // Убрать платформенный ValueTable/ValueTableRow и заменить нашим синтезированным (как Новый ТаблицаЗначений).
-                java.util.List<TypeItem> augmented = new java.util.ArrayList<>((java.util.List<TypeItem>)types);
-                TypeItem synthesizedRow = synthesizedValueTableRow(indexAccess,
-                    args.length > 3 && args[3] instanceof com._1c.g5.v8.dt.mcore.util.Environments env ? env : null);
-                if (synthesizedRow != null)
-                    augmented.add(synthesizedRow);
-                result = preferSynthesized(augmented);
+                java.util.List<TypeItem> indexed = (java.util.List<TypeItem>)types;
+                result = preferSynthesized(BslQueryResultTypes.hasUnloadedRow(indexed)
+                    ? new java.util.ArrayList<>(BslQueryResultTypes.withRichRow(indexed, indexAccess.getSource()))
+                    : new java.util.ArrayList<>(indexed));
             }
             if (result instanceof java.util.List<?> list)
                 result = preferSynthesized(new java.util.ArrayList<>((java.util.List<TypeItem>)list));
+            result = correctInformationRegisterKeyType(result, partName(args));
         }
         catch (RuntimeException | LinkageError failure)
         {
@@ -354,42 +377,132 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         return result;
     }
 
-    /** `[0]` → синтезированный `ValueTableRow` нашего `ValueTable`, если есть. */
-    private static TypeItem synthesizedValueTableRow(com._1c.g5.v8.dt.bsl.model.IndexAccess indexAccess,
-        com._1c.g5.v8.dt.mcore.util.Environments environments)
+    /**
+     * Тип члена «Ключ» у формы объекта регистра сведений: штатный контекст кладёт
+     * {@code InformationRegisterRecord}, а нужен ключ записи из того же {@code InformationRegisterTypes}.
+     *
+     * @return тот же список, если замены не было
+     */
+    static Object correctInformationRegisterKeyType(Object result, String memberName)
     {
-        try
+        if (!(result instanceof java.util.List<?> list) || !isKeyMember(memberName))
+            return result;
+        java.util.List<TypeItem> types = new java.util.ArrayList<>();
+        TypeItem record = null;
+        boolean keyPresent = false;
+        for (Object item : list)
         {
-            org.eclipse.emf.ecore.EObject source = indexAccess.getSource();
-            com._1c.g5.v8.dt.bsl.resource.TypesComputer computer = typesComputer(indexAccess);
-            if (source == null || computer == null)
-                return null;
-            java.util.List<TypeItem> left = computer.computeTypes(source,
-                environments != null ? environments : com._1c.g5.v8.dt.mcore.util.Environments.ALL);
-            for (TypeItem item : left)
+            if (!(item instanceof TypeItem type))
+                return result;
+            types.add(type);
+            if (record == null && isInformationRegisterRecord(type))
+                record = type;
+            else if (isInformationRegisterRecordKey(type))
+                keyPresent = true;
+        }
+        if (record == null)
+            return result;
+        TypeItem keyType = keyPresent ? null : recordKeyTypeFromContainer(record);
+        if (!keyPresent && keyType == null)
+            return result;
+        java.util.List<TypeItem> corrected = new java.util.ArrayList<>();
+        boolean added = keyPresent;
+        for (TypeItem type : types)
+        {
+            if (isInformationRegisterRecord(type))
+                continue;
+            if (isInformationRegisterRecordKey(type))
+                added = true;
+            corrected.add(type);
+        }
+        if (!added)
+            corrected.add(keyType);
+        return corrected;
+    }
+
+    /** Подсказка читает типы самого свойства: запись регистра в этом списке заменяется ключом записи. */
+    static Property propertyWithRecordKey(Property property)
+    {
+        if (property == null)
+            return null;
+        Object types = property.getTypes();
+        Object corrected = correctInformationRegisterKeyType(types, property.getName());
+        if (corrected == types)
+            corrected = correctInformationRegisterKeyType(types, property.getNameRu());
+        if (corrected == types || corrected == property.getTypes())
+            return property;
+        Property copy = com._1c.g5.v8.dt.mcore.McoreFactory.eINSTANCE.createProperty();
+        copy.setName(property.getName());
+        copy.setNameRu(property.getNameRu());
+        copy.setReadable(property.isReadable());
+        copy.setWritable(property.isWritable());
+        copy.setCode(property.getCode());
+        var container = com._1c.g5.v8.dt.mcore.McoreFactory.eINSTANCE.createTypeContainerRef();
+        if (corrected instanceof java.util.List<?> correctedTypes)
+            for (Object item : correctedTypes)
+                if (item instanceof TypeItem type)
+                    container.getTypes().add(EcoreUtil.copy(type));
+        copy.setTypeContainer(container);
+        return copy;
+    }
+
+    private static String partName(Object[] args)
+    {
+        if (!(args[1] instanceof java.util.List<?> parts) || !(args[2] instanceof Integer index)
+            || index < 0 || index >= parts.size())
+            return null;
+        Object part = parts.get(index);
+        if (part instanceof DynamicFeatureAccess access)
+            return access.getName();
+        if (part instanceof StaticFeatureAccess access)
+            return access.getName();
+        return null;
+    }
+
+    private static boolean isKeyMember(String name)
+    {
+        return "Key".equalsIgnoreCase(name) || "Ключ".equalsIgnoreCase(name); //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
+    /** Категория {@code InformationRegisterRecord}, включая {@code InformationRegisterRecord.Имя}. */
+    private static boolean isInformationRegisterRecord(TypeItem type)
+    {
+        String name = McoreUtil.getTypeName(type);
+        if (name == null)
+            return false;
+        if (startsWithType(name, "InformationRegisterRecordKey") //$NON-NLS-1$
+            || startsWithType(name, "InformationRegisterRecordSet") //$NON-NLS-1$
+            || startsWithType(name, "InformationRegisterRecordManager")) //$NON-NLS-1$
+            return false;
+        return startsWithType(name, "InformationRegisterRecord"); //$NON-NLS-1$
+    }
+
+    private static boolean isInformationRegisterRecordKey(TypeItem type)
+    {
+        String name = McoreUtil.getTypeName(type);
+        return startsWithType(name, "InformationRegisterRecordKey"); //$NON-NLS-1$
+    }
+
+    private static boolean startsWithType(String name, String category)
+    {
+        return name != null && (name.equalsIgnoreCase(category)
+            || name.regionMatches(true, 0, category + ".", 0, category.length() + 1)); //$NON-NLS-1$
+    }
+
+    /** Ключ записи лежит рядом с типом записи в {@code InformationRegisterTypes}. */
+    private static TypeItem recordKeyTypeFromContainer(TypeItem recordType)
+    {
+        EObject current = recordType;
+        while (current != null)
+        {
+            if (current instanceof com._1c.g5.v8.dt.metadata.mdtype.InformationRegisterTypes registerTypes)
             {
-                if (item instanceof Type type && !type.eIsProxy()
-                    && "ValueTable".equalsIgnoreCase(com._1c.g5.v8.dt.mcore.util.McoreUtil.getTypeName(item)))
-                {
-                    // предпочитаем синтезированный (больше свойств/колонок)
-                    TypeItem best = type;
-                    for (TypeItem other : left)
-                        if (other instanceof Type o && !o.eIsProxy()
-                            && "ValueTable".equalsIgnoreCase(com._1c.g5.v8.dt.mcore.util.McoreUtil.getTypeName(other))
-                            && propCount(o) > propCount(best))
-                            best = other;
-                    Type bestType = (Type) best;
-                    if (bestType.getCollectionElementTypes() != null
-                        && !bestType.getCollectionElementTypes().allTypes().isEmpty())
-                        return bestType.getCollectionElementTypes().allTypes().get(0);
-                }
+                com._1c.g5.v8.dt.metadata.mdtype.MdRecordKeyType keyType = registerTypes.getRecordKeyType();
+                return keyType == null ? null : keyType.getType();
             }
-            return null;
+            current = current.eContainer();
         }
-        catch (RuntimeException | LinkageError failure)
-        {
-            return null;
-        }
+        return null;
     }
 
     private static int propCount(TypeItem item)
@@ -647,6 +760,20 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                     Environments converted = owner.environments();
                     if (converted != null && !converted.isEmpty())
                         return converted;
+                }
+                // НомерСтроки строки табличной части копируется на ДанныеФормыЭлементКоллекции
+                // вместе с окружением СтрокаТабличнойЧасти: тонкого клиента там нет, хотя у данных
+                // формы свойство доступно. Проверки берут окружение типа данных формы (#1161).
+                if (result instanceof Environments environments && args[1] instanceof Property property
+                    && property.getCode() == 3005 && "LineNumber".equals(property.getName()) //$NON-NLS-1$
+                    && property.eContainer() instanceof com._1c.g5.v8.dt.mcore.ContextDef context
+                    && context.eContainer() instanceof Type owner
+                    && "FormDataCollectionItem".equals(owner.getName())) //$NON-NLS-1$
+                {
+                    Environments ownerEnvironments = owner.environments();
+                    if (ownerEnvironments != null && !ownerEnvironments.isEmpty()
+                        && !environments.containsAll(ownerEnvironments))
+                        return ownerEnvironments;
                 }
                 if (result instanceof Environments environments && args[1] instanceof Property property
                     && property.eContainer() instanceof com._1c.g5.v8.dt.mcore.ContextDef context

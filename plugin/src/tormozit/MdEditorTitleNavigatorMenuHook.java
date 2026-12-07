@@ -74,6 +74,7 @@ import com._1c.g5.v8.dt.metadata.mdclass.BasicForm;
 import com._1c.g5.v8.dt.metadata.mdclass.BasicTemplate;
 import com._1c.g5.v8.dt.metadata.mdclass.Configuration;
 import com._1c.g5.v8.dt.metadata.mdclass.MdObject;
+import com._1c.g5.v8.dt.metadata.mdclass.Subsystem;
 
 /**
  * Имя объекта метаданных в заголовке страницы редактора ({@link DtGranularEditor})
@@ -97,7 +98,9 @@ import com._1c.g5.v8.dt.metadata.mdclass.MdObject;
  * — то есть имя самого объекта, а не тип и не название текущей страницы. Поэтому
  * положение ссылки не зависит от того, какая страница открыта. В редакторе формы или
  * макета то же для имени объекта-владельца ({@code Справочник.Валюты.Форма.…} —
- * кликабельны и {@code Валюты}, и имя формы).
+ * кликабельны и {@code Валюты}, и имя формы). В редакторе вложенной подсистемы
+ * то же для каждой родительской подсистемы
+ * ({@code Подсистема.Продажи.Подсистема.Заказы} — кликабельны и {@code Продажи}, и {@code Заказы}).
  *
  * <p>Меню — не копия, а само меню навигатора: панель «Навигатор» делается активной частью,
  * объект выделяется в дереве ({@code selectReveal}), затем показывается {@link Menu} дерева.
@@ -720,8 +723,8 @@ public final class MdEditorTitleNavigatorMenuHook implements IStartup
     // =========================================================================
 
     /**
-     * Оформляет имя объекта (и владельца формы/макета) в заголовке как гиперссылку
-     * и открывает по щелчку меню навигатора.
+     * Оформляет имя объекта, владельца формы/макета и родительских подсистем в заголовке
+     * как гиперссылку и открывает по щелчку меню навигатора.
      */
     private static final class TitleObjectLink
     {
@@ -735,7 +738,7 @@ public final class MdEditorTitleNavigatorMenuHook implements IStartup
         /** Объект редактора — источник полного имени для {@link #formatPageTitle}. */
         private final MdObject mdObject;
 
-        /** Ссылки в заголовке: объект редактора и, если есть, его владелец. */
+        /** Ссылки в заголовке: объект редактора, его владелец и родительские подсистемы. */
         private final LinkedName[] names;
 
         /** Нажатие левой кнопки пришлось на имя — ждём отпускания на том же имени. */
@@ -786,10 +789,24 @@ public final class MdEditorTitleNavigatorMenuHook implements IStartup
 
         private static LinkedName[] linkedNames(MdObject mdObject, IEditorPart editor)
         {
+            List<LinkedName> links = new ArrayList<>();
+            for (MdObject parent : ancestorSubsystems(mdObject, editor))
+                links.add(new LinkedName(parent, true));
             MdObject owner = findOwnerMdObject(mdObject, editor);
-            if (owner == null || owner == mdObject)
-                return new LinkedName[] { new LinkedName(mdObject, false) };
-            return new LinkedName[] { new LinkedName(owner, true), new LinkedName(mdObject, false) };
+            if (owner != null && owner != mdObject && !alreadyLinked(links, owner))
+                links.add(new LinkedName(owner, true));
+            links.add(new LinkedName(mdObject, false));
+            return links.toArray(LinkedName[]::new);
+        }
+
+        private static boolean alreadyLinked(List<LinkedName> links, MdObject mdObject)
+        {
+            for (LinkedName link : links)
+            {
+                if (link.mdObject == mdObject)
+                    return true;
+            }
+            return false;
         }
 
         /**
@@ -890,9 +907,11 @@ public final class MdEditorTitleNavigatorMenuHook implements IStartup
         }
 
         /**
-         * Имя редактируемого объекта — самое правое вхождение (оно ближе к концу пути),
-         * владелец — самое левое, не пересекающееся с уже занятым диапазоном. Так два
-         * одинаковых имени (форма названа как справочник) попадают на разные сегменты.
+         * Имя редактируемого объекта — самое правое вхождение (оно ближе к концу пути).
+         * Владелец и родительские подсистемы — слева направо, каждое следующее имя не
+         * пересекает уже занятый диапазон. Так два одинаковых имени (форма названа как
+         * справочник, вложенная подсистема названа как родитель) попадают на разные сегменты.
+         * Сегмент имени проекта в начале заголовка пропускается.
          */
         private void locateNames(String title)
         {
@@ -901,26 +920,31 @@ public final class MdEditorTitleNavigatorMenuHook implements IStartup
                 name.start = -1;
                 name.length = 0;
             }
-            for (LinkedName name : names)
-            {
-                if (!name.owner)
-                {
-                    name.start = findNameStart(title, name.mdObject.getName(), true, -1, 0);
-                    name.length = name.start < 0 ? 0 : name.mdObject.getName().length();
-                    break;
-                }
-            }
+            int searchFrom = titleSearchFrom(title);
             LinkedName self = selfName();
-            int occupiedStart = self == null ? -1 : self.start;
-            int occupiedLength = self == null ? 0 : self.length;
+            if (self != null)
+            {
+                String objectName = self.mdObject.getName();
+                self.start = findNameStart(title, objectName, true, searchFrom);
+                self.length = self.start < 0 || objectName == null ? 0 : objectName.length();
+            }
             for (LinkedName name : names)
             {
                 if (!name.owner)
                     continue;
-                name.start = findNameStart(title, name.mdObject.getName(), false,
-                    occupiedStart, occupiedLength);
-                name.length = name.start < 0 ? 0 : name.mdObject.getName().length();
+                String objectName = name.mdObject.getName();
+                name.start = findNameStart(title, objectName, false, searchFrom);
+                name.length = name.start < 0 || objectName == null ? 0 : objectName.length();
             }
+        }
+
+        /** Длина префикса «ИмяПроекта.» в начале уже отформатированного заголовка. */
+        private int titleSearchFrom(String title)
+        {
+            String prefix = projectNamePrefix(editor);
+            if (prefix.isEmpty() || title == null || !title.startsWith(prefix))
+                return 0;
+            return prefix.length();
         }
 
         private LinkedName selfName()
@@ -938,16 +962,15 @@ public final class MdEditorTitleNavigatorMenuHook implements IStartup
          * не должны быть частью имени — иначе «Валюты» нашлось бы внутри «ВалютыСписок».
          *
          * @param last {@code true} — последнее подходящее вхождение, {@code false} — первое
-         * @param skipStart занятый диапазон, который нельзя пересечь; {@code -1} — нет
+         * @param searchFrom с этого смещения (префикс проекта не кликабелен)
          * @return {@code -1}, если такого сегмента нет
          */
-        private static int findNameStart(String title, String name, boolean last,
-            int skipStart, int skipLength)
+        private int findNameStart(String title, String name, boolean last, int searchFrom)
         {
             if (title == null || name == null || name.isEmpty())
                 return -1;
 
-            int from = 0;
+            int from = Math.max(0, searchFrom);
             int found = -1;
             while (true)
             {
@@ -958,9 +981,7 @@ public final class MdEditorTitleNavigatorMenuHook implements IStartup
                 boolean leftFree = index == 0 || !isNameChar(title.charAt(index - 1));
                 int after = index + name.length();
                 boolean rightFree = after >= title.length() || !isNameChar(title.charAt(after));
-                boolean overlapsSkip = skipLength > 0 && skipStart >= 0
-                    && index < skipStart + skipLength && after > skipStart;
-                if (leftFree && rightFree && !overlapsSkip)
+                if (leftFree && rightFree && !overlapsAssigned(index, name.length()))
                 {
                     if (!last)
                         return index;
@@ -969,6 +990,18 @@ public final class MdEditorTitleNavigatorMenuHook implements IStartup
 
                 from = index + 1;
             }
+        }
+
+        private boolean overlapsAssigned(int index, int length)
+        {
+            int after = index + length;
+            for (LinkedName name : names)
+            {
+                if (name.start >= 0 && name.length > 0
+                    && index < name.start + name.length && after > name.start)
+                    return true;
+            }
+            return false;
         }
 
         private static boolean isNameChar(char c)
@@ -1345,6 +1378,89 @@ public final class MdEditorTitleNavigatorMenuHook implements IStartup
         }
 
         /**
+         * Родительские подсистемы вложенной подсистемы, снаружи внутрь.
+         * Подчинённая подсистема — отдельный объект верхнего уровня BM, контейнером
+         * родителя не является: цепочка берётся из полного имени
+         * ({@code Подсистема.Продажи.Подсистема.Заказы} → {@code Подсистема.Продажи}),
+         * а если имя не разрешается — из {@link Subsystem#getParentSubsystem()}.
+         */
+        private static List<MdObject> ancestorSubsystems(MdObject child, IEditorPart editor)
+        {
+            if (!(child instanceof Subsystem subsystem))
+                return List.of();
+
+            List<MdObject> nearestFirst = parentsViaFullName(child, editor);
+            if (nearestFirst.isEmpty())
+                nearestFirst = parentsViaReference(subsystem);
+            Collections.reverse(nearestFirst);
+            return nearestFirst;
+        }
+
+        /**
+         * Ближайший родитель первым:
+         * {@code Подсистема.А.Подсистема.Б.Подсистема.В} → Б, затем А.
+         */
+        private static List<MdObject> parentsViaFullName(MdObject child, IEditorPart editor)
+        {
+            List<MdObject> nearestFirst = new ArrayList<>();
+            String parentName = parentSubsystemFullName(GetRef.eObjectToFullName(child));
+            while (parentName != null)
+            {
+                MdObject resolved = resolveMdObjectByFullName(parentName, editor);
+                if (resolved == null)
+                    break;
+                nearestFirst.add(resolved);
+                parentName = parentSubsystemFullName(parentName);
+            }
+            return nearestFirst;
+        }
+
+        /** Ближайший родитель первым. Обрыв при цикле и после 32 уровней. */
+        private static List<MdObject> parentsViaReference(Subsystem subsystem)
+        {
+            List<MdObject> nearestFirst = new ArrayList<>();
+            try
+            {
+                Subsystem parent = subsystem.getParentSubsystem();
+                for (int guard = 0; parent != null && guard < 32; guard++)
+                {
+                    if (parent == subsystem || nearestFirst.contains(parent))
+                        break;
+                    String name = parent.getName();
+                    if (name != null && !name.isEmpty())
+                        nearestFirst.add(parent);
+                    parent = parent.getParentSubsystem();
+                }
+            }
+            catch (RuntimeException e)
+            {
+                Global.logError(TAG, "parent subsystem", e); //$NON-NLS-1$
+            }
+            return nearestFirst;
+        }
+
+        /**
+         * Полное имя родительской подсистемы.
+         * {@code Подсистема.Продажи.Подсистема.Заказы} → {@code Подсистема.Продажи}.
+         * У подсистемы верхнего уровня родителя-подсистемы нет — {@code null}.
+         */
+        private static String parentSubsystemFullName(String fullName)
+        {
+            if (fullName == null || fullName.isEmpty())
+                return null;
+            int nameDot = fullName.lastIndexOf('.');
+            if (nameDot <= 0)
+                return null;
+            int typeDot = fullName.lastIndexOf('.', nameDot - 1);
+            if (typeDot < 0)
+                return null;
+            String type = fullName.substring(typeDot + 1, nameDot);
+            if (!"Подсистема".equals(type)) //$NON-NLS-1$
+                return null;
+            return fullName.substring(0, typeDot);
+        }
+
+        /**
          * Владелец формы или макета — объект метаданных, в котором они лежат
          * ({@code Справочник.Валюты} для {@code Справочник.Валюты.Форма.ФормаСписка}).
          * Общие форма и макет принадлежат конфигурации — для них {@code null}.
@@ -1392,8 +1508,12 @@ public final class MdEditorTitleNavigatorMenuHook implements IStartup
 
         private static MdObject resolveOwnerByFullName(MdObject child, IEditorPart editor)
         {
-            String ownerName = ownerFullName(GetRef.eObjectToFullName(child));
-            if (ownerName == null)
+            return resolveMdObjectByFullName(ownerFullName(GetRef.eObjectToFullName(child)), editor);
+        }
+
+        private static MdObject resolveMdObjectByFullName(String fullName, IEditorPart editor)
+        {
+            if (fullName == null)
                 return null;
             try
             {
@@ -1402,14 +1522,14 @@ public final class MdEditorTitleNavigatorMenuHook implements IStartup
                 IV8Project v8Project = project == null || projectManager == null
                     ? null : projectManager.getProject(project);
                 if (v8Project != null
-                    && GoToDefinition.resolveEObjectByQualifiedName(ownerName, v8Project) instanceof MdObject resolved)
+                    && GoToDefinition.resolveEObjectByQualifiedName(fullName, v8Project) instanceof MdObject resolved)
                 {
                     return resolved;
                 }
             }
             catch (Exception e)
             {
-                Global.logError(TAG, "resolve owner MdObject", e); //$NON-NLS-1$
+                Global.logError(TAG, "resolve MdObject " + fullName, e); //$NON-NLS-1$
             }
             return null;
         }
