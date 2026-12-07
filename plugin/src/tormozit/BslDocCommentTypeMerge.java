@@ -1063,6 +1063,22 @@ public final class BslDocCommentTypeMerge
         // Проверка «Для каждого» идёт по Type.isIterable(): объединение коллекции с не-коллекцией она
         // пропускает, если коллекция есть хотя бы одна альтернатива, — как для составного типа EDT.
         extended.setIterable(contexts.stream().anyMatch(Type::isIterable));
+        // Типы элементов объединения: иначе итератор «Для каждого» получает элементы только от
+        // не-объединённых типов, а объединённые варианты коллекции теряются (TypeSystemUtil).
+        LinkedHashSet<com._1c.g5.v8.dt.mcore.TypeItem> elementTypes = new LinkedHashSet<>();
+        for (Type type : contexts)
+        {
+            com._1c.g5.v8.dt.mcore.TypeContainer container = type.getCollectionElementTypes();
+            if (container != null)
+                elementTypes.addAll(container.allTypes());
+        }
+        if (!elementTypes.isEmpty())
+        {
+            com._1c.g5.v8.dt.mcore.TypeContainerDef elements =
+                com._1c.g5.v8.dt.mcore.McoreFactory.eINSTANCE.createTypeContainerDef();
+            elements.getTypes().addAll(elementTypes);
+            extended.setCollectionElementTypes(elements);
+        }
         // Штатная проверка EDT запрещает обмен, если хотя бы один вариант непередаваем.
         extended.setExchangeWithServer(contexts.stream().allMatch(Type::isExchangeWithServer));
         ContextDefWithRefItem ctx = McoreFactory.eINSTANCE.createContextDefWithRefItem();
