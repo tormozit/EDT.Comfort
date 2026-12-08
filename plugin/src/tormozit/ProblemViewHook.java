@@ -241,6 +241,11 @@ public final class ProblemViewHook implements IStartup
     private static final Map<IViewPart, String> comfortAppliedScope = new WeakHashMap<>();
     /** Проект, под который наложена область (для сверки со сменой активного проекта). */
     private static final Map<IViewPart, IProject> comfortAppliedProject = new WeakHashMap<>();
+    /**
+     * Панель показывает весь проект: область «Отобранное в навигаторе» и «Активный набор»
+     * не возвращают сужение, пока пользователь сам не сменит область или не закроет панель.
+     */
+    private static volatile boolean holdProjectScope;
     /** Штатные имена панели по {@code MPart} / {@code MPartDescriptor} — см. {@link #stockLabel}. */
     private static final Map<Object, String> stockLabels = new WeakHashMap<>();
     /** Окна, где уже стоит слушатель частей: активация окна (закрытие каждого всплывающего окна) не добавляет новый. */
@@ -585,6 +590,72 @@ public final class ProblemViewHook implements IStartup
         {
             ToastNotification.show("Найти проблемы", "Не удалось установить отбор: " + e.getMessage(), 8_000); //$NON-NLS-1$ //$NON-NLS-2$
         }
+    }
+
+    /**
+     * Панель «Проблемы конфигурации» по проекту: отбор по проверке и поиск по подстроке.
+     * Область — весь проект, чтобы проблемы других модулей не скрывал «Текущий объект».
+     */
+    static void showForCheckAndText(CheckUid uid, IProject project, String text)
+    {
+        if (uid == null || project == null)
+            return;
+        Display display = Display.getDefault();
+        // Мастер выделяет созданный модуль в следующих asyncExec — область ставим после этого.
+        display.asyncExec(() -> display.asyncExec(() ->
+        {
+            holdProjectScope = true;
+            showForCheck(uid, project);
+            IWorkbenchWindow window = PlatformUI.getWorkbench().getActiveWorkbenchWindow();
+            IWorkbenchPage page = window != null ? window.getActivePage() : null;
+            IViewPart view = page != null ? page.findView(ProblemViewMarkers.PROBLEM_VIEW_ID) : null;
+            if (view == null)
+            {
+                holdProjectScope = false;
+                return;
+            }
+            widenScopeToProject(view, project);
+            try
+            {
+                UpdateWaitIndicator.setCheckCode(view, uid);
+            }
+            catch (RuntimeException e)
+            {
+                ToastNotification.show("Новый общий модуль", //$NON-NLS-1$
+                    "Не удалось установить отбор: " + e.getMessage(), 8_000); //$NON-NLS-1$
+            }
+            applyProblemSearch(view, text);
+        }));
+    }
+
+    /** Область «Текущий проект» для {@code project}. «Показывать все» не трогает — оно шире. */
+    private static void widenScopeToProject(IViewPart view, IProject project)
+    {
+        ClassLoader loader = view.getClass().getClassLoader();
+        Object filters = problemFilters(loader);
+        if (filters == null)
+            return;
+        if (Boolean.TRUE.equals(Global.invoke(filters, "isShowAll"))) //$NON-NLS-1$
+            return;
+        Object selection = newProjectScopeSelection(loader, project);
+        if (selection != null)
+            Global.setField(view, "scopeSelection", selection); //$NON-NLS-1$
+        forceComfortScope(filters, loader, SCOPE_CURRENT_PROJECT);
+        Global.invoke(filters, "update"); //$NON-NLS-1$
+    }
+
+    private static void applyProblemSearch(IViewPart view, String text)
+    {
+        if (text == null || text.isBlank())
+            return;
+        TreeViewer viewer = view.getAdapter(TreeViewer.class);
+        if (viewer != null && viewer.getTree() != null && !viewer.getTree().isDisposed())
+        {
+            SearchBox search = UpdateWaitIndicator.findProblemSearchBox(viewer.getTree().getParent());
+            if (search != null && !search.isDisposed())
+                search.setText(text);
+        }
+        Global.invokeVoid(view, "search", text); //$NON-NLS-1$
     }
 
     /**
@@ -3616,6 +3687,7 @@ public final class ProblemViewHook implements IStartup
                 comfortSyntheticSelection.remove(view);
                 comfortAppliedScope.remove(view);
                 comfortAppliedProject.remove(view);
+                holdProjectScope = false;
             });
         }
 
@@ -3645,7 +3717,11 @@ public final class ProblemViewHook implements IStartup
             Debug.log("installComfortGlobalListeners: " + e); //$NON-NLS-1$
         }
         ProblemViewComfortScope.addListener(
-            () -> Display.getDefault().asyncExec(ProblemViewHook::rebuildComfortScopeEverywhere));
+            () -> Display.getDefault().asyncExec(() ->
+            {
+                holdProjectScope = false;
+                rebuildComfortScopeEverywhere();
+            }));
 
         // Выбор штатного радио «Области возникновения» (в диалоге его перехватывает
         // ProblemFiltersDialogHook, а вот пулдаун/меню панели идут прямо через команду)
@@ -3660,13 +3736,18 @@ public final class ProblemViewHook implements IStartup
                 {
                     if (NATIVE_SCOPE_COMMAND_ID.equals(commandId))
                     {
+                        holdProjectScope = false;
                         ProblemViewComfortScope.setMode(ProblemViewComfortScope.Mode.NONE);
                     }
                     else if (NAVIGATOR_SUBSYSTEMS_FILTER_COMMAND_ID.equals(commandId)
                         && ProblemViewComfortScope.mode() == ProblemViewComfortScope.Mode.NAVIGATOR)
                     {
                         // Фильтр по подсистемам в навигаторе применяется асинхронно.
-                        Display.getDefault().timerExec(400, ProblemViewHook::rebuildComfortScopeEverywhere);
+                        Display.getDefault().timerExec(400, () ->
+                        {
+                            holdProjectScope = false;
+                            rebuildComfortScopeEverywhere();
+                        });
                     }
                 }
 
@@ -3716,7 +3797,7 @@ public final class ProblemViewHook implements IStartup
      */
     private static void applyComfortScope(IViewPart view, Object filters, ClassLoader loader)
     {
-        if (view.getSite() == null)
+        if (holdProjectScope || view.getSite() == null)
             return;
         ProblemViewComfortScope.Mode mode = ProblemViewComfortScope.mode();
         if (mode == ProblemViewComfortScope.Mode.NONE || !ComfortSettings.isReplaceListFiltersEnabled())
@@ -3852,6 +3933,8 @@ public final class ProblemViewHook implements IStartup
      */
     private static void reassertComfortScope(IViewPart view, Object filters, ClassLoader loader)
     {
+        if (holdProjectScope)
+            return;
         if (view.getSite() == null || ProblemViewComfortScope.mode() == ProblemViewComfortScope.Mode.NONE
             || !ComfortSettings.isReplaceListFiltersEnabled())
         {

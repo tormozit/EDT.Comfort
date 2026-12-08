@@ -2952,6 +2952,7 @@ public class CompareConfigMenuHook implements IStartup
         private boolean addedRightStyle;
         private volatile boolean stale;
         private volatile boolean disposed;
+        private long lastOpenNoticeAt;
         private Button blockedMergeButton;
         private MergeBlockTooltip mergeBlockTooltip;
         private boolean previousMergeEnabled;
@@ -3015,7 +3016,10 @@ public class CompareConfigMenuHook implements IStartup
                             break;
                         case "mergeSettingsClicked":
                             if (support.blocked(arguments[1]))
+                            {
+                                support.notifyOpenBlocked();
                                 return null;
+                            }
                             break;
                         default:
                             break;
@@ -3106,6 +3110,14 @@ public class CompareConfigMenuHook implements IStartup
             return control.getData(KEY) instanceof ComparisonRefresh refresh && refresh.blocked(element);
         }
 
+        static void notifyOpenBlocked(IEditorPart editor)
+        {
+            AbstractTreeViewer viewer = getTreeViewerFromEditor(editor);
+            if (viewer != null && !viewer.getControl().isDisposed()
+                && viewer.getControl().getData(KEY) instanceof ComparisonRefresh refresh)
+                refresh.notifyOpenBlocked();
+        }
+
         static boolean blocksMark(Control control, Object element)
         {
             if (!(control.getData(KEY) instanceof ComparisonRefresh refresh) || !refresh.blocked(element))
@@ -3116,8 +3128,23 @@ public class CompareConfigMenuHook implements IStartup
 
         private void notifyMarkBlocked()
         {
+            notifyBlocked("Чтобы изменить эти пометки, нажмите «Обновить» в командной панели.");
+        }
+
+        /** Двойной щелчок по методу и щелчок по шестерёнке не открывают диалог. */
+        private void notifyOpenBlocked()
+        {
+            long now = System.currentTimeMillis();
+            if (now - lastOpenNoticeAt < 700)
+                return;
+            lastOpenNoticeAt = now;
+            notifyBlocked("Чтобы открыть эти настройки, нажмите «Обновить» в командной панели.");
+        }
+
+        private void notifyBlocked(String whenStale)
+        {
             ToastNotification.show(TITLE, updating ? "Дождитесь окончания пересчёта сравнения."
-                : "Сравнение устарело. Чтобы изменить эти пометки, нажмите «Обновить» в командной панели.");
+                : "Сравнение устарело. " + whenStale);
         }
 
         @Override
@@ -9538,7 +9565,10 @@ public class CompareConfigMenuHook implements IStartup
         private static void openMergeSettings(IEditorPart editor, IPartialModelNode node, Shell shell)
         {
             if (ComparisonRefresh.blocks(editor, node))
+            {
+                ComparisonRefresh.notifyOpenBlocked(editor);
                 return;
+            }
             Object artifacts = resolveComparisonArtifacts(editor, node);
             if (artifacts == null)
                 return;

@@ -665,6 +665,73 @@ public final class ComfortCheckRecompute
         job.schedule();
     }
 
+    /**
+     * Перепроверяет текст указанных модулей только переданными проверками обычной сложности.
+     * Вызывающий поток блокируется до конца расчёта. После успешного завершения
+     * {@code onComplete} выполняется в потоке интерфейса.
+     * <p>
+     * Полная перепроверка здесь не ставится: при ней языковой сегмент считает все свои проверки,
+     * а не переданный набор. Проверка встаёт в текущий конвейер и не ждёт, пока он освободится.
+     *
+     * @return {@code false}, если проверку не удалось запланировать или она не завершилась
+     */
+    public static boolean recomputeModuleChecks(IProject project, Collection<IFile> moduleFiles,
+        Set<String> checkIds, Runnable onComplete)
+    {
+        if (project == null || !project.isAccessible() || moduleFiles == null || moduleFiles.isEmpty()
+            || checkIds == null || checkIds.isEmpty())
+            return false;
+        IDerivedDataManagerProvider provider = Global.getOsgiService(IDerivedDataManagerProvider.class);
+        IDerivedDataManager manager = provider != null ? provider.get(project) : null;
+        if (manager == null)
+            return false;
+        List<IFile> files = new ArrayList<>();
+        for (IFile file : moduleFiles)
+            if (file != null && file.isAccessible())
+                files.add(file);
+        if (files.isEmpty())
+            return false;
+        // Ручной запуск не должен глушиться режимом «Отключить массовые проверки».
+        MassiveChecksExemptionHook.openManualWindow(project);
+        int[] marked = { 0 };
+        boolean scheduled = manager.updateDerivedData((session, model) ->
+        {
+            for (IFile moduleFile : files)
+                if (markLanguageSelectedChecks(session, moduleFile, L_CHECKS_SEGMENT, checkIds))
+                    marked[0]++;
+        }, 0L, "comfort-common-module-assign"); //$NON-NLS-1$
+        if (!scheduled || marked[0] == 0)
+            return false;
+        long deadline = System.currentTimeMillis() + PROJECT_WAIT_TIMEOUT_MS;
+        try
+        {
+            while (true)
+            {
+                MassiveChecksExemptionHook.openManualWindow(project);
+                if (System.currentTimeMillis() > deadline)
+                    return false;
+                if (!manager.waitAllComputations(WAIT_COMPLETION_TIMEOUT_MS))
+                    continue;
+                // Следующая пачка может стартовать сразу после затишья.
+                Thread.sleep(SETTLE_PAUSE_MS);
+                if (manager.isIdle())
+                    break;
+            }
+        }
+        catch (InterruptedException e)
+        {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        if (onComplete != null)
+        {
+            Display display = Display.getDefault();
+            if (display != null && !display.isDisposed())
+                display.asyncExec(onComplete);
+        }
+        return true;
+    }
+
     private static void recomputeObjectsBody(IProject project, Collection<? extends EObject> objects)
     {
         if (project == null || objects == null || objects.isEmpty())
@@ -1123,6 +1190,47 @@ public final class ComfortCheckRecompute
             return markContextFullRebuild(session.getObjectContext(bmObject, segmentId), checkIds);
         }
         catch (Exception e)
+        {
+            return false;
+        }
+    }
+
+    /**
+     * Помечает языковой контекст модуля только переданными проверками.
+     * {@code setFullRebuild(false)} обязателен: при полной перепроверке сегмент выполняет
+     * все свои проверки и игнорирует набор идентификаторов.
+     *
+     * @return {@code true}, если контекст успешно помечен
+     */
+    private static boolean markLanguageSelectedChecks(IContextCollectingSession session, IFile moduleFile,
+        String segmentId, Set<String> checkIds)
+    {
+        try
+        {
+            Class<?> contextClass = languageContextClass();
+            if (contextClass == null)
+                return false;
+            String objectId =
+                URI.createPlatformResourceURI(moduleFile.getFullPath().toString(), true).toPlatformString(false);
+            Method method = IContextCollectingSession.class.getMethod("getTypedObjectContext", //$NON-NLS-1$
+                Object.class, EClass.class, String.class, Class.class);
+            Object ctx = method.invoke(session, objectId, BslPackage.Literals.MODULE, segmentId, contextClass);
+            if (ctx == null)
+                return false;
+            if (ctx instanceof IObjectDerivedDataContext typed)
+            {
+                typed.setInactive(false);
+                typed.setFullRebuild(false);
+            }
+            else
+            {
+                ctx.getClass().getMethod("setInactive", boolean.class).invoke(ctx, Boolean.FALSE); //$NON-NLS-1$
+                ctx.getClass().getMethod("setFullRebuild", boolean.class).invoke(ctx, Boolean.FALSE); //$NON-NLS-1$
+            }
+            ctx.getClass().getMethod("addCheckIds", Set.class).invoke(ctx, checkIds); //$NON-NLS-1$
+            return true;
+        }
+        catch (Exception ignored)
         {
             return false;
         }
