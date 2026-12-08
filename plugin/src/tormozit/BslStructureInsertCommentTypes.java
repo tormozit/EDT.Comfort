@@ -3573,6 +3573,9 @@ public final class BslStructureInsertCommentTypes
      * присоединённых файлов, и так в подсказке при наведении и в разделе возврата «см.».
      * Одинаковым считается тот же объект, та же ссылка-заглушка или то же имя у типа без
      * выведенных свойств и пути свойства. Типы с таким контекстом сравниваются по экземпляру.
+     * У коллекции в ключ входят типы элементов: два «Массив» с разным составом — разные типы.
+     * Иначе проверка пересечения параметра видит только первый «Массив из …» со второй строки
+     * комментария.
      */
     private static void dropRepeatedTypes(List<TypeItem> types)
     {
@@ -3591,6 +3594,17 @@ public final class BslStructureInsertCommentTypes
 
     private static Object sameTypeKey(TypeItem item)
     {
+        return sameTypeKey(item, null);
+    }
+
+    private static Object sameTypeKey(TypeItem item, List<TypeItem> stack)
+    {
+        if (item == null)
+            return null;
+        if (stack != null)
+            for (TypeItem seen : stack)
+                if (seen == item)
+                    return new IdentityKey(item);
         if (item.eIsProxy())
             return ((org.eclipse.emf.ecore.InternalEObject)item).eProxyURI();
         String name = McoreUtil.getTypeName(item);
@@ -3605,7 +3619,39 @@ public final class BslStructureInsertCommentTypes
             || item instanceof Type type && type.getContextDef() != null
             && type.getContextDef().getProperties().stream().anyMatch(DerivedProperty.class::isInstance))
             return new IdentityKey(item);
+        if (item instanceof Type collection)
+        {
+            TypeContainer elements = collection.getCollectionElementTypes();
+            if (elements != null && elements.allTypes() != null && !elements.allTypes().isEmpty())
+            {
+                List<TypeItem> next = stack == null ? new ArrayList<>() : stack;
+                next.add(item);
+                try
+                {
+                    List<Object> nested = new ArrayList<>(elements.allTypes().size());
+                    for (TypeItem element : elements.allTypes())
+                        nested.add(sameTypeKey(element, next));
+                    return new CollectionTypeKey(name, nested);
+                }
+                finally
+                {
+                    next.remove(next.size() - 1);
+                }
+            }
+        }
         return name;
+    }
+
+    /**
+     * Ключ коллекции: имя плюс типы элементов. Два «Массив» с одним составом схлопываются,
+     * с разным — остаются оба.
+     */
+    private record CollectionTypeKey(String name, List<Object> elements)
+    {
+        CollectionTypeKey
+        {
+            elements = java.util.Collections.unmodifiableList(new ArrayList<>(elements));
+        }
     }
 
     /** Ключ по ссылке на объект: {@code TypeItem} может переопределять {@code equals}. */
