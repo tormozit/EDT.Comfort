@@ -103,6 +103,8 @@ import com._1c.g5.v8.dt.bsl.typesystem.ValueTableDynamicContextDefProvider;
 import com._1c.g5.v8.dt.bsl.typesystem.ValueTreeDynamicContextDefProvider;
 import com._1c.g5.v8.dt.bsl.typesystem.util.TypeSystemUtil;
 import com._1c.g5.v8.dt.core.platform.IBmModelManager;
+import com._1c.g5.v8.dt.core.platform.IConfigurationAware;
+import com._1c.g5.v8.dt.core.platform.IV8Project;
 import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
 import com._1c.g5.v8.dt.form.model.Form;
 import com._1c.g5.v8.dt.mcore.ContextDef;
@@ -115,7 +117,10 @@ import com._1c.g5.v8.dt.mcore.Property;
 import com._1c.g5.v8.dt.mcore.Type;
 import com._1c.g5.v8.dt.mcore.TypeContainerRef;
 import com._1c.g5.v8.dt.mcore.TypeContainer;
+import com._1c.g5.v8.dt.mcore.TypeDescription;
 import com._1c.g5.v8.dt.mcore.TypeItem;
+import com._1c.g5.v8.dt.metadata.mdclass.Configuration;
+import com._1c.g5.v8.dt.metadata.mdclass.DefinedType;
 import com._1c.g5.v8.dt.mcore.util.Environments;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
 import com._1c.g5.v8.dt.platform.IEObjectProvider;
@@ -1122,7 +1127,10 @@ public final class BslStructureInsertCommentTypes
             // Колонка без ОписаниеТипов — Произвольный в самой модели, независимо от флажка
             // расширенных типов: подсказка читает типы свойства, а не список computeTypes (#1156).
             EObject typed = scope != null ? scope : module;
-            runInTransaction(self, project, context -> stampUntypedColumns(typed));
+            boolean[] changed = {false};
+            runInTransaction(self, project, context -> changed[0] = stampUntypedColumns(typed));
+            try
+            {
             if (!BslDocCommentComputedTypes.isExtendedTypesEnabled(project))
                 return;
 
@@ -1152,6 +1160,14 @@ public final class BslStructureInsertCommentTypes
             Pass pass = new Pass(candidates, typeScope, scopeProvider, nameConverter,
                 commentProvider, v8ProjectManager, oldFormat);
             runInTransaction(self, project, pass);
+            }
+            finally
+            {
+                // Разбор «Ссылка.Префикс» запоминается, пока у вызывающего ещё узкий тип
+                // возврата. Снимается после переноса состава, иначе проверка читает заглушку.
+                if (changed[0])
+                    runInTransaction(self, project, context -> releaseFeatureEntries(module));
+            }
         }
         catch (Throwable ignored)
         {
@@ -2977,6 +2993,7 @@ public final class BslStructureInsertCommentTypes
                     search.addAll(rows.allTypes());
             }
 
+        List<TypeItem> definedTypes = List.of();
         for (TypeItem item : search)
         {
             if (!(item instanceof Type type) || type.eIsProxy())
@@ -2996,12 +3013,19 @@ public final class BslStructureInsertCommentTypes
                     // Колонка без ОписаниеТипов — Произвольный. Пустой список при слиянии
                     // с конкретной ссылкой пропадает и в подсказке (#1156).
                     stampUntypedColumn(invocation, property, ref);
+                    List<TypeItem> defined = stampDefinedTypeColumn(invocation, property, ref);
+                    if (!defined.isEmpty())
+                        definedTypes = defined;
                 }
                 Module module = EcoreUtil2.getContainerOfType(invocation, Module.class);
                 if (writeDescription && module != null)
                     PropertyDescriptions.of(module).put(property, description);
             }
         }
+        // Состав определяемого типа попадает в одну строку, а проверка после Если
+        // читает другую. Перенос только в состояния на этом Добавить и ниже по тексту.
+        if (!definedTypes.isEmpty())
+            propagateColumnTypes(variable, key, definedTypes, invocation);
     }
 
     /**
@@ -3027,19 +3051,488 @@ public final class BslStructureInsertCommentTypes
             addMissing(ref.getTypes(), List.of(arbitrary));
     }
 
-    /** Все {@code Колонки.Добавить/Вставить} без {@code ОписаниеТипов} в области расчёта. */
-    private static void stampUntypedColumns(EObject root)
+    /**
+     * {@code Колонки.Добавить("Имя", Метаданные.ОпределяемыеТипы.Имя.Тип)}: EDT записывает типы
+     * только из {@code Новый ОписаниеТипов("...")}. Состав определяемого типа иначе пуст и при
+     * слиянии веток пропадает.
+     */
+    private static List<TypeItem> stampDefinedTypeColumn(Invocation invocation, Property property,
+        TypeContainerRef ref)
+    {
+        if (!(property instanceof DerivedProperty) || property.eIsProxy() || !valueRowColumn(property))
+            return List.of();
+        Expression argument = columnTypeArgument(invocation);
+        String definedName = definedTypeName(argument);
+        if (definedName == null)
+            return List.of();
+        DefinedType definedType = definedType(invocation, definedName);
+        List<TypeItem> types = definedType == null ? List.of() : definedTypeTypes(definedType);
+        if (!types.isEmpty())
+            addMissing(ref.getTypes(), types);
+        return types;
+    }
+
+    /**
+     * Состав определяемого типа рождается на {@code Колонки.Добавить}. Колонка другой ветки
+     * уже есть выше и её список типов общий: дописывать в него нельзя. В состояниях на
+     * {@code Добавить} и ниже эта таблица заменяется своей копией, и состав дописывается
+     * только в копию. Выше по тексту этого метода остаётся прежний объект. Состояния
+     * других методов, уже держащие этот объект (возврат функции посчитан раньше),
+     * переводятся на копию: иначе проверка члена видит узкий тип до {@code Добавить}.
+     */
+    private static void propagateColumnTypes(Variable variable, String key, List<TypeItem> types, EObject context)
+    {
+        ICompositeNode born = NodeModelUtils.findActualNodeFor(context);
+        VariableTypeStateProviderCollector collector = variable.getTypeStateProvider();
+        if (born == null || collector == null)
+            return;
+        int bornAt = born.getOffset();
+        Method home = EcoreUtil2.getContainerOfType(context, Method.class);
+        java.util.Set<Property> earlier = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        java.util.Set<VariableTypeState> earlierStates =
+            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        java.util.Map<TypeItem, TypeItem> clones = new java.util.IdentityHashMap<>();
+        java.util.Map<TypeItem, TypeItem> rows = new java.util.IdentityHashMap<>();
+        java.util.Set<Property> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        for (boolean before : new boolean[] {true, false})
+        {
+            for (TypeSystemMode mode : TypeSystemMode.values())
+            {
+                VariableTypeStateProvider provider = collector.get(mode);
+                if (provider == null || provider.getAll() == null)
+                    continue;
+                for (VariableTypeState state : new ArrayList<>(provider.getAll()))
+                {
+                    if (state == null || !state.hasTypes())
+                        continue;
+                    int position = state.getOffset() + state.getBlockOffset();
+                    if (before != (position < bornAt))
+                        continue;
+                    if (before)
+                    {
+                        earlier.addAll(rowColumns(state, key, context));
+                        earlierStates.add(state);
+                        continue;
+                    }
+                    for (Property property : rowColumns(state, key, context))
+                    {
+                        if (earlier.contains(property) || !seen.add(property)
+                            || !(property.getTypeContainer() instanceof TypeContainerRef ref))
+                            continue;
+                        addMissing(ref.getTypes(), types);
+                    }
+                    if (!(state.getTypes() instanceof Collection<?> live))
+                        continue;
+                    List<TypeItem> shared = new ArrayList<>();
+                    for (Object item : new ArrayList<>(live))
+                        if (item instanceof TypeItem typeItem && ownsEarlierColumn(typeItem, earlier, key, context))
+                            shared.add(typeItem);
+                    for (TypeItem original : shared)
+                    {
+                        TypeItem copy = clones.get(original);
+                        if (copy == null)
+                        {
+                            if (!(EcoreUtil.copy((EObject)original) instanceof TypeItem copied))
+                                continue;
+                            addColumnTypes(copied, key, types, context);
+                            clones.put(original, copied);
+                            mapRowCopies(original, copied, rows, context);
+                            copy = copied;
+                        }
+                        List<Object> same = new ArrayList<>();
+                        for (Object item : live)
+                            if (item == original)
+                                same.add(item);
+                        live.removeAll(same);
+                        state.addType(copy);
+                    }
+                }
+            }
+        }
+        if (!clones.isEmpty())
+            retargetColumnTypes(variable, home, bornAt, earlierStates, clones, rows);
+        // Проверка члена читает типы свойства, которое было выше Добавить.
+        // В само свойство состав не пишем — иначе он появится и выше по тексту.
+        ColumnMerges.remember(EcoreUtil2.getContainerOfType(variable, Module.class), home, bornAt, earlier, types);
+    }
+
+    /**
+     * Состав колонки для поиска следующего члена ({@code Ссылка.Префикс}).
+     * Выше {@code Добавить} в том же методе не отдаётся.
+     */
+    static List<TypeItem> columnConstituents(DynamicFeatureAccess access)
+    {
+        if (access == null || access.getFeatureEntries().isEmpty())
+            return List.of();
+        Module module = EcoreUtil2.getContainerOfType(access, Module.class);
+        ColumnMerges merges = ColumnMerges.find(module);
+        if (merges == null)
+            return List.of();
+        ICompositeNode node = NodeModelUtils.findActualNodeFor(access);
+        int offset = node == null ? -1 : node.getOffset();
+        Method method = EcoreUtil2.getContainerOfType(access, Method.class);
+        List<TypeItem> extra = new ArrayList<>();
+        for (FeatureEntry entry : access.getFeatureEntries())
+        {
+            if (!(entry.getFeature() instanceof Property property))
+                continue;
+            ColumnMerges.Merge merge = merges.get(property);
+            if (merge == null || method == merge.method && offset >= 0 && offset < merge.bornAt)
+                continue;
+            addMissing(extra, merge.types);
+        }
+        return extra;
+    }
+
+    /**
+     * Проверка присваивания читает типы свойства из результата {@code getLastObject}.
+     * Это свойство выше {@code Добавить} и в нём только узкий тип. Для этого обращения
+     * подменяется свойство с тем же именем и полным составом; общее свойство не меняется.
+     */
+    static Object widenResolvedColumn(Object[] args)
+    {
+        if (args == null || args.length < 2 || !(args[0] instanceof List<?> entries)
+            || !(args[1] instanceof DynamicFeatureAccess access))
+            return args == null || args.length == 0 ? null : args[0];
+        for (Object item : entries)
+        {
+            if (!(item instanceof FeatureEntry entry) || !(entry.getFeature() instanceof DerivedProperty property)
+                || !(property.getTypeContainer() instanceof TypeContainerRef source))
+                continue;
+            List<TypeItem> extra = constituents(access, property);
+            if (extra.isEmpty())
+                continue;
+            DerivedProperty wide = McoreFactory.eINSTANCE.createDerivedProperty();
+            wide.setName(property.getName());
+            String nameRu = property.getNameRu();
+            wide.setNameRu(nameRu == null || nameRu.isEmpty() ? property.getName() : nameRu);
+            wide.setReadable(property.isReadable());
+            wide.setWritable(property.isWritable());
+            TypeContainerRef container = McoreFactory.eINSTANCE.createTypeContainerRef();
+            wide.setTypeContainer(container);
+            addMissing(container.getTypes(), source.getTypes());
+            addMissing(container.getTypes(), extra);
+            entry.setFeature(wide);
+        }
+        return args[0];
+    }
+
+    private static List<TypeItem> constituents(DynamicFeatureAccess access, Property property)
+    {
+        Module module = EcoreUtil2.getContainerOfType(access, Module.class);
+        ColumnMerges merges = ColumnMerges.find(module);
+        if (merges == null)
+            return List.of();
+        ColumnMerges.Merge merge = merges.get(property);
+        if (merge == null)
+            return List.of();
+        ICompositeNode node = NodeModelUtils.findActualNodeFor(access);
+        int offset = node == null ? -1 : node.getOffset();
+        Method method = EcoreUtil2.getContainerOfType(access, Method.class);
+        if (method == merge.method && offset >= 0 && offset < merge.bornAt)
+            return List.of();
+        return merge.types;
+    }
+
+    /** Состав колонок, который нельзя писать в свойство выше места рождения. */
+    private static final class ColumnMerges
+        extends org.eclipse.emf.common.notify.impl.AdapterImpl
+    {
+        private final java.util.Map<Property, Merge> columns = new java.util.IdentityHashMap<>();
+
+        private static final class Merge
+        {
+            final Method method;
+            final int bornAt;
+            final List<TypeItem> types;
+
+            Merge(Method method, int bornAt, List<TypeItem> types)
+            {
+                this.method = method;
+                this.bornAt = bornAt;
+                this.types = types;
+            }
+        }
+
+        static void clear(Module module)
+        {
+            ColumnMerges merges = find(module);
+            if (merges != null)
+                merges.columns.clear();
+        }
+
+        static void remember(Module module, Method method, int bornAt, java.util.Set<Property> properties,
+            List<TypeItem> types)
+        {
+            if (module == null || properties == null || properties.isEmpty() || types == null || types.isEmpty())
+                return;
+            ColumnMerges merges = find(module);
+            if (merges == null)
+            {
+                merges = new ColumnMerges();
+                module.eAdapters().add(merges);
+            }
+            List<TypeItem> stored = List.copyOf(types);
+            for (Property property : properties)
+                merges.columns.put(property, new Merge(method, bornAt, stored));
+        }
+
+        static ColumnMerges find(Module module)
+        {
+            if (module == null)
+                return null;
+            for (org.eclipse.emf.common.notify.Adapter adapter : module.eAdapters())
+                if (adapter instanceof ColumnMerges merges)
+                    return merges;
+            return null;
+        }
+
+        Merge get(Property property)
+        {
+            return columns.get(property);
+        }
+    }
+
+    /** Строка копии таблицы соответствует строке исходной таблицы. */
+    private static void mapRowCopies(TypeItem original, TypeItem copy, java.util.Map<TypeItem, TypeItem> rows,
+        EObject context)
+    {
+        List<TypeItem> left = rowTypes(original, context);
+        List<TypeItem> right = rowTypes(copy, context);
+        int count = Math.min(left.size(), right.size());
+        for (int index = 0; index < count; index++)
+            rows.putIfAbsent(left.get(index), right.get(index));
+    }
+
+    private static List<TypeItem> rowTypes(TypeItem item, EObject context)
+    {
+        List<TypeItem> rows = new ArrayList<>();
+        collectRows(List.of(item), rows);
+        Collection<TypeItem> elements = TypeSystemUtil.getCollectionElementTypes(List.of(item), context);
+        if (elements != null)
+            collectRows(elements, rows);
+        return rows;
+    }
+
+    private static void collectRows(Iterable<TypeItem> items, List<TypeItem> rows)
+    {
+        for (TypeItem item : items)
+        {
+            if (!(item instanceof Type type) || type.eIsProxy())
+                continue;
+            String typeName = McoreUtil.getTypeName(type);
+            if ("ValueTableRow".equals(typeName) || "ValueTreeRow".equals(typeName)) //$NON-NLS-1$ //$NON-NLS-2$
+                rows.add(item);
+        }
+    }
+
+    /**
+     * Состояния вне участка «выше {@code Добавить}» в том же методе переводятся
+     * с исходной таблицы и её строки на копию с составом колонки.
+     */
+    private static void retargetColumnTypes(Variable source, Method home, int bornAt,
+        java.util.Set<VariableTypeState> earlierStates, java.util.Map<TypeItem, TypeItem> clones,
+        java.util.Map<TypeItem, TypeItem> rows)
+    {
+        Module module = EcoreUtil2.getContainerOfType(source, Module.class);
+        if (module == null)
+            return;
+        java.util.Map<TypeItem, TypeItem> replace = new java.util.IdentityHashMap<>();
+        replace.putAll(clones);
+        replace.putAll(rows);
+        for (Variable variable : EcoreUtil2.getAllContentsOfType(module, Variable.class))
+        {
+            VariableTypeStateProviderCollector collector = variable.getTypeStateProvider();
+            if (collector == null)
+                continue;
+            Method owner = EcoreUtil2.getContainerOfType(variable, Method.class);
+            for (TypeSystemMode mode : TypeSystemMode.values())
+            {
+                VariableTypeStateProvider provider = collector.get(mode);
+                if (provider == null || provider.getAll() == null)
+                    continue;
+                for (VariableTypeState state : new ArrayList<>(provider.getAll()))
+                {
+                    if (state == null || !state.hasTypes() || earlierStates.contains(state)
+                        || !(state.getTypes() instanceof Collection<?> live))
+                        continue;
+                    int position = state.getOffset() + state.getBlockOffset();
+                    if (owner == home && position < bornAt)
+                        continue;
+                    List<TypeItem> copies = new ArrayList<>();
+                    List<Object> same = new ArrayList<>();
+                    for (Object item : live)
+                    {
+                        if (!(item instanceof TypeItem typeItem))
+                            continue;
+                        TypeItem copy = replace.get(typeItem);
+                        if (copy == null)
+                            continue;
+                        same.add(item);
+                        copies.add(copy);
+                    }
+                    if (copies.isEmpty())
+                        continue;
+                    live.removeAll(same);
+                    for (TypeItem copy : copies)
+                        state.addType(copy);
+                }
+            }
+        }
+    }
+
+    /** Одноимённые колонки строк таблицы и дерева в одном состоянии переменной. */
+    private static List<Property> rowColumns(VariableTypeState state, String key, EObject context)
+    {
+        List<TypeItem> types = new ArrayList<>();
+        for (Object item : state.getTypes())
+            if (item instanceof TypeItem typeItem)
+                types.add(typeItem);
+        return columnsOf(types, key, context);
+    }
+
+    private static boolean ownsEarlierColumn(TypeItem item, java.util.Set<Property> earlier, String key,
+        EObject context)
+    {
+        for (Property property : columnsOf(List.of(item), key, context))
+            if (earlier.contains(property))
+                return true;
+        return false;
+    }
+
+    /** Дописывает состав в одноимённые колонки строк внутри копии типа. */
+    private static void addColumnTypes(TypeItem item, String key, List<TypeItem> types, EObject context)
+    {
+        for (Property property : columnsOf(List.of(item), key, context))
+            if (property.getTypeContainer() instanceof TypeContainerRef ref)
+                addMissing(ref.getTypes(), types);
+    }
+
+    private static List<Property> columnsOf(List<TypeItem> types, String key, EObject context)
+    {
+        List<TypeItem> search = new ArrayList<>(types);
+        Collection<TypeItem> elements = TypeSystemUtil.getCollectionElementTypes(types, context);
+        if (elements != null)
+            search.addAll(elements);
+        List<Property> columns = new ArrayList<>();
+        for (TypeItem item : search)
+        {
+            if (!(item instanceof Type type) || type.eIsProxy() || type.getContextDef() == null)
+                continue;
+            String typeName = McoreUtil.getTypeName(type);
+            if (!"ValueTableRow".equals(typeName) && !"ValueTreeRow".equals(typeName)) //$NON-NLS-1$ //$NON-NLS-2$
+                continue;
+            for (Property property : type.getContextDef().getProperties())
+            {
+                if (property instanceof DerivedProperty && !property.eIsProxy()
+                    && key.equalsIgnoreCase(property.getName()))
+                    columns.add(property);
+            }
+        }
+        return columns;
+    }
+
+    /**
+     * Все добавления колонок без литерала {@code Новый ОписаниеТипов}.
+     *
+     * @return были такие добавления
+     */
+    private static boolean stampUntypedColumns(EObject root)
     {
         if (root == null)
-            return;
+            return false;
+        if (root instanceof Module module)
+            ColumnMerges.clear(module);
+        boolean changed = false;
         for (Invocation invocation : EcoreUtil2.getAllContentsOfType(root, Invocation.class))
         {
-            if (!typelessColumnAdd(invocation))
+            if (!typelessColumnAdd(invocation) && definedTypeName(columnTypeArgument(invocation)) == null)
                 continue;
             String key = insertedKey(invocation);
-            if (key != null)
-                fillProperty(invocation, key, List.of(), null, false);
+            if (key == null)
+                continue;
+            fillProperty(invocation, key, List.of(), null, false);
+            changed = true;
         }
+        return changed;
+    }
+
+    /** Сбрасывает уже найденные члены динамических обращений модуля. */
+    private static void releaseFeatureEntries(EObject root)
+    {
+        Module module = root instanceof Module ? (Module)root : EcoreUtil2.getContainerOfType(root, Module.class);
+        EObject scope = module != null ? module : root;
+        for (DynamicFeatureAccess access : EcoreUtil2.getAllContentsOfType(scope, DynamicFeatureAccess.class))
+        {
+            if (!access.eIsSet(com._1c.g5.v8.dt.bsl.model.BslPackage.Literals.DYNAMIC_FEATURE_ACCESS__FEATURE_ENTRIES))
+                continue;
+            access.unsetFeatureEntries();
+        }
+    }
+
+    /** Второй параметр {@code Добавить} или третий {@code Вставить}; {@code null}, если его нет. */
+    private static Expression columnTypeArgument(Invocation invocation)
+    {
+        if (!(invocation.getMethodAccess() instanceof DynamicFeatureAccess access)
+            || !isColumnCollection(access.getSource()))
+            return null;
+        int index = isInsert(access.getName()) ? 2 : 1;
+        List<Expression> params = invocation.getParams();
+        if (params.size() <= index || params.get(index) instanceof com._1c.g5.v8.dt.bsl.model.EmptyExpression)
+            return null;
+        return params.get(index);
+    }
+
+    /**
+     * Имя из {@code Метаданные.ОпределяемыеТипы.Имя.Тип}; {@code null}, если цепочка другая.
+     */
+    private static String definedTypeName(Expression argument)
+    {
+        if (!(argument instanceof DynamicFeatureAccess type)
+            || !("Тип".equalsIgnoreCase(type.getName()) || "Type".equalsIgnoreCase(type.getName())) //$NON-NLS-1$ //$NON-NLS-2$
+            || !(type.getSource() instanceof DynamicFeatureAccess named) || named.getName() == null
+            || named.getName().isEmpty()
+            || !(named.getSource() instanceof DynamicFeatureAccess collection)
+            || !("ОпределяемыеТипы".equalsIgnoreCase(collection.getName()) //$NON-NLS-1$
+                || "DefinedTypes".equalsIgnoreCase(collection.getName())) //$NON-NLS-1$
+            || !(collection.getSource() instanceof StaticFeatureAccess metadata)
+            || !("Метаданные".equalsIgnoreCase(metadata.getName()) //$NON-NLS-1$
+                || "Metadata".equalsIgnoreCase(metadata.getName()))) //$NON-NLS-1$
+            return null;
+        return named.getName();
+    }
+
+    private static DefinedType definedType(EObject context, String name)
+    {
+        Module module = EcoreUtil2.getContainerOfType(context, Module.class);
+        IProject project = projectOf(module);
+        if (project == null)
+            return null;
+        try
+        {
+            IV8ProjectManager manager = Global.getOsgiService(IV8ProjectManager.class);
+            IV8Project v8Project = manager == null ? null : manager.getProject(project);
+            Configuration configuration = v8Project instanceof IConfigurationAware aware
+                ? aware.getConfiguration() : null;
+            if (configuration == null)
+                return null;
+            for (DefinedType definedType : configuration.getDefinedTypes())
+                if (definedType.getName() != null && definedType.getName().equalsIgnoreCase(name))
+                    return definedType;
+        }
+        catch (RuntimeException ignored)
+        {
+            return null;
+        }
+        return null;
+    }
+
+    private static List<TypeItem> definedTypeTypes(DefinedType definedType)
+    {
+        if (definedType.getType() != null && !definedType.getType().getTypes().isEmpty())
+            return definedType.getType().getTypes();
+        TypeDescription description = definedType.getTypeDescription();
+        return description == null || description.getTypes().isEmpty() ? List.of() : description.getTypes();
     }
 
     private static boolean typelessColumnAdd(Invocation invocation)

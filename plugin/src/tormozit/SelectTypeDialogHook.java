@@ -9,6 +9,7 @@ import org.eclipse.emf.ecore.EClass;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.EPackage;
 import org.eclipse.emf.ecore.EReference;
+import org.eclipse.emf.ecore.resource.ResourceSet;
 import org.eclipse.emf.ecore.EcoreFactory;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.jface.window.Window;
@@ -20,6 +21,7 @@ import org.eclipse.swt.widgets.Shell;
 import org.eclipse.ui.IStartup;
 import org.osgi.framework.Bundle;
 
+import com._1c.g5.v8.bm.integration.IBmModel;
 import com._1c.g5.v8.dt.core.platform.IV8Project;
 import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
 import com._1c.g5.v8.dt.mcore.McorePackage;
@@ -197,6 +199,169 @@ public class SelectTypeDialogHook implements IStartup
         return info;
     }
 
+    /**
+     * Копия описания доступных типов, в которой у каждого типа есть и английское, и русское имя.
+     * {@code TypeItemTreeContentProvider.initTree} в EDT 2026 вызывает {@code indexOf} у выбранного
+     * по языку конфигурации имени без проверки на {@code null}.
+     */
+    private static Object namedForTypeTree(Object info, IV8Project project)
+    {
+        if (!(Global.invoke(info, "getTypeInfos") instanceof java.util.List<?> infos) || infos.isEmpty()) //$NON-NLS-1$
+            return info;
+        java.util.List<Object> replaced = null;
+        int index = 0;
+        for (Object typeInfo : infos)
+        {
+            Object current = typeInfo;
+            if (Global.invoke(typeInfo, "getType") instanceof TypeItem item //$NON-NLS-1$
+                && (item.getName() == null || item.getNameRu() == null))
+            {
+                Object fixed = typeInfoWithNames(typeInfo, item, project);
+                current = fixed == typeInfo ? typeInfo : fixed;
+            }
+            if (current != typeInfo || replaced != null)
+            {
+                if (replaced == null)
+                {
+                    replaced = new java.util.ArrayList<>(infos.size());
+                    replaced.addAll(infos.subList(0, index));
+                }
+                if (current != null)
+                    replaced.add(current);
+            }
+            index++;
+        }
+        if (replaced == null)
+            return info;
+        Object copy = copyTypeDescriptionInfo(info, replaced);
+        return copy != null ? copy : info;
+    }
+
+    /** То же имя, которое дерево диалога передаёт в {@code indexOf}. */
+    private static String treeTypeName(TypeItem item, boolean english)
+    {
+        if (item == null)
+            return null;
+        return english ? item.getName() : item.getNameRu();
+    }
+
+    /**
+     * @return тот же {@code typeInfo}, если после разрешения ссылки оба имени есть; новое описание
+     *         с заполненными именами; {@code null}, если имя восстановить нельзя
+     */
+    private static Object typeInfoWithNames(Object typeInfo, TypeItem item, IV8Project project)
+    {
+        TypeItem resolved = resolveTypeItem(item, project);
+        if (resolved.getName() != null && resolved.getNameRu() != null)
+            return typeInfo;
+        String name = resolved.getName();
+        String nameRu = resolved.getNameRu();
+        if (name == null)
+            name = McoreUtil.getTypeName(item);
+        if (nameRu == null)
+            nameRu = McoreUtil.getTypeNameRu(item);
+        if (name == null)
+            name = text(Global.invoke(typeInfo, "getCode")); //$NON-NLS-1$
+        if (nameRu == null)
+            nameRu = text(Global.invoke(typeInfo, "getCodeRu")); //$NON-NLS-1$
+        if (name == null)
+            name = nameRu;
+        if (nameRu == null)
+            nameRu = name;
+        if (name == null || Global.invoke(typeInfo, "getTypeClass") == null) //$NON-NLS-1$
+            return null;
+        TypeItem named = copyNamed(resolved, name, nameRu);
+        Object environments = Global.invoke(typeInfo, "getEnvironments"); //$NON-NLS-1$
+        if (environments == null)
+            environments = com._1c.g5.v8.dt.mcore.util.Environments.ALL;
+        Object created = Global.newInstance(typeInfo.getClass(), named,
+            Global.invoke(typeInfo, "getTypeClass"), //$NON-NLS-1$
+            Global.invoke(typeInfo, "getCode"), //$NON-NLS-1$
+            Global.invoke(typeInfo, "getCodeRu"), //$NON-NLS-1$
+            environments);
+        return created;
+    }
+
+    private static TypeItem resolveTypeItem(TypeItem item, IV8Project project)
+    {
+        if (item == null || !item.eIsProxy() || project == null
+            || !(project.getAdapter(IBmModel.class) instanceof IBmModel model))
+            return item;
+        Object resourceSet = Global.invoke(Global.invoke(model, "getEngine"), "getResourceSet"); //$NON-NLS-1$ //$NON-NLS-2$
+        if (!(resourceSet instanceof ResourceSet set))
+            return item;
+        return EcoreUtil.resolve(item, set) instanceof TypeItem resolved ? resolved : item;
+    }
+
+    private static TypeItem copyNamed(TypeItem resolved, String name, String nameRu)
+    {
+        TypeItem named = null;
+        if (resolved != null && !resolved.eIsProxy())
+        {
+            try
+            {
+                if (EcoreUtil.copy(resolved) instanceof TypeItem copy && !copy.eIsProxy())
+                    named = copy;
+            }
+            catch (RuntimeException ignored)
+            {
+                named = null;
+            }
+        }
+        if (named == null)
+            named = com._1c.g5.v8.dt.mcore.McoreFactory.eINSTANCE.createType();
+        named.setName(name);
+        named.setNameRu(nameRu);
+        return named;
+    }
+
+    private static Object copyTypeDescriptionInfo(Object info, java.util.List<Object> typeInfos)
+    {
+        Object copy = Global.newInstance(info.getClass());
+        if (copy == null)
+            return null;
+        copyBoolean(info, copy, "CompositeTypeEnable"); //$NON-NLS-1$
+        copyBoolean(info, copy, "MixSingleEnable"); //$NON-NLS-1$
+        copyBoolean(info, copy, "EmptyTypeEnable"); //$NON-NLS-1$
+        copyBoolean(info, copy, "NumericPositiveOnly"); //$NON-NLS-1$
+        copyBoolean(info, copy, "StringFixedOnly"); //$NON-NLS-1$
+        copyBoolean(info, copy, "QualifiersEnable"); //$NON-NLS-1$
+        copyInt(info, copy, "MaxPrecisionLen"); //$NON-NLS-1$
+        copyInt(info, copy, "MaxScaleLen"); //$NON-NLS-1$
+        copyInt(info, copy, "MaxStringLenVar"); //$NON-NLS-1$
+        copyInt(info, copy, "MaxStringLenFix"); //$NON-NLS-1$
+        copyInt(info, copy, "MinStringLen"); //$NON-NLS-1$
+        copyInt(info, copy, "MaxBinaryLenVar"); //$NON-NLS-1$
+        copyInt(info, copy, "MaxBinaryLenFix"); //$NON-NLS-1$
+        copyInt(info, copy, "MinBinaryLen"); //$NON-NLS-1$
+        Object dates = Global.invoke(info, "getDateFractions"); //$NON-NLS-1$
+        if (dates != null)
+            Global.invokeVoid(copy, "setDateFractions", dates); //$NON-NLS-1$
+        if (!Global.invokeVoid(copy, "setTypeInfos", typeInfos)) //$NON-NLS-1$
+            return null;
+        return copy;
+    }
+
+    private static void copyBoolean(Object from, Object to, String property)
+    {
+        if (Global.invoke(from, "is" + property) instanceof Boolean flag) //$NON-NLS-1$
+            Global.invokeVoid(to, "set" + property, flag); //$NON-NLS-1$
+    }
+
+    private static void copyInt(Object from, Object to, String property)
+    {
+        if (Global.invoke(from, "get" + property) instanceof Integer number) //$NON-NLS-1$
+            Global.invokeVoid(to, "set" + property, number); //$NON-NLS-1$
+    }
+
+    private static String text(Object value)
+    {
+        if (value == null)
+            return null;
+        String text = value.toString();
+        return text == null || text.isBlank() ? null : text;
+    }
+
     private static void openReadOnly(Shell parent, TypeDescription type, EObject context, Object suppliedInfo)
     {
         if (parent == null || parent.isDisposed() || type == null)
@@ -243,6 +408,8 @@ public class SelectTypeDialogHook implements IStartup
                 info = ownTypesInfo(type.getTypes());
             if (info == null)
                 throw new IllegalStateException("Не получено описание доступных типов"); //$NON-NLS-1$
+            // Дерево диалога берёт getName/getNameRu и сразу зовёт indexOf. Пустое имя роняет открытие.
+            info = namedForTypeTree(info, project);
             registerTypeProvider(bundle);
             EObject holder = EcoreUtil.create(holderClass());
             holder.eSet(holderClass().getEStructuralFeature(HOLDER_FEATURE), EcoreUtil.copy(type));
@@ -250,6 +417,11 @@ public class SelectTypeDialogHook implements IStartup
             HOLDER_OWNERS.put(holder, owner);
             Object model = Global.newInstance(bundle.loadClass(MODEL_CLASS), holder, null,
                 holderClass().getEStructuralFeature(HOLDER_FEATURE), project);
+            boolean english = project.getScriptVariant()
+                == com._1c.g5.v8.dt.metadata.mdclass.ScriptVariant.ENGLISH;
+            // Тот же признак, что у дерева: имя языка конфигурации. Пустое имя в список не попадает.
+            Global.invokeVoid(model, "setTypeFilter", (java.util.function.Predicate<TypeItem>) item -> //$NON-NLS-1$
+                treeTypeName(item, english) != null);
             Object dialogModel = Global.invoke(model, "createDialogModel"); //$NON-NLS-1$
             Object component = Global.newInstance(bundle.loadClass(COMPONENT_CLASS));
             Object parameters = Global.invoke(component, "getParameterization"); //$NON-NLS-1$

@@ -2633,6 +2633,42 @@ public final class BslModuleSpellCheckHook implements IStartup
         return kept.toArray(new ICompletionProposal[0]);
     }
 
+    private static ICompletionProposal[] issue176Proposals(ICompletionProposal[] proposals)
+    {
+        if (proposals == null || proposals.length == 0)
+            return new ICompletionProposal[0];
+        List<ICompletionProposal> kept = new ArrayList<>();
+        for (ICompletionProposal p : proposals)
+        {
+            if (isIssue176Proposal(p))
+                kept.add(p);
+        }
+        return kept.toArray(ICompletionProposal[]::new);
+    }
+
+    private static boolean hasIssue176Proposal(ICompletionProposal[] proposals)
+    {
+        if (proposals == null)
+            return false;
+        for (ICompletionProposal p : proposals)
+        {
+            if (isIssue176Proposal(p))
+                return true;
+        }
+        return false;
+    }
+
+    private static ICompletionProposal[] appendProposals(ICompletionProposal[] base,
+        ICompletionProposal[] extra)
+    {
+        if (extra == null || extra.length == 0)
+            return base != null ? base : new ICompletionProposal[0];
+        ICompletionProposal[] head = base != null ? base : new ICompletionProposal[0];
+        ICompletionProposal[] result = Arrays.copyOf(head, head.length + extra.length);
+        System.arraycopy(extra, 0, result, head.length, extra.length);
+        return result;
+    }
+
     /**
      * issue #709: «Создать метод» для вызова несуществующего метода модуля через точку
      * (проблема «Свойство (метод) объекта не обнаружено»). Целевой модуль определяется по выражению слева от точки: общий модуль — по
@@ -3337,6 +3373,18 @@ public final class BslModuleSpellCheckHook implements IStartup
     static ICompletionProposal[] proposalsForAnnotation(Annotation annotation, ISourceViewer viewer,
         ICompletionProposal[] nonSpellingFallback)
     {
+        return proposalsForAnnotation(annotation, viewer, nonSpellingFallback, false);
+    }
+
+    /**
+     * @param keepExistingSimilarName не пересчитывать «Заменить на …»: вариант уже найден
+     *        фоновым расчётом подсказки. Повторный подбор из {@code fillToolBar}
+     *        (показ и наведение указателя на тултип) идёт в UI-потоке и часто пустой —
+     *        гиперссылка пропадала, хотя в исходном списке была.
+     */
+    private static ICompletionProposal[] proposalsForAnnotation(Annotation annotation, ISourceViewer viewer,
+        ICompletionProposal[] nonSpellingFallback, boolean keepExistingSimilarName)
+    {
         if (BslQueryLiteralSupport.isLiveQueryAnnotation(annotation))
             return BslQueryLiteralSupport.liveQueryProposals(annotation);
         if (annotation instanceof SpellingAnnotation sa
@@ -3345,8 +3393,11 @@ public final class BslModuleSpellCheckHook implements IStartup
             ICompletionProposal[] fromProblem = mp.getProposals();
             return fromProblem != null ? fromProblem : new ICompletionProposal[0];
         }
-        ICompletionProposal[] base = withoutIssue176Proposals(
-            nonSpellingFallback != null ? nonSpellingFallback : new ICompletionProposal[0]);
+        ICompletionProposal[] incoming = nonSpellingFallback != null ? nonSpellingFallback
+            : new ICompletionProposal[0];
+        ICompletionProposal[] existingSimilar = keepExistingSimilarName ? issue176Proposals(incoming)
+            : new ICompletionProposal[0];
+        ICompletionProposal[] base = withoutIssue176Proposals(incoming);
         // Свои "Заменить на '...'" визуально должны выглядеть как штатные исправления -
         // берём иконку у любого уже существующего предложения в этом же списке.
         Image fallbackIcon = null;
@@ -3392,6 +3443,8 @@ public final class BslModuleSpellCheckHook implements IStartup
                 base[base.length - 1] = editExpected;
             }
         }
+        if (existingSimilar.length > 0)
+            return appendProposals(base, existingSimilar);
         ICompletionProposal extra = null;
         if (annotation instanceof XtextAnnotation xa)
             extra = similarNameProposalForUnresolvedReference(xa, viewer, fallbackIcon);
@@ -5089,7 +5142,13 @@ public final class BslModuleSpellCheckHook implements IStartup
         {
             nonSpelling = fromMerged.length > 0 ? fromMerged
                 : (cached != null ? cached : fromMerged);
-            filtered = proposalsForAnnotation(annotation, viewer, nonSpelling);
+            // «Заменить на …» уже в этом AnnotationInfo (фоновый расчёт). Пересчёт
+            // из fillToolBar его теряет — оставляем готовые ссылки этой же отметки.
+            ICompletionProposal[] alreadySimilar = issue176Proposals(fromMerged);
+            filtered = proposalsForAnnotation(annotation, viewer, nonSpelling,
+                alreadySimilar.length > 0);
+            if (alreadySimilar.length > 0 && !hasIssue176Proposal(filtered))
+                filtered = appendProposals(filtered, alreadySimilar);
             if (filtered.length > 0 && viewer != null)
                 NON_SPELL_PROPOSALS.put(viewer, filtered);
             else if (nonSpelling.length > 0)

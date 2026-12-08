@@ -73,6 +73,7 @@ public final class NavigatorMenuHook implements IStartup
         {
             IWorkbench workbench = PlatformUI.getWorkbench();
             installCompareSelectionOrder(workbench);
+            NavigatorCompareMergeSingleHandler.installParseBslModuleStructureMemory();
             for (IWorkbenchWindow window : workbench.getWorkbenchWindows())
                 hookWindow(window);
             workbench.addWindowListener(new IWindowListener()
@@ -323,6 +324,7 @@ public final class NavigatorMenuHook implements IStartup
                     || !Global.isNavigatorPart(navigator)
                     || !(event.getApplicationContext() instanceof IEvaluationContext context))
                     return;
+                NavigatorCompareMergeSingleHandler.captureModuleMethod(event);
                 Object data = navigator.getCommonViewer().getTree().getData(SELECTION_ORDER);
                 if (!(data instanceof ProjectSelectionOrder order))
                     return;
@@ -342,11 +344,18 @@ public final class NavigatorMenuHook implements IStartup
                     handler.restore();
             }
 
-            @Override public void postExecuteSuccess(String commandId, Object result) { restore(commandId); }
-            @Override public void postExecuteFailure(String commandId, ExecutionException error) { restore(commandId); }
-            @Override public void notHandled(String commandId, NotHandledException error) { restore(commandId); }
-            @Override public void notEnabled(String commandId, NotEnabledException error) { restore(commandId); }
-            @Override public void notDefined(String commandId, NotDefinedException error) { restore(commandId); }
+            private void finish(String commandId)
+            {
+                restore(commandId);
+                if (COMPARE_COMMAND_ID.equals(commandId))
+                    NavigatorCompareMergeSingleHandler.discardPendingMethod();
+            }
+
+            @Override public void postExecuteSuccess(String commandId, Object result) { finish(commandId); }
+            @Override public void postExecuteFailure(String commandId, ExecutionException error) { finish(commandId); }
+            @Override public void notHandled(String commandId, NotHandledException error) { finish(commandId); }
+            @Override public void notEnabled(String commandId, NotEnabledException error) { finish(commandId); }
+            @Override public void notDefined(String commandId, NotDefinedException error) { finish(commandId); }
         });
         compareListenerInstalled = true;
     }

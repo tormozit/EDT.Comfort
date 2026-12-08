@@ -7467,6 +7467,8 @@ public final class Activator
          * Разбор берёт тип найденного члена, а не обращения в тексте, и без этого не видит сужения по условию.
          */
         private static final String PROP_PART_TYPES = "tormozit.dynamicFeatureAccess.partTypes"; //$NON-NLS-1$
+        /** Результат {@code getLastObject}: {@code {записи, обращение}} → записи. */
+        private static final String PROP_LAST_OBJECT = "tormozit.dynamicFeatureAccess.lastObject"; //$NON-NLS-1$
         private static final String PART_TYPES_DESC = "(Ljava/util/List;ILcom/_1c/g5/v8/dt/mcore/util/Environments;" //$NON-NLS-1$
             + "Lorg/eclipse/xtext/util/CancelIndicator;)Ljava/util/List;"; //$NON-NLS-1$
 
@@ -7476,6 +7478,7 @@ public final class Activator
             System.getProperties().putIfAbsent(PROP_METHOD_TYPES, (Function<Object[], Object>) args -> args[0]);
             System.getProperties().putIfAbsent(PROP_PROPERTY_TYPES, (Function<Object[], Object>) args -> args[0]);
             System.getProperties().putIfAbsent(PROP_PART_TYPES, (Function<Object[], Object>) args -> args[0]);
+            System.getProperties().putIfAbsent(PROP_LAST_OBJECT, (Function<Object[], Object>) args -> args[0]);
             // Основной бандл позже заменит эти функции; до него результат строго штатный.
             System.getProperties().putIfAbsent(PROP_PROPERTY_TRACE, (Function<Object[], Object>) args -> args[0]);
             System.getProperties().putIfAbsent(PROP_ALL_MEMBERS, (Function<Object[], Object>) args -> args[0]);
@@ -7631,6 +7634,14 @@ public final class Activator
                                 super.visitCode();
                                 ArrayElementTypesWeaving.adjustTypeHintEnvironments(this);
                                 touched.set(true);
+                            }
+
+                            @Override
+                            public void visitInsn(int opcode)
+                            {
+                                if (opcode == Opcodes.ARETURN)
+                                    callbackResult(this, PROP_LAST_OBJECT, "java/util/List", 1); //$NON-NLS-1$
+                                super.visitInsn(opcode);
                             }
                         };
                     if (mv != null && "getAllMethodAndProperties".equals(name) && ALL_MEMBERS_DESC.equals(descriptor)) //$NON-NLS-1$

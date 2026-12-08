@@ -775,11 +775,18 @@ public final class GitChangedFileMenuHook implements IStartup
         return -1;
     }
 
-    /** Штатный пункт EGit сохраняет текст, значок и доступность; модули и формы открываются на своей странице. */
+    /**
+     * Штатный пункт EGit сохраняет текст, значок и доступность.
+     * В «Индексировании Git» и «Истории Git» модуль и форма открываются в редакторе объекта,
+     * модуль общего модуля — на странице модуля.
+     */
     private static void patchOpenWorkingCopyItem(Menu menu, IStructuredSelection selection, IViewPart view)
     {
-        if (!DT_STAGING_VIEW_ID.equals(view.getSite().getId())
-            && !EGIT_STAGING_VIEW_ID.equals(view.getSite().getId()))
+        if (view.getSite() == null)
+            return;
+        String viewId = view.getSite().getId();
+        if (!DT_STAGING_VIEW_ID.equals(viewId) && !EGIT_STAGING_VIEW_ID.equals(viewId)
+            && !isHistoryView(view))
             return;
         List<IFile> files = new ArrayList<>();
         boolean hasModule = false;
@@ -787,7 +794,11 @@ public final class GitChangedFileMenuHook implements IStartup
         {
             IFile file = resolveFile(view, element);
             if (file == null)
+            {
+                Global.tempLog("git-working-copy-open", "unresolved view=" + viewId //$NON-NLS-1$ //$NON-NLS-2$
+                    + " element=" + element.getClass().getName()); //$NON-NLS-1$
                 return;
+            }
             if (file.exists())
             {
                 files.add(file);
@@ -815,19 +826,10 @@ public final class GitChangedFileMenuHook implements IStartup
                     {
                         try
                         {
-                            Global.tempLog("git-working-copy-open", "open file=" + file.getFullPath()); //$NON-NLS-1$ //$NON-NLS-2$
+                            Global.tempLog("git-working-copy-open", "open view=" + viewId //$NON-NLS-1$ //$NON-NLS-2$
+                                + " file=" + file.getFullPath()); //$NON-NLS-1$
                             if (isEdtObjectFile(file))
-                            {
-                                URI uri = URI.createPlatformResourceURI(file.getFullPath().toString(), true)
-                                    .appendFragment("/0"); //$NON-NLS-1$
-                                IEditorPart editor = new com._1c.g5.v8.dt.ui.util.OpenHelper(view.getSite().getPage())
-                                    .openEditor(uri, null);
-                                Global.tempLog("git-working-copy-open", "opened editor=" //$NON-NLS-1$ //$NON-NLS-2$
-                                    + (editor == null ? null : editor.getClass().getName()));
-                                if ("form".equalsIgnoreCase(file.getFileExtension()) //$NON-NLS-1$
-                                    && editor instanceof com._1c.g5.v8.dt.form.ui.editor.FormEditor formEditor)
-                                    activateWorkingCopyFormPage(formEditor, 0);
-                            }
+                                openWorkingCopyObject(view, file);
                             else
                                 org.eclipse.egit.ui.internal.commit.DiffViewer.openFileInEditor(
                                     file.getLocation().toFile(), 0);
@@ -841,6 +843,7 @@ public final class GitChangedFileMenuHook implements IStartup
                 });
                 return;
             }
+            Global.tempLog("git-working-copy-open", "menu item not found view=" + viewId); //$NON-NLS-1$ //$NON-NLS-2$
         }
         catch (Exception error)
         {
@@ -888,6 +891,68 @@ public final class GitChangedFileMenuHook implements IStartup
         return "bsl".equalsIgnoreCase(extension) //$NON-NLS-1$
             || "form".equalsIgnoreCase(extension) //$NON-NLS-1$
             || "mdo".equalsIgnoreCase(extension); //$NON-NLS-1$
+    }
+
+    /**
+     * Страница модуля редактора общего модуля
+     * ({@code md.ui} plugin.xml, {@code pageId="editors.pages.module"}, {@code default="true"}).
+     */
+    private static final String COMMON_MODULE_PAGE_ID = "editors.pages.module"; //$NON-NLS-1$
+
+    /**
+     * Модуль общего модуля открывается редактором объекта, и в нём активируется страница модуля.
+     * Остальные модули, формы и объекты метаданных — через platform-URI, как раньше.
+     */
+    private static void openWorkingCopyObject(IViewPart view, IFile file)
+    {
+        IWorkbenchPage page = view.getSite().getPage();
+        if ("bsl".equalsIgnoreCase(file.getFileExtension())) //$NON-NLS-1$
+        {
+            EObject owner = resolveEObject(file);
+            Global.tempLog("git-working-copy-open", "bsl owner=" //$NON-NLS-1$ //$NON-NLS-2$
+                + (owner == null ? "null" : owner.eClass().getName()) //$NON-NLS-1$
+                + " file=" + file.getFullPath()); //$NON-NLS-1$
+            if (owner instanceof com._1c.g5.v8.dt.metadata.mdclass.CommonModule)
+            {
+                IEditorPart editor = new com._1c.g5.v8.dt.ui.util.OpenHelper(page).openEditor(owner);
+                Global.tempLog("git-working-copy-open", "opened editor=" //$NON-NLS-1$ //$NON-NLS-2$
+                    + (editor == null ? "null" : editor.getClass().getName())); //$NON-NLS-1$
+                if (editor instanceof com._1c.g5.v8.dt.md.ui.editor.base.DtGranularEditor<?> granular)
+                    activateWorkingCopyModulePage(granular, 0);
+                if (editor != null)
+                    return;
+            }
+        }
+        URI uri = URI.createPlatformResourceURI(file.getFullPath().toString(), true)
+            .appendFragment("/0"); //$NON-NLS-1$
+        IEditorPart editor = new com._1c.g5.v8.dt.ui.util.OpenHelper(page).openEditor(uri, null);
+        Global.tempLog("git-working-copy-open", "opened editor=" //$NON-NLS-1$ //$NON-NLS-2$
+            + (editor == null ? "null" : editor.getClass().getName())); //$NON-NLS-1$
+        if ("form".equalsIgnoreCase(file.getFileExtension()) //$NON-NLS-1$
+            && editor instanceof com._1c.g5.v8.dt.form.ui.editor.FormEditor formEditor)
+            activateWorkingCopyFormPage(formEditor, 0);
+    }
+
+    /**
+     * Страница модуля появляется после загрузки редактора. Повтор, пока она не выбрана
+     * и вложенный редактор модуля не стал активным.
+     */
+    private static void activateWorkingCopyModulePage(
+        com._1c.g5.v8.dt.md.ui.editor.base.DtGranularEditor<?> editor, int attempt)
+    {
+        boolean selected = editor.setActivePage(COMMON_MODULE_PAGE_ID) != null;
+        IEditorPart embedded = selected ? GetRef.getActiveBslEditor(editor) : null;
+        Global.tempLog("git-working-copy-open", "module page selected=" + selected //$NON-NLS-1$ //$NON-NLS-2$
+            + " attempt=" + attempt //$NON-NLS-1$
+            + " embedded=" + (embedded == null ? "null" : embedded.getClass().getName())); //$NON-NLS-1$ //$NON-NLS-2$
+        if ((selected && embedded != null) || attempt >= 40)
+            return;
+        Display.getDefault().timerExec(100, () ->
+        {
+            if (editor.getSite() != null && editor.getSite().getPage() != null
+                && editor.getSite().getPage().getReference(editor) != null)
+                activateWorkingCopyModulePage(editor, attempt + 1);
+        });
     }
 
     /** Страницы нового редактора появляются после завершения загрузки. */

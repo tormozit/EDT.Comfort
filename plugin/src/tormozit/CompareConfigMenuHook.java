@@ -2087,6 +2087,7 @@ public class CompareConfigMenuHook implements IStartup
 
     private void hookEditor(IEditorPart editor)
     {
+        NavigatorCompareMergeSingleHandler.onCompareEditorOpened(editor);
         SpreadsheetMergePlan.ensureInstalled("editor"); //$NON-NLS-1$
         if (Global.getField(editor, "comparisonManager") instanceof IComparisonManager manager)
             MergeImportNotifications.install(manager);
@@ -2229,6 +2230,19 @@ public class CompareConfigMenuHook implements IStartup
             return false;
         return NavigatorDropSupport.revealFqn(editor, fqn, activateAndFocus)
             == NavigatorDropSupport.RevealResult.OK;
+    }
+
+    /**
+     * Выделяет в дереве сравнения метод модуля объекта.
+     *
+     * @return {@code 1} метод выделен, {@code 0} дерево ещё не готово, {@code -1} метода не будет
+     */
+    static int revealModuleMethod(IEditorPart editor, String fqn, String moduleStem, String methodName,
+        boolean activateAndFocus)
+    {
+        if (editor == null || fqn == null || fqn.isBlank() || moduleStem == null || methodName == null)
+            return -1;
+        return NavigatorDropSupport.revealModuleMethod(editor, fqn, moduleStem, methodName, activateAndFocus);
     }
 
     static boolean revealObjectFeatureInTree(IEditorPart editor, String fqn, String feature, boolean activateAndFocus)
@@ -10856,6 +10870,137 @@ public class CompareConfigMenuHook implements IStartup
                 result = RevealResult.COMPARISON_UNAVAILABLE;
             }
             return result;
+        }
+
+        /**
+         * Ищет метод в модуле объекта и выделяет его строку.
+         *
+         * @return {@code 1} выделен, {@code 0} модель ещё не готова, {@code -1} метода в дереве не будет
+         */
+        static int revealModuleMethod(IEditorPart editor, String fqn, String moduleStem, String methodName,
+            boolean activateAndFocus)
+        {
+            AbstractTreeViewer viewer = getTreeViewerFromEditor(editor);
+            if (viewer == null || viewer.getControl() == null || viewer.getControl().isDisposed())
+                return 0;
+            IComparisonSession session = CompareConfigSelectionListener.getSession(editor);
+            if (session == null || session.getStatus() != ComparisonProcessStatus.COMPARISON_PROCESS_FINISHED)
+                return 0;
+            TopComparisonNode top = findTopNode(session, fqn);
+            if (top == null)
+                return 0;
+            List<String> moduleSymlinks = new ArrayList<>();
+            // 0 — модуль не найден, 1 — секции ещё пустые, 2 — разбор закончен или выключен.
+            int[] structureState = { 0 };
+            BslModuleSectionComparisonNode section = findMethodSection(top, top, moduleStem, methodName,
+                moduleSymlinks, structureState);
+            if (section == null)
+            {
+                // Пустой список модулей или ещё не разобранные секции — подождать.
+                // Модули уже есть, но имя файла не совпало или разбор выключен — больше не появится.
+                if (structureState[0] == 1 || moduleSymlinks.isEmpty())
+                    return 0;
+                return -1;
+            }
+            ensurePartialModel(editor);
+            IPartialModelNode node = resolvePartialNode(editor, viewer, section);
+            if (node == null)
+                return 0;
+            revealNode(editor, viewer, node, activateAndFocus);
+            return 1;
+        }
+
+        /**
+         * Метод модуля самого объекта, не вложенной формы. {@code structureState}:
+         * 0 — подходящий модуль не встретился, 1 — секции ещё пустые, 2 — разбор уже не добавит метод.
+         */
+        private static BslModuleSectionComparisonNode findMethodSection(ComparisonNode node, TopComparisonNode owner,
+            String moduleStem, String methodName, List<String> moduleSymlinks, int[] structureState)
+        {
+            if (node instanceof BslModuleComparisonNode module)
+            {
+                String symlink = module.getMainSymlink() != null ? module.getMainSymlink() : module.getOtherSymlink();
+                moduleSymlinks.add(symlink == null ? "" : symlink); //$NON-NLS-1$
+                if (!moduleStemMatches(symlink, moduleStem))
+                    return null;
+                if (!module.isParseModuleStructure())
+                {
+                    structureState[0] = 2;
+                    return null;
+                }
+                if (module.getChildren().isEmpty())
+                {
+                    if (structureState[0] != 2)
+                        structureState[0] = 1;
+                    return null;
+                }
+                structureState[0] = 2;
+                return findNamedMethod(module, methodName);
+            }
+            if (node != owner && node instanceof TopComparisonNode
+                && !(node instanceof BslModuleSectionComparisonNode))
+                return null;
+            for (ComparisonNode child : childrenOf(node))
+            {
+                BslModuleSectionComparisonNode found = findMethodSection(child, owner, moduleStem, methodName,
+                    moduleSymlinks, structureState);
+                if (found != null)
+                    return found;
+            }
+            return null;
+        }
+
+        private static BslModuleSectionComparisonNode findNamedMethod(ComparisonNode node, String methodName)
+        {
+            if (node instanceof BslModuleSectionComparisonNode section
+                && (section.getSectionType() == BslModuleSectionType.PROCEDURE
+                    || section.getSectionType() == BslModuleSectionType.FUNCTION)
+                && methodNameEquals(section, methodName))
+                return section;
+            for (ComparisonNode child : childrenOf(node))
+            {
+                BslModuleSectionComparisonNode found = findNamedMethod(child, methodName);
+                if (found != null)
+                    return found;
+            }
+            return null;
+        }
+
+        /** Секции модуля объявлены отдельным {@code getChildren()}, не общим списком узла. */
+        private static List<? extends ComparisonNode> childrenOf(ComparisonNode node)
+        {
+            if (node instanceof BslModuleComparisonNode module)
+                return module.getChildren();
+            if (node instanceof BslModuleSectionComparisonNode section)
+                return section.getChildren();
+            return node.getChildren();
+        }
+
+        private static boolean methodNameEquals(BslModuleSectionComparisonNode section, String methodName)
+        {
+            return nameEquals(section.getMainName(), methodName)
+                || nameEquals(section.getOtherName(), methodName)
+                || nameEquals(section.getAncestorName(), methodName);
+        }
+
+        private static boolean nameEquals(String candidate, String methodName)
+        {
+            return candidate != null && candidate.equalsIgnoreCase(methodName);
+        }
+
+        /** Последний сегмент symlink модуля — имя файла без {@code .bsl}, по-английски или по-русски. */
+        private static boolean moduleStemMatches(String symlink, String moduleStem)
+        {
+            if (symlink == null || symlink.isBlank() || moduleStem == null)
+                return false;
+            int sep = Math.max(symlink.lastIndexOf('/'), Math.max(symlink.lastIndexOf('\\'), symlink.lastIndexOf('.')));
+            String last = sep >= 0 && sep < symlink.length() - 1 ? symlink.substring(sep + 1) : symlink;
+            if (last.toLowerCase(java.util.Locale.ROOT).endsWith(".bsl")) //$NON-NLS-1$
+                last = last.substring(0, last.length() - 4);
+            if (last.equalsIgnoreCase(moduleStem))
+                return true;
+            String ru = MdTypeMapping.bslFilenameToModuleRu(moduleStem + ".bsl"); //$NON-NLS-1$
+            return ru != null && ru.equalsIgnoreCase(last);
         }
 
         private static RevealResult revealFqnInModel(IEditorPart editor, String fqn, String featureName,

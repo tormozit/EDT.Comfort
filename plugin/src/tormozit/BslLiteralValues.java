@@ -24,6 +24,7 @@ import org.eclipse.emf.common.notify.impl.AdapterImpl;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.EStructuralFeature;
 import org.eclipse.emf.ecore.resource.Resource;
+import org.eclipse.emf.ecore.resource.URIConverter;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.jface.text.IDocument;
 import org.eclipse.jface.text.ITextViewer;
@@ -40,6 +41,8 @@ import org.eclipse.xtext.resource.XtextResource;
 import org.eclipse.xtext.scoping.IScope;
 import org.eclipse.xtext.scoping.IScopeProvider;
 import org.eclipse.xtext.ui.editor.contentassist.ConfigurableCompletionProposal;
+import org.eclipse.xtext.ui.editor.hyperlinking.IHyperlinkAcceptor;
+import org.eclipse.xtext.ui.editor.hyperlinking.XtextHyperlink;
 import org.eclipse.xtext.ui.editor.hover.IEObjectHover;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import org.eclipse.xtext.util.Triple;
@@ -55,9 +58,13 @@ import com._1c.g5.v8.bm.integration.event.IBmSyncEventListener;
 import com._1c.g5.v8.dt.core.platform.IBmModelManager;
 import com.e1c.g5.v8.dt.check.settings.ICheckRepository;
 
+import com.google.inject.Provider;
+
 import com._1c.g5.modeling.xtext.scoping.IIndexSlicePredicateService;
 import com._1c.g5.v8.dt.bsl.common.DefaultStringLiteralTextProvider;
 import com._1c.g5.v8.dt.bsl.common.IBslPreferences;
+import com._1c.g5.v8.dt.bsl.model.BslContextDefProperty;
+import com._1c.g5.v8.dt.bsl.model.BslDerivedPropertySource;
 import com._1c.g5.v8.dt.bsl.model.BinaryExpression;
 import com._1c.g5.v8.dt.bsl.model.BinaryOperation;
 import com._1c.g5.v8.dt.bsl.model.BslPackage;
@@ -102,6 +109,7 @@ import com._1c.g5.v8.dt.form.model.FormItemContainer;
 import com._1c.g5.v8.dt.form.model.FormParameter;
 import com._1c.g5.v8.dt.mcore.ContextDef;
 import com._1c.g5.v8.dt.mcore.Ctor;
+import com._1c.g5.v8.dt.mcore.DerivedProperty;
 import com._1c.g5.v8.dt.mcore.DuallyNamedElement;
 import com._1c.g5.v8.dt.mcore.Event;
 import com._1c.g5.v8.dt.mcore.Environmental;
@@ -159,6 +167,13 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         "ColumnName", "EnumValueName", "ThisObject", "RegisterRecords", "Filter", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$ //$NON-NLS-5$
         "NameOfAPredefinedCatalogItem", "PredefinedCharacteristicTypeName", "RecalculationName", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         "HeadTask", "BusinessProcess", "IntegrationServiceChannelName"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+    /**
+     * Имена этих коллекций EDT не кладёт в {@code ContextDef}: их добавляет
+     * {@code DynamicFeatureAccessComputer.getAllProperties}
+     * ({@code DynamicContextDefProviderForStyleElements} и соседние провайдеры).
+     */
+    private static final Set<String> DYNAMIC_INDEX_COLLECTIONS = Set.of(
+        "StyleColors", "StyleFonts", "StyleBorders", "PictureLib", "EnumPaletteColors"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$ //$NON-NLS-5$
     private static final String GLOBAL_CONTEXT = "Глобальный"; //$NON-NLS-1$
     /** {@code ИмяПеременнойВозвращаемогоЗначения}. */
     private static final String RETURN_VARIABLE = "Воз073"; //$NON-NLS-1$
@@ -1176,6 +1191,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
     public List<IReferenceDescription> getReferenceDescriptions(Triple<EObject, List<Expression>, Integer> context,
         IScopeProvider scope)
     {
+        // Сборщик ссылок модуля вызывает этот метод на каждом литерале. Переход по Ctrl
+        // строится в createHyperlinks и сюда не входит.
         return List.of();
     }
 
@@ -1190,7 +1207,96 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
     @Override
     public boolean hasHyperlinks(Triple<EObject, List<Expression>, Integer> context)
     {
+        return indexTarget(context) != null;
+    }
+
+    @Override
+    public void createHyperlinks(Triple<EObject, List<Expression>, Integer> context, IScopeProvider scope,
+        Provider<XtextHyperlink> provider, IHyperlinkAcceptor acceptor)
+    {
+        URI target = indexTarget(context);
+        if (target == null)
+            return;
+        List<Expression> args = context.getSecond() != null ? context.getSecond() : List.of();
+        int index = context.getThird() != null ? context.getThird() : -1;
+        if (index < 0 || index >= args.size() || !(args.get(index) instanceof StringLiteral literal))
+            return;
+        var resourceSet = literal.eResource() != null ? literal.eResource().getResourceSet() : null;
+        URIConverter converter = resourceSet != null ? resourceSet.getURIConverter() : null;
+        if (converter == null || literal.getLines().size() != 1)
+            return;
+        String name = literalText(literal);
+        createHyperlinks(literal, target, name, name.length(), provider, converter, acceptor);
+    }
+
+    /**
+     * Объект метаданных, на который указывает литерал-аргумент вызова: источник свойства
+     * (элемент стиля, реквизит, картинка и любой другой) или сам объект из коллекции метаданных.
+     * Прямой индекс {@code Объект["…"]} открывает штатный провайдер.
+     */
+    private static URI indexTarget(Triple<EObject, List<Expression>, Integer> context)
+    {
+        if (context == null || !mayResolveModuleMethod(context.getFirst())
+            || !(context.getFirst().eResource() instanceof XtextResource resource))
+            return null;
+        List<Expression> args = context.getSecond() != null ? context.getSecond() : List.of();
+        int index = context.getThird() != null ? context.getThird() : -1;
+        if (index < 0 || index >= args.size() || !(args.get(index) instanceof StringLiteral literal)
+            || literal.getLines().size() != 1)
+            return null;
+        String value = literalText(literal);
+        if (value.isEmpty())
+            return null;
+        Analysis analysis = new Analysis(resource, false, isRussian(resource), "", offsetOf(literal)); //$NON-NLS-1$
+        try
+        {
+            analysis.call(context.getFirst(), args, index, ""); //$NON-NLS-1$
+            analysis.finish();
+        }
+        catch (RuntimeException | StackOverflowError ignored)
+        {
+            return null;
+        }
+        return analysis.metadataTarget(value);
+    }
+
+    /** Вызов метода модуля: у платформенного метода такого индекса нет. */
+    private static boolean mayResolveModuleMethod(EObject target)
+    {
+        if (!(target instanceof Invocation invocation) || invocation.getMethodAccess() == null)
+            return false;
+        List<FeatureEntry> entries = featureEntries(invocation.getMethodAccess());
+        if (entries.isEmpty())
+            return true;
+        for (FeatureEntry entry : entries)
+        {
+            EObject feature = entry != null ? entry.getFeature() : null;
+            if (feature instanceof Method
+                || feature instanceof com._1c.g5.v8.dt.bsl.model.BslContextDefMethod)
+                return true;
+        }
         return false;
+    }
+
+    /**
+     * Цель перехода, как у штатного провайдера индекса: источник свойства в метаданных.
+     * Ключ, созданный в модуле, источником метаданных не является.
+     */
+    private static URI navigableSource(Property property)
+    {
+        if (property instanceof DerivedProperty derived)
+        {
+            EObject source = derived.getSource();
+            if (source != null && !(source instanceof BslDerivedPropertySource))
+                return EcoreUtil.getURI(source);
+        }
+        if (property instanceof BslContextDefProperty defined)
+        {
+            URI source = defined.getSourceUri();
+            if (source != null && !source.isEmpty())
+                return source;
+        }
+        return null;
     }
 
     // ------------------------------------------------------------------------------------------
@@ -1782,6 +1888,61 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         Map<String, List<TypeItem>> jsonMapKeys = Map.of();
         /** Значение — имя метода модуля: боковая подсказка показывает обычное описание метода. */
         final Map<String, Method> valueMethods = new HashMap<>();
+        /** Типы слева от {@code [Имя]} и {@code .Свойство(Имя)}: по ним ищется источник в метаданных. */
+        final List<TypeItem> indexedOwners = new ArrayList<>();
+        /** Имя объекта метаданных → его URI, если значение собрано обходом модели, а не свойством. */
+        final Map<String, URI> metadataTargets = new HashMap<>();
+
+        void noteIndexedOwners(List<TypeItem> types)
+        {
+            for (TypeItem item : types)
+                if (item != null && !indexedOwners.contains(item))
+                    indexedOwners.add(item);
+        }
+
+        void rememberMetadata(String name, EObject object)
+        {
+            if (name == null || name.isBlank() || !(object instanceof MdObject))
+                return;
+            URI uri = EcoreUtil.getURI(object);
+            if (uri != null && !uri.isEmpty())
+                metadataTargets.putIfAbsent(lower(name.trim()), uri);
+        }
+
+        /** Источник значения в метаданных: свойство индекса или сам объект метаданных. */
+        URI metadataTarget(String name)
+        {
+            if (name == null || name.isBlank())
+                return null;
+            URI fromProperty = navigableSource(property(name));
+            if (fromProperty != null)
+                return fromProperty;
+            URI named = metadataTargets.get(lower(name.trim()));
+            if (named != null)
+                return named;
+            if (indexedOwners.isEmpty() || resource.getResourceServiceProvider() == null)
+                return null;
+            DynamicFeatureAccessComputer computer = resource.getResourceServiceProvider()
+                .get(DynamicFeatureAccessComputer.class);
+            if (computer == null)
+                return null;
+            for (var pair : computer.getAllProperties(indexedOwners, resource))
+            {
+                if (pair == null || pair.getFirst() == null)
+                    continue;
+                for (Property candidate : pair.getFirst())
+                {
+                    if (candidate == null || isPropertyNameTemplate(candidate))
+                        continue;
+                    if (!name.equalsIgnoreCase(candidate.getName()) && !name.equalsIgnoreCase(candidate.getNameRu()))
+                        continue;
+                    URI uri = navigableSource(candidate);
+                    if (uri != null)
+                        return uri;
+                }
+            }
+            return null;
+        }
 
         void addMethod(Method method)
         {
@@ -1882,6 +2043,25 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if (name.isBlank())
                 return;
             valueProperties.putIfAbsent(lower(name), property);
+            rememberTypes(name, property.getTypes());
+        }
+
+        /** Свойство, запомненное для значения литерала. */
+        Property property(String name)
+        {
+            return name == null || name.isBlank() ? null : valueProperties.get(lower(name.trim()));
+        }
+
+        /** Динамический элемент коллекции важнее одноимённого свойства типа без источника. */
+        void rememberDynamicIndexProperty(Property property)
+        {
+            String name = dualName(property);
+            if (name == null || name.isBlank())
+                return;
+            String key = lower(name);
+            Property known = valueProperties.get(key);
+            if (known == null || navigableSource(known) == null && navigableSource(property) != null)
+                valueProperties.put(key, property);
             rememberTypes(name, property.getTypes());
         }
 
@@ -3424,6 +3604,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 if (owner == null)
                     continue;
                 List<TypeItem> ownerTypes = typesOf(owner);
+                noteIndexedOwners(ownerTypes);
                 // Проверка существования допускает отсутствующий ключ, в том числе через обёртку.
                 // Для автодополнения сохраняем известные свойства; индексное обращение проверяем.
                 if (validation && object instanceof Invocation invocation
@@ -3714,7 +3895,38 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     ? structureKeyNames(one) : properties(one))
                     addUnique(names, name);
             }
+            addDynamicIndexNames(types, names);
             return names;
+        }
+
+        /**
+         * Элементы стиля, библиотеки картинок и палитры: штатный список литерала
+         * {@code ЦветаСтиля["…"]} берёт их из {@code getAllProperties}, а не из свойств типа.
+         */
+        void addDynamicIndexNames(List<TypeItem> types, List<String> names)
+        {
+            List<TypeItem> owners = new ArrayList<>();
+            for (TypeItem item : types)
+                if (hasType(List.of(item), DYNAMIC_INDEX_COLLECTIONS.toArray(String[]::new)))
+                    owners.add(item);
+            if (owners.isEmpty() || resource == null || resource.getResourceServiceProvider() == null)
+                return;
+            DynamicFeatureAccessComputer computer = resource.getResourceServiceProvider()
+                .get(DynamicFeatureAccessComputer.class);
+            if (computer == null)
+                return;
+            for (var pair : computer.getAllProperties(owners, resource))
+            {
+                if (pair == null || pair.getFirst() == null)
+                    continue;
+                for (Property property : pair.getFirst())
+                {
+                    if (property == null || isPropertyNameTemplate(property))
+                        continue;
+                    addUnique(names, dualName(property));
+                    rememberDynamicIndexProperty(property);
+                }
+            }
         }
 
         /** Ключи структуры: её свойства без шаблонных свойств платформенного типа («ИмяКлюча»). */
@@ -4523,6 +4735,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 if (child instanceof MdObject named)
                 {
                     addUnique(names, named.getName());
+                    rememberMetadata(named.getName(), named);
                     // Реквизиты, измерения, ресурсы: тип из описания типов объекта метаданных.
                     if (eGet(named, "type") instanceof com._1c.g5.v8.dt.mcore.TypeDescription description) //$NON-NLS-1$
                         rememberTypes(named.getName(), description.getTypes());
@@ -4575,7 +4788,10 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if (folder != null && configuration() != null)
                 for (Object item : list(configuration(), Character.toLowerCase(folder.charAt(0)) + folder.substring(1)))
                     if (item instanceof MdObject md)
+                    {
                         addUnique(names, md.getName());
+                        rememberMetadata(md.getName(), md);
+                    }
             return names;
         }
 

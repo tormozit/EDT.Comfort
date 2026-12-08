@@ -149,6 +149,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 args[2]));
         System.getProperties().put("tormozit.dynamicFeatureAccess.partTypes", //$NON-NLS-1$
             (Function<Object[], Object>) DynamicFeatureAccessComputerHook::partTypes);
+        System.getProperties().put("tormozit.dynamicFeatureAccess.lastObject", //$NON-NLS-1$
+            (Function<Object[], Object>) args -> BslStructureInsertCommentTypes.widenResolvedColumn(args));
         System.getProperties().put("tormozit.bslValidator.checkLastMember",
             (Function<Object[], Object>) DynamicFeatureAccessComputerHook::checkLastMember);
         System.getProperties().put("tormozit.bslValidator.openType", //$NON-NLS-1$
@@ -369,12 +371,46 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             if (result instanceof java.util.List<?> list)
                 result = preferSynthesized(new java.util.ArrayList<>((java.util.List<TypeItem>)list));
             result = correctInformationRegisterKeyType(result, partName(args));
+            result = withMergedColumnTypes(result, args);
         }
         catch (RuntimeException | LinkageError failure)
         {
             // Остаётся штатный тип части.
         }
         return result;
+    }
+
+    /**
+     * К типам колонки, рождённой раньше {@code Добавить}, добавляется состав определяемого типа.
+     * В свойство он не записывается, поэтому выше по тексту того метода его нет.
+     */
+    private static Object withMergedColumnTypes(Object result, Object[] args)
+    {
+        if (!(result instanceof java.util.List<?> list) || !(args[1] instanceof java.util.List<?> parts)
+            || !(args[2] instanceof Integer index) || index < 0 || index >= parts.size()
+            || !(parts.get(index) instanceof DynamicFeatureAccess access))
+            return result;
+        java.util.List<TypeItem> extra = BslStructureInsertCommentTypes.columnConstituents(access);
+        if (extra.isEmpty())
+            return result;
+        java.util.List<TypeItem> merged = new java.util.ArrayList<>();
+        for (Object item : list)
+            if (item instanceof TypeItem type)
+                merged.add(type);
+        java.util.Set<String> present = new java.util.HashSet<>();
+        for (TypeItem item : merged)
+        {
+            String name = com._1c.g5.v8.dt.mcore.util.McoreUtil.getTypeName(item);
+            if (name != null)
+                present.add(name);
+        }
+        for (TypeItem item : extra)
+        {
+            String name = com._1c.g5.v8.dt.mcore.util.McoreUtil.getTypeName(item);
+            if (name != null && present.add(name))
+                merged.add(item);
+        }
+        return merged;
     }
 
     /**
