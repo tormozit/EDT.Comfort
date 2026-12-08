@@ -169,8 +169,8 @@ public final class BslFormDataTypes
     }
 
     /**
-     * Строка списка читает типы свойства как есть. У «Ключ» там запись регистра;
-     * в подписи её имя заменяется именем ключа записи.
+     * Строка списка читает типы свойства как есть. У «Ключ» и «ЗначениеКопирования»
+     * там запись регистра; в подписи её имя заменяется именем ключа записи.
      */
     private static String withRecordKeyType(String display, Property property)
     {
@@ -414,9 +414,6 @@ public final class BslFormDataTypes
     {
         var owner = org.eclipse.xtext.EcoreUtil2.getContainerOfType(property,
             com._1c.g5.v8.dt.mcore.Type.class);
-        Global.tempLog("member-documentation", "form lookup=" + EcoreUtil.getURI(property) //$NON-NLS-1$ //$NON-NLS-2$
-            + " owner=" + (owner != null ? McoreUtil.getTypeName(owner) : null) //$NON-NLS-1$
-            + " container=" + (owner != null ? owner.eContainer() : null)); //$NON-NLS-1$
         if (!isFormData(owner))
             return property;
         EObject container = owner.eContainer();
@@ -425,8 +422,6 @@ public final class BslFormDataTypes
         EObject source = formProperty.getSource();
         if (source != null && source.eIsProxy())
             source = EcoreUtil.resolve(source, formProperty);
-        Global.tempLog("member-documentation", "form property=" + property.getName() //$NON-NLS-1$ //$NON-NLS-2$
-            + " source=" + source); //$NON-NLS-1$
         if (!(source instanceof FormAttribute attribute) || attribute.getValueType() == null)
             return property;
         Property original = null;
@@ -448,10 +443,7 @@ public final class BslFormDataTypes
                         context != null && context.eResource() != null ? context.eResource() : attribute.eResource());
                     if (template instanceof TypeItem templateType)
                         resolvedType = (TypeItem)EcoreUtil.resolve(templateType, attribute);
-                    Global.tempLog("member-documentation", "report template=" + resolvedType //$NON-NLS-1$ //$NON-NLS-2$
-                        + " proxy=" + resolvedType.eIsProxy()); //$NON-NLS-1$
                 }
-                Global.tempLog("member-documentation", "form declaredType=" + EcoreUtil.getURI(resolvedType)); //$NON-NLS-1$ //$NON-NLS-2$
                 if (!(resolvedType instanceof com._1c.g5.v8.dt.mcore.Type type)
                     || type.eIsProxy() || type.getContextDef() == null)
                     continue;
@@ -459,22 +451,14 @@ public final class BslFormDataTypes
                 {
                     if (candidate.getCode() == -1 || !java.util.Objects.equals(property.getName(), candidate.getName()))
                         continue;
-                    Global.tempLog("member-documentation", "form original=" + EcoreUtil.getURI(candidate) //$NON-NLS-1$ //$NON-NLS-2$
-                        + " code=" + candidate.getCode()); //$NON-NLS-1$
                     if (original != null && original != candidate)
-                    {
-                        Global.tempLog("member-documentation", "form ambiguous originals"); //$NON-NLS-1$ //$NON-NLS-2$
                         return property;
-                    }
                     original = candidate;
                 }
             }
         }
         if (original == null)
-        {
-            Global.tempLog("member-documentation", "form original not found"); //$NON-NLS-1$ //$NON-NLS-2$
             return property;
-        }
         PROPERTY_DOCUMENTATION.put(property, original);
         return original;
     }

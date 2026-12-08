@@ -1991,7 +1991,9 @@ return;
         restoreCtorTypeCatalog(doc, caret);
         if (isCacheValidForCaret(doc, caret) && fullListCache.length > 0)
         {
-            if (countNoLinkModelProposals(fullListCache) > 0
+            if ((countNoLinkModelProposals(fullListCache) > 0
+                    && (!isAfterNewKeyword(doc, caret)
+                        || looksLikeConstructorTypeList(fullListCache)))
                 || !isAfterNewKeyword(doc, caret))
             {
                 // #region agent log
@@ -3034,12 +3036,16 @@ return;
             // запускаем фон снова. Пока идёт показ из publish (CACHE_ONLY), сюда
             // не заходим. Типы после «Новый» не пересчитываем: повторный зонд на
             // ';' отдаёт локальные имена и перетирает каталог.
-            if (countNoLinkModelProposals(fullListCache) > 0)
+            if (countNoLinkModelProposals(fullListCache) > 0
+                && (!isAfterNewKeyword(doc, caret)
+                    || looksLikeConstructorTypeList(fullListCache)))
                 return wordListSkip("alreadyOpenedTypes"); //$NON-NLS-1$
             wordListOpenedKey = Integer.MIN_VALUE;
         }
         if (countNoLinkModelProposals(fullListCache) > 0
-            && isCacheValidForCaret(doc, caret))
+            && isCacheValidForCaret(doc, caret)
+            && (!isAfterNewKeyword(doc, caret)
+                || looksLikeConstructorTypeList(fullListCache)))
             return wordListSkip("cacheHasTypes"); //$NON-NLS-1$
         if (wordListBackgroundJob != null
             && wordListBackgroundJob.getState() != Job.NONE
@@ -3150,11 +3156,15 @@ return;
                         // Исключение — «&…» (директива компиляции): зонд на начале & отдаёт
                         // общий словарь модуля, а не НаКлиенте/НаСервере. Нужна каретка
                         // задания (offset), где EDT уже отдаёт аннотации.
+                        ctorProbe = isAfterNewKeyword(live, offset);
                         if (isAmpersandAnnotationFilter(live, offset))
                             probe = offset;
+                        else if (ctorProbe)
+                            // На первой букве имени («Новый Масс|ив») EDT отдаёт локальные
+                            // имена, не типы. Этот список длиннее каталога и затирает его.
+                            probe = ctorTypeProbeOffset(live, offset);
                         else
                             probe = anchor;
-                        ctorProbe = isAfterNewKeyword(live, offset);
                     }
                     lastProbe = probe;
                     // Полный список типов для этого набора контекстов компиляции уже
@@ -6218,6 +6228,14 @@ return EMPTY;
                 return EMPTY;
             }
             ICompletionProposal[] raw = unwrapProposals(fetchDelegateList(viewer, offset, caret));
+            if (isAfterNewKeyword(doc, caret) && !looksLikeConstructorTypeList(raw))
+            {
+                uiBlockLog("ctorCatalog.rejectShow", "n=" + (raw == null ? -1 : raw.length) //$NON-NLS-1$ //$NON-NLS-2$
+                    + " head=\"" + previewProposals(raw) + "\""); //$NON-NLS-1$ //$NON-NLS-2$
+                debugResolveExit(doc, caret, filter, raw == null ? 0 : raw.length, false,
+                    "ctorReject", EMPTY); //$NON-NLS-1$
+                return EMPTY;
+            }
             ContentAssistSessionReloader reloader = ContentAssistSessionReloader.getActiveReloader();
             if (reloader == null || !reloader.isWordsTableFetchInFlightForContext(caret))
                 markDelegateSyncProbed();
@@ -7663,7 +7681,10 @@ return stripEmptyPlaceholderProposals(result);
             // Штатный EDT-конструктор сам решает, нужен ли завершающий ";" (законченный
             // оператор присваивания и т.п.) — переносим то же решение на бесскобочную вставку
             // по replacementString ИСТОЧНИКА (issue 558): он посчитан EDT для текущего места.
-            String insertText = shouldAppendSemicolon() ? typeName + ";" : typeName; //$NON-NLS-1$
+            // Справа «;» или продолжение выражения — не дублируем: штатная вставка
+            // «Тип()» несёт «;» в своём тексте, а здесь заменяется только имя.
+            String insertText = shouldAppendSemicolon(document, caret)
+                ? typeName + ";" : typeName; //$NON-NLS-1$
             try
             {
                 document.replace(from, len, insertText);
@@ -7677,12 +7698,107 @@ return stripEmptyPlaceholderProposals(result);
             }
         }
 
-        private boolean shouldAppendSemicolon()
+        private boolean shouldAppendSemicolon(IDocument document, int caret)
         {
             if (!(source instanceof ConfigurableCompletionProposal cp))
                 return false;
             String repl = cp.getReplacementString();
-            return repl != null && repl.trim().endsWith(";"); //$NON-NLS-1$
+            if (repl == null || !repl.trim().endsWith(";")) //$NON-NLS-1$
+                return false;
+            // Справа пусто в «Сообщить(Новый Массив|» — хвоста нет, но скобка слева
+            // уже держит имя внутри выражения. EDT всё равно кладёт «;» в замену,
+            // потому что текущая модель — простой оператор целиком.
+            return !semicolonFollowsOrExpressionContinues(document, caret)
+                && !insideOpenBracket(document, caret);
+        }
+
+        /**
+         * Незакрытые {@code (} или {@code [} между началом оператора и кареткой.
+         * Окно — от начала строки не дальше 16 КБ слева. Кавычки и {@code //} не считаются.
+         */
+        private static boolean insideOpenBracket(IDocument document, int caret)
+        {
+            if (document == null || caret <= 0)
+                return false;
+            try
+            {
+                int window = Math.max(0, caret - 16_384);
+                int from = document.getLineOffset(document.getLineOfOffset(window));
+                int depth = 0;
+                boolean inString = false;
+                for (int i = from; i < caret; i++)
+                {
+                    char c = document.getChar(i);
+                    if (inString)
+                    {
+                        if (c == '"')
+                        {
+                            if (i + 1 < caret && document.getChar(i + 1) == '"')
+                                i++;
+                            else
+                                inString = false;
+                        }
+                        else if (c == '\n' || c == '\r')
+                            inString = false;
+                        continue;
+                    }
+                    if (c == '"')
+                    {
+                        inString = true;
+                        continue;
+                    }
+                    if (c == '/' && i + 1 < caret && document.getChar(i + 1) == '/')
+                    {
+                        while (i < caret && document.getChar(i) != '\n' && document.getChar(i) != '\r')
+                            i++;
+                        continue;
+                    }
+                    if (c == '(' || c == '[')
+                        depth++;
+                    else if ((c == ')' || c == ']') && depth > 0)
+                        depth--;
+                }
+                return depth > 0;
+            }
+            catch (org.eclipse.jface.text.BadLocationException e)
+            {
+                return false;
+            }
+        }
+
+        /**
+         * Справа от каретки «;» уже стоит, либо имя конструктора не заканчивает оператор:
+         * закрывающая скобка, запятая, обращение через точку, индекс, операция.
+         * Пробелы и переводы строк пропускаются. Комментарий {@code //} оператор не продолжает.
+         */
+        private static boolean semicolonFollowsOrExpressionContinues(IDocument document, int caret)
+        {
+            if (document == null || caret < 0)
+                return false;
+            int len = document.getLength();
+            int i = caret;
+            try
+            {
+                while (i < len)
+                {
+                    char c = document.getChar(i);
+                    if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+                    {
+                        i++;
+                        continue;
+                    }
+                    if (c == '/' && i + 1 < len && document.getChar(i + 1) == '/')
+                        return false;
+                    return c == ';' || c == ')' || c == ']' || c == ',' || c == '.'
+                        || c == '[' || c == '+' || c == '-' || c == '*' || c == '/'
+                        || c == '%' || c == '=' || c == '<' || c == '>';
+                }
+            }
+            catch (org.eclipse.jface.text.BadLocationException e)
+            {
+                return false;
+            }
+            return false;
         }
 
         @Override
@@ -8635,6 +8751,50 @@ return result;
         return end > caret ? end - 1 : caret;
     }
 
+    /**
+     * Зонд каталога типов — каретка в набранном имени, не пробел перед ним и не
+     * первая буква.
+     *
+     * <p>Пробел перед уже набранной буквой не попадает в контекст типа: EDT
+     * возвращает чужое значение (лог 08:52, после перезапуска, {@code Ф = Новый М},
+     * off=145, n=2, head «ИспользованиеНечисловыхЗначенийДиаграммы»). Первая
+     * буква даёт пустой префикс и общий словарь (лог 08:13, off=141, n=1310,
+     * head «Отказ»).
+     */
+    static int ctorTypeProbeOffset(IDocument doc, int caret)
+    {
+        return computeTypeNameProbeOffset(doc, caret);
+    }
+
+    /**
+     * Список конструкторов EDT начинается с {@code Тип(...)}.
+     * Локальные имена ({@code Отказ}) в начале — это общий словарь, не каталог типов.
+     */
+    static boolean looksLikeConstructorTypeList(ICompletionProposal[] list)
+    {
+        if (list == null || list.length == 0)
+            return false;
+        int seen = 0;
+        int calls = 0;
+        int signatures = 0;
+        for (ICompletionProposal proposal : list)
+        {
+            if (seen >= 8)
+                break;
+            String name = displayString(unwrapProposal(proposal));
+            if (name == null || name.isEmpty())
+                continue;
+            seen++;
+            // «Имя() : <Тип>» — метод, не конструктор. Каталог типов начинается
+            // с «COMSafeArray(Источник)», без возврата «: <».
+            if (name.indexOf(": <") >= 0 || name.indexOf(":<") >= 0) //$NON-NLS-1$ //$NON-NLS-2$
+                signatures++;
+            else if (name.indexOf('(') >= 0)
+                calls++;
+        }
+        return seen > 0 && signatures * 2 < seen && calls * 2 >= seen;
+    }
+
     /** Каретка в имени типа после {@code Новый}/{@code New} (пробел и недописанный идентификатор тоже). */
     static boolean isAfterNewKeyword(IDocument doc, int caret)
     {
@@ -8790,6 +8950,11 @@ return result;
     {
         if (key == null || list == null || list.length == 0)
             return;
+        if (!looksLikeConstructorTypeList(list))
+        {
+            uiBlockLog("ctorCatalog.reject", "n=" + list.length + " key=" + key); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            return;
+        }
         CachedProposals saved = ctorCatalogByEnv.get(key);
         // Полнее — значит правильнее: усечённый ответ (разбор не догнал текст) не должен
         // вытеснять уже посчитанный полный список.
@@ -8954,7 +9119,7 @@ return result;
         if (!isAfterNewKeyword(document, offset))
             return;
         int newTypes = countNoLinkModelProposals(result);
-        if (newTypes <= 0)
+        if (newTypes <= 0 || !looksLikeConstructorTypeList(result))
             return;
         String newPrefix = envKey != null ? "" : computeIdentifierFilter(document, offset); //$NON-NLS-1$
         if (newPrefix == null)
@@ -9142,6 +9307,8 @@ return result;
         if (ManualInvocationDetect.isActive() && doc != null && at >= 0
             && ReceiverTypeLabel.findMemberAccessDot(doc, at) < 0)
         {
+            if (isAfterNewKeyword(doc, at))
+                return ctorTypeProbeOffset(doc, at);
             int wordStart = computeIdentifierWordStart(doc, at);
             if (wordStart >= 0)
                 return wordStart;
@@ -9765,7 +9932,10 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
         // Штатный compute всегда делает nextMode до расчёта. Без reset() после
         // прошлого вызова mode остаётся 1, nextMode даёт 2: ключевые слова
         // отключены (mode&1==0), в кэш попадают 3 шаблона вроде «~Метка».
-        if (!onUi)
+        // После «Новый» то же на UI: режим 2 не вызывает complete*, и вместо
+        // имён типов остаётся чужое значение (лог 08:52, mode=2/1, n=2).
+        IDocument modeDoc = viewer != null ? viewer.getDocument() : null;
+        if (!onUi || isAfterNewKeyword(modeDoc, off))
             resetDelegateAssistMode();
         KeywordProbe keywordProbe = beginKeywordProbe(viewer, off);
         boolean delegateCompleted = false;

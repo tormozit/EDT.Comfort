@@ -5493,8 +5493,8 @@ public final class BslStructureInsertCommentTypes
                 if (object instanceof DynamicFeatureAccess access)
                 {
                     result = TypeOfBranchNarrowing.narrow(result, access);
-                    // merge сохраняет штатный тип свойства. У «Ключ» это РегистрСведенийЗапись,
-                    // и он остаётся в строке «Тип:» рядом с ключом записи. Здесь штатная запись вытесняется.
+                    // merge сохраняет штатный тип свойства. У «Ключ» и «ЗначениеКопирования»
+                    // это РегистрСведенийЗапись, и он остаётся в строке «Тип:». Здесь штатная запись вытесняется.
                     Object replaced = DynamicFeatureAccessComputerHook.correctInformationRegisterKeyType(
                         result, access.getName());
                     if (replaced instanceof List<?> corrected && replaced != result)

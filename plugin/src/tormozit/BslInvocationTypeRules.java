@@ -1332,8 +1332,6 @@ public class BslInvocationTypeRules
                     List<SimpleStatement> candidates = assignments(module, target, Integer.MAX_VALUE);
                     assignments = candidates.stream()
                         .filter(statement -> moduleMember(statement.getLeft()) == member).toList();
-                    SmartContentAssistProcessor.uiBlockLog("typeRules.moduleAssignmentMatches", //$NON-NLS-1$
-                        "candidates=" + candidates.size() + " matched=" + assignments.size()); //$NON-NLS-1$ //$NON-NLS-2$
                 }
             }
             if (assignments.isEmpty())

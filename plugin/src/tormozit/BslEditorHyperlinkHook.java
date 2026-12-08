@@ -113,6 +113,7 @@ import com._1c.g5.v8.dt.ui.util.OpenHelper;
  * По Ctrl+наведению на объект метаданных предлагает его модули, issue 708.
  * Полное имя объекта метаданных в строковом литерале («РегистрСведений.КурсыВалют»
  * в тексте запроса) — такая же ссылка, issue 825.
+ * Одноимённые цели вызова («Имя() - модуль») в списке идут по пути модуля.
  */
 public final class BslEditorHyperlinkHook implements IStartup
 {
@@ -1806,7 +1807,9 @@ public final class BslEditorHyperlinkHook implements IStartup
                 result.add(new AddCallingModuleHyperlink(link.getHyperlinkRegion(),
                     EcoreUtil.getURI(method), method.getName(), name, source, page));
         }
-        return result.toArray(IHyperlink[]::new);
+        IHyperlink[] sorted = result.toArray(IHyperlink[]::new);
+        sortQualifiedMethodLinks(sorted);
+        return sorted;
     }
 
     private record CallingModuleCandidate(IHyperlink link, XtextHyperlink xtext,
@@ -2110,6 +2113,7 @@ public final class BslEditorHyperlinkHook implements IStartup
                 for (int i = 0; i < result.length; i++)
                     if (result[i] instanceof XtextHyperlink link)
                         result[i] = new HistoryHyperlink(link, source, page);
+            sortQualifiedMethodLinks(result);
             scheduleDetect(viewer, region, multiple, stock, result, document, stamp);
             return result;
         }
@@ -2313,6 +2317,7 @@ public final class BslEditorHyperlinkHook implements IStartup
                     result[i] = new VariableHyperlink(
                         new HistoryHyperlink(variable.delegate, source, page), variable.text);
             }
+            sortQualifiedMethodLinks(result);
             return result;
         }
 
@@ -2738,6 +2743,52 @@ public final class BslEditorHyperlinkHook implements IStartup
             shell.setBounds(x, y, width, height);
             shell.layout(true, true);
         }
+    }
+
+    /**
+     * Штатный список целей одного вызова («Имя() - модуль») идёт в порядке обнаружения.
+     * Такие пункты сортируются по подписи; остальные остаются на своих местах.
+     */
+    private static void sortQualifiedMethodLinks(IHyperlink[] links)
+    {
+        if (links == null || links.length < 2)
+            return;
+        List<Integer> slots = new ArrayList<>();
+        List<IHyperlink> qualified = new ArrayList<>();
+        for (int i = 0; i < links.length; i++)
+        {
+            if (qualifiedMethodLinkKey(links[i]) != null)
+            {
+                slots.add(Integer.valueOf(i));
+                qualified.add(links[i]);
+            }
+        }
+        if (qualified.size() < 2)
+            return;
+        qualified.sort((left, right) -> qualifiedMethodLinkKey(left)
+            .compareToIgnoreCase(qualifiedMethodLinkKey(right)));
+        for (int i = 0; i < slots.size(); i++)
+            links[slots.get(i).intValue()] = qualified.get(i);
+    }
+
+    /** Подпись «Имя(…) - модуль»; {@code null}, если пункт другого вида. */
+    private static String qualifiedMethodLinkKey(IHyperlink link)
+    {
+        String text = link == null ? null : link.getHyperlinkText();
+        if (text == null)
+            return null;
+        int dash = text.indexOf(" - "); //$NON-NLS-1$
+        if (dash < 0)
+            return null;
+        int close = dash - 1;
+        while (close >= 0 && Character.isWhitespace(text.charAt(close)))
+            close--;
+        if (close < 1 || text.charAt(close) != ')')
+            return null;
+        int open = text.lastIndexOf('(', close);
+        if (open <= 0)
+            return null;
+        return text;
     }
 
     /**

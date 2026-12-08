@@ -1426,11 +1426,10 @@ public final class ParamHintHtmlModifier
                 .newInstance(recovered, BslSyntaxAssist.searchQueryOf(group));
             Global.setFieldForce(input, "pageGroup", replacement); //$NON-NLS-1$
             Global.invoke(input, "setIndex", Integer.valueOf(0)); //$NON-NLS-1$
-            Global.tempLog("member-documentation", "replaced pages=" + recovered.size()); //$NON-NLS-1$ //$NON-NLS-2$
         }
         catch (Exception | LinkageError ex)
         {
-            Global.tempLogException("member-documentation", "recovery", ex); //$NON-NLS-1$ //$NON-NLS-2$
+            // Штатная страница остаётся.
         }
         return input;
     }
@@ -1444,13 +1443,10 @@ public final class ParamHintHtmlModifier
         List<Object> recovered = new ArrayList<>();
         try
         {
-            Global.tempLog("member-documentation", "recovery source=" + source //$NON-NLS-1$ //$NON-NLS-2$
-                + " resource=" + (contextResource != null ? contextResource.getURI() : null)); //$NON-NLS-1$
             if (source == null)
                 return recovered;
             List<EObject> members = new ArrayList<>();
             collectDocumentationMembers(source, members);
-            Global.tempLog("member-documentation", "members=" + members); //$NON-NLS-1$ //$NON-NLS-2$
             Object provider = BslSyntaxAssist.documentationProvider();
             String language = BslSyntaxAssist.language();
             if (provider == null)
@@ -1473,8 +1469,6 @@ public final class ParamHintHtmlModifier
                 }
                 else if (member instanceof com._1c.g5.v8.dt.mcore.Property property)
                     memberPages.addAll(recoverPropertyDocumentation(provider, property, contextResource, language));
-                Global.tempLog("member-documentation", "member=" + member //$NON-NLS-1$ //$NON-NLS-2$
-                    + " recoveredPages=" + memberPages.size()); //$NON-NLS-1$
                 if (memberPages.isEmpty())
                     return List.of();
                 recovered.addAll(memberPages);
@@ -1482,7 +1476,7 @@ public final class ParamHintHtmlModifier
         }
         catch (Exception | LinkageError ex)
         {
-            Global.tempLogException("member-documentation", "recovery", ex); //$NON-NLS-1$ //$NON-NLS-2$
+            // Штатная страница остаётся.
         }
         return recovered;
     }
@@ -1492,11 +1486,6 @@ public final class ParamHintHtmlModifier
         com._1c.g5.v8.dt.mcore.Property property, Resource contextResource, String language)
     {
         Type owner = EcoreUtil2.getContainerOfType(property, Type.class);
-        Global.tempLog("member-documentation", "property=" + property.getName() //$NON-NLS-1$ //$NON-NLS-2$
-            + " class=" + property.getClass().getName() + " code=" + property.getCode() //$NON-NLS-1$ //$NON-NLS-2$
-            + " uri=" + EcoreUtil.getURI(property) + " owner=" + owner //$NON-NLS-1$ //$NON-NLS-2$
-            + " ownerCode=" + (owner != null ? owner.getCode() : null) //$NON-NLS-1$
-            + " context=" + (contextResource != null ? contextResource.getURI() : null)); //$NON-NLS-1$
         ProposalElement column = documentationColumn(property, contextResource);
         if (column != null)
         {
@@ -1524,6 +1513,9 @@ public final class ParamHintHtmlModifier
             if (!pages.isEmpty())
                 return pages;
         }
+        List<Object> formParameter = informationRegisterFormParameterPages(provider, property, language);
+        if (!formParameter.isEmpty())
+            return formParameter;
         if (owner == null || owner.getCode() != -1 || contextResource == null
             || property instanceof com._1c.g5.v8.dt.mcore.DerivedProperty)
             return List.of();
@@ -1534,7 +1526,6 @@ public final class ParamHintHtmlModifier
             Object item = Global.invoke(provider, "getTypeItemByName", owner.getName(), contextResource); //$NON-NLS-1$
             if (item instanceof EObject object && object.eIsProxy())
                 item = org.eclipse.emf.ecore.util.EcoreUtil.resolve(object, contextResource);
-            Global.tempLog("member-documentation", "platformType=" + item); //$NON-NLS-1$ //$NON-NLS-2$
             if (!(item instanceof Type platformType) || platformType.getCode() <= 0
                 || platformType.getContextDef() == null)
             {
@@ -1545,8 +1536,6 @@ public final class ParamHintHtmlModifier
                 if (property.getName() == null || candidate.getName() == null
                     || !property.getName().equalsIgnoreCase(candidate.getName()))
                     continue;
-                Global.tempLog("member-documentation", "candidate=" + candidate //$NON-NLS-1$ //$NON-NLS-2$
-                    + " code=" + candidate.getCode()); //$NON-NLS-1$
                 Object group = Global.invoke(provider, "getHoverDocumentationPages", candidate, language); //$NON-NLS-1$
                 List<Object> pages = new ArrayList<>();
                 for (Object page : BslSyntaxAssist.pagesOf(group))
@@ -1564,9 +1553,107 @@ public final class ParamHintHtmlModifier
         }
         catch (Exception | LinkageError ex)
         {
-            Global.tempLogException("member-documentation", "property recovery", ex); //$NON-NLS-1$ //$NON-NLS-2$
+            // Штатная страница остаётся.
         }
         return List.of();
+    }
+
+    /**
+     * «Ключ» и «ЗначениеКопирования» формы записи регистра сведений лежат в контексте формы с кодом -1.
+     * Статья синтакс-помощника — параметр формы расширения записи ({@code O01653P…} в дереве platform.doc).
+     */
+    private static List<Object> informationRegisterFormParameterPages(Object provider,
+        com._1c.g5.v8.dt.mcore.Property property, String language)
+    {
+        if (!isInformationRegisterFormParameter(property))
+            return List.of();
+        try
+        {
+            Object version = Global.invoke(provider, "getVersion", property); //$NON-NLS-1$
+            Object documentation = Global.getField(provider, "platformDocumentationProvider"); //$NON-NLS-1$
+            if (documentation == null || version == null)
+                return List.of();
+            Object tree = Global.invoke(documentation, "getTree", version); //$NON-NLS-1$
+            Object root = tree == null ? null : Global.invoke(tree, "getRootNode"); //$NON-NLS-1$
+            Object typeNode = FindMissSupport.findDocTreeNodeByNames(root, INFORMATION_REGISTER_FORM_EXTENSION, 0, 16);
+            Object parameterNode = typeNode == null ? null : FindMissSupport.findDocTreeNodeByNames(typeNode,
+                new String[] { property.getName(), property.getNameRu() }, 0, 4);
+            List<Object> pages = new ArrayList<>();
+            if (parameterNode != null)
+            {
+                String lang = language != null && !language.isBlank() ? language : "ru"; //$NON-NLS-1$
+                Object nodeId = Global.invoke(parameterNode, "getId"); //$NON-NLS-1$
+                Object viewPage = nodeId == null ? null
+                    : Global.invoke(provider, "getPlatformDocumentationPage", nodeId, version, lang); //$NON-NLS-1$
+                addDocumentationPage(pages, viewPage);
+                if (pages.isEmpty())
+                {
+                    String path = asString(Global.invoke(parameterNode, "getPath")); //$NON-NLS-1$
+                    if (path != null && !path.isBlank())
+                    {
+                        for (Object page : BslSyntaxAssist.pagesOf(
+                            Global.invoke(provider, "getHoverDocumentationPages", path, lang))) //$NON-NLS-1$
+                            addDocumentationPage(pages, page);
+                    }
+                }
+            }
+            return pages;
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+            // Штатная страница остаётся.
+            return List.of();
+        }
+    }
+
+    private static final String[] INFORMATION_REGISTER_FORM_EXTENSION = {
+        "ManagedFormExtensionForInformationRegisterRecords", //$NON-NLS-1$
+        "ClientApplicationFormExtensionForInformationRegisterRecords", //$NON-NLS-1$
+        "РасширениеУправляемойФормыДляЗаписиРегистраСведений", //$NON-NLS-1$
+        "Расширение записи регистра сведений", //$NON-NLS-1$
+        "Client application form extension for information register records" //$NON-NLS-1$
+    };
+
+    /** Статья синтакс-помощника, без страницы ошибки загрузки. */
+    private static void addDocumentationPage(List<Object> pages, Object page)
+    {
+        if (page == null || pages.contains(page))
+            return;
+        if (page.getClass().getName().endsWith(".ErrorBslDocumentationPage")) //$NON-NLS-1$
+            return;
+        pages.add(page);
+    }
+
+    private static boolean isInformationRegisterFormParameter(com._1c.g5.v8.dt.mcore.Property property)
+    {
+        if (property == null || !isRecordFormParameterName(property.getName())
+            && !isRecordFormParameterName(property.getNameRu()))
+            return false;
+        for (TypeItem type : property.getTypes())
+        {
+            String name = McoreUtil.getTypeName(type);
+            if (name == null)
+                continue;
+            if (startsWithTypeName(name, "InformationRegisterRecordKey")) //$NON-NLS-1$
+                return true;
+            if (startsWithTypeName(name, "InformationRegisterRecord") //$NON-NLS-1$
+                && !startsWithTypeName(name, "InformationRegisterRecordSet") //$NON-NLS-1$
+                && !startsWithTypeName(name, "InformationRegisterRecordManager")) //$NON-NLS-1$
+                return true;
+        }
+        return false;
+    }
+
+    private static boolean isRecordFormParameterName(String name)
+    {
+        return "Key".equalsIgnoreCase(name) || "Ключ".equalsIgnoreCase(name) //$NON-NLS-1$ //$NON-NLS-2$
+            || "CopyingValue".equalsIgnoreCase(name) || "ЗначениеКопирования".equalsIgnoreCase(name); //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
+    private static boolean startsWithTypeName(String name, String category)
+    {
+        return name.equalsIgnoreCase(category)
+            || name.regionMatches(true, 0, category + ".", 0, category.length() + 1); //$NON-NLS-1$
     }
 
     /**

@@ -378,14 +378,15 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
     }
 
     /**
-     * Тип члена «Ключ» у формы объекта регистра сведений: штатный контекст кладёт
+     * Тип «Ключ» и «ЗначениеКопирования» у формы объекта регистра сведений: штатный контекст кладёт
      * {@code InformationRegisterRecord}, а нужен ключ записи из того же {@code InformationRegisterTypes}.
+     * У записи таблицы внешнего источника EDT уже берёт ключ записи для обоих параметров.
      *
      * @return тот же список, если замены не было
      */
     static Object correctInformationRegisterKeyType(Object result, String memberName)
     {
-        if (!(result instanceof java.util.List<?> list) || !isKeyMember(memberName))
+        if (!(result instanceof java.util.List<?> list) || !isRecordKeyParameter(memberName))
             return result;
         java.util.List<TypeItem> types = new java.util.ArrayList<>();
         TypeItem record = null;
@@ -459,9 +460,10 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         return null;
     }
 
-    private static boolean isKeyMember(String name)
+    private static boolean isRecordKeyParameter(String name)
     {
-        return "Key".equalsIgnoreCase(name) || "Ключ".equalsIgnoreCase(name); //$NON-NLS-1$ //$NON-NLS-2$
+        return "Key".equalsIgnoreCase(name) || "Ключ".equalsIgnoreCase(name) //$NON-NLS-1$ //$NON-NLS-2$
+            || "CopyingValue".equalsIgnoreCase(name) || "ЗначениеКопирования".equalsIgnoreCase(name); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     /** Категория {@code InformationRegisterRecord}, включая {@code InformationRegisterRecord.Имя}. */
