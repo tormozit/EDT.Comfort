@@ -23,12 +23,15 @@ import org.eclipse.swt.widgets.Shell;
  * {@code new SubProgressMonitor(new NullProgressMonitor(), ...)}, а {@code interrupt()} на ожидании
  * {@code ForkJoinPool.invoke} и {@code waitDerivedDataComputation} ничего не даёт.
  *
- * <p><b>«Отмена»</b> прекращает ожидание: у потока JFace {@code ModalContext.ModalContextThread}
- * снимается {@code continueEventDispatching}, цикл {@code block()} выходит, {@code ModalContext.run}
- * возвращается без результата — окно закрывается, {@code initiateRefactoring(s)WithProgress} отдаёт
- * {@code null}, и {@code openRenameWizardFor}/{@code openDeleteWizardFor} (ловят {@code Throwable})
- * мастер не открывают. Начатый расчёт только читает модель и досчитывается в фоне; результат
- * выбрасывается. О фоновой нагрузке и её окончании сообщают тосты.
+ * <p><b>«Отмена»</b> прекращает ожидание потока JFace {@code ModalContext.ModalContextThread},
+ * который выполняет {@code initiateRefactoring(s)WithProgress}. В его поле {@code throwable}
+ * пишется {@code InterruptedException} (если там ещё пусто) и снимается {@code continueEventDispatching}.
+ * Цикл {@code block()} выходит, {@code ModalContext.run} бросает это исключение, окно закрывается,
+ * а {@code initiateRefactoring(s)WithProgress} не возвращает управление с пустым результатом.
+ * Пустой результат {@code MdObjectDeleteHandler} передаёт в мастер: {@code LtkRefactoringWrapper}
+ * вызывает {@code getStatus()} у {@code null}, и LTK показывает ошибку «Мастер удаления».
+ * Начатый расчёт только читает модель и досчитывается в фоне; результат выбрасывается.
+ * О фоновой нагрузке и её окончании сообщают тосты.
  */
 public final class RefactoringPreparationDialogHook
 {
@@ -42,8 +45,16 @@ public final class RefactoringPreparationDialogHook
 
     private static final String MODAL_CONTEXT_THREAD_NAME = "ModalContext"; //$NON-NLS-1$
     private static final String OPERATION_FRAME_CLASS = "RefactoringUIHelper"; //$NON-NLS-1$
+    /**
+     * Ранее {@code initiateRefactoringWithProgress} / {@code initiateRefactoringsWithProgress}
+     * ({@code refactoring.ui} 8.0.700.v202609041212). Внешний эксклюзивный диалог — {@code lambda$2}.
+     */
+    private static final String PREPARATION_FRAME_METHOD = "lambda$4"; //$NON-NLS-1$
+    private static final String PREPARATION_FRAMES_METHOD = "lambda$5"; //$NON-NLS-1$
     /** {@code org.eclipse.jface.operation.ModalContext.ModalContextThread}: флаг цикла {@code block()}. */
     private static final String DISPATCHING_FIELD = "continueEventDispatching"; //$NON-NLS-1$
+    /** Туда же {@code ModalContext.run} смотрит после {@code block()} и пробрасывает исключение. */
+    private static final String THROWABLE_FIELD = "throwable"; //$NON-NLS-1$
 
     private static final String SHELL_HANDLED_KEY = "tormozit.refactoringPreparationShell"; //$NON-NLS-1$
 
@@ -129,7 +140,13 @@ public final class RefactoringPreparationDialogHook
         {
             Field dispatching = thread.getClass().getDeclaredField(DISPATCHING_FIELD);
             dispatching.setAccessible(true);
+            Field thrown = thread.getClass().getDeclaredField(THROWABLE_FIELD);
+            thrown.setAccessible(true);
             session.releasedAt = System.currentTimeMillis();
+            // Иначе block() выходит без исключения, слот результата ещё null,
+            // и мастер удаления открывается с NPE в checkInitialConditions.
+            if (thrown.get(thread) == null)
+                thrown.set(thread, new InterruptedException("comfort-refactoring-preparation-cancel")); //$NON-NLS-1$
             dispatching.setBoolean(thread, false);
             session.shell.getDisplay().wake();
         }
@@ -196,12 +213,33 @@ public final class RefactoringPreparationDialogHook
 
     private static Thread findOperationThread()
     {
+        Thread fallback = null;
         for (var entry : Thread.getAllStackTraces().entrySet())
         {
-            if (MODAL_CONTEXT_THREAD_NAME.equals(entry.getKey().getName()) && containsOperationFrame(entry.getValue()))
+            if (!MODAL_CONTEXT_THREAD_NAME.equals(entry.getKey().getName()))
+                continue;
+            StackTraceElement[] trace = entry.getValue();
+            // Удаление вложено: снаружи эксклюзивная операция, внутри — сбор данных.
+            // Снимать ожидание нужно у внутреннего потока, иначе окно сбора не закроется.
+            if (containsPreparationFrame(trace))
                 return entry.getKey();
+            if (fallback == null && containsOperationFrame(trace))
+                fallback = entry.getKey();
         }
-        return null;
+        return fallback;
+    }
+
+    private static boolean containsPreparationFrame(StackTraceElement[] trace)
+    {
+        for (StackTraceElement el : trace)
+        {
+            if (!el.getClassName().contains(OPERATION_FRAME_CLASS))
+                continue;
+            String method = el.getMethodName();
+            if (PREPARATION_FRAME_METHOD.equals(method) || PREPARATION_FRAMES_METHOD.equals(method))
+                return true;
+        }
+        return false;
     }
 
     private static boolean containsOperationFrame(StackTraceElement[] trace)
