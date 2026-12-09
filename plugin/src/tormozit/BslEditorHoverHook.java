@@ -1851,7 +1851,8 @@ public final class BslEditorHoverHook implements IStartup
             Object input = control.getInput();
             Object decoratedInput = IrBslHoverHtml.withHtml(input, mergedHtml);
             String html = BslExpectedTypePremiums.withHoverReceiverType(input, mergedHtml);
-            if (!IrBslHoverHtml.applyHtmlToControl(control, html))
+            boolean applied = IrBslHoverHtml.applyHtmlToControl(control, html);
+            if (!applied)
                 return false;
             if (control.hasDelayedInputChangeListener())
                 control.notifyDelayedInputChange(decoratedInput);

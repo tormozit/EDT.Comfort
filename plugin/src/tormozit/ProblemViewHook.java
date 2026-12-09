@@ -1895,7 +1895,7 @@ public final class ProblemViewHook implements IStartup
                     ? System.currentTimeMillis() - waitState.waitingSince : 0;
                 if (busyMs > SOURCE_BUSY_MAX_MS)
                 {
-                    Global.incidentLog(UpdateWaitIndicator.LOG_TOPIC, "проверки не завершились за " //$NON-NLS-1$
+                    Global.tempLog(UpdateWaitIndicator.LOG_TOPIC, "проверки не завершились за " //$NON-NLS-1$
                         + (SOURCE_BUSY_MAX_MS / 1000) + " с (isIdle=false), индикатор снят; отбор: " //$NON-NLS-1$
                         + filterDescription);
                     UpdateWaitIndicator.setWaitingForIndex(view, false);
@@ -2338,6 +2338,20 @@ public final class ProblemViewHook implements IStartup
 
         @Override
         public void update(ViewerCell cell)
+        {
+            try
+            {
+                updateCell(cell);
+            }
+            catch (RuntimeException | LinkageError error)
+            {
+                // Поломка ячейки уже повторялась: одна строка на вид ошибки, без повтора на каждую строку.
+                UpdateWaitIndicator.noteLabelFailure(cell, creationDate, location, description, error);
+                throw error;
+            }
+        }
+
+        private void updateCell(ViewerCell cell)
         {
             delegate.update(cell);
             if (creationDate)
@@ -4395,8 +4409,28 @@ public final class ProblemViewHook implements IStartup
         private static final String MARKER_STATS =
             "com._1c.g5.v8.dt.internal.ui.validation.MarkerStats"; //$NON-NLS-1$
 
-        /** Тема временного лога: решения заслонки и сторож зависших задач. */
+        /** Редкие отказы панели в temp-logs. Обычные старты задач сюда не пишутся. */
         static final String LOG_TOPIC = "problem-view-gate"; //$NON-NLS-1$
+
+        /** Как часто повторять ту же поломку, пока она не прошла. */
+        private static final long HEALTH_REPEAT_MS = 10 * 60_000L;
+
+        /** Сколько листьев с маркером смотреть, прежде чем решить, что текст ячеек пустой. */
+        private static final int HEALTH_SAMPLE_CAP = 40;
+
+        private static final Map<String, Boolean> labelFailures = new ConcurrentHashMap<>();
+
+        private static volatile boolean healthProbeQueued;
+
+        private static volatile boolean healthProbeFailed;
+
+        private static int consecutiveBroken;
+
+        private static String activeBreak;
+
+        private static long activeBreakLoggedAt;
+
+        private static int activeBreakRepeats;
 
         /**
          * Сколько задача обновления панели может идти, прежде чем считаем её зависшей.
@@ -4675,10 +4709,7 @@ public final class ProblemViewHook implements IStartup
                 {
                     Job job = event.getJob();
                     if (isDiagnosticJob(job))
-                    {
                         diagnosticStarted.put(job, System.currentTimeMillis());
-                        Global.incidentLog(LOG_TOPIC, "job.start" + compactJob(job)); //$NON-NLS-1$
-                    }
                     if (!isTrackedJob(job))
                         return;
                     tracked.put(job, System.currentTimeMillis());
@@ -4693,15 +4724,19 @@ public final class ProblemViewHook implements IStartup
                     {
                         Long started = diagnosticStarted.remove(job);
                         var result = event.getResult();
-                        Global.incidentLog(LOG_TOPIC, "job.done name=\"" + job.getName() //$NON-NLS-1$
-                            + "\" id=" + Integer.toHexString(System.identityHashCode(job)) //$NON-NLS-1$
-                            + " elapsedMs=" + (started == null ? -1 : System.currentTimeMillis() - started) //$NON-NLS-1$
-                            + " result=" + result); //$NON-NLS-1$
-                        if (result != null && result.getException() != null)
+                        // Успешные задачи не пишем: их сотни за сессию, а нужен редкий отказ.
+                        if (result != null && !result.isOK())
                         {
-                            Global.incidentLogException(LOG_TOPIC, "job.failed " + job.getName(), //$NON-NLS-1$
-                                result.getException());
-                            logPendingLoads();
+                            recordHealth("задача не успешна name=\"" + job.getName() //$NON-NLS-1$
+                                + "\" elapsedMs=" + (started == null ? -1 : System.currentTimeMillis() - started) //$NON-NLS-1$
+                                + " severity=" + result.getSeverity() //$NON-NLS-1$
+                                + " message=" + oneLine(result.getMessage(), 160)); //$NON-NLS-1$
+                            if (result.getException() != null)
+                            {
+                                Global.tempLogException(LOG_TOPIC, "job.failed " + job.getName(), //$NON-NLS-1$
+                                    result.getException());
+                                logPendingLoads();
+                            }
                         }
                     }
                     if (job == null || tracked.remove(job) == null)
@@ -4714,7 +4749,7 @@ public final class ProblemViewHook implements IStartup
             installWatchdog();
         }
 
-        /** Временная диагностика включает также задачи загрузки именованных веток. */
+        /** Задачи загрузки веток учитываются, чтобы не принять обычное ожидание за пустые ячейки. */
         private static boolean isDiagnosticJob(Job job)
         {
             if (isTrackedJob(job))
@@ -4732,7 +4767,7 @@ public final class ProblemViewHook implements IStartup
         {
             long now = System.currentTimeMillis();
             for (Map.Entry<Job, Long> entry : diagnosticStarted.entrySet())
-                Global.incidentLog(LOG_TOPIC, "unfinished" + compactJob(entry.getKey()) //$NON-NLS-1$
+                Global.tempLog(LOG_TOPIC, "unfinished" + compactJob(entry.getKey()) //$NON-NLS-1$
                     + " elapsedMs=" + (now - entry.getValue())); //$NON-NLS-1$
             Display display = Display.getDefault();
             if (display == null || display.isDisposed())
@@ -4751,23 +4786,23 @@ public final class ProblemViewHook implements IStartup
                         continue;
                     Tree tree = viewer.getTree();
                     TreeItem[] selected = tree.getSelection();
-                    Global.incidentLog(LOG_TOPIC, "tree root=" + System.identityHashCode(viewer.getInput()) //$NON-NLS-1$
+                    Global.tempLog(LOG_TOPIC, "tree root=" + System.identityHashCode(viewer.getInput()) //$NON-NLS-1$
                         + " items=" + tree.getItemCount() + " selected=" + selected.length //$NON-NLS-1$ //$NON-NLS-2$
                         + (selected.length == 0 ? "" : " selectedNode=" + selected[0].getData() //$NON-NLS-1$ //$NON-NLS-2$
                             + " selectedChildren=" + selected[0].getItemCount() //$NON-NLS-1$
                             + " expanded=" + selected[0].getExpanded())); //$NON-NLS-1$
                     Object provider = Global.getField(view, "contentProvider"); //$NON-NLS-1$
                     Object pending = Global.getField(provider, "consumers"); //$NON-NLS-1$
-                    Global.incidentLog(LOG_TOPIC, "pending.provider=" + provider); //$NON-NLS-1$
+                    Global.tempLog(LOG_TOPIC, "pending.provider=" + provider); //$NON-NLS-1$
                     if (!(pending instanceof Map<?, ?> consumers))
                         continue;
                     synchronized (consumers)
                     {
-                        Global.incidentLog(LOG_TOPIC, "pending.nodes=" + consumers.size()); //$NON-NLS-1$
+                        Global.tempLog(LOG_TOPIC, "pending.nodes=" + consumers.size()); //$NON-NLS-1$
                         for (Map.Entry<?, ?> entry : consumers.entrySet())
                         {
                             Object children = Global.invoke(entry.getKey(), "getChildrenWithoutLoading"); //$NON-NLS-1$
-                            Global.incidentLog(LOG_TOPIC, "pending.node=" + entry.getKey() //$NON-NLS-1$
+                            Global.tempLog(LOG_TOPIC, "pending.node=" + entry.getKey() //$NON-NLS-1$
                                 + " description=" + Global.invoke(entry.getKey(), "getDescription") //$NON-NLS-1$ //$NON-NLS-2$
                                 + " children=" + (children instanceof Collection<?> loaded ? loaded.size() : children) //$NON-NLS-1$
                                 + " consumers=" + (entry.getValue() instanceof Collection<?> callbacks //$NON-NLS-1$
@@ -4802,6 +4837,7 @@ public final class ProblemViewHook implements IStartup
         {
             try
             {
+                scheduleHealthProbe();
                 boolean changed = false;
                 long now = System.currentTimeMillis();
                 diagnosticStarted.keySet().removeIf(job -> job.getState() == Job.NONE);
@@ -4827,17 +4863,17 @@ public final class ProblemViewHook implements IStartup
                     {
                         // Загрузку детей отменять нельзя: update() ждёт именно её потребителя,
                         // а сама загрузка ещё может дочитать. Держать из-за неё индикатор незачем.
-                        Global.incidentLog(LOG_TOPIC, "загрузка списка идёт дольше " //$NON-NLS-1$
+                        Global.tempLog(LOG_TOPIC, "загрузка списка идёт дольше " //$NON-NLS-1$
                             + (STUCK_JOB_MS / 1000) + " с, индикатор снят:" + details); //$NON-NLS-1$
                         continue;
                     }
                     if (!reserveStuckCancel(now))
                     {
-                        Global.incidentLog(LOG_TOPIC, "зависшая задача обновления не отменяется: " //$NON-NLS-1$
+                        Global.tempLog(LOG_TOPIC, "зависшая задача обновления не отменяется: " //$NON-NLS-1$
                             + "превышен предел отмен за окно:" + details); //$NON-NLS-1$
                         continue;
                     }
-                    Global.incidentLog(LOG_TOPIC, "зависшая задача обновления отменяется:" + details); //$NON-NLS-1$
+                    Global.tempLog(LOG_TOPIC, "зависшая задача обновления отменяется:" + details); //$NON-NLS-1$
                     // Отмена — единственный способ разбудить update(): он ждёт CountDownLatch,
                     // который не придёт. После done DelayedMarkerUpdateListener по отложенному
                     // флагу сам закажет новую задачу, и раскрытая ветка перезагрузится.
@@ -4849,7 +4885,7 @@ public final class ProblemViewHook implements IStartup
             }
             catch (Throwable t)
             {
-                Global.incidentLogException(LOG_TOPIC, "сторож задач панели проблем", t); //$NON-NLS-1$
+                Global.tempLogException(LOG_TOPIC, "сторож задач панели проблем", t); //$NON-NLS-1$
             }
         }
 
@@ -4878,11 +4914,11 @@ public final class ProblemViewHook implements IStartup
                     // ветку, на загрузке которой упала штатная задача. Reset пересоздал бы
                     // корень, свернул дерево и оставил бы ветку незапрошенной до раскрытия.
                     delayed.scheduleUpdateJob(false);
-                    Global.incidentLog(LOG_TOPIC, "refresh.requested reset=false"); //$NON-NLS-1$
+                    Global.tempLog(LOG_TOPIC, "refresh.requested reset=false"); //$NON-NLS-1$
                 }
                 catch (RuntimeException e)
                 {
-                    Global.incidentLogException(LOG_TOPIC, "перезаказ обновления панели", e); //$NON-NLS-1$
+                    Global.tempLogException(LOG_TOPIC, "перезаказ обновления панели", e); //$NON-NLS-1$
                 }
             }
         }
@@ -4898,6 +4934,268 @@ public final class ProblemViewHook implements IStartup
                 }
                 return stuckCancels.incrementAndGet() <= STUCK_CANCEL_LIMIT;
             }
+        }
+
+        /**
+         * Пустые ячейки при уже подставленном маркере и очередь загрузки, которую никто не снимает.
+         * Пишется редко, только в этой сессии: обычное обновление списка сюда не попадает.
+         */
+        private static void scheduleHealthProbe()
+        {
+            if (healthProbeQueued)
+                return;
+            Display display = Display.getDefault();
+            if (display == null || display.isDisposed())
+                return;
+            healthProbeQueued = true;
+            display.asyncExec(() ->
+            {
+                healthProbeQueued = false;
+                try
+                {
+                    sampleTreeHealth();
+                }
+                catch (RuntimeException | LinkageError error)
+                {
+                    if (!healthProbeFailed)
+                    {
+                        healthProbeFailed = true;
+                        recordHealth("снимок дерева не снят: " + error); //$NON-NLS-1$
+                    }
+                }
+            });
+        }
+
+        private static void sampleTreeHealth()
+        {
+            List<IViewPart> snapshot;
+            synchronized (views)
+            {
+                snapshot = List.copyOf(views.keySet());
+            }
+            boolean loadBusy = loadInProgress();
+            long busyMs = longestDiagnosticMs();
+            // Пока задача только началась, пустые строки — ещё не заполненный список, не поломка.
+            if (busyMs >= 0 && busyMs < 15_000L)
+            {
+                consecutiveBroken = 0;
+                return;
+            }
+            boolean broken = false;
+            String signature = null;
+            String detail = null;
+            for (IViewPart view : snapshot)
+            {
+                if (!(view.getAdapter(TreeViewer.class) instanceof TreeViewer viewer))
+                    continue;
+                Tree tree = viewer.getTree();
+                if (tree.isDisposed() || !tree.isVisible())
+                    continue;
+                int[] counts = new int[3];
+                TreeItem[] sample = new TreeItem[1];
+                int[] seen = new int[1];
+                collectHealth(tree.getItems(), counts, sample, seen);
+                int consumers = consumerCount(view);
+                int leaves = counts[0];
+                int empty = counts[1];
+                boolean emptyCells = leaves >= 3 && empty * 4 >= leaves * 3;
+                boolean consumersStuck = consumers > 0 && !loadBusy;
+                if (!emptyCells && !consumersStuck)
+                    continue;
+                if (loadBusy && !emptyCells)
+                    continue;
+                broken = true;
+                String kind = emptyCells ? "пустые ячейки" : "очередь загрузки не снята"; //$NON-NLS-1$ //$NON-NLS-2$
+                signature = kind + " leaves=" + leaves + " empty=" + empty + " consumers=" + consumers; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                detail = signature + " groups=" + counts[2] //$NON-NLS-1$
+                    + " status=" + oneLine(statusText(view), 120) //$NON-NLS-1$
+                    + " " + sampleLeaf(sample[0]) //$NON-NLS-1$
+                    + " " + consumerSummary(view); //$NON-NLS-1$
+                break;
+            }
+            if (loadBusy && !broken)
+            {
+                consecutiveBroken = 0;
+                return;
+            }
+            if (!broken)
+            {
+                consecutiveBroken = 0;
+                if (activeBreak != null)
+                {
+                    recordHealth("снова нормально, было: " + activeBreak); //$NON-NLS-1$
+                    activeBreak = null;
+                    activeBreakRepeats = 0;
+                }
+                return;
+            }
+            consecutiveBroken++;
+            // Один кадр пустых строк бывает, пока список ещё грузится. Два подряд — уже поломка.
+            if (consecutiveBroken < 2)
+                return;
+            long now = System.currentTimeMillis();
+            if (signature.equals(activeBreak))
+            {
+                activeBreakRepeats++;
+                if (now - activeBreakLoggedAt < HEALTH_REPEAT_MS)
+                    return;
+                detail = detail + " repeats=" + activeBreakRepeats; //$NON-NLS-1$
+                activeBreakRepeats = 0;
+            }
+            else
+                activeBreakRepeats = 0;
+            activeBreak = signature;
+            activeBreakLoggedAt = now;
+            recordHealth(detail);
+        }
+
+        private static void collectHealth(TreeItem[] items, int[] counts, TreeItem[] sample, int[] seen)
+        {
+            if (items == null)
+                return;
+            for (TreeItem item : items)
+            {
+                if (item.isDisposed() || seen[0] >= HEALTH_SAMPLE_CAP)
+                    return;
+                seen[0]++;
+                Object data = item.getData();
+                if (markerOf(data) != null)
+                {
+                    counts[0]++;
+                    if (isBlank(item.getText(0)))
+                    {
+                        counts[1]++;
+                        if (sample[0] == null)
+                            sample[0] = item;
+                    }
+                }
+                else if (data != null)
+                    counts[2]++;
+                if (item.getExpanded() && item.getItemCount() > 0)
+                    collectHealth(item.getItems(), counts, sample, seen);
+            }
+        }
+
+        private static boolean loadInProgress()
+        {
+            return longestDiagnosticMs() >= 0;
+        }
+
+        private static long longestDiagnosticMs()
+        {
+            long now = System.currentTimeMillis();
+            long longest = -1;
+            for (Map.Entry<Job, Long> entry : diagnosticStarted.entrySet())
+            {
+                if (entry.getKey().getState() == Job.NONE)
+                    continue;
+                longest = Math.max(longest, now - entry.getValue());
+            }
+            return longest;
+        }
+
+        private static int consumerCount(IViewPart view)
+        {
+            Object pending = Global.getField(Global.getField(view, "contentProvider"), "consumers"); //$NON-NLS-1$ //$NON-NLS-2$
+            if (!(pending instanceof Map<?, ?> consumers))
+                return 0;
+            synchronized (consumers)
+            {
+                return consumers.size();
+            }
+        }
+
+        private static String consumerSummary(IViewPart view)
+        {
+            Object pending = Global.getField(Global.getField(view, "contentProvider"), "consumers"); //$NON-NLS-1$ //$NON-NLS-2$
+            if (!(pending instanceof Map<?, ?> consumers))
+                return "nodes=-"; //$NON-NLS-1$
+            StringBuilder text = new StringBuilder("nodes="); //$NON-NLS-1$
+            int shown = 0;
+            synchronized (consumers)
+            {
+                for (Object node : consumers.keySet())
+                {
+                    if (shown >= 3)
+                        break;
+                    if (shown > 0)
+                        text.append(';');
+                    text.append(oneLine(String.valueOf(Global.invoke(node, "getDescription")), 60)); //$NON-NLS-1$
+                    shown++;
+                }
+                if (consumers.size() > shown)
+                    text.append(";+").append(consumers.size() - shown); //$NON-NLS-1$
+            }
+            return text.toString();
+        }
+
+        private static String sampleLeaf(TreeItem item)
+        {
+            if (item == null || item.isDisposed())
+                return "sample=-"; //$NON-NLS-1$
+            Marker marker = markerOf(item.getData());
+            String project = ""; //$NON-NLS-1$
+            String check = ""; //$NON-NLS-1$
+            String message = ""; //$NON-NLS-1$
+            if (marker != null)
+            {
+                IProject markerProject = marker.getProject();
+                project = markerProject != null ? markerProject.getName() : ""; //$NON-NLS-1$
+                check = marker.getCheckId();
+                message = marker.getMessage();
+            }
+            Tree tree = item.getParent();
+            StringBuilder cells = new StringBuilder("cells="); //$NON-NLS-1$
+            int columns = Math.max(1, tree.getColumnCount());
+            for (int i = 0; i < columns && i < 6; i++)
+            {
+                if (i > 0)
+                    cells.append(',');
+                String text = item.getText(i);
+                cells.append(isBlank(text) ? "0" : Integer.toString(text.length())); //$NON-NLS-1$
+            }
+            return "project=" + oneLine(project, 40) //$NON-NLS-1$
+                + " check=" + oneLine(check, 40) //$NON-NLS-1$
+                + " message=" + oneLine(message, 80) //$NON-NLS-1$
+                + " " + cells; //$NON-NLS-1$
+        }
+
+        private static String statusText(IViewPart view)
+        {
+            Label status = statusLabel(view);
+            return status == null ? "" : status.getText(); //$NON-NLS-1$
+        }
+
+        private static boolean isBlank(String text)
+        {
+            return text == null || text.isBlank();
+        }
+
+        private static String oneLine(String text, int limit)
+        {
+            if (text == null)
+                return ""; //$NON-NLS-1$
+            String flat = text.replace('\r', ' ').replace('\n', ' ');
+            return flat.length() <= limit ? flat : flat.substring(0, limit);
+        }
+
+        /** Ошибка подписи ячейки. Один раз на вид ошибки: иначе каждая строка дерева даст свою. */
+        static void noteLabelFailure(ViewerCell cell, boolean creationDate, boolean location, boolean description,
+            Throwable error)
+        {
+            String kind = creationDate ? "created" : location ? "location" : description ? "description" : "other"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+            String message = error == null ? "" : String.valueOf(error.getMessage()); //$NON-NLS-1$
+            String key = (error == null ? "null" : error.getClass().getName()) + "|" + message + "|" + kind; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            if (labelFailures.size() > 40 || labelFailures.putIfAbsent(key, Boolean.TRUE) != null)
+                return;
+            String element = cell == null ? "" : String.valueOf(cell.getElement()); //$NON-NLS-1$
+            recordHealth("подпись ячейки column=" + kind + " error=" + error //$NON-NLS-1$ //$NON-NLS-2$
+                + " element=" + oneLine(element, 120)); //$NON-NLS-1$
+        }
+
+        private static void recordHealth(String text)
+        {
+            Global.tempLog(LOG_TOPIC, text);
         }
 
         private static String describeJob(Job job, long runningMs)

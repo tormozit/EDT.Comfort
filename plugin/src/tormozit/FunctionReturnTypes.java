@@ -145,6 +145,14 @@ final class FunctionReturnTypes
     private static final Map<Object, FunctionHint> FUNCTION_HINTS =
         java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
 
+    /** Сбросить кэш подсказки: итог возврата функции пересчитан в модели. */
+    static void forgetFunctionType(URI module, String methodName)
+    {
+        if (module == null || methodName == null || methodName.isEmpty())
+            return;
+        RESULTS.remove(module.trimFragment() + "#" + methodName.toLowerCase(Locale.ROOT)); //$NON-NLS-1$
+    }
+
     /** Переносимые типы для штатного вычислителя: адреса вместо объектов временного ResourceSet. */
     private record SemanticReturn(String stamp, List<URI> types)
     {
@@ -1340,10 +1348,9 @@ final class FunctionReturnTypes
         var known = KNOWN_DOCUMENTS.get(target.module());
         IXtextDocument document = known != null ? known.get() : null;
         Computed ready = RESULTS.get(key);
-        if (functionCurrent(ready, stamp, target.module()))
-        {
+        boolean current = functionCurrent(ready, stamp, target.module());
+        if (current)
             return;
-        }
         // Открытый редактор уже содержит типы после расчёта запросов; индекс их ещё не хранит.
         if (document == null && requestIndex(target, stamp, first))
             return;
@@ -1976,6 +1983,7 @@ final class FunctionReturnTypes
             if (method.getName() == null || !method.getName().equalsIgnoreCase(request.method())
                 || !(method instanceof com._1c.g5.v8.dt.bsl.model.Function))
                 continue;
+            String key = request.module() + "#" + method.getName().toLowerCase(Locale.ROOT); //$NON-NLS-1$
             List<?> ready = BslDocCommentComputedTypes.readyNormalReturnTypes(method);
             List<Object> parts = new java.util.ArrayList<>();
             boolean unloaded = false;
@@ -1994,7 +2002,6 @@ final class FunctionReturnTypes
                     parts.add(part);
                 }
             }
-            String key = request.module() + "#" + method.getName().toLowerCase(Locale.ROOT); //$NON-NLS-1$
             if (complete && unloaded)
             {
                 // Ссылки на типы загружаются после блокировки (resolvePending); до того — «?».
@@ -2023,7 +2030,8 @@ final class FunctionReturnTypes
             }
             List<String> names = new java.util.ArrayList<>();
             for (Object part : parts)
-                names.add((String)part);
+                if (part instanceof String text)
+                    names.add(text);
             String type = formatTypeNames(names);
             List<URI> semanticTypes = new java.util.ArrayList<>();
             for (Object item : ready)
@@ -2168,7 +2176,8 @@ final class FunctionReturnTypes
         if (hint == null)
             return false;
         ITextViewer viewer = hint.viewer().get();
-        if (viewer == null || java.util.Objects.equals(hint.shown(), state(hint.target())))
+        State desired = state(hint.target());
+        if (viewer == null || java.util.Objects.equals(hint.shown(), desired))
             return false;
         String before = IrBslHoverHtml.readDisplayHtml(input);
         withFunctionReturnType(input, hint.target(), viewer);

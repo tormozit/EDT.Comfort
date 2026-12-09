@@ -431,6 +431,20 @@ public final class MdReferenceSupport
         return value.substring(prefix.length());
     }
 
+    /** Имена констант из путей «Использовать всегда» реквизита набора констант. Тип здесь не проверяется. */
+    static List<String> constantPathNames(FormAttribute attribute)
+    {
+        List<String> names = new ArrayList<>();
+        for (Object item : attribute.getNotDefaultUseAlwaysAttributes())
+            if (item instanceof DataPath path)
+            {
+                String name = constantPathName(attribute, path);
+                if (name != null)
+                    names.add(name);
+            }
+        return names;
+    }
+
     public static final class ConstantDeleteContributor implements IDeleteRefactoringContributor
     {
         @Override

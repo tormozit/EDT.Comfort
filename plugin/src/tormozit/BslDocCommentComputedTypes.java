@@ -24,9 +24,12 @@ import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.jface.dialogs.MessageDialog;
+import org.eclipse.xtext.nodemodel.ICompositeNode;
 import org.eclipse.xtext.nodemodel.INode;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
+import org.eclipse.xtext.naming.IQualifiedNameConverter;
 import org.eclipse.xtext.scoping.IScope;
+import org.eclipse.xtext.scoping.IScopeProvider;
 import org.eclipse.xtext.naming.QualifiedName;
 import org.eclipse.swt.widgets.Shell;
 import org.eclipse.xtext.resource.IResourceServiceProvider;
@@ -43,6 +46,8 @@ import org.osgi.framework.hooks.weaving.WeavingHook;
 import org.osgi.framework.hooks.weaving.WovenClass;
 
 import com._1c.g5.v8.dt.bsl.documentation.comment.BslDocumentationComment;
+import com._1c.g5.v8.dt.bsl.documentation.comment.TextPart;
+import com._1c.g5.v8.dt.bsl.documentation.comment.BslMultiLineCommentDocumentationProvider;
 import com._1c.g5.v8.dt.bsl.documentation.comment.BslDocumentationComment.ReturnSection;
 import com._1c.g5.v8.dt.bsl.documentation.comment.TypeSection;
 import com._1c.g5.v8.dt.bsl.model.Method;
@@ -89,6 +94,8 @@ import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
 import com._1c.g5.v8.dt.bsl.typesystem.InvocationTypesComputerExtensionRegistry;
 import com._1c.g5.v8.dt.bsl.typesystem.util.CreatorTreeState;
 import com._1c.g5.v8.dt.bsl.typesystem.util.TypeSystemUtil;
+import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
+import com._1c.g5.v8.dt.mcore.McorePackage;
 import com._1c.g5.v8.dt.mcore.ContextDef;
 import com._1c.g5.v8.dt.mcore.Environmental;
 import com._1c.g5.v8.dt.mcore.TypeItem;
@@ -1094,6 +1101,329 @@ public final class BslDocCommentComputedTypes
         {
         }
         return replace;
+    }
+
+    /**
+     * Начало {@code CreatorTreeState.processDependState}. Для единственного {@code Возврат}
+     * с боковым комментарием тип пишется в то состояние, куда EDT сейчас кладёт тип выражения.
+     * При замещении выражение в это состояние больше не добавляется — как у присваивания,
+     * где при том же флажке {@code processDependState} не вызывается.
+     * <p>
+     * Знак {@code %} в секции «Возвращаемое значение» делает то же для всех {@code Возврат}
+     * функции: в состоянии остаётся только объявленный тип.
+     *
+     * @return {@code true} — не добавлять тип выражения
+     */
+    public static boolean skipReturnDepend(Object creator, Object state, Object expression)
+    {
+        try
+        {
+            if (!(expression instanceof EObject object) || creator == null || state == null
+                || !(object.eContainer() instanceof com._1c.g5.v8.dt.bsl.model.ReturnStatement ret)
+                || ret.getExpression() != object)
+                return false;
+            com._1c.g5.v8.dt.bsl.model.Function function = org.eclipse.xtext.EcoreUtil2.getContainerOfType(ret,
+                com._1c.g5.v8.dt.bsl.model.Function.class);
+            if (function == null)
+                return false;
+            int withExpression = 0;
+            for (com._1c.g5.v8.dt.bsl.model.ReturnStatement each : org.eclipse.xtext.EcoreUtil2
+                .getAllContentsOfType(function, com._1c.g5.v8.dt.bsl.model.ReturnStatement.class))
+                if (each.getExpression() != null)
+                    withExpression++;
+            if (withExpression == 1 && COMPUTE_COMMENT_TYPES != null)
+            {
+                Integer previousMark = sideCommentMark.get();
+                Collection<?> commentTypes = null;
+                boolean replace = false;
+                try
+                {
+                    Object computed = COMPUTE_COMMENT_TYPES.invoke(null, ret.getExpression(),
+                        Global.getField(creator, "typeScope"), //$NON-NLS-1$
+                        Global.getField(creator, "scopeProvider"), //$NON-NLS-1$
+                        Global.getField(creator, "qualifiedNameConverter"), //$NON-NLS-1$
+                        Global.getField(creator, "commentProvider"), //$NON-NLS-1$
+                        Global.getField(creator, "v8ProjectManager"), //$NON-NLS-1$
+                        Global.getField(creator, "oldFormatComment"), //$NON-NLS-1$
+                        null);
+                    if (computed instanceof Collection<?> types && !types.isEmpty())
+                    {
+                        commentTypes = types;
+                        replace = afterIsReplaceTypes(isReplaceTypesByDocumentationComment(resolveProject(ret)), ret);
+                    }
+                }
+                finally
+                {
+                    if (previousMark == null)
+                        sideCommentMark.remove();
+                    else
+                        sideCommentMark.set(previousMark);
+                }
+                if (commentTypes != null)
+                {
+                    writeReturnComment(state, commentTypes, replace);
+                    if (replace)
+                    {
+                        Object stored = Global.getField(state, "expressions"); //$NON-NLS-1$
+                        if (stored instanceof Collection<?> expressions)
+                            expressions.clear();
+                    }
+                    Resource resource = function.eResource();
+                    if (resource != null)
+                        FunctionReturnTypes.forgetFunctionType(resource.getURI(), function.getName());
+                    return replace;
+                }
+            }
+            Collection<?> declared = exclusiveDeclaredReturnTypes(function);
+            if (declared == null || declared.isEmpty())
+                return false;
+            writeReturnComment(state, declared, true);
+            Object stored = Global.getField(state, "expressions"); //$NON-NLS-1$
+            if (stored instanceof Collection<?> expressions)
+                expressions.clear();
+            Resource resource = function.eResource();
+            if (resource != null)
+                FunctionReturnTypes.forgetFunctionType(resource.getURI(), function.getName());
+            return true;
+        }
+        catch (Throwable ignored)
+        {
+            return false;
+        }
+    }
+
+    /**
+     * Тот же признак замещения, что у {@link #skipReturnDepend}: единственный {@code Возврат}
+     * с боковым комментарием и флажок «Перезаписывать типы документирующим комментарием»
+     * (знак {@code ^} при расширенных типах оставляет объединение), либо знак {@code %}
+     * в секции «Возвращаемое значение».
+     * Интерактивный обход выражений возврата читает его и не дописывает тип выражения
+     * поверх уже записанного состояния.
+     */
+    public static boolean returnCommentReplaces(com._1c.g5.v8.dt.bsl.model.Function function)
+    {
+        try
+        {
+            if (function == null)
+                return false;
+            com._1c.g5.v8.dt.bsl.model.ReturnStatement only = null;
+            int count = 0;
+            for (com._1c.g5.v8.dt.bsl.model.ReturnStatement each : org.eclipse.xtext.EcoreUtil2
+                .getAllContentsOfType(function, com._1c.g5.v8.dt.bsl.model.ReturnStatement.class))
+            {
+                if (each.getExpression() == null)
+                    continue;
+                count++;
+                only = each;
+            }
+            if (count == 1 && only != null && only.getExpression() != null)
+            {
+                Block block = org.eclipse.xtext.EcoreUtil2.getContainerOfType(only, Block.class);
+                ICompositeNode blockNode = block == null ? null : NodeModelUtils.findActualNodeFor(block);
+                if (blockNode != null)
+                {
+                    // Узел оператора «Возврат» включает хвостовой комментарий той же строки,
+                    // и поиск от его конца комментарий уже не видит. Расчёт присваивания и
+                    // computeCommentTypes ищут от выражения.
+                    List<String> lines = TypeSystemUtil.getCommentAfterObject(only.getExpression(), blockNode, false);
+                    if (lines == null || lines.isEmpty())
+                        lines = TypeSystemUtil.getCommentAfterObject(only.getExpression(), blockNode, true);
+                    if (lines != null && !lines.isEmpty())
+                    {
+                        Integer previousMark = sideCommentMark.get();
+                        try
+                        {
+                            // Имя типа в getTypeName() пустое: «// %, Структура» лежит в описании секции.
+                            // computeCommentTypes его уже разрешает — тем же вызовом тип записан в состояние.
+                            boolean hasType = resolvedSideCommentTypes(only.getExpression()) > 0;
+                            Integer mark = sideCommentMark.get();
+                            if (hasType || mark != null && mark.intValue() == MARK_BAN)
+                                return afterIsReplaceTypes(
+                                    isReplaceTypesByDocumentationComment(resolveProject(only)), only);
+                        }
+                        finally
+                        {
+                            if (previousMark == null)
+                                sideCommentMark.remove();
+                            else
+                                sideCommentMark.set(previousMark);
+                        }
+                    }
+                }
+            }
+            Collection<?> declared = exclusiveDeclaredReturnTypes(function);
+            return declared != null && !declared.isEmpty();
+        }
+        catch (Throwable ignored)
+        {
+            return false;
+        }
+    }
+
+    /** Разбор секции «Возвращаемое значение» со знаком %: повторный вход из этого же разбора пропускается. */
+    private static final ThreadLocal<Boolean> READING_EXCLUSIVE_RETURN = new ThreadLocal<>();
+
+    /**
+     * Типы секции «Возвращаемое значение», если в ней знак {@code %}.
+     * Пустой результат и отсутствие знака — {@code null}: состояние возврата тогда не затирается.
+     * <p>
+     * Строка {@code %, Структура} без дефиса для разборщика — текст описания, а не список типов:
+     * имя {@code %} в определениях не появляется. Такую строку приводим к виду, который
+     * старый разборщик уже понимает ({@code Структура -}).
+     */
+    private static Collection<?> exclusiveDeclaredReturnTypes(com._1c.g5.v8.dt.bsl.model.Function function)
+    {
+        if (function == null || Boolean.TRUE.equals(READING_EXCLUSIVE_RETURN.get())
+            || !(function.eContainer() instanceof Module module))
+            return null;
+        BslDocumentationComment comment;
+        READING_EXCLUSIVE_RETURN.set(Boolean.TRUE);
+        try
+        {
+            comment = BslStructureInsertCommentTypes.parseMethodComment(function, module);
+        }
+        finally
+        {
+            READING_EXCLUSIVE_RETURN.remove();
+        }
+        if (comment != null && returnMark(comment) != MARK_BAN)
+        {
+            String typesLine = percentTypeLine(comment);
+            if (typesLine == null)
+                return null;
+            comment = new BslDocumentationComment();
+            comment.parseOldFormat(List.of("// Возвращаемое значение:", "//  " + typesLine), List.of()); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+        if (comment == null)
+            return null;
+        try
+        {
+            Resource resource = function.eResource();
+            IResourceServiceProvider services = resource == null || resource.getURI() == null
+                ? null
+                : IResourceServiceProvider.Registry.INSTANCE.getResourceServiceProvider(resource.getURI());
+            if (services == null)
+                return null;
+            IScopeProvider scopeProvider = services.get(IScopeProvider.class);
+            IQualifiedNameConverter names = services.get(IQualifiedNameConverter.class);
+            BslMultiLineCommentDocumentationProvider comments =
+                services.get(BslMultiLineCommentDocumentationProvider.class);
+            IV8ProjectManager projects = services.get(IV8ProjectManager.class);
+            if (scopeProvider == null || names == null || comments == null || projects == null)
+                return null;
+            IScope scope = scopeProvider.getScope(function, McorePackage.Literals.ABSTRACT_METHOD__RET_VAL_TYPE);
+            for (boolean oldFormat : new boolean[] { false, true })
+            {
+                Collection<?> types = comment.computeReturnTypes(scope, scopeProvider, names, comments, projects,
+                    oldFormat, module, null);
+                if (types != null && !types.isEmpty())
+                    return types;
+            }
+            return null;
+        }
+        catch (Throwable ignored)
+        {
+            return null;
+        }
+    }
+
+    /**
+     * Список типов после знака {@code %} в тексте секции, в виде строки для старого разборщика.
+     * {@code null} — знака в тексте нет.
+     */
+    private static String percentTypeLine(BslDocumentationComment comment)
+    {
+        ReturnSection section = comment == null ? null : comment.getReturnSection();
+        if (section == null || section.getDescription() == null)
+            return null;
+        for (var part : section.getDescription().getParts())
+        {
+            if (!(part instanceof TextPart textPart) || textPart.getText() == null)
+                continue;
+            String value = textPart.getText().trim();
+            int newline = value.indexOf('\n');
+            if (newline >= 0)
+                value = value.substring(0, newline).trim();
+            if (!value.startsWith(MARK_BAN_TEXT))
+                return null;
+            value = value.substring(MARK_BAN_TEXT.length()).trim();
+            if (value.startsWith(",")) //$NON-NLS-1$
+                value = value.substring(1).trim();
+            if (value.isEmpty())
+                return null;
+            if (!value.contains(" -")) //$NON-NLS-1$
+                value = value + " -"; //$NON-NLS-1$
+            return value;
+        }
+        return null;
+    }
+
+    /** Сколько типов бокового комментария видит тот же {@code computeCommentTypes}, что и система типов. */
+    private static int resolvedSideCommentTypes(EObject expression)
+    {
+        try
+        {
+            Resource resource = expression == null ? null : expression.eResource();
+            IResourceServiceProvider services = resource == null || resource.getURI() == null
+                ? null
+                : IResourceServiceProvider.Registry.INSTANCE.getResourceServiceProvider(resource.getURI());
+            if (services == null)
+                return 0;
+            IScopeProvider scopeProvider = services.get(IScopeProvider.class);
+            IQualifiedNameConverter names = services.get(IQualifiedNameConverter.class);
+            BslMultiLineCommentDocumentationProvider comments =
+                services.get(BslMultiLineCommentDocumentationProvider.class);
+            IV8ProjectManager projects = services.get(IV8ProjectManager.class);
+            if (scopeProvider == null || names == null || comments == null || projects == null)
+                return 0;
+            IScope scope = scopeProvider.getScope(expression, McorePackage.Literals.ABSTRACT_METHOD__RET_VAL_TYPE);
+            for (boolean oldFormat : new boolean[] { false, true })
+            {
+                Collection<?> types = TypeSystemUtil.computeCommentTypes(expression, scope, scopeProvider, names,
+                    comments, projects, oldFormat, null);
+                if (types != null && !types.isEmpty())
+                    return types.size();
+            }
+            return 0;
+        }
+        catch (Throwable ignored)
+        {
+            return 0;
+        }
+    }
+
+    /** @return сколько типов было в состоянии до записи, либо {@code -1}, если записать некуда */
+    private static int writeReturnComment(Object state, Collection<?> commentTypes, boolean replace)
+    {
+        Object raw = Global.getField(state, "typesState"); //$NON-NLS-1$
+        if (!(raw instanceof java.util.Set<?> set))
+            return -1;
+        @SuppressWarnings("unchecked")
+        java.util.Set<TypeItem> target = (java.util.Set<TypeItem>)set;
+        int before = target.size();
+        if (replace)
+            target.clear();
+        for (Object item : commentTypes)
+            if (item instanceof TypeItem type)
+                target.add(type);
+        return before;
+    }
+
+    private static final java.lang.reflect.Method COMPUTE_COMMENT_TYPES = computeCommentTypesMethod();
+
+    private static java.lang.reflect.Method computeCommentTypesMethod()
+    {
+        try
+        {
+            Class<?> util = Class.forName("com._1c.g5.v8.dt.bsl.typesystem.util.TypeSystemUtil"); //$NON-NLS-1$
+            for (java.lang.reflect.Method method : util.getMethods())
+                if ("computeCommentTypes".equals(method.getName()) && method.getParameterCount() == 8) //$NON-NLS-1$
+                    return method;
+        }
+        catch (Throwable ignored)
+        {
+        }
+        return null;
     }
 
     /** Тип бокового комментария итератора до добавления зависимости типа элемента коллекции. */
@@ -3207,7 +3537,28 @@ public final class BslDocCommentComputedTypes
                             super.visitInsn(opcode);
                         }
                     };
-                                if (mv != null && "doInternalProcess".equals(name) //$NON-NLS-1$
+                if (mv != null && "processDependState".equals(name) //$NON-NLS-1$
+                    && "(Lcom/_1c/g5/v8/dt/bsl/model/typesytem/VariableTreeTypeState;Lcom/_1c/g5/v8/dt/bsl/model/Expression;Ljava/util/List;ZLcom/_1c/g5/v8/dt/mcore/util/Environments;)V".equals(descriptor)) //$NON-NLS-1$
+                    return new MethodVisitor(Opcodes.ASM9, mv)
+                    {
+                        @Override
+                        public void visitCode()
+                        {
+                            super.visitCode();
+                            org.objectweb.asm.Label proceed = new org.objectweb.asm.Label();
+                            visitVarInsn(Opcodes.ALOAD, 0);
+                            visitVarInsn(Opcodes.ALOAD, 1);
+                            visitVarInsn(Opcodes.ALOAD, 2);
+                            visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL, "skipReturnDepend", //$NON-NLS-1$
+                                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z", false); //$NON-NLS-1$
+                            visitJumpInsn(Opcodes.IFEQ, proceed);
+                            visitInsn(Opcodes.RETURN);
+                            visitLabel(proceed);
+                            visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+                            touched.set(true);
+                        }
+                    };
+                if (mv != null && "doInternalProcess".equals(name) //$NON-NLS-1$
                     && "(Lcom/_1c/g5/v8/dt/bsl/model/ForEachStatement;Lcom/e1c/g5/dt/core/api/platform/BmOperationContext;)V".equals(descriptor)) //$NON-NLS-1$
                     return new MethodVisitor(Opcodes.ASM9, mv)
                     {

@@ -40,12 +40,13 @@ import com.e1c.g5.v8.dt.check.settings.ICheckRepository;
 
 /**
  * Мастер «Новый общий модуль» ({@code CommonModuleWizard}): после «Готово» ищет по модулям
- * проекта присвоения введённому имени в начале строки и запускает проверку
+ * проекта неявное создание переменной с введённым именем и запускает проверку
  * {@link ComfortCheckIds#STATIC_ACCESS_VARIABLE} только по модулям с такими строками.
- * По окончании сообщает, сколько конфликтов найдено, и открывает панель «Проблемы конфигурации»
- * с отбором по этой проверке и по подстроке имени.
+ * По окончании сообщает, сколько конфликтов найдено. Панель «Проблемы конфигурации»
+ * открывается только если конфликты есть: отбор по этой проверке и по подстроке имени.
  *
- * <p>Искомая строка — необязательные пробелы, имя модуля отдельным идентификатором и «=».
+ * <p>Искомая строка — необязательные пробелы в начале, затем либо имя модуля отдельным
+ * идентификатором и «=», либо «Для каждого», имя отдельным идентификатором и пробел.
  * Так отсекаются вхождения внутри более длинного имени и код правее другого оператора.
  */
 public final class NewCommonModuleWizardHook implements IStartup
@@ -115,8 +116,6 @@ public final class NewCommonModuleWizardHook implements IStartup
             IProject project = v8 instanceof IV8Project iv8 ? iv8.getProject() : null;
             if (name.isEmpty() || project == null || !project.isAccessible())
                 return;
-            ToastNotification.show(TOAST_TITLE,
-                "Запущен поиск присвоений имени «" + name + "» по модулям проекта", 5_000); //$NON-NLS-1$ //$NON-NLS-2$
             schedule(project, name);
         }
         catch (RuntimeException e)
@@ -127,16 +126,16 @@ public final class NewCommonModuleWizardHook implements IStartup
 
     private static void schedule(IProject project, String moduleName)
     {
-        Job job = Job.create("Поиск присвоений «" + moduleName + "»", monitor -> //$NON-NLS-1$ //$NON-NLS-2$
+        Job job = Job.create("Поиск переменных «" + moduleName + "»", monitor -> //$NON-NLS-1$ //$NON-NLS-2$
         {
-            monitor.beginTask("Поиск присвоений «" + moduleName + "»", IProgressMonitor.UNKNOWN); //$NON-NLS-1$ //$NON-NLS-2$
+            monitor.beginTask("Поиск переменных «" + moduleName + "»", IProgressMonitor.UNKNOWN); //$NON-NLS-1$ //$NON-NLS-2$
             try
             {
                 run(project, moduleName, monitor);
             }
             catch (RuntimeException e)
             {
-                toast("Поиск присвоений прерван: " + e.getClass().getSimpleName()); //$NON-NLS-1$
+                toast("Поиск переменных прерван: " + e.getClass().getSimpleName()); //$NON-NLS-1$
             }
             finally
             {
@@ -154,7 +153,7 @@ public final class NewCommonModuleWizardHook implements IStartup
             return;
         if (files.isEmpty())
         {
-            toast("Присвоений имени «" + moduleName + "» в начале строки не найдено"); //$NON-NLS-1$ //$NON-NLS-2$
+            toast("Неявного создания переменных с именем «" + moduleName + "» нового общего модуля не найдено"); //$NON-NLS-1$ //$NON-NLS-2$
             return;
         }
         if (!waitForModule(project, moduleName, monitor))
@@ -189,7 +188,8 @@ public final class NewCommonModuleWizardHook implements IStartup
             display.asyncExec(() ->
             {
                 notifyCheckFinished(moduleName, conflicts);
-                ProblemViewHook.showForCheckAndText(uid, project, moduleName);
+                if (conflicts != null && conflicts.intValue() > 0)
+                    ProblemViewHook.showForCheckAndText(uid, project, moduleName);
             });
     }
 
@@ -274,7 +274,7 @@ public final class NewCommonModuleWizardHook implements IStartup
         return files;
     }
 
-    /** В файле есть строка: пробелы, имя отдельным идентификатором, «=». */
+    /** В файле есть присвоение имени в начале строки или «Для каждого Имя ». */
     private static boolean assignsName(IFile file, String moduleName)
     {
         Charset charset = StandardCharsets.UTF_8;
@@ -300,7 +300,7 @@ public final class NewCommonModuleWizardHook implements IStartup
                     if (!line.isEmpty() && line.charAt(0) == '\uFEFF')
                         line = line.substring(1);
                 }
-                if (assignsAtLineStart(line, moduleName))
+                if (assignsAtLineStart(line, moduleName) || forEachAtLineStart(line, moduleName))
                     return true;
             }
         }
@@ -330,6 +330,34 @@ public final class NewCommonModuleWizardHook implements IStartup
         while (after < length && isSpace(line.charAt(after)))
             after++;
         return after < length && line.charAt(after) == '=';
+    }
+
+    /** «Для каждого Имя » в начале строки. Имя — отдельный идентификатор, после него пробел. */
+    private static boolean forEachAtLineStart(String line, String moduleName)
+    {
+        int index = 0;
+        int length = line.length();
+        while (index < length && isSpace(line.charAt(index)))
+            index++;
+        String prefix = "Для каждого"; //$NON-NLS-1$
+        if (index + prefix.length() > length || !line.regionMatches(true, index, prefix, 0, prefix.length()))
+            return false;
+        int after = index + prefix.length();
+        if (after >= length || !isSpace(line.charAt(after)))
+            return false;
+        while (after < length && isSpace(line.charAt(after)))
+            after++;
+        int nameLength = moduleName.length();
+        if (after + nameLength > length || !line.regionMatches(true, after, moduleName, 0, nameLength))
+            return false;
+        int nameEnd = after + nameLength;
+        if (nameEnd < length)
+        {
+            char next = line.charAt(nameEnd);
+            if (Character.isLetterOrDigit(next) || next == '_')
+                return false;
+        }
+        return nameEnd < length && isSpace(line.charAt(nameEnd));
     }
 
     private static boolean isSpace(char character)

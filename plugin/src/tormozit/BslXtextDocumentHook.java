@@ -170,6 +170,8 @@ public final class BslXtextDocumentHook implements IStartup
         private static final ThreadLocal<java.util.ArrayDeque<Long>> EXTENDED_CHECK_STARTS =
             ThreadLocal.withInitial(java.util.ArrayDeque::new);
         private static final String EXTENDED_CHECK_LOG = "extended-module-check"; //$NON-NLS-1$
+        /** Временно выключено: лог на каждый вызов проверки слишком шумный. Включить — поставить true. */
+        private static final boolean EXTENDED_CHECK_LOG_ENABLED = false;
 
         /** На ресурсе, а не в глобальном кэше: старые AST и закрытые редакторы не удерживаются. */
         private static final class State extends AdapterImpl
@@ -296,10 +298,12 @@ public final class BslXtextDocumentHook implements IStartup
 
         /**
          * Каждая языковая проверка сегмента «Расширенная проверка модулей» (и её фаза 2):
-         * код, класс и объект — без порога, иначе долгий проход останется без строки.
+         * код, класс и объект. Пока {@link #EXTENDED_CHECK_LOG_ENABLED} выключен, строк нет.
          */
         private static void logExtendedModuleCheck(Object[] event)
         {
+            if (!EXTENDED_CHECK_LOG_ENABLED)
+                return;
             try
             {
                 java.util.ArrayDeque<Long> starts = EXTENDED_CHECK_STARTS.get();

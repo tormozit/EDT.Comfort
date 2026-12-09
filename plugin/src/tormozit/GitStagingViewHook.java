@@ -104,6 +104,8 @@ import com._1c.g5.v8.dt.core.platform.ProjectManifest;
 import com._1c.g5.v8.dt.platform.version.Version;
 import java.lang.reflect.Proxy;
 import java.lang.reflect.InvocationTargetException;
+import com._1c.g5.v8.dt.form.model.FormAttribute;
+import com._1c.g5.v8.dt.mcore.McorePackage;
 import com._1c.g5.v8.dt.core.filesystem.IQualifiedNameFilePathConverter;
 import com._1c.g5.v8.dt.core.naming.ISymbolicNameService;
 import com._1c.g5.v8.dt.core.platform.IBmModelManager;
@@ -2307,7 +2309,7 @@ public final class GitStagingViewHook implements IStartup
                     throw new OperationCanceledException();
                 if (!fileExists(Path.of(file)))
                     continue;
-                List<SavedReference> references = savedReferences(file, monitor);
+                ParsedFile parsed = savedReferences(file, monitor);
                 QualifiedName ownerName = converter.getFqn(file);
                 if (ownerName == null)
                     throw new IOException("Не удалось определить объект файла " + file);
@@ -2315,13 +2317,17 @@ public final class GitStagingViewHook implements IStartup
                 // которых не было в исходном состоянии: иначе во временную модель уходит вся конфигурация.
                 Set<String> known = new HashSet<>();
                 if (previous != null && CONFIGURATION.equals(file) && previous.fileExists(Path.of(file)))
-                    for (SavedReference reference : previous.savedReferences(file, monitor))
+                    for (SavedReference reference : previous.savedReferences(file, monitor).references)
                         known.add(reference.key());
                 int before = unchangedTargets.size();
-                for (SavedReference reference : references)
+                for (SavedReference reference : parsed.references)
                     selectTarget(reference, known.contains(reference.key()), ownerName, converter, names, original);
+                // Путь «Использовать всегда» — строка, не ссылка EMF. Без файла константы временная модель
+                // не находит её по имени и помечает существующую константу битой.
+                for (String name : parsed.constantNames)
+                    addObject(QualifiedName.create("Constant", name), converter);
                 Global.tempLog(LOG, "parsed index file=" + prefix + file + " selected=" + files.size()
-                    + " references=" + references.size() + " previous=" + known.size()
+                    + " references=" + parsed.references.size() + " previous=" + known.size()
                     + " unchanged=" + (unchangedTargets.size() - before));
             }
         }
@@ -2334,8 +2340,14 @@ public final class GitStagingViewHook implements IStartup
             }
         }
 
+        private static final class ParsedFile
+        {
+            private final List<SavedReference> references = new ArrayList<>();
+            private final List<String> constantNames = new ArrayList<>();
+        }
+
         /** Только разбор XML. Ни связывания с рабочей моделью, ни разрешения ссылок её геттерами. */
-        private List<SavedReference> savedReferences(String file, IProgressMonitor monitor) throws IOException
+        private ParsedFile savedReferences(String file, IProgressMonitor monitor) throws IOException
         {
             URI uri = URI.createPlatformResourceURI("/" + getProjectName() + "/" + file, true);
             IResourceServiceProvider provider = IResourceServiceProvider.Registry.INSTANCE.getResourceServiceProvider(uri);
@@ -2358,13 +2370,15 @@ public final class GitStagingViewHook implements IStartup
             }
             if (!resource.getErrors().isEmpty() || resource.getContents().isEmpty())
                 throw new IOException("Не удалось прочитать " + file + ": " + resource.getErrors());
-            List<SavedReference> result = new ArrayList<>();
+            ParsedFile result = new ParsedFile();
             var objects = EcoreUtil.<EObject>getAllContents(resource.getContents(), false);
             while (objects.hasNext())
             {
                 if (monitor.isCanceled())
                     throw new OperationCanceledException();
                 EObject owner = objects.next();
+                if (owner instanceof FormAttribute attribute)
+                    result.constantNames.addAll(MdReferenceSupport.constantPathNames(attribute));
                 for (EReference feature : MdReferenceSupport.features(owner.eClass()))
                 {
                     Object value = owner.eGet(feature, false);
@@ -2373,10 +2387,10 @@ public final class GitStagingViewHook implements IStartup
                         var values = list.basicIterator();
                         while (values.hasNext())
                             if (values.next() instanceof EObject target)
-                                result.add(new SavedReference(owner, feature, target));
+                                result.references.add(new SavedReference(owner, feature, target));
                     }
                     else if (value instanceof EObject target)
-                        result.add(new SavedReference(owner, feature, target));
+                        result.references.add(new SavedReference(owner, feature, target));
                     else if (value instanceof List<?>)
                         throw new IOException("Недоступно чтение сохранённых ссылок " + file);
                 }
@@ -2388,7 +2402,14 @@ public final class GitStagingViewHook implements IStartup
             IQualifiedNameFilePathConverter converter, ISymbolicNameService names, IBmModel original)
         {
             EObject target = reference.target();
-            if (!target.eIsProxy() || !MdReferenceSupport.isMetadataReferenceTarget(target))
+            if (!target.eIsProxy())
+                return;
+            // EnumRef.Имя и прочие порождённые типы не проходят isMetadataReferenceTarget:
+            // префикс не имя объекта метаданных. Без файла владельца проверка считает тип битым.
+            boolean metadata = MdReferenceSupport.isMetadataReferenceTarget(target);
+            boolean producedType = !metadata
+                && McorePackage.Literals.TYPE_ITEM.isSuperTypeOf(target.eClass());
+            if (!metadata && !producedType)
                 return;
             URI saved = EcoreUtil.getURI(target);
             // OPTION_USE_SYMLINK штатного StaxXmlParser сохраняет имя в unresolved:/<имя>.
@@ -2399,10 +2420,15 @@ public final class GitStagingViewHook implements IStartup
                 ownerName.toString(), original.getEngine(), getTargetRuntimeVersion());
             if (address == null || !BmUriUtil.isBmUri(address))
                 return;
+            String top = BmUriUtil.extractTopObjectFqn(address);
+            int dot = top == null ? -1 : top.indexOf('.');
+            String kind = dot > 0 ? top.substring(0, dot) : top;
+            if (top == null || producedType && MdTypeMapping.anyToRu(kind) == null)
+                return;
             if (unchanged)
                 unchangedTargets.add(MdReferenceSupport.unchangedTargetKey(reference.feature(), address));
             else
-                addObject(QualifiedName.create(BmUriUtil.extractTopObjectFqn(address).split("\\.")), converter);
+                addObject(QualifiedName.create(top.split("\\.")), converter);
         }
 
         private org.eclipse.core.resources.IProjectDescription description;

@@ -84,6 +84,7 @@ import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.Module;
 import com._1c.g5.v8.dt.bsl.model.OperatorStyleCreator;
 import com._1c.g5.v8.dt.bsl.model.PropertyType;
+import com._1c.g5.v8.dt.bsl.model.ReturnStatement;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.Statement;
 import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
@@ -1678,6 +1679,7 @@ public final class BslStructureInsertCommentTypes
             : BslCommentUtils.parseTemplateComment(lines, oldFormat);
         return comment == null ? null : comment.getReturnSection();
     }
+
 
     /** Имена типов из секции возврата бокового комментария присваивания. */
     private static List<String> assignmentCommentTypeNames(Expression value, Module module)
@@ -6474,12 +6476,18 @@ public final class BslStructureInsertCommentTypes
                 return List.of();
             try
             {
+                // Состояние возврата уже записано системой типов: боковой комментарий
+                // единственного «Возврат» или знак % в секции «Возвращаемое значение».
+                // Повторный обход выражения дописывал тип вызываемого метода поверх.
+                List<TypeItem> nativeResult = nativeTypes(function, environments, null);
+                if (BslDocCommentComputedTypes.returnCommentReplaces(function) && !nativeResult.isEmpty())
+                    return nativeResult;
                 List<TypeItem> result = new ArrayList<>();
                 for (Expression expression : plans.computeIfAbsent(function, Plan::new).returns)
                     add(result, expression(expression, environments, null));
                 // Тело дополняет готовое документированное описание, в том числе
                 // рекурсивную схему с пока не раскрытыми ссылками на поля.
-                return merge(nativeTypes(function, environments, null), result);
+                return merge(nativeResult, result);
             }
             finally { activeMethods.remove(function); }
         }
