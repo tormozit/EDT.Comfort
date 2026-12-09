@@ -125,6 +125,8 @@ public final class BslEditorHyperlinkHook implements IStartup
             Display display = Display.getDefault();
             display.addFilter(SWT.MouseMove, BslEditorHyperlinkHook::attach);
             display.addFilter(SWT.MouseDown, BslEditorHyperlinkHook::attach);
+            display.addFilter(SWT.MouseDown, BslEditorHyperlinkHook::armParameterClick);
+            display.addFilter(SWT.MouseUp, event -> CTRL_CLICK.set(Boolean.FALSE));
             display.addFilter(SWT.Show, BslEditorHyperlinkHook::hidePrimaryLink);
             display.addFilter(SWT.Show, BslEditorHyperlinkHook::showVariableLinks);
             ICommandService commands = PlatformUI.getWorkbench().getService(ICommandService.class);
@@ -141,6 +143,17 @@ public final class BslEditorHyperlinkHook implements IStartup
      * для этого места не берём (иначе Ctrl+наведение предлагает «Модуль формы»/«В навигаторе»).
      */
     private static final ThreadLocal<Boolean> FORM_MEMBER_PATH = ThreadLocal.withInitial(() -> Boolean.FALSE);
+
+    /**
+     * Ctrl+клик: фильтр мыши ставит флаг до {@code HyperlinkManager.mouseDown},
+     * который синхронно запрашивает ссылки и потом открывает первую.
+     */
+    private static final ThreadLocal<Boolean> CTRL_CLICK = ThreadLocal.withInitial(() -> Boolean.FALSE);
+
+    private static void armParameterClick(Event event)
+    {
+        CTRL_CLICK.set(Boolean.valueOf(event.button == 1 && (event.stateMask & SWT.MOD1) != 0));
+    }
 
     /**
      * Команда «Перейти к определению» берёт свой экземпляр детектора (не из массива
@@ -175,6 +188,15 @@ public final class BslEditorHyperlinkHook implements IStartup
                     if (parameters != null)
                         property = chooseFormParameterLink(editor, parameters);
                 }
+                StockLinks stock = stockLinks(viewer, offset);
+                // Объявление параметра штатно никуда не ведёт (это и есть определение)
+                // либо ссылается само на себя. Команда открывает описание в комментарии.
+                if (property == null && (!stock.any() || stock.formalParam()))
+                {
+                    ParameterDescriptionLink described = parameterDescriptionLink(editor, page, viewer, offset);
+                    if (described != null && described.declaration())
+                        property = described.link();
+                }
                 if (property != null)
                 {
                     Command command = event.getCommand();
@@ -184,7 +206,7 @@ public final class BslEditorHyperlinkHook implements IStartup
                     command.setHandler(propertyHandler);
                     return;
                 }
-                if (hasStockLinks(viewer, offset))
+                if (stock.any())
                     return;
                 pending = textLink(editor, page, viewer, offset);
             }
@@ -242,20 +264,26 @@ public final class BslEditorHyperlinkHook implements IStartup
             }
         }
 
-        private static boolean hasStockLinks(ITextViewer viewer, int offset)
+        /** Штатные ссылки под кареткой. Детектор команды — не наш, поэтому смотрим делегат. */
+        private static StockLinks stockLinks(ITextViewer viewer, int offset)
         {
             if (!(Global.getField(viewer, "fHyperlinkDetectors") instanceof IHyperlinkDetector[] detectors))
-                return false;
+                return StockLinks.NONE;
+            boolean any = false;
+            boolean formalParam = false;
             for (IHyperlinkDetector detector : detectors)
             {
                 IHyperlinkDetector stock = detector instanceof HistoryDetector history ? history.delegate : detector;
                 if (stock == null)
                     continue;
                 IHyperlink[] links = stock.detectHyperlinks(viewer, new Region(offset, 0), false);
-                if (links != null && links.length > 0)
-                    return true;
+                if (links == null || links.length == 0)
+                    continue;
+                any = true;
+                if (linksFormalParam(links))
+                    formalParam = true;
             }
-            return false;
+            return new StockLinks(any, formalParam);
         }
     }
 
@@ -399,37 +427,147 @@ public final class BslEditorHyperlinkHook implements IStartup
         }
     }
 
-    /** Описание формального параметра доступно и из объявления, и из обращения в теле метода. */
-    private static IHyperlink parameterDescriptionLink(BslXtextEditor editor, IWorkbenchPage page,
+    /**
+     * Описание формального параметра в разделе «Параметры» комментария метода.
+     * Доступно и из объявления, и из обращения в теле. {@code declaration} — каретка
+     * на самом объявлении: тогда это первая ссылка (Ctrl+клик и «Перейти к определению»).
+     */
+    private record ParameterDescriptionLink(IHyperlink link, boolean declaration) {}
+
+    private record StockLinks(boolean any, boolean formalParam)
+    {
+        static final StockLinks NONE = new StockLinks(false, false);
+    }
+
+    /** Штатная ссылка ведёт на формальный параметр (объявление или обращение). */
+    private static boolean linksFormalParam(IHyperlink[] links)
+    {
+        if (links == null)
+            return false;
+        for (IHyperlink link : links)
+        {
+            IHyperlink current = link;
+            if (current instanceof HistoryHyperlink history)
+                current = history.delegate;
+            if (current instanceof XtextHyperlink xtext && xtext.getURI() != null)
+            {
+                String fragment = xtext.getURI().fragment();
+                if (fragment != null && fragment.toLowerCase(Locale.ROOT).contains("formalparam")) //$NON-NLS-1$
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    /** На объявлении описания становится единственной или первой ссылкой — её открывает Ctrl+клик. */
+    private static IHyperlink[] descriptionFirst(IHyperlink[] links, IHyperlink description, boolean multiple)
+    {
+        if (!multiple || links == null || links.length == 0)
+            return new IHyperlink[] { description };
+        IHyperlink[] extended = new IHyperlink[links.length + 1];
+        extended[0] = description;
+        System.arraycopy(links, 0, extended, 1, links.length);
+        return extended;
+    }
+
+    private static IHyperlink[] appendLink(IHyperlink[] links, IHyperlink link)
+    {
+        IHyperlink[] extended = java.util.Arrays.copyOf(links, links.length + 1);
+        extended[links.length] = link;
+        return extended;
+    }
+
+    /**
+     * Формальный параметр под кареткой. В теле метода ссылка часто ещё без записей
+     * {@code featureEntries} либо завёрнута в {@code FantomVariableOccurrence}: тогда
+     * берём одноимённый параметр текущего метода.
+     */
+    private static com._1c.g5.v8.dt.bsl.model.FormalParam formalParamAt(XtextResource resource, EObject target,
+        ILeafNode leaf, int offset)
+    {
+        if (leaf == null || leaf.isHidden() || leaf.getText() == null || leaf.getText().isBlank())
+            return null;
+        com._1c.g5.v8.dt.bsl.model.FormalParam direct = asFormalParam(target, resource);
+        if (direct != null && direct.getName() != null && direct.getName().equalsIgnoreCase(leaf.getText()))
+            return direct;
+        if (!(target instanceof StaticFeatureAccess) && leaf.getSemanticElement() instanceof StaticFeatureAccess semantic)
+        {
+            com._1c.g5.v8.dt.bsl.model.FormalParam fromLeaf = formalParamAt(resource, semantic, leaf, offset);
+            if (fromLeaf != null)
+                return fromLeaf;
+        }
+        if (target instanceof StaticFeatureAccess access)
+        {
+            boolean otherFeature = false;
+            for (var entry : access.getFeatureEntries())
+            {
+                com._1c.g5.v8.dt.bsl.model.FormalParam fromEntry = entry == null ? null
+                    : asFormalParam(entry.getFeature(), resource);
+                if (fromEntry != null && fromEntry.getName() != null
+                    && fromEntry.getName().equalsIgnoreCase(leaf.getText()))
+                    return fromEntry;
+                if (entry != null && entry.getFeature() != null)
+                    otherFeature = true;
+            }
+            if (otherFeature)
+                return null;
+        }
+        com._1c.g5.v8.dt.bsl.model.Method method = EcoreUtil2.getContainerOfType(target,
+            com._1c.g5.v8.dt.bsl.model.Method.class);
+        if (method == null)
+            return null;
+        com._1c.g5.v8.dt.bsl.model.FormalParam byName = null;
+        for (com._1c.g5.v8.dt.bsl.model.FormalParam parameter : method.getFormalParams())
+        {
+            if (parameter == null || parameter.getName() == null
+                || !parameter.getName().equalsIgnoreCase(leaf.getText()))
+                continue;
+            INode node = NodeModelUtils.findActualNodeFor(parameter);
+            if (node != null && offset >= node.getOffset() && offset < node.getOffset() + node.getLength())
+                return parameter;
+            if (byName == null)
+                byName = parameter;
+        }
+        // Записи ссылки пусты: голое имя в теле метода — это параметр.
+        return target instanceof StaticFeatureAccess ? byName : null;
+    }
+
+    private static com._1c.g5.v8.dt.bsl.model.FormalParam asFormalParam(EObject feature, XtextResource resource)
+    {
+        if (feature != null && feature.eIsProxy())
+            feature = EcoreUtil.resolve(feature, resource);
+        if (feature instanceof com._1c.g5.v8.dt.bsl.model.FantomVariableOccurrence occurrence)
+            feature = occurrence.getVariable();
+        if (feature != null && feature.eIsProxy())
+            feature = EcoreUtil.resolve(feature, resource);
+        return feature instanceof com._1c.g5.v8.dt.bsl.model.FormalParam parameter ? parameter : null;
+    }
+
+    private static ParameterDescriptionLink parameterDescriptionLink(BslXtextEditor editor, IWorkbenchPage page,
         ITextViewer viewer, int offset)
     {
         if (!(viewer.getDocument() instanceof IXtextDocument document))
             return null;
-        Global.tempLog("parameter-description-link", "detect offset=" + offset);
         try
         {
             return ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
             {
-                EObject target = new org.eclipse.xtext.resource.EObjectAtOffsetHelper()
-                    .resolveElementAt(resource, offset);
-                if (target instanceof StaticFeatureAccess access)
-                {
-                    target = null;
-                    for (var entry : access.getFeatureEntries())
-                        if (entry != null && entry.getFeature() instanceof com._1c.g5.v8.dt.bsl.model.FormalParam)
-                        {
-                            target = entry.getFeature();
-                            break;
-                        }
-                }
-                if (!(target instanceof com._1c.g5.v8.dt.bsl.model.FormalParam parameter)
-                    || !(parameter.eContainer() instanceof com._1c.g5.v8.dt.bsl.model.Method method)
-                    || !(method.eContainer() instanceof com._1c.g5.v8.dt.bsl.model.Module module)
-                    || resource.getParseResult() == null)
+                if (resource.getParseResult() == null)
                     return null;
                 ILeafNode leaf = BslNodeLookup.findLeafNodeAtOffset(resource.getParseResult().getRootNode(), offset);
-                if (leaf == null || leaf.isHidden() || !parameter.getName().equalsIgnoreCase(leaf.getText()))
+                EObject target = new org.eclipse.xtext.resource.EObjectAtOffsetHelper()
+                    .resolveElementAt(resource, offset);
+                com._1c.g5.v8.dt.bsl.model.FormalParam parameter = formalParamAt(resource, target, leaf, offset);
+                // Метод часто лежит не прямо в модуле (область), параметр — не прямо в методе.
+                com._1c.g5.v8.dt.bsl.model.Method method = parameter == null ? null
+                    : EcoreUtil2.getContainerOfType(parameter, com._1c.g5.v8.dt.bsl.model.Method.class);
+                com._1c.g5.v8.dt.bsl.model.Module module = method == null ? null
+                    : EcoreUtil2.getContainerOfType(method, com._1c.g5.v8.dt.bsl.model.Module.class);
+                if (parameter == null || method == null || module == null)
                     return null;
+                INode paramNode = NodeModelUtils.findActualNodeFor(parameter);
+                boolean declaration = paramNode != null && leaf.getOffset() >= paramNode.getOffset()
+                    && leaf.getOffset() < paramNode.getOffset() + paramNode.getLength();
                 var comment = BslStructureInsertCommentTypes.parseMethodComment(method, module);
                 var definition = comment == null || comment.getParametersSection() == null ? null
                     : comment.getParametersSection().getParameterByName(parameter.getName());
@@ -440,20 +578,16 @@ public final class BslEditorHyperlinkHook implements IStartup
                     return null;
                 int start = node.getTotalOffset() + lines[line] + definition.getNameOffset();
                 String text = node.getRootNode().getText();
-                boolean matches = text.regionMatches(true, start, parameter.getName(), 0, parameter.getName().length());
-                Global.tempLog("parameter-description-link", "parameter=" + parameter.getName()
-                    + " method=" + method.getName() + " offset=" + start + " matches=" + matches);
-                if (!matches)
+                if (!text.regionMatches(true, start, parameter.getName(), 0, parameter.getName().length()))
                     return null;
                 var place = new BslStructureInsertCommentTypes.PropertySourceTarget(EcoreUtil.getURI(method),
                     start, parameter.getName().length());
-                return new PropertyHyperlink(new Region(leaf.getOffset(), leaf.getLength()), place, editor, page,
-                    "Описание");
+                return new ParameterDescriptionLink(new PropertyHyperlink(
+                    new Region(leaf.getOffset(), leaf.getLength()), place, editor, page, "Описание"), declaration);
             });
         }
-        catch (RuntimeException | LinkageError failure)
+        catch (RuntimeException | LinkageError ignored)
         {
-            Global.tempLog("parameter-description-link", "failed offset=" + offset + " error=" + failure);
             return null;
         }
     }
@@ -2084,6 +2218,10 @@ public final class BslEditorHyperlinkHook implements IStartup
         private CallingModuleContext pendingContext;
         private volatile long generation;
         private volatile boolean disposed;
+        /** Только UI-поток: описание параметра для текущего смещения, чтобы Ctrl+клик не ждал фон. */
+        private long describedStamp = Long.MIN_VALUE;
+        private int describedOffset = -2;
+        private ParameterDescriptionLink describedLink;
         private final ISchedulingRule detectionRule = new ISchedulingRule()
         {
             @Override public boolean contains(ISchedulingRule rule) { return rule == this; }
@@ -2114,8 +2252,29 @@ public final class BslEditorHyperlinkHook implements IStartup
                     if (result[i] instanceof XtextHyperlink link)
                         result[i] = new HistoryHyperlink(link, source, page);
             sortQualifiedMethodLinks(result);
+            // Наведение не читает модель: ссылку дописывает фон. Ctrl+клик (mouseDown)
+            // запрашивает ссылки один раз и сразу открывает первую — здесь описание нужно сразу.
+            // Готовая модель читается без ожидания; если её нет, остаётся штатный переход.
+            boolean parameterClick = Boolean.TRUE.equals(CTRL_CLICK.get());
+            if (region != null && (linksFormalParam(stock)
+                || parameterClick && (stock == null || stock.length == 0)))
+            {
+                ParameterDescriptionLink described = parameterDescriptionAt(viewer, stamp, region.getOffset());
+                if (described != null && described.declaration())
+                    result = descriptionFirst(result, described.link(), multiple);
+            }
             scheduleDetect(viewer, region, multiple, stock, result, document, stamp);
             return result;
+        }
+
+        private ParameterDescriptionLink parameterDescriptionAt(ITextViewer viewer, long stamp, int offset)
+        {
+            if (describedStamp == stamp && describedOffset == offset)
+                return describedLink;
+            describedStamp = stamp;
+            describedOffset = offset;
+            describedLink = parameterDescriptionLink(source, page, viewer, offset);
+            return describedLink;
         }
 
         /**
@@ -2286,8 +2445,12 @@ public final class BslEditorHyperlinkHook implements IStartup
                 CommonModuleVisibilityProbe.inspect(document, region.getOffset(), linksLog.toString());
             // #endregion
             BslNodeLookup.checkCanceled();
-            IHyperlink description = multiple && region != null
-                ? parameterDescriptionLink(source, page, viewer, region.getOffset()) : null;
+            ParameterDescriptionLink described = region == null ? null
+                : parameterDescriptionLink(source, page, viewer, region.getOffset());
+            IHyperlink description = described == null ? null : described.link();
+            // Одна ссылка (клик без меню): на объявлении это описание, а не переход на то же место.
+            if (described != null && described.declaration() && !multiple)
+                return new IHyperlink[] { description };
             if (links == null || links.length == 0)
             {
                 IHyperlink type = region == null ? null : commentedCallLink(viewer, region.getOffset());
@@ -2299,11 +2462,9 @@ public final class BslEditorHyperlinkHook implements IStartup
             }
             IHyperlink[] result = multiple ? metadataLinks(viewer, links, source, page) : links.clone();
             if (description != null)
-            {
-                IHyperlink[] extended = java.util.Arrays.copyOf(result, result.length + 1);
-                extended[result.length] = description;
-                result = extended;
-            }
+                result = described.declaration()
+                    ? descriptionFirst(result, description, true)
+                    : appendLink(result, description);
             BslNodeLookup.checkCanceled();
             if (multiple)
                 compactVariableLinks(viewer, result);
