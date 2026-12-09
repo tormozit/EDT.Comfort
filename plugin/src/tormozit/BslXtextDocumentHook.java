@@ -166,6 +166,10 @@ public final class BslXtextDocumentHook implements IStartup
         private static final java.util.Map<IDocument, java.lang.ref.WeakReference<State>> DOCUMENT_STATES =
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
         private static final ThreadLocal<java.lang.ref.WeakReference<Session>> CHECK_SCOPE = new ThreadLocal<>();
+        /** Вход каждой языковой проверки: выход пишет длительность в тот же стек. */
+        private static final ThreadLocal<java.util.ArrayDeque<Long>> EXTENDED_CHECK_STARTS =
+            ThreadLocal.withInitial(java.util.ArrayDeque::new);
+        private static final String EXTENDED_CHECK_LOG = "extended-module-check"; //$NON-NLS-1$
 
         /** На ресурсе, а не в глобальном кэше: старые AST и закрытые редакторы не удерживаются. */
         private static final class State extends AdapterImpl
@@ -235,6 +239,7 @@ public final class BslXtextDocumentHook implements IStartup
             });
             properties.put(PREFIX + "module", (java.util.function.Consumer<Object[]>) event ->
             {
+                logExtendedModuleCheck(event);
                 if (!(event[1] instanceof Module module) || !(module.eResource() instanceof BslResource resource))
                     return;
                 State state = (State)EcoreUtil.getAdapter(resource.eAdapters(), State.class);
@@ -287,6 +292,58 @@ public final class BslXtextDocumentHook implements IStartup
                 }
                 return original;
             });
+        }
+
+        /**
+         * Каждая языковая проверка сегмента «Расширенная проверка модулей» (и её фаза 2):
+         * код, класс и объект — без порога, иначе долгий проход останется без строки.
+         */
+        private static void logExtendedModuleCheck(Object[] event)
+        {
+            try
+            {
+                java.util.ArrayDeque<Long> starts = EXTENDED_CHECK_STARTS.get();
+                if (Boolean.TRUE.equals(event[3]))
+                {
+                    starts.push(Long.valueOf(System.nanoTime()));
+                    Global.tempLog(EXTENDED_CHECK_LOG, "begin code=" + event[0] //$NON-NLS-1$
+                        + " check=" + checkType(event[2]) //$NON-NLS-1$
+                        + " object=" + checkTarget(event[1]) //$NON-NLS-1$
+                        + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$
+                    return;
+                }
+                long ms = starts.isEmpty() ? -1L : (System.nanoTime() - starts.pop().longValue()) / 1_000_000L;
+                Global.tempLog(EXTENDED_CHECK_LOG, "end ms=" + ms //$NON-NLS-1$
+                    + " code=" + event[0] //$NON-NLS-1$
+                    + " check=" + checkType(event[2]) //$NON-NLS-1$
+                    + " object=" + checkTarget(event[1]) //$NON-NLS-1$
+                    + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$
+            }
+            catch (RuntimeException error)
+            {
+                Global.tempLog(EXTENDED_CHECK_LOG, "log failed " + error); //$NON-NLS-1$
+            }
+        }
+
+        private static String checkType(Object check)
+        {
+            return check == null ? "null" : check.getClass().getName(); //$NON-NLS-1$
+        }
+
+        private static String checkTarget(Object target)
+        {
+            if (!(target instanceof EObject object))
+                return String.valueOf(target);
+            try
+            {
+                var resource = object.eResource();
+                String uri = resource == null ? "" : String.valueOf(resource.getURI()); //$NON-NLS-1$
+                return object.eClass().getName() + " " + uri; //$NON-NLS-1$
+            }
+            catch (RuntimeException error)
+            {
+                return object.getClass().getName();
+            }
         }
 
         private static State state(BslResource resource)
