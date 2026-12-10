@@ -690,7 +690,6 @@ public final class Activator
             properties.put(PREFIX + "mark", (java.util.function.BiConsumer<Object, Object>) (holder, resource) -> { });
             properties.put(PREFIX + "filter", (BiFunction<Object, Object, Object>) (holder, resource) -> holder);
             properties.put(PREFIX + "finish", (java.util.function.BiConsumer<Object, Object>) (resource, cancel) -> { });
-            properties.put(PREFIX + "workFailed", (java.util.function.BiConsumer<Object, Object>) (resource, error) -> { });
             properties.put(PREFIX + "module", (Consumer<Object[]>) event -> { });
             properties.put(PREFIX + "replace", (BiFunction<Object, Object, Object>) (original, code) -> original);
             properties.put(PREFIX + "position", (java.util.function.BiConsumer<Object, Object>) (document, issue) -> { });
@@ -701,7 +700,6 @@ public final class Activator
             properties.put(PREFIX + "commentScope", (BiFunction<Object, Object, Object>) (original, resource) -> original);
             properties.put(PREFIX + "issuesBegin", (java.util.function.BiConsumer<Object, Object>) (document, monitor) -> { });
             properties.put(PREFIX + "issuesEnd", (java.util.function.BiConsumer<Object, Object>) (document, monitor) -> { });
-            properties.put(PREFIX + "issuesResult", (java.util.function.BiConsumer<Object, Object>) (result, document) -> { });
             context.registerService(WeavingHook.class, new IncrementalEditorValidationWeaving(), null);
         }
 
@@ -941,12 +939,6 @@ public final class Activator
                                 if (issues && opcode == Opcodes.ARETURN)
                                 {
                                     issues("issuesEnd");
-                                    super.visitInsn(Opcodes.DUP);
-                                    callback(this, "issuesResult", "BiConsumer");
-                                    super.visitInsn(Opcodes.SWAP);
-                                    super.visitVarInsn(Opcodes.ALOAD, 0);
-                                    super.visitFieldInsn(Opcodes.GETFIELD, JOB.replace('.', '/'), "xtextDocument", "Lorg/eclipse/xtext/util/concurrent/IReadAccess;");
-                                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer", "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
                                     sites[2]++;
                                 }
                                 if (work && opcode == Opcodes.ARETURN)
@@ -954,15 +946,6 @@ public final class Activator
                                     callback(this, "finish", "BiConsumer"); super.visitVarInsn(Opcodes.ALOAD, 1); super.visitVarInsn(Opcodes.ALOAD, 2);
                                     super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer", "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
                                     sites[2]++;
-                                }
-                                if (work && opcode == Opcodes.ATHROW)
-                                {
-                                    super.visitInsn(Opcodes.DUP);
-                                    callback(this, "workFailed", "BiConsumer");
-                                    super.visitInsn(Opcodes.SWAP);
-                                    super.visitVarInsn(Opcodes.ALOAD, 1);
-                                    super.visitInsn(Opcodes.SWAP);
-                                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer", "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
                                 }
                                 super.visitInsn(opcode);
                             }
