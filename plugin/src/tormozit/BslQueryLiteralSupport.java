@@ -25,6 +25,7 @@ import java.util.regex.Matcher;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.IStatus;
+import org.eclipse.core.runtime.OperationCanceledException;
 import org.eclipse.core.runtime.Status;
 import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.emf.common.util.URI;
@@ -3897,7 +3898,18 @@ final class BslQueryLiteralSupport
             IProject project = resolveProject(editor);
             Job job = Job.create("Комфорт: проверка запросов в литералах", (org.eclipse.core.runtime.ICoreRunnable)monitor -> //$NON-NLS-1$
             {
-                LiteralFlags result = concatenatedLiterals(document, bounds, project);
+                LiteralFlags calculated;
+                try
+                {
+                    calculated = concatenatedLiterals(document, bounds, project, monitor);
+                }
+                catch (OperationCanceledException canceled)
+                {
+                    calculated = null;
+                }
+                LiteralFlags result = calculated;
+                Global.tempLog("query-literal-validation", "stamp=" + stamp + " literals=" + bounds.length //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    + " ready=" + (result != null) + " canceled=" + monitor.isCanceled()); //$NON-NLS-1$ //$NON-NLS-2$
                 if (!PlatformUI.isWorkbenchRunning())
                     return;
                 PlatformUI.getWorkbench().getDisplay().asyncExec(() ->
@@ -4566,7 +4578,8 @@ final class BslQueryLiteralSupport
      * Ждёт блокировку документа — только вне UI-потока. {@code bounds} — пары открывающей и
      * закрывающей кавычки.
      */
-    private static LiteralFlags concatenatedLiterals(IDocument document, int[][] bounds, IProject project)
+    private static LiteralFlags concatenatedLiterals(IDocument document, int[][] bounds, IProject project,
+        IProgressMonitor monitor)
     {
         if (!(document instanceof XtextDocument xtext))
             return null;
@@ -4574,11 +4587,11 @@ final class BslQueryLiteralSupport
         List<PendingValidation> pending = new ArrayList<>();
         // Под чтением модуля — только дешёвое: литерал, временные таблицы, готовая штатная схема.
         // Проверка схем — после, вне блокировки: ввод не ждёт её.
-        // Проверка литералов не меняет текст модели. Обычный tryReadOnly побочно
-        // вызывает modelChanged и держит документ на подсветке/проверке всего модуля.
-        LiteralFlags flags = ContentAssistSessionReloader.readOnlyPeekAst(xtext, resource -> BslNodeLookup.read(state ->
+        // Удерживаем ресурс и правило синхронизации: обход временных таблиц читает всё дерево.
+        CancelIndicator cancellation = monitor::isCanceled;
+        LiteralFlags flags = ContentAssistSessionReloader.readOnlyPeekAstLowPriority(xtext, monitor, resource -> BslNodeLookup.read(state ->
         {
-            if (resource == null)
+            if (resource == null || !ContentAssistSessionReloader.isModelCurrent(document))
                 return null;
             Set<Integer> result = new HashSet<>();
             Set<Integer> suppressed = new HashSet<>();
@@ -4586,6 +4599,8 @@ final class BslQueryLiteralSupport
             EObjectAtOffsetHelper helper = new EObjectAtOffsetHelper();
             for (int[] literal : bounds)
             {
+                if (monitor.isCanceled())
+                    return null;
                 int openQuote = literal[0];
                 int closeQuote = literal[1];
                 EObject object = BslNodeLookup.containedAt(helper, resource, openQuote + 1);
@@ -4604,7 +4619,7 @@ final class BslQueryLiteralSupport
                 else
                 {
                     // Проверяются все видимые запросы, а не только метод под кареткой.
-                    BslTempTableSessions.Session computed = BslTempTableSessions.compute(model, CancelIndicator.NullImpl);
+                    BslTempTableSessions.Session computed = BslTempTableSessions.compute(model, cancellation);
                     BslTempTableSessions.Session session = computed != null ? computed : BslTempTableSessions.EMPTY;
                     if (project == null)
                         continue;
@@ -4615,20 +4630,22 @@ final class BslQueryLiteralSupport
                     else
                     {
                         com._1c.g5.v8.dt.ql.model.QuerySchema schema =
-                            BslQueryResultTypes.literalSchema(model, CancelIndicator.NullImpl);
+                            BslQueryResultTypes.literalSchema(model, cancellation);
                         if (schema != null)
                             pending.add(new PendingValidation(openQuote, schema, session, text));
                     }
                 }
             }
-            // Публикует рассчитанные схемы из кэша; -1 не запускает расчёт других методов.
-            BslTempTableSessions.refreshDocument(document, resource, -1);
+            // Публикует готовые сеансы из кэша без дополнительного расчёта методов.
+            BslTempTableSessions.refreshDocument(document, resource, new int[0], cancellation);
             return new LiteralFlags(result, suppressed, Map.of(), false);
         }, resource));
         if (flags == null)
             return null;
         for (PendingValidation item : pending)
         {
+            if (monitor.isCanceled())
+                return null;
             QueryValidation validation = validateSchema(item);
             if (validation == null)
                 continue;

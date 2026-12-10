@@ -627,34 +627,12 @@ public class GoToDefinition extends AbstractHandler
         return bslPath != null ? findFileInWorkspace(bslPath, page, project) : null;
     }
 
-    /**
-     * Открывает редактор модуля по ссылке строки.
-     *
-     * <h3>Приоритеты</h3>
-     * <ol>
-     *   <li>Git-путь ({@code r.file != null}) → файловый переход.</li>
-     *   <li><b>URI-подход</b>: строим {@code platform:/resource/.../Module.bsl#/0}
-     *       и вызываем {@link OpenHelper#openEditor(URI, ISelection)} — EDT открывает
-     *       редактор объекта и <em>автоматически</em> активирует страницу модуля.</li>
-     *   <li>Fallback: прямое открытие BSL-файла через {@link IDE#openEditor}.</li>
-     * </ol>
-     */
+    /** Открывает редактор модуля по ссылке строки. */
     private static boolean openModuleLineRef(ModuleLineRef r, IWorkbenchPage page, Shell shell, IProject project)
     {
-        
         if (r.file != null)
             return openGitFileRef(r.file, r.line, page, shell, project);
-        if (openModuleRefViaUri(r, page, project)) 
-            return true;
-        return false;
-//        // Fallback: файловый путь без активации страницы
-//        String bslPath = moduleToBslPath(r.modulePath, r.extension);
-//        if (bslPath == null)
-//        {
-//            Global.log("GoToDefinition: не могу построить BSL-путь для " + r.modulePath); //$NON-NLS-1$
-//            return false;
-//        }
-//        return openBslFileAt(bslPath, r.line, page, shell);
+        return openModuleRefViaUri(r, page, project);
     }
 
     // =======================================================================
@@ -699,26 +677,11 @@ public class GoToDefinition extends AbstractHandler
             return false;
         }
 
-        // 3. Строим platform:-URI на корневой EObject модуля:
-        //    platform:/resource/<Проект>/src/.../Module.bsl#/0
-        //    Фрагмент "/0" адресует первый (и единственный) EObject ресурса.
-        URI moduleUri = URI.createPlatformResourceURI(file.getFullPath().toString(), true)
-                           .appendFragment("/0"); //$NON-NLS-1$
-
-        // 4. Открываем редактор — EDT активирует нужную страницу автоматически
-        IEditorPart editorPart = new OpenHelper().openEditor(moduleUri, (ISelection) null);
-        if (editorPart == null)
-        {
-            Global.log("GoToDefinition: openEditor вернул null для URI: " + moduleUri); //$NON-NLS-1$
-            return false;
-        }
-
-        // 5. Извлекаем XtextEditor и переходим к строке
-        XtextEditor xtextEditor = BslHandlerUtil.extractXtextEditor(editorPart);
+        XtextEditor xtextEditor = openBslModuleGranularEditor(file);
         if (xtextEditor == null)
         {
-            Global.log("GoToDefinition: extractXtextEditor вернул null"); //$NON-NLS-1$
-            return false; 
+            Global.log("GoToDefinition: не удалось открыть BSL-модуль " + file.getFullPath()); //$NON-NLS-1$
+            return false;
         }
 
         IDocument document = xtextEditor.getDocument();
@@ -1275,15 +1238,10 @@ public class GoToDefinition extends AbstractHandler
         return openFileAtLine(file, line, page, shell);
     }
 
-    /**
-     * Не {@code private} — переиспользуется {@link ShowInModuleHandler}. Ловим не только
-     * {@code PartInitException} — само открытие редактора ({@code IDE.openEditor}) тоже может
-     * бросить непроверяемое исключение (например, при восстановлении сохранённого состояния
-     * каретки/скролла для файла, уже открывавшегося ранее в этой сессии — независимо от
-     * {@link #revealLine}, которая вызывается уже ПОСЛЕ и отдельно ловит свои ошибки).
-     */
-    static boolean openFileAtLine(IFile file, int line, IWorkbenchPage page, Shell shell)
+    private static boolean openFileAtLine(IFile file, int line, IWorkbenchPage page, Shell shell)
     {
+        if ("bsl".equalsIgnoreCase(file.getFileExtension())) //$NON-NLS-1$
+            return openBslModuleAtLine(file, line, page, shell);
         try
         {
             IEditorPart editor = IDE.openEditor(page, file, true);
@@ -1332,22 +1290,15 @@ public class GoToDefinition extends AbstractHandler
         }
     }
 
-    /**
-     * Не {@code private} — переиспользуется {@link ShowInModuleHandler}. Открывает BSL-модуль
-     * тем же путём, что и «Перейти к определению» ({@link #openModuleRefViaUri}) — через
-     * {@code OpenHelper}/platform-URI, а не generic {@code IDE.openEditor}: модуль в EDT — это
-     * granular-редактор ({@code DtGranularEditor}), и открытие его как обычного файла (как делает
-     * {@link #openFileAtLine}) может рассинхронизировать редактор с документом — на практике
-     * это проявлялось как задвоение видимых строк в открывшемся редакторе. Переход строго по
-     * индексу строки (без «умного» поиска по тексту — в файле могут быть повторяющиеся/
-     * закомментированные дубли строк, поиск по содержимому ненадёжен).
-     */
+    /** Открывает модуль и переходит к строке, если её номер положительный. */
     static boolean openBslModuleAtLine(IFile file, int line1Based, IWorkbenchPage page, Shell shell)
     {
         XtextEditor xtextEditor = openBslModuleGranularEditor(file);
         if (xtextEditor == null)
             return false;
-        IXtextDocument document = (IXtextDocument) xtextEditor.getDocument();
+        if (line1Based <= 0)
+            return true;
+        IXtextDocument document = xtextEditor.getDocument();
         Display display = Display.getDefault();
         if (display == null || display.isDisposed())
             return true;
@@ -1374,17 +1325,9 @@ public class GoToDefinition extends AbstractHandler
     }
 
     /**
-     * Открывает BSL-модуль тем же путём, что и «Перейти к определению» ({@link #openModuleRefViaUri})
-     * — через {@code OpenHelper}/platform-URI, а не generic {@code IDE.openEditor}: модуль в EDT —
-     * это granular-редактор ({@code DtGranularEditor}), и открытие его как обычного файла (как
-     * делает {@link #openFileAtLine}) может рассинхронизировать редактор с документом — на практике
-     * это проявлялось как задвоение видимых строк / урезанное содержимое в открывшемся редакторе
-     * (issue 556: то же самое через {@code IDE.openEditor} в {@code ConfigSearchResultsHook}).
+     * Открывает редактор объекта и активирует в нём страницу BSL-модуля через {@code OpenHelper}.
      *
-     * <p>Не {@code private} — переиспользуется исправлением «Создать метод»
-     * ({@code BslModuleSpellCheckHook.CreateMethodFix}), которому нужен сам редактор модуля.
-     *
-     * @return {@code null}, если открыть не удалось
+     * @return редактор модуля или {@code null}, если открыть его не удалось
      */
     static XtextEditor openBslModuleGranularEditor(IFile file)
     {

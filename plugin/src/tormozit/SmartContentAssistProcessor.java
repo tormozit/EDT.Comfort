@@ -20,6 +20,7 @@ import org.eclipse.core.runtime.IStatus;
 import org.eclipse.core.runtime.ListenerList;
 import org.eclipse.core.runtime.Status;
 import org.eclipse.core.runtime.jobs.Job;
+import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.common.util.EList;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.InternalEObject;
@@ -6451,6 +6452,27 @@ return EMPTY;
     private volatile MemberReceiverTypes memberReceiverTypes;
     private Job memberReceiverTypesJob;
 
+    private record MemberCallingModules(IDocument document, int dot, Set<URI> pending) {}
+    private MemberCallingModules memberCallingModules;
+
+    static void callingModuleTypesReady(URI target)
+    {
+        var display = org.eclipse.swt.widgets.Display.getDefault();
+        if (display == null || display.isDisposed())
+            return;
+        display.asyncExec(() -> {
+            var processor = ContentAssistSessionReloader.getActiveProcessor();
+            var viewer = ContentAssistSessionReloader.getActiveViewer();
+            MemberCallingModules request = processor != null ? processor.memberCallingModules : null;
+            boolean waiting = request != null && request.pending().remove(target);
+            boolean current = waiting && viewer != null && viewer.getDocument() == request.document()
+                && ReceiverTypeLabel.findMemberAccessDot(request.document(), resolveWidgetCaret(viewer)) == request.dot();
+            boolean active = current && (isPopupVisible() || processor.isMemberStockBackgroundInFlight(request.dot()));
+            if (active)
+                processor.recomputeMemberStock(viewer, request.dot());
+        });
+    }
+
     /**
      * Глобальное обновление типов не меняет состав словаря. После точки оно лишь запускает
      * фоновую сверку типов родителя и имён его членов; типы самих членов сюда не входят.
@@ -6504,19 +6526,7 @@ return EMPTY;
                         + " changed=" + changed + " cache=" + fullListCache.length);
                     if (!changed)
                         return;
-                    resetMemberStockFullList();
-                    if (fullListContextKey == dot)
-                    {
-                        assignFullListCache(EMPTY);
-                        fullListReady = false;
-                        fullListComplete = false;
-                    }
-                    clearDelegateSyncProbe();
-                    memberStockContextGen++;
-                    if (memberStockBackgroundJob != null)
-                        memberStockBackgroundJob.cancel();
-                    memberStockBackgroundDot = -1;
-                    scheduleMemberStockCapture(viewer, dot);
+                    recomputeMemberStock(viewer, dot);
                 });
                 return Status.OK_STATUS;
             }
@@ -6525,6 +6535,24 @@ return EMPTY;
         job.setPriority(Job.INTERACTIVE);
         memberReceiverTypesJob = job;
         job.schedule();
+    }
+
+    private void recomputeMemberStock(ITextViewer viewer, int dot)
+    {
+        resetMemberStockFullList();
+        backgroundStock = null;
+        if (fullListContextKey == dot)
+        {
+            assignFullListCache(EMPTY);
+            fullListReady = false;
+            fullListComplete = false;
+        }
+        clearDelegateSyncProbe();
+        memberStockContextGen++;
+        if (memberStockBackgroundJob != null)
+            memberStockBackgroundJob.cancel();
+        memberStockBackgroundDot = -1;
+        scheduleMemberStockCapture(viewer, dot);
     }
 
     /** Типы родителя той модели, по которой штатный расчёт только что построил членов. */
@@ -10611,6 +10639,9 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
         memberStockBackgroundGen = contextGen;
         ContentAssistSessionReloader.armShowGate(viewer);
         final int probeOffset = dotContextKey + 1;
+        var callingModules = new MemberCallingModules(doc, dotContextKey,
+            java.util.concurrent.ConcurrentHashMap.newKeySet());
+        memberCallingModules = callingModules;
         var choiceProject = BslExpectedTypePremiums.projectOf(viewer instanceof SourceViewer source
             ? ContentAssistSessionReloader.forViewer(source) : null);
         Job job = new Job("SCAP member stock") { //$NON-NLS-1$
@@ -10628,7 +10659,7 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                 // Дождавшись замка, считать уже незачем, если контекст сменился.
                 DELEGATE_STALE_CHECK.set(() -> contextGen != memberStockContextGen);
                 BslExpectedTypePremiums.beginInitialContextRead();
-                try (var external = new BslStructureInsertCommentTypes.ExportedMemberTypesPreparation())
+                try (var external = new BslStructureInsertCommentTypes.ExportedMemberTypesPreparation(callingModules.pending()))
                 {
                     uiBlockLog("memberStock.bg.run", "dot=" + dotContextKey); //$NON-NLS-1$ //$NON-NLS-2$
                     ICompletionProposal[] raw = EMPTY;

@@ -556,11 +556,17 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
      */
     private static java.util.List<TypeItem> preferSynthesized(java.util.List<TypeItem> types)
     {
+        types = BslTemplateTypes.preferCompleteSpreadsheetParameters(types);
         if (types.size() < 2)
             return types;
         java.util.List<TypeItem> out = new java.util.ArrayList<>();
         for (TypeItem item : types)
         {
+            if (BslTemplateTypes.hasCompleteSpreadsheetParameters(item))
+            {
+                out.add(item);
+                continue;
+            }
             String name = java.util.Objects.toString(com._1c.g5.v8.dt.mcore.util.McoreUtil.getTypeName(item), ""); //$NON-NLS-1$
             boolean duplicatePlatform = false;
             for (TypeItem other : types)
@@ -1135,6 +1141,9 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 return result;
             try
             {
+                boolean completeSpreadsheetParameters = triples.stream().anyMatch(raw ->
+                    raw instanceof Triple<?, ?, ?> triple && triple.getThird() instanceof Type owner
+                        && BslTemplateTypes.hasCompleteSpreadsheetParameters(owner));
                 java.util.List<Object> output = new java.util.ArrayList<>();
                 boolean changed = false;
                 for (Object raw : triples)
@@ -1146,6 +1155,11 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                     }
                     if (!ABSTRACT_TYPE.equals(owner.getName()))
                     {
+                        if (completeSpreadsheetParameters && BslTemplateTypes.isPlatformSpreadsheetParameters(owner))
+                        {
+                            changed = true;
+                            continue;
+                        }
                         Triple<?, ?, ?> filtered = withoutForeignMembers(triple, owner);
                         output.add(filtered);
                         changed |= filtered != triple;

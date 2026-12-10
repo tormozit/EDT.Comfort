@@ -89,8 +89,6 @@ import org.eclipse.ui.IWorkbenchPart;
 import org.eclipse.ui.IWorkbenchPartReference;
 import org.eclipse.ui.IWorkbenchWindow;
 import org.eclipse.ui.PlatformUI;
-import org.eclipse.ui.PartInitException;
-import org.eclipse.ui.ide.IDE;
 import org.eclipse.xtext.EcoreUtil2;
 import org.eclipse.xtext.TerminalRule;
 import org.eclipse.xtext.nodemodel.ICompositeNode;
@@ -1644,8 +1642,7 @@ public final class CallHierarchyViewHook implements IStartup
         {
             try
             {
-                IEditorPart editor = IDE.openEditor(view.getSite().getPage(), occurrence.file(), true);
-                XtextEditor xtext = BslHandlerUtil.extractXtextEditor(editor);
+                XtextEditor xtext = GoToDefinition.openBslModuleGranularEditor(occurrence.file());
                 IDocument document = xtext != null ? xtext.getDocument() : null;
                 IRegion region = occurrence.match();
                 if (document == null || !occurrence.matchesLine(document))
@@ -1659,7 +1656,7 @@ public final class CallHierarchyViewHook implements IStartup
                 }
                 xtext.selectAndReveal(region.getOffset(), region.getLength());
             }
-            catch (BadLocationException | PartInitException | RuntimeException ignored)
+            catch (BadLocationException | RuntimeException ignored)
             {
             }
         }

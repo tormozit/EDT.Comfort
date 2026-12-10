@@ -258,21 +258,34 @@ final class BslCallingModules
     {
         if (names(method).isEmpty())
             return List.of();
-        ReadyTypes ready = READY_TYPES.get(org.eclipse.emf.ecore.util.EcoreUtil.getURI(method));
+        URI target = org.eclipse.emf.ecore.util.EcoreUtil.getURI(method);
+        ReadyTypes ready = READY_TYPES.get(target);
         String stamp = typesStamp(method);
         if (ready != null && ready.stamp().equals(stamp) && index < ready.parameters().size())
             return copyTypes(ready.parameters().get(index));
+        if (BslStructureInsertCommentTypes.awaitCallingModuleTypesForMembers(target))
+        {
+            // Публикация могла завершиться между чтением кэша и подпиской списка.
+            ReadyTypes published = READY_TYPES.get(target);
+            if (published != ready && published != null && published.stamp().equals(typesStamp(method))
+                && index < published.parameters().size())
+                return copyTypes(published.parameters().get(index));
+        }
         ParamHintHtmlModifier.expectedParameterTypes(method, method.getFormalParams().get(index).getName());
         return List.of();
     }
 
     static void rememberTypes(Method method, String stamp, List<List<com._1c.g5.v8.dt.mcore.TypeItem>> parameters)
     {
-        if (stamp != null && stamp.equals(typesStamp(method)))
+        String currentStamp = typesStamp(method);
+        if (stamp != null && stamp.equals(currentStamp))
         {
-            READY_TYPES.put(org.eclipse.emf.ecore.util.EcoreUtil.getURI(method),
+            URI target = org.eclipse.emf.ecore.util.EcoreUtil.getURI(method);
+            READY_TYPES.put(target,
                 new ReadyTypes(stamp, parameters.stream().map(BslCallingModules::copyTypes).toList()));
-            BslExpressionDetails.callingModuleTypesReady(org.eclipse.emf.ecore.util.EcoreUtil.getURI(method));
+            BslExpressionDetails.callingModuleTypesReady(target);
+            if (parameters.stream().anyMatch(types -> !types.isEmpty()))
+                SmartContentAssistProcessor.callingModuleTypesReady(target);
         }
     }
 
@@ -335,13 +348,13 @@ final class BslCallingModules
             else
                 section = false;
         }
+        String moduleLine = indent + "//  " + moduleName;
         if (last >= 0)
         {
             var tail = document.getLineInformation(last);
-            return new Edit(tail.getOffset() + tail.getLength(), delimiter + indent + "//\t\t" + moduleName);
+            return new Edit(tail.getOffset() + tail.getLength(), delimiter + moduleLine);
         }
-        return new Edit(line.getOffset(), indent + "// " + TITLE + delimiter
-            + indent + "//\t\t" + moduleName + delimiter);
+        return new Edit(line.getOffset(), indent + "// " + TITLE + delimiter + moduleLine + delimiter);
     }
 
     /** Сопоставление экземпляров AST разных ResourceSet — имя метода и URI модуля. */
@@ -352,7 +365,9 @@ final class BslCallingModules
                 ? org.eclipse.emf.ecore.util.EcoreUtil.getURI(method) : null;
         String name = feature instanceof com._1c.g5.v8.dt.mcore.Method method ? method.getName()
             : feature instanceof Method method ? method.getName() : null;
-        return source != null && name != null && name.equalsIgnoreCase(target.getName())
-            && source.trimFragment().equals(target.eResource().getURI().trimFragment());
+        if (name == null || !name.equalsIgnoreCase(target.getName()))
+            return false;
+        URI targetModule = target.eResource().getURI().trimFragment();
+        return source != null && source.trimFragment().equals(targetModule);
     }
 }

@@ -3311,10 +3311,7 @@ public final class ConfigSearchResultsHook implements IStartup
      * Смещение {@link MatchRow#directOffset} — от начала файла модуля, ровно того текста, по
      * которому вхождение и нашлось, поэтому годится для {@code selectAndReveal} без пересчёта.
      *
-     * <p>Для BSL-модуля — не generic {@code IDE.openEditor} (issue 556: открывал урезанный/
-     * рассинхронизированный с документом редактор, тот же класс проблемы, что и «задвоение
-     * видимых строк» у {@link ShowInModuleHandler#openBslModule}), а granular-редактор через
-     * {@link GoToDefinition#openBslModuleAtOffset}. Для остальных файлов (не модуль) — как раньше.
+     * <p>Для BSL-модуля используется {@link GoToDefinition#openBslModuleAtOffset}.
      *
      * <p>Xtext-редактор после открытия ещё догоняет разбор и успевает сбросить выделение —
      * поэтому для не-модульных файлов выделяем повторно с задержкой; у granular-редактора модуля
@@ -3328,16 +3325,16 @@ public final class ConfigSearchResultsHook implements IStartup
     /** Открывает файл и выделяет в нём диапазон текста; не {@code private} — и для ошибок орфографии (#757). */
     static void openFileMatch(IFile file, int offset, int length, IWorkbenchPage page)
     {
-        if (page == null)
+        if (page == null || file == null)
             return;
         try
         {
-            if (BslModuleMethodResolver.isBslModule(file))
+            if ("bsl".equalsIgnoreCase(file.getFileExtension())) //$NON-NLS-1$
             {
                 Shell shell = page.getWorkbenchWindow() != null ? page.getWorkbenchWindow().getShell() : null;
-                if (GoToDefinition.openBslModuleAtOffset(file, offset, length, page, shell))
-                    return;
-                log("openSyntheticMatch: openBslModuleAtOffset не удалось, откат к IDE.openEditor"); //$NON-NLS-1$
+                if (!GoToDefinition.openBslModuleAtOffset(file, offset, length, page, shell))
+                    log("openFileMatch: не удалось открыть модуль " + file.getFullPath()); //$NON-NLS-1$
+                return;
             }
             IEditorPart editor = org.eclipse.ui.ide.IDE.openEditor(page, file, true);
             if (editor == null)

@@ -31,10 +31,12 @@ import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.Variable;
 import com._1c.g5.v8.dt.bsl.model.util.BslUtil;
 import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
+import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
 import com._1c.g5.v8.dt.bsl.validation.IMessages;
 import com._1c.g5.v8.dt.core.platform.IExtensionProject;
 import com._1c.g5.v8.dt.core.platform.IV8Project;
 import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
+import com._1c.g5.v8.dt.mcore.DerivedProperty;
 import com._1c.g5.v8.dt.mcore.Environmental;
 import com._1c.g5.v8.dt.mcore.GeneralContextDef;
 import com._1c.g5.v8.dt.mcore.ParamSet;
@@ -51,6 +53,7 @@ import com.e1c.g5.v8.dt.check.components.BasicCheck;
 import com.e1c.g5.v8.dt.check.settings.IssueSeverity;
 import com.e1c.g5.v8.dt.check.settings.IssueType;
 
+import tormozit.BslTemplateTypes;
 import tormozit.ComfortCheckIds;
 import tormozit.Global;
 
@@ -145,6 +148,8 @@ public abstract class StaticFeatureAccessChecks extends BasicCheck<Object>
         DynamicFeatureAccessComputer computer = resource == null ? null
             : resource.getResourceServiceProvider().get(DynamicFeatureAccessComputer.class);
         Group group = group();
+        TypesComputer types = group != Group.UNKNOWN_MEMBER || resource == null ? null
+            : resource.getResourceServiceProvider().get(TypesComputer.class);
         TreeIterator<EObject> all = tormozit.BslXtextDocumentHook.validationContents(module);
         while (all.hasNext() && !monitor.isCanceled())
         {
@@ -167,13 +172,14 @@ public abstract class StaticFeatureAccessChecks extends BasicCheck<Object>
                 new Copy(access, entries, acceptor, group, projectManager, preferences).check();
             }
             if (group != Group.EVENT_HANDLER && computer != null && preferences != null && isUpperDynamicFeature(access))
-                checkDynamic(access, computer, acceptor, group, projectManager, preferences);
+                checkDynamic(access, computer, types, acceptor, group, projectManager, preferences);
         }
     }
 
     /** Ветка {@code BslJavaValidator.checkDynamicFeatureAccess}: проверяется только последнее звено цепочки. */
     private static void checkDynamic(DynamicFeatureAccess access, DynamicFeatureAccessComputer computer,
-        ResultAcceptor acceptor, Group group, IV8ProjectManager projectManager, IBslPreferences preferences)
+        TypesComputer types, ResultAcceptor acceptor, Group group, IV8ProjectManager projectManager,
+        IBslPreferences preferences)
     {
         Environmental environmental = EcoreUtil2.getContainerOfType(access, Environmental.class);
         if (environmental == null)
@@ -182,7 +188,16 @@ public abstract class StaticFeatureAccessChecks extends BasicCheck<Object>
         if (actualEnvs.isEmpty())
             return;
         List<FeatureEntry> objects = computer.getLastObject(access, actualEnvs, true);
-        if (!objects.isEmpty())
+        if (types != null && access.getSource() != null && access.getName() != null && !access.getName().isEmpty()
+            && BslUtil.getInvocation(access) == null
+            && objects.stream().noneMatch(entry -> entry.getFeature() instanceof Property property
+                && !(property instanceof DerivedProperty derived && derived.getSource() == null
+                    && derived.eContainer() == null)
+                && (access.getName().equalsIgnoreCase(property.getName())
+                    || access.getName().equalsIgnoreCase(property.getNameRu())))
+            && BslTemplateTypes.isUnknownSpreadsheetParameter(access, actualEnvs, types))
+            new Copy(access, List.of(), acceptor, group, projectManager, preferences).checkDynamic(actualEnvs);
+        else if (!objects.isEmpty())
             new Copy(access, objects, acceptor, group, projectManager, preferences).checkDynamic(actualEnvs);
     }
 

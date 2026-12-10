@@ -15,9 +15,6 @@ import org.osgi.framework.Bundle;
  * Команда «Показать в модуле» — открывает реальный редактор BSL-модуля
  * (не виртуальную панель сравнения) на строке, соответствующей активной
  * позиции в поле сравнения ({@link CompareCurrentLinesPanel}).
- *
- * <p>Тонкая обёртка над {@link GoToDefinition#openFileAtLine} — там уже есть
- * вся нужная логика открытия {@link IFile} и перевода каретки на строку.
  */
 public final class ShowInModuleHandler
 {
@@ -55,20 +52,9 @@ public final class ShowInModuleHandler
     /** @param line1Based строка, нумерация с 1 (как в {@link GoToDefinition}); {@code <= 0} — без перехода на строку. */
     public static void open(IFile file, int line1Based, IWorkbenchPage page, Shell shell)
     {
-        if (file == null || !file.exists())
-        {
-            log("open: файл не найден"); //$NON-NLS-1$
-            return;
-        }
-        if (!GoToDefinition.openFileAtLine(file, line1Based, page, shell))
-            log("open: не удалось открыть " + file.getFullPath()); //$NON-NLS-1$
+        openBslModule(file, line1Based, page, shell);
     }
 
-    /**
-     * Как {@link #open}, но через штатный EDT-механизм открытия модуля ({@code OpenHelper} —
-     * тот же, что и «Перейти к определению») — используется для диалогов слияния модулей,
-     * где обычный {@code IDE.openEditor} приводил к задвоению видимых строк в редакторе.
-     */
     public static void openBslModule(IFile file, int line1Based, IWorkbenchPage page, Shell shell)
     {
         if (file == null || !file.exists())

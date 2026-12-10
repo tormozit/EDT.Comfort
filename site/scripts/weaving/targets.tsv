@@ -8,6 +8,7 @@ early	org.eclipse.handly.xtext.ui	org.eclipse.handly.xtext.ui.editor.HandlyXtext
 early	org.eclipse.handly.xtext.ui	org.eclipse.handly.xtext.ui.editor.HandlyXtextDocument$PendingChange	tormozit.early.Activator$StockTimingWeaving
 early	org.eclipse.handly.xtext.ui	org.eclipse.handly.xtext.ui.editor.HandlyXtextDocument$DocumentListener	tormozit.early.Activator$StockTimingWeaving
 early	org.eclipse.handly	org.eclipse.handly.snapshot.NonExpiringSnapshot	tormozit.early.Activator$StockTimingWeaving
+early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.scoping.BslScopeProvider	tormozit.early.Activator$BslVariableScopeWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.linking.BslLinkingDiagnosticMessageProvider	tormozit.early.Activator$FormModuleDiagnostics
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.scoping.ContextPropertiesScope	tormozit.early.Activator$FormModuleDiagnostics
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.scoping.ContextItemsScope	tormozit.early.Activator$FormModuleDiagnostics

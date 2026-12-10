@@ -60,6 +60,7 @@ public final class Activator
         StockTimingWeaving.install(context);
         WeavingFailures.install();
         IncidentDiagnostics.install(context);
+        BslVariableScopeWeaving.install(context);
         FormModuleDiagnostics.install(context);
         IncrementalEditorValidationWeaving.install(context);
         ModuleContextDiagnostics.install(context);
@@ -111,6 +112,108 @@ public final class Activator
         DebugBreakpointsWeaving.install(context);
         DebugValueWeaving.install(context);
         FormAttributeSelectionWeaving.install(context);
+    }
+
+    /**
+     * В ссылках из тела цикла штатный поиск неявных переменных EDT ограничен концом
+     * внешнего цикла. Берём начало текущего оператора, как EDT делает за пределами цикла (#2485).
+     */
+    private static final class BslVariableScopeWeaving implements WeavingHook
+    {
+        private static final String TARGET = "com._1c.g5.v8.dt.bsl.scoping.BslScopeProvider";
+        private static final String MODEL = "com/_1c/g5/v8/dt/bsl/model/";
+        private static final String LOOP = MODEL + "LoopStatement";
+        private static final String STATEMENT = MODEL + "Statement";
+        private static final String FIND_OWNER = "org/eclipse/xtext/EcoreUtil2";
+        private static final String FIND_METHOD = "getContainerOfType";
+        private static final String FIND_DESCRIPTOR =
+            "(Lorg/eclipse/emf/ecore/EObject;Ljava/lang/Class;)Lorg/eclipse/emf/ecore/EObject;";
+
+        static void install(BundleContext context)
+        {
+            context.registerService(WeavingHook.class, new BslVariableScopeWeaving(), null);
+        }
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            if (woven.getState() != WovenClass.TRANSFORMING || !TARGET.equals(woven.getClassName()))
+                return;
+            try
+            {
+                var reader = new ClassReader(woven.getBytes());
+                var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                int[] lookups = { 0 };
+                int[] returns = { 0 };
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String descriptor,
+                        String signature, String[] exceptions)
+                    {
+                        MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        if (!"getActualLastStatement".equals(name)
+                            || !("(L" + MODEL + "FeatureEntry;)L" + STATEMENT + ";").equals(descriptor)
+                            || (access & Opcodes.ACC_STATIC) != 0)
+                            return mv;
+                        return new MethodVisitor(Opcodes.ASM9, mv)
+                        {
+                            @Override
+                            public void visitCode()
+                            {
+                                super.visitCode();
+                                selectStatement(mv);
+                            }
+
+                            @Override
+                            public void visitMethodInsn(int opcode, String owner, String method, String desc,
+                                boolean isInterface)
+                            {
+                                if (opcode == Opcodes.INVOKESTATIC && FIND_OWNER.equals(owner)
+                                    && FIND_METHOD.equals(method) && FIND_DESCRIPTOR.equals(desc))
+                                    lookups[0]++;
+                                super.visitMethodInsn(opcode, owner, method, desc, isInterface);
+                            }
+
+                            @Override
+                            public void visitInsn(int opcode)
+                            {
+                                if (opcode == Opcodes.ARETURN)
+                                    returns[0]++;
+                                super.visitInsn(opcode);
+                            }
+                        };
+                    }
+                }, 0);
+                if (lookups[0] == 3 && returns[0] == 1)
+                    woven.setBytes(writer.toByteArray());
+                else
+                    WeavingFailures.unmatched(woven, getClass());
+            }
+            catch (Throwable failure)
+            {
+                WeavingFailures.failed(woven, getClass(), failure);
+            }
+        }
+
+        private static void selectStatement(MethodVisitor mv)
+        {
+            Label original = new Label();
+            mv.visitVarInsn(Opcodes.ALOAD, 1);
+            mv.visitLdcInsn(Type.getObjectType(STATEMENT));
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, FIND_OWNER, FIND_METHOD, FIND_DESCRIPTOR, false);
+            mv.visitTypeInsn(Opcodes.CHECKCAST, STATEMENT);
+            mv.visitInsn(Opcodes.DUP);
+            mv.visitTypeInsn(Opcodes.INSTANCEOF, LOOP);
+            mv.visitJumpInsn(Opcodes.IFNE, original);
+
+            mv.visitInsn(Opcodes.ARETURN);
+
+            // Для ссылок в заголовке цикла сохраняем штатный выбор.
+            mv.visitLabel(original);
+            mv.visitFrame(Opcodes.F_SAME1, 0, null, 1, new Object[] { STATEMENT });
+            mv.visitInsn(Opcodes.POP);
+        }
     }
 
     private static final class StockTimingWeaving implements WeavingHook
@@ -587,6 +690,7 @@ public final class Activator
             properties.put(PREFIX + "mark", (java.util.function.BiConsumer<Object, Object>) (holder, resource) -> { });
             properties.put(PREFIX + "filter", (BiFunction<Object, Object, Object>) (holder, resource) -> holder);
             properties.put(PREFIX + "finish", (java.util.function.BiConsumer<Object, Object>) (resource, cancel) -> { });
+            properties.put(PREFIX + "workFailed", (java.util.function.BiConsumer<Object, Object>) (resource, error) -> { });
             properties.put(PREFIX + "module", (Consumer<Object[]>) event -> { });
             properties.put(PREFIX + "replace", (BiFunction<Object, Object, Object>) (original, code) -> original);
             properties.put(PREFIX + "position", (java.util.function.BiConsumer<Object, Object>) (document, issue) -> { });
@@ -594,8 +698,10 @@ public final class Activator
             properties.put(PREFIX + "offset", (BiFunction<Object, Object, Object>) (original, resource) -> original);
             properties.put(PREFIX + "shift", (BiFunction<Object, Object, Object>) (original, resource) -> original);
             properties.put(PREFIX + "graph", (BiFunction<Object, Object, Object>) (original, resource) -> original);
+            properties.put(PREFIX + "commentScope", (BiFunction<Object, Object, Object>) (original, resource) -> original);
             properties.put(PREFIX + "issuesBegin", (java.util.function.BiConsumer<Object, Object>) (document, monitor) -> { });
             properties.put(PREFIX + "issuesEnd", (java.util.function.BiConsumer<Object, Object>) (document, monitor) -> { });
+            properties.put(PREFIX + "issuesResult", (java.util.function.BiConsumer<Object, Object>) (result, document) -> { });
             context.registerService(WeavingHook.class, new IncrementalEditorValidationWeaving(), null);
         }
 
@@ -633,7 +739,7 @@ public final class Activator
                 }
                 ClassReader reader = new ClassReader(woven.getBytes());
                 ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
-                int[] sites = new int[5];
+                int[] sites = new int[6];
                 reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
                 {
                     @Override public MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions)
@@ -726,7 +832,30 @@ public final class Activator
                                 {
                                     moduleCheck(true); sites[0]++;
                                 }
+                                boolean validationScope = (work || diagnostic) && RESOURCE.replace('.', '/').equals(owner)
+                                    && opcode == Opcodes.INVOKEVIRTUAL;
+                                boolean methodOnly = validationScope && "isOnlyMethodReparse".equals(method) && "()Z".equals(descriptor);
+                                String methodType = "com/_1c/g5/v8/dt/bsl/model/Method";
+                                boolean reparseMethod = validationScope && "getReparseMethod".equals(method)
+                                    && ("()L" + methodType + ";").equals(descriptor);
+                                if (methodOnly || reparseMethod)
+                                    super.visitInsn(Opcodes.DUP);
                                 super.visitMethodInsn(opcode, owner, method, descriptor, itf);
+                                if (methodOnly || reparseMethod)
+                                {
+                                    if (methodOnly)
+                                        super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;", false);
+                                    // [ресурс, штатный результат] → [функция, штатный результат, ресурс].
+                                    callback(this, "commentScope", "BiFunction");
+                                    super.visitInsn(Opcodes.DUP_X2);
+                                    super.visitInsn(Opcodes.POP);
+                                    super.visitInsn(Opcodes.SWAP);
+                                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiFunction", "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", true);
+                                    super.visitTypeInsn(Opcodes.CHECKCAST, methodOnly ? "java/lang/Boolean" : methodType);
+                                    if (methodOnly)
+                                        super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Boolean", "booleanValue", "()Z", false);
+                                    sites[5]++;
+                                }
                                 if (check) { moduleCheck(false); sites[0]++; }
                                 if ((work || diagnostic) && "com/_1c/g5/v8/dt/bsl/util/BslUtil".equals(owner)
                                     && "getDependMethodsTree".equals(method) && descriptor.endsWith(")Ljava/util/Collection;"))
@@ -809,12 +938,31 @@ public final class Activator
 
                             @Override public void visitInsn(int opcode)
                             {
-                                if (issues && opcode == Opcodes.ARETURN) { issues("issuesEnd"); sites[2]++; }
+                                if (issues && opcode == Opcodes.ARETURN)
+                                {
+                                    issues("issuesEnd");
+                                    super.visitInsn(Opcodes.DUP);
+                                    callback(this, "issuesResult", "BiConsumer");
+                                    super.visitInsn(Opcodes.SWAP);
+                                    super.visitVarInsn(Opcodes.ALOAD, 0);
+                                    super.visitFieldInsn(Opcodes.GETFIELD, JOB.replace('.', '/'), "xtextDocument", "Lorg/eclipse/xtext/util/concurrent/IReadAccess;");
+                                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer", "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
+                                    sites[2]++;
+                                }
                                 if (work && opcode == Opcodes.ARETURN)
                                 {
                                     callback(this, "finish", "BiConsumer"); super.visitVarInsn(Opcodes.ALOAD, 1); super.visitVarInsn(Opcodes.ALOAD, 2);
                                     super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer", "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
                                     sites[2]++;
+                                }
+                                if (work && opcode == Opcodes.ATHROW)
+                                {
+                                    super.visitInsn(Opcodes.DUP);
+                                    callback(this, "workFailed", "BiConsumer");
+                                    super.visitInsn(Opcodes.SWAP);
+                                    super.visitVarInsn(Opcodes.ALOAD, 1);
+                                    super.visitInsn(Opcodes.SWAP);
+                                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer", "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
                                 }
                                 super.visitInsn(opcode);
                             }
@@ -824,9 +972,9 @@ public final class Activator
                 boolean complete = VALIDATOR.equals(target) ? sites[0] == 2
                     : EXECUTOR.equals(target) ? sites[0] == 2
                     : RESOURCE.equals(target) ? sites[0] == 1
-                    : DIAGNOSTICIAN.equals(target) ? sites[1] == 1 && sites[4] == 1
+                    : DIAGNOSTICIAN.equals(target) ? sites[1] == 1 && sites[4] == 1 && sites[5] == 4
                     : JOB.equals(target) ? sites[0] == 1 && sites[1] == 2 && sites[2] == 2 && sites[3] == 1
-                    : sites[0] == 1 && sites[1] == 1 && sites[2] == 3 && sites[3] == 2 && sites[4] == 1;
+                    : sites[0] == 1 && sites[1] == 1 && sites[2] == 3 && sites[3] == 2 && sites[4] == 1 && sites[5] == 2;
                 IncidentDiagnostics.instance.record("editor-validation-weaving", target + " version=" + version
                     + " sites=" + java.util.Arrays.toString(sites) + " checkInfoLayout=" + checkInfoLayout
                     + " matched=" + complete);

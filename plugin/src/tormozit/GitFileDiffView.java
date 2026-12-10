@@ -18,11 +18,13 @@ import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.IStatus;
+import org.eclipse.core.runtime.IPath;
 import org.eclipse.core.runtime.Path;
 import org.eclipse.core.runtime.Status;
 import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.egit.core.internal.indexdiff.IndexDiffCache;
 import org.eclipse.egit.core.internal.indexdiff.IndexDiffChangedListener;
+import org.eclipse.egit.core.internal.util.ResourceUtil;
 import org.eclipse.egit.ui.internal.ActionUtils;
 import org.eclipse.egit.ui.internal.CompareUtils;
 import org.eclipse.egit.ui.internal.commit.DiffDocument;
@@ -266,16 +268,20 @@ public final class GitFileDiffView extends ViewPart
     {
         IWorkbenchPage page = PlatformUI.getWorkbench().getActiveWorkbenchWindow().getActivePage();
         Shell shell = page.getWorkbenchWindow().getShell();
-        IFile file = ResourcesPlugin.getWorkspace().getRoot()
-            .getFileForLocation(Path.fromOSString(target.file().getAbsolutePath()));
-        boolean opened = false;
-        if (file != null && file.exists())
-            opened = "bsl".equalsIgnoreCase(file.getFileExtension()) //$NON-NLS-1$
-                ? GoToDefinition.openBslModuleAtLine(file, target.line(), page, shell)
-                : openSourceAtLine(file, target, page);
-        // Файл вне рабочей области: штатное открытие EGit, строки у него нумеруются с нуля.
-        if (!opened)
-            DiffViewer.openFileInEditor(target.file(), target.line() - 1);
+        IPath path = Path.fromOSString(target.file().getAbsolutePath());
+        IFile file = ResourcesPlugin.getWorkspace().getRoot().getFileForLocation(path);
+        if ("bsl".equalsIgnoreCase(path.getFileExtension())) //$NON-NLS-1$
+        {
+            if (file == null || !file.exists())
+                file = ResourceUtil.getFileForLocation(path, true);
+            if (file != null && file.exists())
+                GoToDefinition.openBslModuleAtLine(file, target.line(), page, shell);
+            return;
+        }
+        if (file != null && file.exists() && openSourceAtLine(file, target, page))
+            return;
+        // Штатное открытие EGit использует нумерацию строк с нуля.
+        DiffViewer.openFileInEditor(target.file(), target.line() - 1);
     }
 
     private static boolean openSourceAtLine(IFile file, Target target, IWorkbenchPage page)

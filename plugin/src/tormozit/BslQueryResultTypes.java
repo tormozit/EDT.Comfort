@@ -231,7 +231,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             if (droppedFeature(feature, drop))
                 remove.add(entry);
             else if (feature instanceof com._1c.g5.v8.dt.mcore.Method method && mixedReturn(method, drop))
-                entry.setFeature(mockReturn(method, drop));
+                entry.setFeature(narrowedMethod(method, drop));
         }
         if (!remove.isEmpty() && remove.size() < entries.size())
             entries.removeAll(remove);
@@ -288,25 +288,27 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
     }
 
     /** Копия метода только с возвратами нужного семейства. Платформенный метод не меняется. */
-    private static com._1c.g5.v8.dt.mcore.Method mockReturn(com._1c.g5.v8.dt.mcore.Method method, String drop)
+    private static com._1c.g5.v8.dt.mcore.Method narrowedMethod(com._1c.g5.v8.dt.mcore.Method method, String drop)
     {
-        var mock = com._1c.g5.v8.dt.bsl.model.BslContextDefFactory.eINSTANCE.createBslContextDefMockMethod();
-        mock.setName(method.getName());
+        // Платформенный метод не имеет URI исходного BSL-модуля.
+        // BslUtil.getRealObject ожидает этот URI у BslContextDefMockMethod.
+        var narrowed = McoreFactory.eINSTANCE.createMethod();
+        narrowed.setName(method.getName());
         String russian = method.getNameRu();
-        mock.setNameRu(russian == null || russian.isBlank() ? method.getName() : russian);
-        mock.setRetVal(true);
+        narrowed.setNameRu(russian == null || russian.isBlank() ? method.getName() : russian);
+        narrowed.setRetVal(true);
         if (method.environments() != null)
-            mock.setEnvironments(method.environments());
+            narrowed.setEnvironments(method.environments());
         if (!method.getParamSet().isEmpty())
-            mock.getParamSet().add(EcoreUtil.copy(method.getParamSet().get(0)));
+            narrowed.getParamSet().add(EcoreUtil.copy(method.getParamSet().get(0)));
         for (TypeItem type : method.getRetValType())
         {
             String name = McoreUtil.getTypeName(type);
             if (name != null && name.startsWith(drop))
                 continue;
-            mock.getRetValType().add(type);
+            narrowed.getRetValType().add(type);
         }
-        return mock;
+        return narrowed;
     }
 
     /** Выгрузка результата запроса с литералом обхода: сам вызов или член сразу после него. */

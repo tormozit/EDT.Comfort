@@ -8973,15 +8973,18 @@ public final class ParamHintHtmlModifier
 
         private static Map<String, ParamInfo> typesOf(Resource resource, String methodName)
         {
-            boolean hasCallingModules = resource != null && !resource.getContents().isEmpty()
+            var callingModulesMethod = resource != null && !resource.getContents().isEmpty()
                 && resource.getContents().get(0) instanceof com._1c.g5.v8.dt.bsl.model.Module module
-                && module.allMethods().stream().anyMatch(method -> methodName.equalsIgnoreCase(method.getName())
+                ? module.allMethods().stream().filter(method -> methodName.equalsIgnoreCase(method.getName())
                     && !BslCallingModules.names(method).isEmpty()
-                    && BslDocCommentComputedTypes.isExtendedTypesEnabled(method));
-            if (!hasCallingModules)
+                    && BslDocCommentComputedTypes.isExtendedTypesEnabled(method)).findFirst().orElse(null)
+                : null;
+            if (callingModulesMethod == null || callingModulesMethod.getFormalParams().isEmpty())
                 return typesOfInScope(resource, methodName);
             try (var scope = BslStructureInsertCommentTypes.interactiveTypes(() -> Thread.currentThread().isInterrupted()))
             {
+                // Один проход собирает типы всех параметров. Готовый кэш нужен и без страницы документации EDT.
+                BslStructureInsertCommentTypes.callingModuleParameterTypes(callingModulesMethod, 0);
                 return typesOfInScope(resource, methodName);
             }
         }

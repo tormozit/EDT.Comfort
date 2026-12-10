@@ -682,7 +682,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         Map<String, Analysis> byParent = new HashMap<>();
         byParent.put("", analysis); //$NON-NLS-1$
         List<String> unknown = new ArrayList<>();
-        if (!analysis.full || analysis.values.isEmpty() && !analysis.completeHandlerNames)
+        if (!analysis.hasCompleteValues())
             return unknown;
         String[] parts = value.split(",", -1); //$NON-NLS-1$
         for (String part : parts)
@@ -704,7 +704,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     current = analyzeLiteral(resource, literal, parent, canceled, pass);
                     byParent.put(parent, current);
                 }
-                if (!current.full || current.values.isEmpty() && !current.completeHandlerNames)
+                if (!current.hasCompleteValues())
                     break;
                 String name = segment.trim();
                 if (!current.values.containsKey(lower(name)))
@@ -1962,6 +1962,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         boolean full;
         /** Полный список обработчиков может быть пустым после отбора по контекстам компиляции. */
         private boolean completeHandlerNames;
+        private boolean completeSpreadsheetParameters;
         /** Значения взяты из реквизитов формы, которые модуль создаёт кодом: список заведомо неполный. */
         private boolean dynamicFormAttributes;
         /** Элементы и команды могут добавляться при выполнении; даже непустой список не полный. */
@@ -2201,7 +2202,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         void finish()
         {
             if (validation && values.isEmpty() && stockContext != null && !dynamicFormCollection
-                && !completeHandlerNames)
+                && !completeHandlerNames && !completeSpreadsheetParameters)
                 addStockValues();
             if (dynamicFormAttributes || dynamicFormCollection || incompleteColumns || incompleteProperties)
                 full = false;
@@ -2224,6 +2225,11 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 values.clear();
                 full = false;
             }
+        }
+
+        boolean hasCompleteValues()
+        {
+            return full && (!values.isEmpty() || completeHandlerNames || completeSpreadsheetParameters);
         }
 
         // ---- ЗаполнитьТаблицуВозможныхЗначенийЛитерала: литерал-параметр вызова ----
@@ -2301,7 +2307,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         /** Ключи структуры или соответствия в строковом индексе ({@code ЗначенияТекстовогоПеречисленияИзСтруктуры}). */
         void indexAccess(IndexAccess access)
         {
-            List<TypeItem> types = typesOf(access.getSource());
+            List<TypeItem> types = BslTemplateTypes.preferCompleteSpreadsheetParameters(typesOf(access.getSource()));
             if (!validation)
             {
                 Map<String, List<TypeItem>> keys = new LinkedHashMap<>();
@@ -2316,7 +2322,14 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 }
                 jsonMapKeys = keys;
             }
-            if (hasType(types, "Structure", "FixedStructure", "Map", "FixedMap")) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+            if (isCompleteSpreadsheetParameters(types))
+            {
+                branch("spreadsheetParameters"); //$NON-NLS-1$
+                addAll(properties(types));
+                completeSpreadsheetParameters = true;
+                full = true;
+            }
+            else if (hasType(types, "Structure", "FixedStructure", "Map", "FixedMap")) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
             {
                 branch("index"); //$NON-NLS-1$
                 addAll(structureKeyNames(types));
@@ -3633,11 +3646,14 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                         return;
                     continue;
                 }
-                List<String> names = objectProperties(ownerTypes);
-                if (!names.isEmpty())
+                List<TypeItem> propertyTypes = BslTemplateTypes.preferCompleteSpreadsheetParameters(ownerTypes);
+                boolean completeParameters = isCompleteSpreadsheetParameters(propertyTypes);
+                List<String> names = objectProperties(propertyTypes);
+                if (!names.isEmpty() || completeParameters)
                 {
                     branch("objectProperties"); //$NON-NLS-1$
                     addAll(names);
+                    completeSpreadsheetParameters |= completeParameters;
                     // Обращение через переменную не делает набор ключей структуры полным.
                     full = !hasType(ownerTypes, "Structure", "FixedStructure") //$NON-NLS-1$ //$NON-NLS-2$
                         && isFullParameterRole(scope, object);
@@ -3645,6 +3661,11 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                         return;
                 }
             }
+        }
+
+        private boolean isCompleteSpreadsheetParameters(List<TypeItem> types)
+        {
+            return !types.isEmpty() && types.stream().allMatch(BslTemplateTypes::hasCompleteSpreadsheetParameters);
         }
 
         /** {@code ЗаполнитьЗначенияСвойств(А, Б, Имя)}: свойства приёмника или источника. */
@@ -5050,18 +5071,19 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
     }
 
     /**
-     * Образец произвольного имени, а не член конкретного значения. В описаниях EDT у EnumValueName
-     * в EnumManagerEnumerationName (включая $EnumManager$.type) пропущен dependsOnMetadata.
-     * Проверяем декларацию платформы: реальное свойство проекта с таким именем допустимо.
+     * Образец произвольного имени. В платформенных декларациях EDT у EnumValueName
+     * и ParameterName пропущен dependsOnMetadata.
      */
     private static boolean isPropertyNameTemplate(Property property)
     {
         if (property.isDependsOnMetadata())
             return true;
-        return "EnumValueName".equals(property.getName()) //$NON-NLS-1$
-            && property.eContainer() instanceof ContextDef context
+        return property.eContainer() instanceof ContextDef context
             && context.eContainer() instanceof Type declaration
-            && "EnumManagerEnumerationName".equals(declaration.getName()) //$NON-NLS-1$
+            && (("EnumValueName".equals(property.getName()) //$NON-NLS-1$
+                && "EnumManagerEnumerationName".equals(declaration.getName())) //$NON-NLS-1$
+                || ("ParameterName".equals(property.getName()) //$NON-NLS-1$
+                    && "SpreadsheetDocumentTemplateParameters".equals(declaration.getName()))) //$NON-NLS-1$
             && EcoreUtil.getURI(declaration).isPlatformPlugin();
     }
 

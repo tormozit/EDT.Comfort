@@ -2042,15 +2042,15 @@ public final class BslEditorHyperlinkHook implements IStartup
             try (HistoryScope history = new HistoryScope(page, source))
             {
                 IFile file = ForeignModuleModel.fileOf(target.trimFragment());
-                if (file == null)
+                var editor = GoToDefinition.openBslModuleGranularEditor(file);
+                if (editor == null)
                     return;
-                IEditorPart part = org.eclipse.ui.ide.IDE.openEditor(page, file);
-                if (part != null)
-                    history.markOpened();
-                BslXtextEditor editor = part != null ? GetRef.getActiveBslEditor(part) : null;
-                if (editor == null || !editor.isEditable())
+                history.markOpened();
+                if (!editor.isEditable())
                     return;
                 IXtextDocument document = editor.getDocument();
+                if (document == null)
+                    return;
                 BslCallingModules.Edit edit = document.readOnly(resource -> {
                     if (resource == null || resource.getContents().isEmpty()
                         || !(resource.getContents().get(0) instanceof com._1c.g5.v8.dt.bsl.model.Module module))

@@ -71,6 +71,8 @@ import com._1c.g5.v8.dt.moxel.sheet.TableSelection;
 public final class BslTemplateTypes
     implements IInvocationTypesComputerExtension, IInvocationTypesComputerParametersDependent
 {
+    private static final String SPREADSHEET_PARAMETERS =
+        "SpreadsheetDocumentTemplateParameters"; //$NON-NLS-1$
     private static final String TARGET =
         "com._1c.g5.v8.dt.bsl.typesystem.GetTemplateInvocationTypesComputer"; //$NON-NLS-1$
     private static final String CALLBACK = "tormozit.template.contentTypes"; //$NON-NLS-1$
@@ -419,6 +421,7 @@ public final class BslTemplateTypes
         Type element = elementName == null ? null : elementType(List.of(), elementName, invocation);
         if (elementName != null && element == null)
             return;
+        boolean spreadsheetParameters = "Parameters".equals(propertyName) && "Arbitrary".equals(elementName); //$NON-NLS-1$ //$NON-NLS-2$
         String placeholder = switch (propertyName)
         {
             case "Parameters" -> "ParameterName"; //$NON-NLS-1$ //$NON-NLS-2$
@@ -448,12 +451,56 @@ public final class BslTemplateTypes
                     replaceTypes(field, element != null ? List.of(element) : base.getCollectionElementTypes().allTypes());
                     collection.getContextDef().getProperties().add(field);
                 }
+                if (spreadsheetParameters && isSpreadsheetParameters(collection))
+                    collection.eAdapters().add(new CompleteSpreadsheetParameters());
                 types.add(collection);
             }
             else
                 types.add(original);
         replaceTypes(property, types);
     }
+
+    private static boolean isSpreadsheetParameters(TypeItem type)
+    {
+        return SPREADSHEET_PARAMETERS.equals(McoreUtil.getTypeName(type));
+    }
+
+    static boolean isPlatformSpreadsheetParameters(TypeItem type)
+    {
+        return isSpreadsheetParameters(type) && EcoreUtil.getURI(type).isPlatformPlugin();
+    }
+
+    static boolean hasCompleteSpreadsheetParameters(TypeItem type)
+    {
+        return type instanceof Type owner && SPREADSHEET_PARAMETERS.equals(owner.getName())
+            && owner.eAdapters().stream().anyMatch(CompleteSpreadsheetParameters.class::isInstance);
+    }
+
+    /** При наличии параметров из модели декларация платформы дублирует тип коллекции. */
+    static List<TypeItem> preferCompleteSpreadsheetParameters(List<TypeItem> types)
+    {
+        if (types.size() < 2 || types.stream().noneMatch(BslTemplateTypes::hasCompleteSpreadsheetParameters))
+            return types;
+        return types.stream().filter(type -> !isPlatformSpreadsheetParameters(type)).toList();
+    }
+
+    /** Имена свойств коллекции из макета образуют закрытый список. */
+    public static boolean isUnknownSpreadsheetParameter(DynamicFeatureAccess access, Environments environments,
+        TypesComputer computer)
+    {
+        List<TypeItem> input = computer.computeTypes(access.getSource(), environments);
+        List<TypeItem> types = preferCompleteSpreadsheetParameters(input);
+        boolean complete = !types.isEmpty() && types.stream().allMatch(BslTemplateTypes::hasCompleteSpreadsheetParameters);
+        if (!complete || input.stream().noneMatch(BslTemplateTypes::isSpreadsheetParameters))
+            return false;
+        String name = access.getName();
+        return types.stream().map(Type.class::cast)
+            .flatMap(type -> type.getContextDef().allProperties().stream())
+            .noneMatch(property -> name.equalsIgnoreCase(property.getName())
+                || name.equalsIgnoreCase(property.getNameRu()));
+    }
+
+    private static final class CompleteSpreadsheetParameters extends AdapterImpl {}
 
     private static boolean isSpreadsheetSource(EObject source)
     {

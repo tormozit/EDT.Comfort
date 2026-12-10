@@ -5692,14 +5692,22 @@ public final class BslStructureInsertCommentTypes
     private static final ThreadLocal<InteractiveTypes> INTERACTIVE_TYPES = new ThreadLocal<>();
     private static final ThreadLocal<ExportedMemberTypesPreparation> EXPORTED_MEMBER_TYPES = new ThreadLocal<>();
 
+    static boolean awaitCallingModuleTypesForMembers(URI method)
+    {
+        ExportedMemberTypesPreparation preparation = EXPORTED_MEMBER_TYPES.get();
+        return preparation != null && preparation.pendingCallingModules.add(method);
+    }
+
     /** Загружает модели общих модулей между двумя расчётами списка, вне чтения модели редактора. */
     static final class ExportedMemberTypesPreparation implements AutoCloseable
     {
         private final Map<URI, XtextResource> modules = new java.util.LinkedHashMap<>();
+        private final Set<URI> pendingCallingModules;
         private boolean prepared;
 
-        ExportedMemberTypesPreparation()
+        ExportedMemberTypesPreparation(Set<URI> pendingCallingModules)
         {
+            this.pendingCallingModules = pendingCallingModules;
             EXPORTED_MEMBER_TYPES.set(this);
         }
 
@@ -6571,9 +6579,19 @@ public final class BslStructureInsertCommentTypes
                             check();
                             if (!(iterator.next() instanceof Invocation call) || call.getParams().isEmpty())
                                 continue;
-                            List<FeatureEntry> entries = call.getMethodAccess() instanceof StaticFeatureAccess access
-                                ? access.getFeatureEntries() : call.getMethodAccess() instanceof DynamicFeatureAccess access
-                                    ? access.getFeatureEntries() : List.of();
+                            FeatureAccess access = call.getMethodAccess();
+                            if (access == null || !method.getName().equalsIgnoreCase(access.getName()))
+                                continue;
+                            List<FeatureEntry> entries = access instanceof StaticFeatureAccess local
+                                ? local.getFeatureEntries() : access instanceof DynamicFeatureAccess dynamic
+                                    ? dynamic.getFeatureEntries() : List.of();
+                            if (entries.isEmpty() && access instanceof DynamicFeatureAccess dynamic
+                                && resource instanceof XtextResource xtext)
+                            {
+                                var computer = xtext.getResourceServiceProvider().get(DynamicFeatureAccessComputer.class);
+                                if (computer != null)
+                                    entries = DynamicFeatureAccessComputer.resolveDynamicFeatureAccess(dynamic, computer);
+                            }
                             boolean matches = entries.stream().anyMatch(entry -> BslCallingModules.sameMethod(entry.getFeature(), method));
                             if (!matches)
                                 continue;
@@ -6598,10 +6616,6 @@ public final class BslStructureInsertCommentTypes
                 callingModuleTypes.put(key, result.stream().map(List::copyOf).toList());
                 BslCallingModules.rememberTypes(method, stamp, result);
                 return result.get(index);
-            }
-            catch (RuntimeException error)
-            {
-                throw error;
             }
             finally
             {
