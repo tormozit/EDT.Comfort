@@ -40,6 +40,7 @@ import org.osgi.framework.hooks.weaving.WeavingHook;
 import org.osgi.framework.hooks.weaving.WovenClass;
 
 import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
+import com._1c.g5.v8.dt.bsl.model.FeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.FeatureEntry;
 import com._1c.g5.v8.dt.bsl.model.IndexAccess;
 import com._1c.g5.v8.dt.bsl.model.Invocation;
@@ -153,8 +154,11 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             (Function<Object[], Object>) args -> BslStructureInsertCommentTypes.widenResolvedColumn(args));
         System.getProperties().put("tormozit.bslValidator.checkLastMember",
             (Function<Object[], Object>) DynamicFeatureAccessComputerHook::checkLastMember);
+        System.getProperties().put("tormozit.bslValidator.unknownMemberDescription", //$NON-NLS-1$
+            (Function<Object[], String>) DynamicFeatureAccessComputerHook::unknownMemberDescription);
         System.getProperties().put("tormozit.bslValidator.openType", //$NON-NLS-1$
-            (Function<Object[], Object>) args -> AbstractTypeMembers.validatorOpenType(args[0], args[1], args[2], args[3], args[4]));
+            (Function<Object[], Object>) args -> AbstractTypeMembers.validatorOpenType(
+                args[0], args[1], args[2], args[3], args[4], args.length > 5 ? args[5] : null));
         System.getProperties().put("tormozit.bslValidator.dynamicAllowed", //$NON-NLS-1$
             (Function<Object[], Object>) DynamicFeatureAccessComputerHook::dynamicAllowed);
         System.getProperties().put("tormozit.bslValidator.preprocessorPartError", //$NON-NLS-1$
@@ -681,9 +685,48 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         return source instanceof DynamicFeatureAccess member ? member : null;
     }
 
-    private static boolean isMethodAccess(DynamicFeatureAccess access)
+    private static boolean isMethodAccess(FeatureAccess access)
     {
         return access.eContainer() instanceof Invocation invocation && invocation.getMethodAccess() == access;
+    }
+
+    private static String unknownMemberDescription(Object[] args)
+    {
+        if (!(args[2] instanceof FeatureAccess access))
+            return null;
+        String member = isMethodAccess(access) ? "Метод" : "Свойство"; //$NON-NLS-1$ //$NON-NLS-2$
+        String type = unknownMemberTypeName(access, args[3]);
+        String typeSuffix = type == null || type.isBlank() ? "" : " '" + type + "'"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        return member + " '" + args[1] + "' объекта" + typeSuffix + " не обнаружено"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+    }
+
+    private static String unknownMemberTypeName(FeatureAccess access, Object context)
+    {
+        try
+        {
+            java.util.List<?> types = java.util.List.of();
+            if (context instanceof java.util.List<?> computed)
+                types = computed;
+            else if (context instanceof Environments environments && access instanceof DynamicFeatureAccess dynamic
+                && dynamic.getSource() != null)
+            {
+                TypesComputer computer = typesComputer(access);
+                if (computer != null)
+                    types = computer.computeTypes(dynamic.getSource(), environments);
+            }
+            if (types == null || types.isEmpty() || !(types.get(0) instanceof TypeItem type))
+                return null;
+            String russian = McoreUtil.getTypeNameRu(type);
+            return MdTypeMapping.translateDottedToRu(russian == null || russian.isBlank() ? McoreUtil.getTypeName(type) : russian);
+        }
+        catch (org.eclipse.core.runtime.OperationCanceledException canceled)
+        {
+            throw canceled;
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+            return null;
+        }
     }
 
     private static boolean isClosedCollection(TypeItem type)
@@ -900,7 +943,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
          * Набор типов с {@code Undefined} означает, что часть цепочки в этом прогоне не типизирована: член не
          * проверяется, остаётся штатный пропуск EDT.
          */
-        static String validatorOpenType(Object typeName, Object access, Object parts, Object index, Object typeNames)
+        static String validatorOpenType(Object typeName, Object access, Object parts, Object index, Object typeNames,
+            Object receiverTypes)
         {
             String name = String.valueOf(typeName);
             // В наборе есть Undefined: часть цепочки в этом прогоне не типизирована (поле выгрузки запроса, пока
@@ -930,6 +974,17 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             if ("Structure".equals(name) && typeNames instanceof java.util.Collection<?> children //$NON-NLS-1$
                 && children.contains("FormItems") && !flaggedIsMethodCall(access, parts, index)) //$NON-NLS-1$
                 return "FormItems"; //$NON-NLS-1$
+            // Полнота списка свойств определяется тем же правилом, что и у возможных значений литерала.
+            if ("Structure".equals(name) && typeNames instanceof java.util.Collection<?> names //$NON-NLS-1$
+                && receiverTypes instanceof java.util.List<?> types && !flaggedIsMethodCall(access, parts, index))
+                for (Object candidate : types)
+                    if (candidate instanceof Type type)
+                    {
+                        String candidateName = McoreUtil.getTypeName(type);
+                        if (candidateName != null && names.contains(candidateName)
+                            && BslLiteralValues.hasIncompletePropertyComposition(type))
+                            return candidateName;
+                    }
             // Внешняя обработка/отчёт: экспортные методы и реквизиты — у конкретного объекта, набор типа неполный.
             // Возвращается имя такого типа из набора — тип пропускается для любого члена, в том числе метода.
             if ("Structure".equals(name) && typeNames instanceof java.util.Collection<?> external) //$NON-NLS-1$

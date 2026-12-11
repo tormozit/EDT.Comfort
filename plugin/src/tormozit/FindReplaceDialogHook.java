@@ -13,8 +13,6 @@ import org.eclipse.jface.text.ITextViewer;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.custom.StyledText;
 import org.eclipse.swt.events.SelectionListener;
-import org.eclipse.swt.events.ShellAdapter;
-import org.eclipse.swt.events.ShellEvent;
 import org.eclipse.swt.graphics.Point;
 import org.eclipse.swt.widgets.Button;
 import org.eclipse.swt.widgets.Combo;
@@ -31,16 +29,14 @@ import org.eclipse.ui.texteditor.ITextEditor;
 
 /**
  * Доработки стандартного диалога «Найти/Заменить»: живой счётчик совпадений, переименование
- * кнопки «Выбрать всё», работающее Ctrl+C в полях ввода (см. {@code wireCopy}) и переход
- * «Найти далее» с флажком «Слово целиком» по нашим границам слова (штатный поиск в этом
- * режиме — regex {@code \b…\b} с ASCII-границами, см. {@link Session#correctFindNextNavigation}).
+ * кнопки «Выбрать всё» и Ctrl+C в полях ввода (см. {@code wireCopy}).
  *
  * <p>Живой счётчик совпадений в стандартном диалоге «Найти/Заменить» ({@code org.eclipse.ui.texteditor.FindReplaceDialog},
  * пакетный класс, поэтому доступ только через {@link Global#getField}) — подсчёт идёт в фоне
  * ({@link Job}), не блокируя ввод; во время подсчёта в статусной строке диалога показывается
  * «Поиск…». Также переименовывает кнопку «Выбрать всё» в «Выделить все».
  *
- * <p>Документ берётся из {@code fTarget} диалога (viewer, для которого открыт поиск) — так счётчик
+ * <p>Документ берётся из цели поиска диалога — так счётчик
  * работает для любого {@link ITextViewer} (BSL, XML, язык запросов, вложенные EmbeddedEditor),
  * а не только для {@code ITextEditor} активного редактора Workbench. Для окон сравнения текстов
  * (2-way {@code TextMergeViewer} и 3-way {@code ThreeSideTextMergeViewer}) {@code fTarget} —
@@ -54,21 +50,6 @@ import org.eclipse.ui.texteditor.ITextEditor;
  * считается по модельному смещению выделения, оставленного штатным поиском; если совпадения
  * с этим смещением нет (штатный поиск ничего не нашёл), статусная строка штатного диалога не
  * трогается.
- *
- * <p>Флажок «Слово целиком» — штатно отключается, если строка поиска содержит хоть один символ
- * не-идентификатора ({@code FindReplaceDialog.isWord}: {@code Character.isJavaIdentifierPart}
- * для каждого символа), например точку. При этом {@code isWholeWordSearch()} штатного диалога
- * учитывает не только отметку флажка, но и его {@code isEnabled()} — отключённый флажок штатный
- * поиск молча трактует как выключенный, даже если он визуально остаётся отмеченным. С учётом
- * {@link IdentifierSelectionSupport#isWholeWordMatch} (граница слова корректна и для строк,
- * кончающихся не на идентификатор) это ограничение больше не нуждается в штатном отключении,
- * но «Найти далее» перехватывается: на время штатного поиска доступность флажка временно
- * снимается ({@code isWholeWordSearch()} учитывает {@code isEnabled()}) — штатный поиск идёт
- * как подстрочный и не играет «дзынь» на отсутствии ASCII-границ, после чего
- * {@link Session#correctFindNextNavigation()} восстанавливает флажок и переходит к вхождению
- * по нашим границам слова. Сам флажок принудительно держится доступным (кроме режима
- * «Регулярное выражение», где «целое слово» не имеет смысла),
- * см. {@link Session#applyWholeWordAlwaysEnabled()}.
  *
  * https://github.com/1C-Company/1c-edt-issues/issues/1500
  * https://github.com/tormozit/EDT.Comfort/issues/444
@@ -102,11 +83,6 @@ public final class FindReplaceDialogHook implements IStartup
         display.addFilter(SWT.Selection, FindReplaceDialogHook::handleFindSelection);
     }
 
-    /**
-     * Фильтр кнопки «Найти далее»: выполняется до штатного обработчика диалога, поэтому
-     * запоминаем выделение до поиска — после штатного {@code \b}-поиска нужно знать исходную
-     * позицию, чтобы найти правильное вхождение, если штатный не нашёл (или нашёл не целое слово).
-     */
     private static void handleFindSelection(Event event)
     {
         if (!(event.widget instanceof Button button) || button.isDisposed())
@@ -120,8 +96,6 @@ public final class FindReplaceDialogHook implements IStartup
             if (button == session.findNextButton || button == session.replaceFindButton
                 || button == session.replaceAllButton || button == session.selectAllButton)
                 session.rememberSearchTarget();
-            if (button == session.findNextButton)
-                session.onFindBeforeSelection();
         }
     }
 
@@ -166,16 +140,9 @@ public final class FindReplaceDialogHook implements IStartup
         private Button regExCheckBox;
         private Button findNextButton;
         private Button replaceFindButton;
-        private Button replaceSelectionButton;
         private Button replaceAllButton;
 
         private ITextViewer viewer;
-
-        private Point findBeforeSelection;
-
-        /** В этом клике «Найти далее» «Слово целиком» временно глушилось (чтобы не было бипа). */
-        private boolean wholeWordDelegated;
-
         private Job job;
         private volatile long generation;
 
@@ -196,7 +163,6 @@ public final class FindReplaceDialogHook implements IStartup
             regExCheckBox = (Button)Global.getField(dialog, "fIsRegExCheckBox"); //$NON-NLS-1$
             findNextButton = (Button)Global.getField(dialog, "fFindNextButton"); //$NON-NLS-1$
             replaceFindButton = (Button)Global.getField(dialog, "fReplaceFindButton"); //$NON-NLS-1$
-            replaceSelectionButton = (Button)Global.getField(dialog, "fReplaceSelectionButton"); //$NON-NLS-1$
             replaceAllButton = (Button)Global.getField(dialog, "fReplaceAllButton"); //$NON-NLS-1$
 
             if (findField == null || findField.isDisposed()
@@ -229,44 +195,15 @@ public final class FindReplaceDialogHook implements IStartup
             addIncrementalResearchListener(incrementalCheckBox);
             shell.addDisposeListener(e -> cancelJob());
 
-            /*
-             * Штатный updateButtonState() (см. класс-javadoc) отключает fWholeWordCheckBox по
-             * содержимому строки поиска — переустанавливаем доступность после каждого места,
-             * где штатный код мог её сбросить: активация окна диалога (обычная штатная
-             * ActivationListener.shellActivated) и клики по кнопкам поиска/замены (их
-             * собственные обработчики сами вызывают updateButtonState() в конце). Слушатели
-             * добавляются позже штатных — выполняются после них.
-             */
-            shell.addShellListener(new ShellAdapter()
-            {
-                @Override
-                public void shellActivated(ShellEvent e)
-                {
-                    applyWholeWordAlwaysEnabled();
-                }
-            });
-            addReenableListener(findNextButton);
-            addReenableListener(selectAllButton);
             if (findNextButton != null && !findNextButton.isDisposed())
             {
                 findNextButton.addSelectionListener(
                     SelectionListener.widgetSelectedAdapter(e -> onFindNext()));
             }
-            addReenableListener(replaceFindButton);
-            addReenableListener(replaceSelectionButton);
-            addReenableListener(replaceAllButton);
 
             FindReplaceLiveCountDebug.log("attach OK"); //$NON-NLS-1$
             onModify();
             return true;
-        }
-
-        private void addReenableListener(Button button)
-        {
-            if (button == null || button.isDisposed())
-                return;
-            button.addSelectionListener(
-                SelectionListener.widgetSelectedAdapter(e -> applyWholeWordAlwaysEnabled()));
         }
 
         private void rememberSearchTarget()
@@ -292,8 +229,6 @@ public final class FindReplaceDialogHook implements IStartup
 
         private void researchIncrementally()
         {
-            // До поиска: штатный isWholeWordSearch() учитывает isEnabled() флажка.
-            applyWholeWordAlwaysEnabled();
             if (!Boolean.TRUE.equals(Global.invoke(dialog, "isIncrementalSearch")) //$NON-NLS-1$
                 || Boolean.TRUE.equals(Global.invoke(dialog, "isRegExSearchAvailableAndChecked")) //$NON-NLS-1$
                 || findField.isDisposed() || findField.getText().isEmpty())
@@ -316,21 +251,6 @@ public final class FindReplaceDialogHook implements IStartup
                 FindReplaceLiveCountDebug.problem("researchIncrementally: performSearch не вызван"); //$NON-NLS-1$
                 Global.setFieldForce(dialog, "fNeedsInitialFindBeforeReplace", false); //$NON-NLS-1$
             }
-            // performSearch() в конце зовёт updateButtonState() — он снова гасит флажок.
-            applyWholeWordAlwaysEnabled();
-        }
-
-        /**
-         * «Слово целиком» доступен всегда, кроме режима «Регулярное выражение» (там он
-         * теряет смысл — границы задаются самим regex, через {@code \b}). См. класс-javadoc.
-         */
-        private void applyWholeWordAlwaysEnabled()
-        {
-            if (wholeWordCheckBox == null || wholeWordCheckBox.isDisposed())
-                return;
-            boolean regEx = regExCheckBox != null && !regExCheckBox.isDisposed()
-                && regExCheckBox.getSelection();
-            wholeWordCheckBox.setEnabled(!regEx);
         }
 
         /**
@@ -366,7 +286,7 @@ public final class FindReplaceDialogHook implements IStartup
         }
 
         /**
-         * Viewer, по которому ищет диалог: сначала {@code fTarget} → enclosing {@link ITextViewer}
+         * Viewer, по которому ищет диалог: сначала цель поиска → enclosing {@link ITextViewer}
          * ({@code TextViewer$FindReplaceTarget.this$0}); для сравнения текстов — сфокусированная
          * панель merge-вьюера ({@code fFocusPart} / {@code focusViewer}); иначе fallback через
          * активный {@link ITextEditor}. Обёртка {@code FindReplaceTarget} раскрывается до target просмотрщика.
@@ -376,6 +296,13 @@ public final class FindReplaceDialogHook implements IStartup
             viewer = null;
 
             Object target = Global.getField(dialog, "fTarget"); //$NON-NLS-1$
+            if (target == null)
+            {
+                // Eclipse 3.19 хранит цель в общей логике поиска.
+                Object logic = Global.getField(dialog, "findReplaceLogic"); //$NON-NLS-1$
+                if (logic != null)
+                    target = Global.invoke(logic, "getTarget"); //$NON-NLS-1$
+            }
             if (target != null)
                 viewer = viewerFromFindTarget(target);
             if (viewer == null)
@@ -424,7 +351,6 @@ public final class FindReplaceDialogHook implements IStartup
         private void onModify()
         {
             cancelJob();
-            applyWholeWordAlwaysEnabled();
 
             String findString = findField.getText();
             publishSearchContext(findString);
@@ -495,10 +421,6 @@ public final class FindReplaceDialogHook implements IStartup
             boolean regEx = regExCheckBox != null && !regExCheckBox.isDisposed()
                 && regExCheckBox.getSelection();
 
-            if (wholeWord && !regEx)
-                correctFindNextNavigation(caseSensitive);
-            findBeforeSelection = null;
-
             IDocument document = viewer.getDocument();
             String fullText;
             Point selection;
@@ -532,88 +454,6 @@ public final class FindReplaceDialogHook implements IStartup
         }
 
         /** Модельное выделение до штатного поиска (вызывается фильтром раньше штатного обработчика). */
-        void onFindBeforeSelection()
-        {
-            if (viewer == null)
-            {
-                findBeforeSelection = null;
-                return;
-            }
-            StyledText textWidget = viewer.getTextWidget();
-            if (textWidget == null || textWidget.isDisposed())
-            {
-                findBeforeSelection = null;
-                return;
-            }
-            findBeforeSelection = viewer.getSelectedRange();
-            /*
-             * Причина «дзынь»: штатный поиск с «Слово целиком» идёт через regex \b (ASCII) — для
-             * «// …» он не находит, для «Элементы Цикл» цепляет «xЭлементы Цикл», но бип играет
-             * именно не-найдено. На время штатного поиска выключаем доступность флажка: isWholeWordSearch()
-             * учитывает isEnabled(), и штатный поиск идёт как подстрока — без бипа. Чекбокс остаётся
-             * отмеченным, восстановление доступности и наш переход в correctFindNextNavigation.
-             */
-            wholeWordDelegated = wholeWordCheckBox != null && !wholeWordCheckBox.isDisposed()
-                && wholeWordCheckBox.getSelection()
-                && (regExCheckBox == null || regExCheckBox.isDisposed() || !regExCheckBox.getSelection());
-            if (wholeWordDelegated && wholeWordCheckBox.isEnabled())
-                wholeWordCheckBox.setEnabled(false);
-        }
-
-        /**
-         * Штатный «Найти далее» с флажком «Слово целиком» ищет через regex {@code \b…\b} — в Java
-         * его границы только ASCII: «// Параметры» не находится (перед «//» нет словесной границы),
-         * а для поиска «Элементы Цикл» находится «xЭлементы Цикл» (x — латинская буква и граница
-         * {@code \b} перед «Э» срабатывает). Если штатный поиск не сдвинул выделение или увёл его
-         * на не-целое слово по нашим границам — ищем сами от исходной позиции, иначе берём результат
-         * штатного.
-         */
-        private void correctFindNextNavigation(boolean caseSensitive)
-        {
-            IDocument document = viewer.getDocument();
-            Point before = findBeforeSelection;
-            if (wholeWordDelegated && wholeWordCheckBox != null && !wholeWordCheckBox.isDisposed())
-                wholeWordCheckBox.setEnabled(true);
-            wholeWordDelegated = false;
-            if (document == null || before == null)
-                return;
-            /*
-             * В режиме «В выделенном фрагменте» наш полный обход документа не нужен — там поиск
-             * ограничен выделением и работает штатно.
-             */
-            Button selectedRangeButton = (Button)Global.getField(dialog, "fSelectedRangeRadioButton"); //$NON-NLS-1$
-            if (selectedRangeButton != null && !selectedRangeButton.isDisposed()
-                && selectedRangeButton.getSelection())
-                return;
-            String findString = findField.getText();
-            Point after = viewer.getSelectedRange();
-            if (after != null && !before.equals(after)
-                && IdentifierSelectionSupport.isWholeWordSelection(document, after, findString, caseSensitive))
-            {
-                return;
-            }
-            boolean forward = !Boolean.FALSE.equals(Global.invoke(dialog, "isForwardSearch")); //$NON-NLS-1$
-            int fromOffset = before.y > 0
-                ? (forward ? before.x + before.y : before.x)
-                : before.x;
-            int searchFrom = forward ? fromOffset : fromOffset - 1;
-            StyledText textWidget = viewer.getTextWidget();
-            if (textWidget == null || textWidget.isDisposed())
-                return;
-            /*
-             * Следующий поиск штатный диалог начинает с fTarget.getSelection() — нашего выделения,
-             * поэтому переход самим поиском корректно сдвигает базу без дополнительных записей.
-             */
-            TextEditorFastSearchHandler.executeFindNextFromBuffer(viewer, textWidget, forward, searchFrom);
-            Point moved = viewer.getSelectedRange();
-            /*
-             * Ложный результат штатного подстрочного поиска не трогали (целых слов не оказалось) —
-             * возвращаем исходное выделение, чтобы не оставлять не-целое вхождение выбранным.
-             */
-            if (moved != null && moved.equals(after))
-                viewer.setSelectedRange(before.x, before.y);
-        }
-
         /**
          * Отдаёт искомую строку маркерам вхождений: после «Найти» найденное вхождение
          * выделено, и {@link TextEditorOccurrencesSupport} включает подсветку, не требуя,

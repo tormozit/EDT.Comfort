@@ -60,7 +60,7 @@ public final class DebugRequestsHook implements IStartup
      * а EDT на каждую открывает свой диалог. В каждом из них — одно и то же полное описание, поэтому
      * оставляем только первую ошибку с модулем (те, что без модуля, штатный обработчик и так пропускает).
      * Вызывается перед {@code handleShowErrorRequest} из перехватчика событий отладки
-     * ({@code DebugErrorSuffixHook.EventProcessorInterceptor}).
+     * ({@code DebuggerUiHook.EventProcessorInterceptor}).
      */
     static Object firstShownError(Object list)
     {

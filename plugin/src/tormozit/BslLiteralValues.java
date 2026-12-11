@@ -172,6 +172,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
      * {@code DynamicFeatureAccessComputer.getAllProperties}
      * ({@code DynamicContextDefProviderForStyleElements} и соседние провайдеры).
      */
+    private static final Set<String> STYLE_INDEX_COLLECTIONS = Set.of("StyleColors", "StyleFonts", "StyleBorders"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
     private static final Set<String> DYNAMIC_INDEX_COLLECTIONS = Set.of(
         "StyleColors", "StyleFonts", "StyleBorders", "PictureLib", "EnumPaletteColors"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$ //$NON-NLS-5$
     private static final String GLOBAL_CONTEXT = "Глобальный"; //$NON-NLS-1$
@@ -202,6 +203,24 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
     private static final Pattern DYNAMIC_CALL_PREFIX = Pattern.compile("([\\p{L}_][\\p{L}\\p{N}_]*)\\."); //$NON-NLS-1$
 
     private static final ThreadLocal<Request> REQUEST = new ThreadLocal<>();
+    private static final ThreadLocal<Set<URI>> MISSING_COMPLETION_MODULES = new ThreadLocal<>();
+
+    static <T> T collectMissingCompletionModules(Set<URI> missing, java.util.function.Supplier<T> compute)
+    {
+        Set<URI> previous = MISSING_COMPLETION_MODULES.get();
+        MISSING_COMPLETION_MODULES.set(missing);
+        try
+        {
+            return compute.get();
+        }
+        finally
+        {
+            if (previous == null)
+                MISSING_COMPLETION_MODULES.remove();
+            else
+                MISSING_COMPLETION_MODULES.set(previous);
+        }
+    }
 
     /**
      * Один проход передаётся следующей из двух проверок той же модели. Повтор той же проверки начинает
@@ -285,12 +304,17 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 boolean canceled = Thread.currentThread().isInterrupted() || shared.canceled.getAsBoolean();
                 shared.canceled = () -> false;
                 String stale = shared.staleReason();
-                boolean retain = shared.retain && complete && !canceled && stale == null && shared.used.size() == 1;
+                boolean retain = shared.retain && complete && !canceled && stale == null && shared.used.size() == 1
+                    && !shared.pass.unknownLiteralNeedsModules;
                 synchronized (cache)
                 {
                     if (retain)
                         cache.pending = shared;
                 }
+                if (complete && !canceled && shared.pass.unknownLiteralNeedsModules
+                    && shared.module.eResource() != null)
+                    ForeignModuleModel.prepareForLiteralCheck(shared.module.eResource().getURI(),
+                        shared.pass.missingValidationModules);
             }
         }
     }
@@ -678,12 +702,20 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         if (value.replace(',', ' ').isBlank())
             return List.of();
         Analysis analysis = analyzeLiteral(resource, literal, "", canceled, pass); //$NON-NLS-1$
+        if (literal.eContainer() instanceof Invocation invocation && invocation.getMethodAccess() != null
+            && in(invocation.getMethodAccess().getName(), "ЦветСтиля", "ШрифтСтиля"))
+            Global.tempLog("literal-validation-cold", "analyze consumer=" + resource.getURI()
+                + " offset=" + analysis.position + " complete=" + analysis.hasCompleteValues()
+                + " hasValue=" + analysis.values.containsKey(lower(value)) + " branches=" + analysis.branches);
         // Анализ родителя пути только этого литерала: «Объект.Код, Объект.Наименование» — «Объект.» один раз.
         Map<String, Analysis> byParent = new HashMap<>();
         byParent.put("", analysis); //$NON-NLS-1$
         List<String> unknown = new ArrayList<>();
         if (!analysis.hasCompleteValues())
+        {
+            pass.unknownLiteralNeedsModules |= !pass.missingValidationModules.isEmpty();
             return unknown;
+        }
         String[] parts = value.split(",", -1); //$NON-NLS-1$
         for (String part : parts)
         {
@@ -772,6 +804,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         private final Map<EObject, Map<List<Class<?>>, List<EObject>>> selectedContents = new IdentityHashMap<>();
         /** Исходный метод по набору ресурсов, в котором разрешался, и полному URI. */
         private final Map<Object, Map<URI, EObject>> sourceMethods = new IdentityHashMap<>();
+        private final Set<URI> missingValidationModules = new HashSet<>();
+        private boolean unknownLiteralNeedsModules;
         private final Map<XtextResource, Boolean> russian = new IdentityHashMap<>();
         private final Map<XtextResource, Configuration> configurations = new IdentityHashMap<>();
         /**
@@ -2322,6 +2356,11 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 }
                 jsonMapKeys = keys;
             }
+            if (collectStyleIndex(types))
+            {
+                full = true;
+                return;
+            }
             if (isCompleteSpreadsheetParameters(types))
             {
                 branch("spreadsheetParameters"); //$NON-NLS-1$
@@ -2400,21 +2439,22 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 return NO_CALL_TARGET;
             FeatureAccess access = invocation.getMethodAccess();
             List<FeatureEntry> entries = featureEntries(access);
-            // При наборе готовых записей метода в AST ещё может не быть. Как в
-            // BslExpectedTypePremiums.featureTypes, разрешаем динамическое обращение
-            // штатным вычислителем EDT. Проверки модулей сохраняют прежний путь.
-            if (REQUEST.get() != null && !validation && entries.isEmpty()
-                && access instanceof DynamicFeatureAccess)
+            // При наборе и в исходной модели чужого модуля готовых записей метода может не быть.
+            // Разрешаем динамическое обращение штатным вычислителем, как BslExpectedTypePremiums.featureTypes.
+            if (entries.isEmpty() && access instanceof DynamicFeatureAccess
+                && (REQUEST.get() != null && !validation || validation && access.eResource() != resource))
             {
                 var services = resource.getResourceServiceProvider();
                 DynamicFeatureAccessComputer computer = services != null
                     ? services.get(DynamicFeatureAccessComputer.class) : null;
-                Global.tempLog("literal-auto-open", "method.resolve name=" + access.getName()
-                    + " position=" + position + " computer=" + (computer != null));
+                if (!validation)
+                    Global.tempLog("literal-auto-open", "method.resolve name=" + access.getName()
+                        + " position=" + position + " computer=" + (computer != null));
                 if (computer != null)
                     entries = DynamicFeatureAccessComputer.resolveDynamicFeatureAccess(access, computer);
-                Global.tempLog("literal-auto-open", "method.resolved name=" + access.getName()
-                    + " position=" + position + " entries=" + entries.size());
+                if (!validation)
+                    Global.tempLog("literal-auto-open", "method.resolved name=" + access.getName()
+                        + " position=" + position + " entries=" + entries.size());
             }
             if (REQUEST.get() != null)
                 Global.tempLog("literal-auto-open", "method.entries name=" + access.getName()
@@ -2453,8 +2493,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         }
 
         /**
-         * Исходный метод модуля экспортного метода: сначала из общей модели общего модуля
-         * ({@link #sharedSourceMethod}), иначе {@link EcoreUtil#resolve(EObject, EObject)} в наборе контекста.
+         * Исходный метод экспортного метода: готовая связанная модель, общая модель
+         * ({@link #sharedSourceMethod}), затем {@link EcoreUtil#resolve(EObject, EObject)} в наборе контекста.
          * Запоминается в проходе по набору ресурсов контекста и полному URI.
          */
         EObject sourceMethod(com._1c.g5.v8.dt.bsl.model.BslContextDefMethod exported)
@@ -2473,12 +2513,29 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             EObject cached = known != null ? known.get(sourceUri) : null;
             if (cached != null)
                 return cached;
-            if (REQUEST.get() != null && ForeignModuleModel.isBslResource(sourceUri))
+            boolean completion = REQUEST.get() != null;
+            if ((completion || validation) && ForeignModuleModel.isBslResource(sourceUri))
             {
-                EObject sourceMethod = ForeignModuleModel.peekObject(sourceUri, contextResource);
-                if (known != null && sourceMethod != null)
-                    known.put(sourceUri, sourceMethod);
-                return sourceMethod;
+                Set<URI> missing = MISSING_COMPLETION_MODULES.get();
+                XtextResource model = ForeignModuleModel.peek(sourceUri, contextResource, completion && missing == null);
+                if (model == null)
+                {
+                    if (missing != null)
+                        missing.add(sourceResourceUri);
+                    if (validation)
+                        pass.missingValidationModules.add(sourceResourceUri);
+                }
+                EObject sourceMethod = model != null && sourceUri.hasFragment()
+                    ? model.getEObject(sourceUri.fragment()) : null;
+                if (sourceMethod instanceof Method && !sourceMethod.eIsProxy())
+                {
+                    pass.observe.accept(sourceMethod);
+                    if (known != null)
+                        known.put(sourceUri, sourceMethod);
+                    return sourceMethod;
+                }
+                if (completion)
+                    return null;
             }
             Method shared = sharedSourceMethod(sourceResourceUri, exported.getName());
             if (shared != null)
@@ -3646,6 +3703,13 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                         return;
                     continue;
                 }
+                if (object instanceof IndexAccess && collectStyleIndex(ownerTypes))
+                {
+                    full = isFullParameterRole(scope, object);
+                    if (full)
+                        return;
+                    continue;
+                }
                 List<TypeItem> propertyTypes = BslTemplateTypes.preferCompleteSpreadsheetParameters(ownerTypes);
                 boolean completeParameters = isCompleteSpreadsheetParameters(propertyTypes);
                 List<String> names = objectProperties(propertyTypes);
@@ -3920,26 +3984,51 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             return names;
         }
 
+        /** Для коллекций стиля EDT возвращает штатные и проектные имена одним списком. */
+        boolean collectStyleIndex(List<TypeItem> types)
+        {
+            if (types.isEmpty())
+                return false;
+            List<TypeItem> owners = new ArrayList<>();
+            for (TypeItem item : types)
+            {
+                Type type = resolve(item);
+                if (type == null || type.getName() == null || !STYLE_INDEX_COLLECTIONS.contains(type.getName()))
+                    return false;
+                owners.add(type);
+            }
+            if (configuration() == null)
+                return false;
+            List<String> names = new ArrayList<>();
+            if (!addDynamicIndexNames(owners, names) || names.isEmpty())
+                return false;
+            branch("styleIndex"); //$NON-NLS-1$
+            addAll(names);
+            return true;
+        }
+
         /**
          * Элементы стиля, библиотеки картинок и палитры: штатный список литерала
          * {@code ЦветаСтиля["…"]} берёт их из {@code getAllProperties}, а не из свойств типа.
          */
-        void addDynamicIndexNames(List<TypeItem> types, List<String> names)
+        boolean addDynamicIndexNames(List<TypeItem> types, List<String> names)
         {
             List<TypeItem> owners = new ArrayList<>();
             for (TypeItem item : types)
                 if (hasType(List.of(item), DYNAMIC_INDEX_COLLECTIONS.toArray(String[]::new)))
                     owners.add(item);
             if (owners.isEmpty() || resource == null || resource.getResourceServiceProvider() == null)
-                return;
+                return false;
             DynamicFeatureAccessComputer computer = resource.getResourceServiceProvider()
                 .get(DynamicFeatureAccessComputer.class);
             if (computer == null)
-                return;
+                return false;
+            int resolvedOwners = 0;
             for (var pair : computer.getAllProperties(owners, resource))
             {
                 if (pair == null || pair.getFirst() == null)
                     continue;
+                resolvedOwners++;
                 for (Property property : pair.getFirst())
                 {
                     if (property == null || isPropertyNameTemplate(property))
@@ -3948,6 +4037,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     rememberDynamicIndexProperty(property);
                 }
             }
+            return resolvedOwners == types.size();
         }
 
         /** Ключи структуры: её свойства без шаблонных свойств платформенного типа («ИмяКлюча»). */
@@ -4192,15 +4282,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         /** Неполнота проверяется до отсева платформенных свойств и до обращения к кэшу колонок. */
         void observePropertyComposition(Type type)
         {
-            ContextDef context = type != null ? type.getContextDef() : null;
-            if (context == null)
-                incompleteProperties = true;
-            else
-                for (Property property : context.allProperties())
-                    if (isMetadataDependentProperty(property))
-                    {
-                        incompleteProperties = true;
-                    }
+            incompleteProperties |= hasIncompletePropertyComposition(type);
         }
 
         /** Свойства контекста типов ({@code ТаблицаСловИзСтруктурыТипа} со словами-свойствами). */
@@ -5058,6 +5140,13 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         return expression == null || text(expression).isEmpty();
     }
 
+    /** Платформенный шаблон в контексте означает, что список свойств зависит от метаданных. */
+    static boolean hasIncompletePropertyComposition(Type type)
+    {
+        ContextDef context = type != null ? type.getContextDef() : null;
+        return context == null || context.allProperties().stream().anyMatch(BslLiteralValues::isMetadataDependentProperty);
+    }
+
     /** Неспециализированная зависимость от метаданных: флаг или правило MdContextDefInferrer. */
     private static boolean isMetadataDependentProperty(Property property)
     {
@@ -5071,8 +5160,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
     }
 
     /**
-     * Образец произвольного имени. В платформенных декларациях EDT у EnumValueName
-     * и ParameterName пропущен dependsOnMetadata.
+     * Образец произвольного имени. В платформенных декларациях EDT у EnumValueName,
+     * ParameterName и NameOfStyleElement пропущен dependsOnMetadata.
      */
     private static boolean isPropertyNameTemplate(Property property)
     {
@@ -5083,7 +5172,10 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             && (("EnumValueName".equals(property.getName()) //$NON-NLS-1$
                 && "EnumManagerEnumerationName".equals(declaration.getName())) //$NON-NLS-1$
                 || ("ParameterName".equals(property.getName()) //$NON-NLS-1$
-                    && "SpreadsheetDocumentTemplateParameters".equals(declaration.getName()))) //$NON-NLS-1$
+                    && "SpreadsheetDocumentTemplateParameters".equals(declaration.getName())) //$NON-NLS-1$
+                || ("NameOfStyleElement".equals(property.getName()) //$NON-NLS-1$
+                    && declaration.getName() != null
+                    && STYLE_INDEX_COLLECTIONS.contains(declaration.getName())))
             && EcoreUtil.getURI(declaration).isPlatformPlugin();
     }
 

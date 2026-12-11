@@ -4641,16 +4641,77 @@ public final class BslStructureInsertCommentTypes
             && (object instanceof Expression || object instanceof com._1c.g5.v8.dt.bsl.model.Function)
             && interactive.acceptsExpression(object))
             return interactive.expression(object, environments, types);
+        if (object instanceof Invocation call && call.getMethodAccess() instanceof DynamicFeatureAccess access)
+            return metadataFindTypes(types, access, List.of());
         if (object instanceof com._1c.g5.v8.dt.bsl.model.Function function)
             return ColumnRenames.inferReturn(types, function, environments);
         if (object instanceof DynamicFeatureAccess dynamic)
-            return TypeOfBranchNarrowing.narrow(types, dynamic);
+        {
+            List<TypeItem> narrowed = TypeOfBranchNarrowing.narrow(types, dynamic);
+            return dynamic.eContainer() instanceof Invocation call && call.getMethodAccess() == dynamic
+                ? metadataFindTypes(narrowed, dynamic, List.of()) : narrowed;
+        }
         if (!(object instanceof StaticFeatureAccess access))
             return types;
         Variable variable = sourceVariable(access);
         ICompositeNode node = NodeModelUtils.findActualNodeFor(access);
         return variable == null || node == null ? types
             : arrayVariableTypes(types, variable, node.getOffset(), environments);
+    }
+
+    /**
+     * У Найти() типизированной коллекции метаданных тип элемента уточняет MetadataObject из общей
+     * сигнатуры. Остальные результаты сигнатуры, включая Undefined, сохраняются.
+     */
+    private static List<TypeItem> metadataFindTypes(List<TypeItem> types, DynamicFeatureAccess access,
+        List<TypeItem> owners)
+    {
+        String member = access.getName();
+        if (!("Find".equalsIgnoreCase(member) || "Найти".equalsIgnoreCase(member)) //$NON-NLS-1$ //$NON-NLS-2$
+            || types == null || types.stream().noneMatch(type -> "MetadataObject".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
+            return types;
+        if (owners.isEmpty() && access.getSource() != null)
+        {
+            Expression source = access.getSource();
+            owners = source.getTypes();
+            if (owners.isEmpty() && source instanceof DynamicFeatureAccess collection)
+            {
+                owners = new ArrayList<>();
+                for (FeatureEntry entry : collection.getFeatureEntries())
+                    if (entry.getFeature() instanceof Property property && !property.eIsProxy())
+                        owners.addAll(property.getTypes());
+            }
+        }
+        List<TypeItem> elements = metadataFindElements(owners, access.eResource());
+        if (elements.isEmpty())
+            return types;
+        List<TypeItem> result = new ArrayList<>(types);
+        result.removeIf(type -> "MetadataObject".equals(McoreUtil.getTypeName(type))); //$NON-NLS-1$
+        addMissing(result, elements);
+        return result;
+    }
+
+    private static List<TypeItem> metadataFindElements(List<TypeItem> owners, Resource resource)
+    {
+        if (resource == null)
+            return List.of();
+        List<TypeItem> result = new ArrayList<>();
+        for (TypeItem owner : owners)
+        {
+            if (!(ForeignModuleModel.resolveForHint(owner, resource) instanceof Type collection)
+                || !"MetadataObjectCollection".equals(collection.getName()) //$NON-NLS-1$
+                || collection.getCollectionElementTypes() == null)
+                return List.of();
+            List<TypeItem> elements = collection.getCollectionElementTypes().allTypes();
+            if (elements.isEmpty() || elements.stream().anyMatch(type ->
+            {
+                String name = McoreUtil.getTypeName(type);
+                return name == null || "MetadataObject".equals(name); //$NON-NLS-1$
+            }))
+                return List.of();
+            addMissing(result, elements);
+        }
+        return result;
     }
 
     /** Общий вход для TypesComputer и прямых читателей состояний переменной EDT. */
@@ -6360,7 +6421,11 @@ public final class BslStructureInsertCommentTypes
             List<TypeItem> nativeResult = nativeTypes(call, environments, provided);
             List<TypeItem> computed = owners.isEmpty() ? null
                 : BslInvocationTypeRules.interactiveCollectionAdd(call, owners, inferred, nativeResult);
-            return computed != null ? computed : merge(nativeResult, inferred);
+            if (computed != null)
+                return computed;
+            List<TypeItem> result = merge(nativeResult, inferred);
+            return call.getMethodAccess() instanceof DynamicFeatureAccess access
+                ? metadataFindTypes(result, access, owners) : result;
         }
 
         private List<TypeItem> functionCall(Invocation call, Function function, Environments environments)

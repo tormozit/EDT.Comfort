@@ -1648,7 +1648,7 @@ final class BslExpectedTypePremiums
                 if (exprStart >= 0)
                 {
                     formalParameter = false;
-                    types = expressionTypeItems(resource, exprStart, exprEnd, receiver);
+                    types = comparisonReceiverTypes(resource, leftExpression, exprStart, exprEnd, receiver);
                     systemProperty = systemProperty(resource, exprStart, exprEnd, receiver);
                     if ("-".equals(token)) //$NON-NLS-1$
                     {
@@ -2045,6 +2045,53 @@ final class BslExpectedTypePremiums
     {
         String name = parameter.getNameRu();
         return name != null && !name.isEmpty() ? name : nullToEmpty(parameter.getName());
+    }
+
+    /** Сравнение со свойством конкретного объекта метаданных использует объявление свойства у этого объекта. */
+    private static List<TypeItem> comparisonReceiverTypes(XtextResource resource, Expression expression,
+        int start, int end, String text)
+    {
+        Expression left = expression != null ? expression : findExpression(resource, start, end);
+        if (left instanceof DynamicFeatureAccess access && access.getSource() != null)
+        {
+            List<TypeItem> owners = access.getSource().getTypes();
+            if (owners.isEmpty())
+                owners = featureTypes(resource, access.getSource(), start);
+            List<TypeItem> declared = concreteMetadataPropertyTypes(resource, owners, access.getName());
+            if (!declared.isEmpty())
+                return declared;
+        }
+        return expressionTypeItems(resource, start, end, text);
+    }
+
+    /**
+     * У именованного элемента коллекции EDT создаёт PropertyType со ссылкой на тип элемента платформы.
+     * Берём свойство из его собственного контекста: при разборе цепочки по абстрактному MetadataObject
+     * одноимённые свойства разных видов объектов могут попасть в один набор.
+     */
+    private static List<TypeItem> concreteMetadataPropertyTypes(XtextResource resource, List<TypeItem> owners,
+        String member)
+    {
+        if (owners.size() != 1 || member == null)
+            return List.of();
+        Type type = resolveType(resource, owners.get(0));
+        if (type instanceof com._1c.g5.v8.dt.bsl.model.PropertyType)
+            type = resolveType(resource, type.getParentType());
+        if (type == null || type.getContextDef() == null || "MetadataObject".equals(type.getName())) //$NON-NLS-1$
+            return List.of();
+        // Сначала проверяем собственное объявление, затем принадлежность иерархии объектов метаданных.
+        for (Property property : type.getContextDef().getProperties())
+        {
+            if (!member.equalsIgnoreCase(property.getName()) && !member.equalsIgnoreCase(property.getNameRu()))
+                continue;
+            for (Type parent = resolveType(resource, type.getParentType()); parent != null;
+                parent = resolveType(resource, parent.getParentType()))
+            {
+                if ("MetadataObject".equals(parent.getName())) //$NON-NLS-1$
+                    return new ArrayList<>(property.getTypes());
+            }
+        }
+        return List.of();
     }
 
     /** Типы выражения {@code text} в {@code [start, end)}: переменная — по состоянию в точке, иначе — тип узла AST. */

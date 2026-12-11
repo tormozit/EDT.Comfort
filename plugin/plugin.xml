@@ -236,7 +236,7 @@
     <startup class="tormozit.ColumnAutoFitViewsHook"/>
     <startup class="tormozit.DebugDetailPaneFullTextHook"/>
     <startup class="tormozit.DebugExpressionsChangeValueHook"/>
-    <startup class="tormozit.DebugErrorSuffixHook"/>
+    <startup class="tormozit.DebuggerUiHook"/>
     <startup class="tormozit.DebugAreasConfigureHook"/>
     <startup class="tormozit.DebugServerConnectionHook"/>
     <startup class="tormozit.BreakpointPropertiesHook"/>

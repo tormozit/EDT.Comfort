@@ -30,13 +30,14 @@ import org.osgi.framework.Bundle;
 import org.osgi.framework.BundleActivator;
 import org.osgi.framework.BundleContext;
 import org.osgi.framework.Version;
+import org.osgi.framework.VersionRange;
 import org.osgi.framework.hooks.weaving.WeavingHook;
 import org.osgi.framework.hooks.weaving.WovenClass;
 import org.osgi.framework.wiring.BundleWiring;
 
 public final class WeavingAudit {
     private record Installed(String id, Version version, Path path) {}
-    private record Target(String stage, String bundle, List<String> classes, String hook) {}
+    private record Target(String stage, String bundle, List<String> classes, String hook, VersionRange versions) {}
     private record Resolved(Installed bundle, String name) {}
 
     private int passed;
@@ -69,10 +70,11 @@ public final class WeavingAudit {
             if (line.isEmpty() || line.startsWith("#"))
                 continue;
             String[] fields = line.split("\t", -1);
-            if (fields.length != 4 || !Set.of("early", "main").contains(fields[0])
+            if ((fields.length != 4 && fields.length != 5) || !Set.of("early", "main").contains(fields[0])
                 || Arrays.stream(fields).anyMatch(String::isBlank))
                 throw new IOException("Неверная строка реестра: " + line);
-            var target = new Target(fields[0], fields[1], List.of(fields[2].split("\\|", -1)), fields[3]);
+            var versions = new VersionRange(fields.length == 5 ? fields[4] : "0");
+            var target = new Target(fields[0], fields[1], List.of(fields[2].split("\\|", -1)), fields[3], versions);
             if (target.classes().stream().anyMatch(String::isBlank) || targets.contains(target))
                 throw new IOException("Пустой класс или дубликат цели: " + line);
             targets.add(target);
@@ -193,10 +195,6 @@ public final class WeavingAudit {
         for (Target target : registry) {
             if (!target.stage().equals(stage))
                 continue;
-            // FindReplaceWordBoundaryWeaving регистрируется только на Java 19+ (см. plugin.early).
-            if (target.hook().equals("tormozit.early.Activator$FindReplaceWordBoundaryWeaving")
-                && Runtime.version().feature() < 19)
-                continue;
             expectedHooks.add(target.hook());
             if (!hooks.containsKey(target.hook())) {
                 failure("НЕТ ОБРАБОТЧИКА", target.hook(), target.classes().toString());
@@ -208,7 +206,8 @@ public final class WeavingAudit {
                 continue;
             }
             for (Installed bundle : bundles)
-                resolve(target, bundle, targets);
+                if (target.versions().includes(bundle.version()))
+                    resolve(target, bundle, targets);
         }
         for (String name : hooks.keySet())
             if (!expectedHooks.contains(name))

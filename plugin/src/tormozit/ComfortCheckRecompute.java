@@ -1288,6 +1288,20 @@ public final class ComfortCheckRecompute
         }, 0L, "comfort-module-context-checks"); //$NON-NLS-1$
     }
 
+    static void invalidateUnknownLiteralCheck(IFile moduleFile)
+    {
+        IProject project = moduleFile.getProject();
+        String checkId = ComfortCheckIds.BSL_UNKNOWN_LITERAL;
+        if (!project.isAccessible() || !enabledCheckIds(project).contains(checkId))
+            return;
+        IDerivedDataManagerProvider provider = Global.getOsgiService(IDerivedDataManagerProvider.class);
+        IDerivedDataManager manager = provider == null ? null : provider.get(project);
+        if (manager != null)
+            manager.updateDerivedData((session, model) ->
+                markLanguageSelectedChecks(session, moduleFile, L_CHECKS_SEGMENT, Set.of(checkId)),
+                0L, "comfort-unknown-literal-dependency"); //$NON-NLS-1$
+    }
+
     /** Класс контекста языковых проверок из непубличного пакета бандла проверок. */
     private static Class<?> languageContextClass()
     {

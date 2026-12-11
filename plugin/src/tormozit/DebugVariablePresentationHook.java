@@ -669,9 +669,23 @@ public final class DebugVariablePresentationHook implements IStartup
         patchTreePendingProviders(viewer);
     }
 
+    static Color mutedDebugValueColor(Color textColor, Color backgroundColor)
+    {
+        RGB foreground = textColor.getRGB();
+        RGB background = backgroundColor.getRGB();
+        RGB muted = new RGB(mixDebugValueColor(foreground.red, background.red),
+            mixDebugValueColor(foreground.green, background.green), mixDebugValueColor(foreground.blue, background.blue));
+        return EditorsUI.getSharedTextColors().getColor(muted);
+    }
+
+    private static int mixDebugValueColor(int foreground, int background)
+    {
+        int backgroundWeight = 35;
+        return (foreground * (100 - backgroundWeight) + background * backgroundWeight) / 100;
+    }
+
     private static final class ExpressionValueFreshness
     {
-        private static final int BACKGROUND_WEIGHT = 35;
         private static final char[] TREE_THEME = "TREEVIEW\0".toCharArray(); //$NON-NLS-1$
         private static final List<ExpressionValueFreshness> VIEWS = new CopyOnWriteArrayList<>();
 
@@ -830,7 +844,7 @@ public final class DebugVariablePresentationHook implements IStartup
                 Color original = prior != null && foreground.equals(prior.shaded()) ? prior.original()
                     : foreground.equals(item.getForeground()) ? null : foreground;
                 Color base = original == null ? item.getForeground() : original;
-                Color muted = mutedColor(base, item.getBackground(i));
+                Color muted = mutedDebugValueColor(base, item.getBackground(i));
                 colors[i] = new CellColors(original, muted);
                 item.setForeground(i, muted);
             }
@@ -862,15 +876,6 @@ public final class DebugVariablePresentationHook implements IStartup
                 }
                 iterator.remove();
             }
-        }
-
-        private static Color mutedColor(Color textColor, Color backgroundColor)
-        {
-            RGB foreground = textColor.getRGB();
-            RGB background = backgroundColor.getRGB();
-            RGB muted = new RGB(mix(foreground.red, background.red), mix(foreground.green, background.green),
-                mix(foreground.blue, background.blue));
-            return EditorsUI.getSharedTextColors().getColor(muted);
         }
 
         private void useNativeSelectedForeground(Event event)
@@ -909,7 +914,7 @@ public final class DebugVariablePresentationHook implements IStartup
                 Color background = display.getSystemColor(SWT.COLOR_LIST_SELECTION);
                 event.gc.setBackground(background);
                 event.gc.fillRectangle(bounds);
-                foreground = mutedColor(display.getSystemColor(SWT.COLOR_LIST_SELECTION_TEXT), background);
+                foreground = mutedDebugValueColor(display.getSystemColor(SWT.COLOR_LIST_SELECTION_TEXT), background);
             }
             event.gc.setForeground(foreground);
             event.detail &= ~(SWT.SELECTED | SWT.HOT | SWT.BACKGROUND);
@@ -924,11 +929,6 @@ public final class DebugVariablePresentationHook implements IStartup
             rect.top = pixels.y;
             rect.bottom = pixels.y + pixels.height;
             return rect;
-        }
-
-        private static int mix(int foreground, int background)
-        {
-            return (foreground * (100 - BACKGROUND_WEIGHT) + background * BACKGROUND_WEIGHT) / 100;
         }
 
         private record CellColors(Color original, Color shaded) { }

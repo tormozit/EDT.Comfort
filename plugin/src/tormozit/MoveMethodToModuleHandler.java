@@ -23,6 +23,7 @@ import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.OperationCanceledException;
 import org.eclipse.core.runtime.Path;
+import org.eclipse.core.runtime.ProgressMonitorWrapper;
 import org.eclipse.core.runtime.SubMonitor;
 import org.eclipse.emf.common.util.TreeIterator;
 import org.eclipse.emf.common.util.URI;
@@ -1557,17 +1558,33 @@ public class MoveMethodToModuleHandler extends AbstractHandler
         private void collectPropertyReferences(IProgressMonitor monitor, RefactoringStatus status)
         {
             List<IReferenceDescription> references = new ArrayList<>();
+            String topic = "move-method-metadata";
+            String context = "source=" + source.uri + ", method=" + source.name
+                + ", methodUri=" + source.methodUri + ", target=" + target.file.getFullPath();
+            Global.tempLog(topic, "begin " + context);
             try
             {
+                IProgressMonitor loggedMonitor = new ProgressMonitorWrapper(monitor)
+                {
+                    @Override
+                    public void subTask(String name)
+                    {
+                        Global.tempLog(topic, "subTask=" + name + ", " + context);
+                        super.subTask(name);
+                    }
+                };
                 source.services.get(ReferenceFinderParticipantServiceProvider.class)
-                    .findAllReferences(List.of(source.methodUri), references::add, monitor);
+                    .findAllReferences(List.of(source.methodUri), references::add, loggedMonitor);
+                Global.tempLog(topic, "end " + context + ", references=" + references.size());
             }
             catch (OperationCanceledException e)
             {
+                Global.tempLog(topic, "cancelled " + context + ", references=" + references.size());
                 throw e;
             }
             catch (RuntimeException | LinkageError e)
             {
+                Global.tempLogException(topic, "failed " + context + ", references=" + references.size(), e);
                 status.addWarning("Не удалось найти ссылки на метод из свойств объектов метаданных: " + e);
                 return;
             }

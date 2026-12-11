@@ -169,9 +169,14 @@ public final class BslXtextDocumentHook implements IStartup
         private static final String PREFIX = "tormozit.editorValidation.";
         private static final String SESSION = PREFIX + "session";
         private static final String JOB = "com._1c.g5.v8.dt.bsl.ui.editor.BslXtextDocumentProvider$BslValidationJob";
+        private static final String VALIDATION_LOG = "bsl-problem-marker"; //$NON-NLS-1$
         private static final java.util.Map<IDocument, java.lang.ref.WeakReference<State>> DOCUMENT_STATES =
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
         private static final ThreadLocal<java.lang.ref.WeakReference<Session>> CHECK_SCOPE = new ThreadLocal<>();
+        /** Вход каждой языковой проверки: выход пишет длительность в тот же стек. */
+        private static final ThreadLocal<java.util.ArrayDeque<Long>> EXTENDED_CHECK_STARTS =
+            ThreadLocal.withInitial(java.util.ArrayDeque::new);
+        private static final String EXTENDED_CHECK_LOG = "extended-module-check"; //$NON-NLS-1$
 
         /** На ресурсе, а не в глобальном кэше: старые AST и закрытые редакторы не удерживаются. */
         private static final class State extends AdapterImpl
@@ -271,7 +276,10 @@ public final class BslXtextDocumentHook implements IStartup
             });
             properties.put(PREFIX + "module", (java.util.function.Consumer<Object[]>) event ->
             {
-                if (!(event[1] instanceof Module module) || !(module.eResource() instanceof BslResource resource))
+                if (!(event[1] instanceof Module module))
+                    return;
+                logExtendedModuleCheck(event, module);
+                if (!(module.eResource() instanceof BslResource resource))
                     return;
                 State state = (State)EcoreUtil.getAdapter(resource.eAdapters(), State.class);
                 if (state == null)
@@ -323,6 +331,56 @@ public final class BslXtextDocumentHook implements IStartup
                 }
                 return original;
             });
+        }
+
+        /**
+         * Каждая языковая проверка сегмента «Расширенная проверка модулей» (и её фаза 2):
+         * код, класс и объект — без порога, иначе долгий проход останется без строки.
+         */
+        private static void logExtendedModuleCheck(Object[] event, Module module)
+        {
+            try
+            {
+                java.util.ArrayDeque<Long> starts = EXTENDED_CHECK_STARTS.get();
+                if (Boolean.TRUE.equals(event[3]))
+                {
+                    starts.push(Long.valueOf(System.nanoTime()));
+                    Global.tempLog(EXTENDED_CHECK_LOG, "begin code=" + event[0] //$NON-NLS-1$
+                        + " check=" + checkType(event[2]) //$NON-NLS-1$
+                        + " object=" + checkTarget(module) //$NON-NLS-1$
+                        + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$
+                    return;
+                }
+                long ms = starts.isEmpty() ? -1L : (System.nanoTime() - starts.pop().longValue()) / 1_000_000L;
+                Global.tempLog(EXTENDED_CHECK_LOG, "end ms=" + ms //$NON-NLS-1$
+                    + " code=" + event[0] //$NON-NLS-1$
+                    + " check=" + checkType(event[2]) //$NON-NLS-1$
+                    + " object=" + checkTarget(module) //$NON-NLS-1$
+                    + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$
+            }
+            catch (RuntimeException error)
+            {
+                Global.tempLog(EXTENDED_CHECK_LOG, "log failed " + error); //$NON-NLS-1$
+            }
+        }
+
+        private static String checkType(Object check)
+        {
+            return check == null ? "null" : check.getClass().getName(); //$NON-NLS-1$
+        }
+
+        private static String checkTarget(Module module)
+        {
+            try
+            {
+                var resource = module.eResource();
+                String uri = resource == null ? "" : String.valueOf(resource.getURI()); //$NON-NLS-1$
+                return module.eClass().getName() + " " + uri; //$NON-NLS-1$
+            }
+            catch (RuntimeException error)
+            {
+                return module.getClass().getName();
+            }
         }
 
         private static State state(BslResource resource)
@@ -808,10 +866,15 @@ public final class BslXtextDocumentHook implements IStartup
                         multipleMethods ? List.copyOf(state.bodyEdits) : List.of());
                     state.active = session;
                     holder.getContext().put(SESSION, session);
+                    Global.tempLog(VALIDATION_LOG, "validate resource=" + resource.getURI() //$NON-NLS-1$
+                        + " mode=" + (partial ? "Частичный" : "Полный") + " reason=" + reason //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+                        + " edits=" + state.edits + " methodCount=" + (partial ? methods.size() : "all")); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 }
                 catch (RuntimeException error)
                 {
                     state.active = null;
+                    Global.tempLog(VALIDATION_LOG, "validate resource=" + resource.getURI() //$NON-NLS-1$
+                        + " mode=Полный reason=scope-error edits=" + state.edits + " methodCount=all error=" + error); //$NON-NLS-1$ //$NON-NLS-2$
                 }
             }
         }

@@ -2,8 +2,6 @@ package tormozit;
 
 import java.util.function.Supplier;
 
-import org.eclipse.jface.text.BadLocationException;
-import org.eclipse.jface.text.IDocument;
 import org.eclipse.swt.custom.MovementEvent;
 import org.eclipse.swt.custom.MovementListener;
 import org.eclipse.swt.custom.StyledText;
@@ -64,37 +62,6 @@ final class IdentifierSelectionSupport
             return false;
 
         return true;
-    }
-
-    /**
-     * Выделение {@code [selection.x, selection.x + selection.y)} — целое слово по
-     * {@link #isWholeWordMatch} для строки {@code needle} (учёт регистра по {@code caseSensitive}).
-     * Проверка результата штатного поиска F3 и кнопки «Найти далее» диалога «Найти/Заменить»:
-     * их {@code \b}-граница в Java — только ASCII и не совпадает с нашими границами слова.
-     */
-    static boolean isWholeWordSelection(IDocument document, Point selection, String needle, boolean caseSensitive)
-    {
-        if (document == null || selection == null || needle == null || needle.isEmpty()
-            || selection.y != needle.length())
-            return false;
-        try
-        {
-            String found = document.get(selection.x, selection.y);
-            if (caseSensitive ? !found.equals(needle) : !found.equalsIgnoreCase(needle))
-                return false;
-            if (isIdentifierChar(found.charAt(0))
-                && selection.x > 0 && isIdentifierChar(document.getChar(selection.x - 1)))
-                return false;
-            if (isIdentifierChar(found.charAt(found.length() - 1))
-                && selection.x + selection.y < document.getLength()
-                && isIdentifierChar(document.getChar(selection.x + selection.y)))
-                return false;
-            return true;
-        }
-        catch (BadLocationException e)
-        {
-            return false;
-        }
     }
 
     /**

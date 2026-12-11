@@ -20,6 +20,7 @@ import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.common.notify.impl.AdapterImpl;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.xtext.naming.QualifiedName;
+import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.scoping.IScopeProvider;
 import org.eclipse.xtext.util.Tuples;
 import org.eclipse.xtext.resource.IResourceServiceProvider;
@@ -39,6 +40,7 @@ import com._1c.g5.v8.dt.bsl.documentation.comment.BslDocumentationComment;
 import com._1c.g5.v8.dt.bsl.documentation.comment.TextPart;
 import com._1c.g5.v8.dt.bsl.documentation.comment.TypeSection;
 import com._1c.g5.v8.dt.bsl.model.ExtendedType;
+import com._1c.g5.v8.dt.bsl.model.FeatureAccess;
 import com._1c.g5.v8.dt.mcore.ContextDef;
 import com._1c.g5.v8.dt.mcore.ContextDefWithRefItem;
 import com._1c.g5.v8.dt.mcore.DerivedProperty;
@@ -55,6 +57,7 @@ import com._1c.g5.v8.dt.mcore.util.McoreUtil;
 import com._1c.g5.v8.dt.platform.core.uconverter.IUObjectConverterServiceProvider;
 import com._1c.g5.v8.dt.platform.version.IRuntimeVersionSupport;
 import com._1c.g5.v8.dt.platform.version.Version;
+import com.e1c.g5.v8.dt.check.ICheck;
 import com._1c.g5.wiring.ServiceAccess;
 
 /**
@@ -67,6 +70,7 @@ import com._1c.g5.wiring.ServiceAccess;
  */
 public final class BslDocCommentTypeMerge
 {
+    private static final String STRICT_TYPE_LOG = "strict-types-1177"; //$NON-NLS-1$
     private static final String TARGET_COMMENT =
         "com._1c.g5.v8.dt.bsl.documentation.comment.BslDocumentationComment"; //$NON-NLS-1$
     private static final String TARGET_COMMENT_INTERNAL =
@@ -1035,6 +1039,74 @@ public final class BslDocCommentTypeMerge
         return result;
     }
 
+    public static void logStrictComputedTypes(List<?> types, Object check, EObject object, Environments environments)
+    {
+        try
+        {
+            Global.tempLog(STRICT_TYPE_LOG, strictCheckLocation(check, object) + " computeTypes environments=" //$NON-NLS-1$
+                + environments + " types=" + strictTypeNames(types)); //$NON-NLS-1$
+        }
+        catch (RuntimeException error)
+        {
+            Global.tempLogException(STRICT_TYPE_LOG, "computeTypes log failed", error); //$NON-NLS-1$
+        }
+    }
+
+    public static void logStrictComparison(int result, Object check, Collection<?> expected, Collection<?> actual,
+        EObject object)
+    {
+        try
+        {
+            String phase = result < 0 ? "compare input" : "compare result=" + (result != 0); //$NON-NLS-1$ //$NON-NLS-2$
+            Global.tempLog(STRICT_TYPE_LOG, strictCheckLocation(check, object) + ' ' + phase
+                + " expected=" + strictTypeNames(expected) + " actual=" + strictTypeNames(actual)); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+        catch (RuntimeException error)
+        {
+            Global.tempLogException(STRICT_TYPE_LOG, "compare log failed", error); //$NON-NLS-1$
+        }
+    }
+
+    public static void logStrictEmptyTypes(boolean empty, Object check, EObject object)
+    {
+        try
+        {
+            Global.tempLog(STRICT_TYPE_LOG, strictCheckLocation(check, object) + " isEmptyTypes=" + empty); //$NON-NLS-1$
+        }
+        catch (RuntimeException error)
+        {
+            Global.tempLogException(STRICT_TYPE_LOG, "isEmptyTypes log failed", error); //$NON-NLS-1$
+        }
+    }
+
+    private static String strictCheckLocation(Object check, EObject object)
+    {
+        String checkId = check instanceof ICheck typedCheck ? typedCheck.getCheckId() : check.getClass().getName();
+        if (object == null)
+            return "check=" + checkId + " object=null"; //$NON-NLS-1$ //$NON-NLS-2$
+        var resource = object.eResource();
+        var node = NodeModelUtils.getNode(object);
+        return "check=" + checkId + " resource=" + (resource == null ? null : resource.getURI()) //$NON-NLS-1$ //$NON-NLS-2$
+            + " line=" + (node == null ? -1 : node.getStartLine()) + " offset=" + (node == null ? -1 : node.getOffset()) //$NON-NLS-1$ //$NON-NLS-2$
+            + " node=" + object.eClass().getName() //$NON-NLS-1$
+            + " member=" + (object instanceof FeatureAccess access ? access.getName() : null); //$NON-NLS-1$
+    }
+
+    private static List<String> strictTypeNames(Collection<?> types)
+    {
+        if (types == null)
+            return null;
+        List<String> names = new ArrayList<>(types.size());
+        for (Object value : types)
+        {
+            if (value instanceof TypeItem item)
+                names.add(item.eIsProxy() ? String.valueOf(EcoreUtil.getURI(item)) : McoreUtil.getTypeName(item));
+            else
+                names.add(value == null ? null : value.getClass().getName());
+        }
+        return names;
+    }
+
     private static final class MergedAlternatives extends AdapterImpl
     {
         final List<TypeItem> types;
@@ -1374,6 +1446,14 @@ public final class BslDocCommentTypeMerge
         private static final String FLATTEN_DESC = "(Ljava/util/Collection;)Ljava/util/List;"; //$NON-NLS-1$
         private static final String METHOD_DESC =
             "(Ljava/util/Collection;Ljava/util/Collection;Lorg/eclipse/emf/ecore/EObject;)Z"; //$NON-NLS-1$
+        private static final String COMPUTE_DESC =
+            "(Lorg/eclipse/emf/ecore/EObject;Lcom/_1c/g5/v8/dt/mcore/util/Environments;)Ljava/util/List;"; //$NON-NLS-1$
+        private static final String EMPTY_TYPES_DESC =
+            "(Lorg/eclipse/emf/ecore/EObject;Lcom/_1c/g5/v8/bm/core/IBmTransaction;)Z"; //$NON-NLS-1$
+        private static final String EMPTY_TYPES_WITH_ENV_DESC =
+            "(Lorg/eclipse/emf/ecore/EObject;Lcom/_1c/g5/v8/dt/mcore/util/Environments;Lcom/_1c/g5/v8/bm/core/IBmTransaction;)Z"; //$NON-NLS-1$
+        private static final String LOG_COMPARISON_DESC =
+            "(ILjava/lang/Object;Ljava/util/Collection;Ljava/util/Collection;Lorg/eclipse/emf/ecore/EObject;)V"; //$NON-NLS-1$
 
         @Override
         public void weave(WovenClass wovenClass)
@@ -1384,7 +1464,7 @@ public final class BslDocCommentTypeMerge
             {
                 ClassReader reader = new ClassReader(wovenClass.getBytes());
                 ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
-                AtomicBoolean touched = new AtomicBoolean();
+                Set<String> methods = new LinkedHashSet<>();
                 reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
                 {
                     @Override
@@ -1392,15 +1472,23 @@ public final class BslDocCommentTypeMerge
                         String[] exceptions)
                     {
                         MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
-                        if (mv == null || !"intersectTypeItem".equals(name) || !METHOD_DESC.equals(descriptor)) //$NON-NLS-1$
+                        boolean compute = "computeTypes".equals(name) && COMPUTE_DESC.equals(descriptor); //$NON-NLS-1$
+                        boolean compare = "intersectTypeItem".equals(name) && METHOD_DESC.equals(descriptor); //$NON-NLS-1$
+                        boolean emptyTypes = "isEmptyTypes".equals(name) //$NON-NLS-1$
+                            && (EMPTY_TYPES_DESC.equals(descriptor) || EMPTY_TYPES_WITH_ENV_DESC.equals(descriptor));
+                        if (mv == null || !(compute || compare || emptyTypes))
                             return mv;
-                        touched.set(true);
+                        methods.add(name);
                         return new MethodVisitor(Opcodes.ASM9, mv)
                         {
                             @Override
                             public void visitCode()
                             {
                                 super.visitCode();
+                                if (!compare)
+                                    return;
+                                visitInsn(Opcodes.ICONST_M1);
+                                logComparison();
                                 visitVarInsn(Opcodes.ALOAD, 1);
                                 visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL, "flattenAlternatives", //$NON-NLS-1$
                                     FLATTEN_DESC, false);
@@ -1410,17 +1498,59 @@ public final class BslDocCommentTypeMerge
                                     FLATTEN_DESC, false);
                                 visitVarInsn(Opcodes.ASTORE, 2);
                             }
+
+                            @Override
+                            public void visitInsn(int opcode)
+                            {
+                                if (compute && opcode == Opcodes.ARETURN)
+                                {
+                                    super.visitInsn(Opcodes.DUP);
+                                    visitVarInsn(Opcodes.ALOAD, 0);
+                                    visitVarInsn(Opcodes.ALOAD, 1);
+                                    visitVarInsn(Opcodes.ALOAD, 2);
+                                    visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL, "logStrictComputedTypes", //$NON-NLS-1$
+                                        "(Ljava/util/List;Ljava/lang/Object;Lorg/eclipse/emf/ecore/EObject;" //$NON-NLS-1$
+                                            + "Lcom/_1c/g5/v8/dt/mcore/util/Environments;)V", false); //$NON-NLS-1$
+                                }
+                                if (compare && opcode == Opcodes.IRETURN)
+                                {
+                                    super.visitInsn(Opcodes.DUP);
+                                    logComparison();
+                                }
+                                if (emptyTypes && opcode == Opcodes.IRETURN)
+                                {
+                                    super.visitInsn(Opcodes.DUP);
+                                    visitVarInsn(Opcodes.ALOAD, 0);
+                                    visitVarInsn(Opcodes.ALOAD, 1);
+                                    visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL, "logStrictEmptyTypes", //$NON-NLS-1$
+                                        "(ZLjava/lang/Object;Lorg/eclipse/emf/ecore/EObject;)V", false); //$NON-NLS-1$
+                                }
+                                super.visitInsn(opcode);
+                            }
+
+                            private void logComparison()
+                            {
+                                visitVarInsn(Opcodes.ALOAD, 0);
+                                visitVarInsn(Opcodes.ALOAD, 1);
+                                visitVarInsn(Opcodes.ALOAD, 2);
+                                visitVarInsn(Opcodes.ALOAD, 3);
+                                visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL, "logStrictComparison", //$NON-NLS-1$
+                                    LOG_COMPARISON_DESC, false);
+                            }
                         };
                     }
                 }, 0);
-                if (touched.get())
+                if (!methods.isEmpty())
                 {
                     wovenClass.getDynamicImports().add("tormozit"); //$NON-NLS-1$
                     wovenClass.setBytes(writer.toByteArray());
                 }
+                Global.tempLog(STRICT_TYPE_LOG, "woven version=" + wovenClass.getBundleWiring().getBundle().getVersion() //$NON-NLS-1$
+                    + " methods=" + methods); //$NON-NLS-1$
             }
-            catch (Throwable ignored)
+            catch (Throwable error)
             {
+                Global.tempLogException(STRICT_TYPE_LOG, "strict check weaving failed", error); //$NON-NLS-1$
             }
         }
     }

@@ -5497,8 +5497,8 @@ return EMPTY;
                     ICompletionProposal[] raw = EMPTY;
                     java.util.Map<Object, Object> events = java.util.Collections.emptyMap();
                     String error = null;
-                    // Пустой ответ текущей модели окончателен. Повтор нужен только
-                    // если модель/документ изменились во время самого расчёта.
+                    // Пустой ответ окончателен после расчёта по текущей модели
+                    // и подготовки доступных тел вызываемых методов.
                     if (monitor.isCanceled() || epoch != literalArgEpoch)
                         return Status.CANCEL_STATUS;
                     try
@@ -5507,10 +5507,9 @@ return EMPTY;
                         // нужно: ConfigurableCompletionProposal.apply(doc, trigger, offset)
                         // сам берёт длину замены как offset − replacementOffset, а validate
                         // сверяет набранное от replacementOffset до каретки.
-                        raw = BslDataEventGuard.runIsolated(
-                            () -> computeDelegateListOnReadyModel(viewer, quote + 1,
-                                () -> monitor.isCanceled() || epoch != literalArgEpoch
-                                    || System.nanoTime() - tStart >= 15_000_000_000L));
+                        raw = BslDataEventGuard.runIsolated(() -> computeLiteralListWithSourceModules(viewer,
+                            doc, quote + 1, monitor, () -> monitor.isCanceled() || epoch != literalArgEpoch
+                                || System.nanoTime() - tStart >= 15_000_000_000L));
                         events = BslDataEventGuard.drainIsolated(doc);
                         if (raw == null)
                             return Status.CANCEL_STATUS;
@@ -5776,6 +5775,55 @@ return EMPTY;
     }
 
     /**
+     * Подготовка чужого модуля выполняется между проходами, когда блокировки делегата
+     * и модели вызывающего модуля уже отпущены.
+     */
+    private ICompletionProposal[] computeLiteralListWithSourceModules(ITextViewer viewer, IDocument doc,
+        int offset, IProgressMonitor monitor, java.util.function.BooleanSupplier abort)
+    {
+        Set<URI> attempted = new HashSet<>();
+        while (!abort.getAsBoolean())
+        {
+            Set<URI> missing = new java.util.LinkedHashSet<>();
+            ICompletionProposal[] result = BslLiteralValues.collectMissingCompletionModules(missing,
+                () -> computeDelegateListOnReadyModel(viewer, offset, abort));
+            missing.removeAll(attempted);
+            if (result == null || missing.isEmpty())
+                return result;
+
+            boolean prepared = false;
+            Job.getJobManager().beginRule(ForeignModuleModel.SERIAL, monitor);
+            try
+            {
+                for (URI uri : missing)
+                {
+                    if (abort.getAsBoolean())
+                        return null;
+                    attempted.add(uri);
+                    var file = ForeignModuleModel.fileOf(uri);
+                    try
+                    {
+                        var model = file != null ? Activator.prepareBslModule(uri, file, true) : null;
+                        prepared |= model != null && model.resource() != null;
+                    }
+                    catch (RuntimeException | LinkageError failure)
+                    {
+                        // Остальные модули ещё можно подготовить. При полном промахе остаётся исходный список.
+                    }
+                }
+            }
+            finally
+            {
+                Job.getJobManager().endRule(ForeignModuleModel.SERIAL);
+            }
+            if (!prepared)
+                return result;
+            BslDataEventGuard.drainIsolated(doc);
+        }
+        return null;
+    }
+
+    /**
      * Штатный расчёт только в фоне, после готовности текущей модели. Если документ
      * изменился во время чтения, ответ не подтверждён: ждём новый разбор в том же задании.
      */
@@ -5917,14 +5965,19 @@ return EMPTY;
             && literalArgListForCaret(doc, caret) == null && literalArgKeyAt(doc, caret) >= 0)
         {
             boolean query = isQueryLiteralSegment(doc, caret);
+            int quote = literalArgKeyAt(doc, caret);
+            String typed = literalTyped(doc, quote, caret);
+            Set<URI> missing = new HashSet<>();
             ICompletionProposal[] probed = query
-                ? BslQueryLiteralSupport.compute(viewer, literalArgKeyAt(doc, caret))
-                : unwrapProposals(probeLiteralDelegateBest(viewer, offset, caret));
+                ? BslQueryLiteralSupport.compute(viewer, quote)
+                : unwrapProposals(BslLiteralValues.collectMissingCompletionModules(missing,
+                    () -> probeLiteralDelegateBest(viewer, offset, caret)));
             edtClean = stripIrProposals(probed);
-            // Зонд от каретки вернул только строки с набранным префиксом. Полный список сегмента
-            // (как при автооткрытии у кавычки) досчитает фон и заменит им этот: иначе после
-            // снятия флажка «Фильтр» окну не из чего показать остальное.
-            if (!query && !literalTyped(doc, literalArgKeyAt(doc, caret), caret).isEmpty())
+            // Фон подготовит тела методов и пересчитает весь список сегмента от кавычки,
+            // чтобы его можно было показать целиком после снятия флажка «Фильтр».
+            if (!missing.isEmpty() && literalArgEmptyDoc == doc && literalArgEmptyQuote == quote)
+                literalArgEmptyDoc = null;
+            if (!query && (!missing.isEmpty() || typed != null && !typed.isEmpty()))
                 scheduleLiteralArgListInBackground(viewer, caret, "manualFullBase", null); //$NON-NLS-1$
             storeLiteralArgList(doc, caret, edtClean);
             // Список запроса посчитан от начала слова — годен всему сегменту.

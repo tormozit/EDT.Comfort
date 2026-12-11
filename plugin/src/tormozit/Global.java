@@ -1082,14 +1082,17 @@ public final class Global
     /** Корень репозитория с исходниками плагина (личное РМ автора, не для дистрибуции). */
     private static final String SOURCE_ROOT = "C:\\VC\\EDT.Comfort"; //$NON-NLS-1$
 
-    /** Папка временных логов — очищается целиком при каждом старте плагина, см. {@link #clearTempLogs()}. */
-    private static final String TEMP_LOG_DIR = tempLogDirectory();
+    /** Папка временных логов. На Linux создаётся при первой записи и принадлежит текущему процессу EDT. */
+    private static File tempLogDir = fixedTempLogDirectory();
 
-    private static String tempLogDirectory()
+    private static File fixedTempLogDirectory()
     {
         Object auditRoot = System.getProperties().get("tormozit.weaving.auditLogRoot"); //$NON-NLS-1$
-        return auditRoot instanceof java.nio.file.Path path ? path.resolve("temp-logs").toString() //$NON-NLS-1$
-            : SOURCE_ROOT + "\\.tmp\\temp-logs"; //$NON-NLS-1$
+        if (auditRoot instanceof java.nio.file.Path path)
+            return path.resolve("temp-logs").toFile(); //$NON-NLS-1$
+        if ("Linux".equals(System.getProperty("os.name"))) //$NON-NLS-1$ //$NON-NLS-2$
+            return null;
+        return new File(SOURCE_ROOT + "\\.tmp\\temp-logs"); //$NON-NLS-1$
     }
 
     /** Раз в сколько миллисекунд буфер временных логов сбрасывается на диск, см. {@link #tempLog}. */
@@ -1103,8 +1106,9 @@ public final class Global
     private static volatile java.util.Timer tempLogTimer;
 
     /**
-     * Временный лог отладочного РМ: одна строка с меткой времени в файл {@code .tmp/temp-logs/<topic>.log}.
-     * Каждый {@code topic} — свой файл; все такие файлы удаляются при следующем старте плагина
+     * Временный лог отладочного РМ: одна строка с меткой времени в файл {@code <topic>.log}.
+     * На Linux процесс EDT получает отдельную папку в {@code java.io.tmpdir}.
+     * На Windows файлы из {@code .tmp/temp-logs} удаляются при следующем старте плагина
      * ({@link #clearTempLogs()}, вызывается из {@code Activator.start}). Не связан с флажком
      * «Вести журнал» и с журналом «Комфорт» — оба режима работают независимо (см.
      * {@code .cursor/rules/comfort-logging.mdc}).
@@ -1196,18 +1200,21 @@ public final class Global
      */
     public static void flushTempLogs()
     {
-        java.util.Map<String, StringBuilder> toFlush;
-        synchronized (tempLogLock)
-        {
-            if (tempLogBuffers.isEmpty())
-                return;
-            toFlush = new java.util.HashMap<>(tempLogBuffers);
-            tempLogBuffers.clear();
-        }
-
         try
         {
-            File dir = new File(TEMP_LOG_DIR);
+            java.util.Map<String, StringBuilder> toFlush;
+            File dir;
+            synchronized (tempLogLock)
+            {
+                if (tempLogBuffers.isEmpty())
+                    return;
+                if (tempLogDir == null)
+                    tempLogDir = Files.createTempDirectory("edt-comfort-temp-logs-" //$NON-NLS-1$
+                        + ProcessHandle.current().pid() + "-").toFile(); //$NON-NLS-1$
+                dir = tempLogDir;
+                toFlush = new java.util.HashMap<>(tempLogBuffers);
+                tempLogBuffers.clear();
+            }
             dir.mkdirs();
             for (var entry : toFlush.entrySet())
             {
@@ -1237,16 +1244,19 @@ public final class Global
         flushTempLogs();
     }
 
-    /** Удаляет все файлы временных логов из {@link #TEMP_LOG_DIR} и очищает ещё не сброшенный буфер. Вызывать при старте плагина. */
+    /** Очищает буфер и удаляет файлы из уже назначенной папки логов при старте плагина. */
     public static void clearTempLogs()
     {
+        File dir;
         synchronized (tempLogLock)
         {
             tempLogBuffers.clear();
+            dir = tempLogDir;
         }
+        if (dir == null)
+            return;
         try
         {
-            File dir = new File(TEMP_LOG_DIR);
             File[] files = dir.listFiles();
             if (files == null)
                 return;

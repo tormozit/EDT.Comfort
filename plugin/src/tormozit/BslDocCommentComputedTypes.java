@@ -676,10 +676,44 @@ public final class BslDocCommentComputedTypes
         System.getProperties().put("tormozit.preprocessor.typeHintEnvironments", //$NON-NLS-1$
             (java.util.function.BiFunction<Object, Object, Object>) (expression, environments) ->
                 typeHintEnvironments((EObject)expression, (Environments)environments));
+        System.getProperties().put("tormozit.bslTypeContributions.publish", //$NON-NLS-1$
+            (java.util.function.Consumer<Object[]>) BslDocCommentComputedTypes::storeExpressionTypeContributions);
         Bundle bundle = FrameworkUtil.getBundle(BslDocCommentComputedTypes.class);
         BundleContext context = bundle != null ? bundle.getBundleContext() : null;
         if (context != null)
             context.registerService(WeavingHook.class, new ParseWeavingHook(), null);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void storeExpressionTypeContributions(Object[] args)
+    {
+        Expression stockKey = (Expression) args[0];
+        VariableTreeTypeState state = (VariableTreeTypeState) args[2];
+        if (!(args[1] instanceof java.util.function.Supplier<?> supplier)
+            || !(supplier.get() instanceof java.util.Map<?, ?> rawContributions))
+        {
+            state.addExpressionRelatedTypes(stockKey, (java.util.Collection<TypeItem>) args[1]);
+            return;
+        }
+        var contributions = (java.util.Map<Expression, java.util.Collection<TypeItem>>) rawContributions;
+        contributions.forEach(state::addExpressionRelatedTypes);
+        var inputs = state.getExpressions().iterator();
+        inputs.next();
+        if (inputs.hasNext())
+        {
+            // Снятие старого вклада EDT удаляет общие типы из итогового множества.
+            // Возвращаем их из остальных вкладов, которые по-прежнему действуют.
+            restoreSharedTypes(state, "typesByDependedState"); //$NON-NLS-1$
+            restoreSharedTypes(state, "typesByVariableState"); //$NON-NLS-1$
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void restoreSharedTypes(VariableTreeTypeState state, String field)
+    {
+        if (Global.getField(state, field) instanceof java.util.Map<?, ?> recorded)
+            for (Object contribution : recorded.values())
+                state.addTypes((java.util.Collection<TypeItem>) contribution);
     }
 
     // === Настройка проекта ===
