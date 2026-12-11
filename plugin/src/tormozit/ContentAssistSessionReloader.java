@@ -7456,14 +7456,6 @@ LITERAL_REPEAT_FROM_COMMAND.set(Boolean.TRUE);
         {
             if (event.type != SWT.KeyDown)
                 return;
-            if ((event.keyCode == SWT.ESC || event.character == SWT.ESC)
-                && event.widget instanceof Control target
-                && ContentAssistPopupSync.leaveStalePopupForTest(assistant, viewer, target))
-            {
-                event.doit = false;
-                event.type = SWT.None;
-                return;
-            }
             if (!isCtrlSpaceKeyEvent(event))
                 return;
             StyledText text = viewer.getTextWidget() instanceof StyledText st ? st : null;
