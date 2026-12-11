@@ -12,6 +12,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.eclipse.jface.text.DocumentEvent;
 import org.eclipse.jface.text.BadLocationException;
 import org.eclipse.jface.text.IDocument;
+import org.eclipse.jface.text.IDocumentListener;
 import org.eclipse.jface.text.IInformationControl;
 import org.eclipse.jface.text.IInformationControlExtension5;
 import org.eclipse.jface.text.contentassist.ContentAssistant;
@@ -28,6 +29,7 @@ import org.eclipse.swt.widgets.Control;
 import org.eclipse.swt.widgets.Display;
 import org.eclipse.swt.widgets.Label;
 import org.eclipse.swt.widgets.Listener;
+import org.eclipse.swt.widgets.Shell;
 import org.eclipse.swt.widgets.Table;
 
 import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
@@ -90,6 +92,7 @@ public final class ContentAssistPopupSync
     private static final ThreadLocal<Boolean> FLUSH_RECOMPUTE_GUARD = new ThreadLocal<>();
     /** Вложенный {@code showProposals} из {@code compute} во время уже идущего show. */
     private static final ThreadLocal<Boolean> SHOW_PROPOSALS_GUARD = new ThreadLocal<>();
+    private static final ThreadLocal<ContentAssistant> closingStalePopup = new ThreadLocal<>();
     /** fix12: session open literal no-IR — full smart recompute вместо literalStockOnly. */
     private static final ThreadLocal<Boolean> FORCE_SMART_LITERAL_OPEN = new ThreadLocal<>();
     /** H74/H75: sessionOpen | toggle | debounce */
@@ -3796,6 +3799,102 @@ ensureFilterPending(popup);
         catch (Exception ignored) {}
     }
 
+    static boolean isClosingStalePopup(ContentAssistant assistant)
+    {
+        return assistant == closingStalePopup.get();
+    }
+
+    private static Field popupDocumentListenerField(Object popup) throws NoSuchFieldException
+    {
+        Field field = popup.getClass().getDeclaredField("fDocumentListener"); //$NON-NLS-1$
+        field.setAccessible(true);
+        return field;
+    }
+
+    /**
+     * JFace считает существующий Shell активным даже после потери видимости.
+     * Без слушателя документа повторный вызов пересчитывает список от старой
+     * позиции. Закрываем такой Shell только перед новым запросом на показ.
+     */
+    static void closeStalePopupBeforeShow(ContentAssistant assistant)
+    {
+        if (assistant == null || Display.getCurrent() == null || closingStalePopup.get() != null)
+            return;
+        try
+        {
+            Object popup = getPopup(assistant);
+            Shell shell = getProposalShell(popup);
+            if (shell == null || shell.isDisposed() || shell.getVisible())
+                return;
+            if (popupDocumentListenerField(popup).get(popup) != null || hidePopupMethod == null)
+                return;
+
+            closingStalePopup.set(assistant);
+            try
+            {
+                hidePopupMethod.invoke(popup);
+            }
+            finally
+            {
+                closingStalePopup.remove();
+            }
+        }
+        catch (Exception ignored) {}
+    }
+
+    // Временное воспроизведение состояния процесса 52040 при Escape после «стр.».
+    static boolean leaveStalePopupForTest(ContentAssistant assistant, SourceViewer viewer, Control keyTarget)
+    {
+        String trigger = "стр."; //$NON-NLS-1$
+        IDocument document = viewer.getDocument();
+        int offset = getInvocationOffset(assistant);
+        int start = offset - trigger.length();
+        if (document == null || start < 0 || offset > document.getLength())
+            return false;
+        Object popup = getPopupObject(assistant);
+        Shell shell = getProposalShell(popup);
+        if (shell == null || shell.isDisposed() || !shell.isVisible()
+            || keyTarget != viewer.getTextWidget() && keyTarget.getShell() != shell)
+            return false;
+
+        try
+        {
+            if (!trigger.equalsIgnoreCase(document.get(start, trigger.length()))
+                || start > 0 && Character.isJavaIdentifierPart(document.getChar(start - 1)))
+                return false;
+
+            Field documentListener = popupDocumentListenerField(popup);
+            Object closer = Global.getField(popup, "fPopupCloser"); //$NON-NLS-1$
+            Method uninstallCloser = closer.getClass().getDeclaredMethod("uninstall"); //$NON-NLS-1$
+            uninstallCloser.setAccessible(true);
+            Field selector = ContentAssistant.class.getDeclaredField("PROPOSAL_SELECTOR"); //$NON-NLS-1$
+            selector.setAccessible(true);
+            Class<?> assistListener = Class.forName("org.eclipse.jface.text.contentassist.IContentAssistListener", //$NON-NLS-1$
+                false, ContentAssistant.class.getClassLoader());
+            Method removeListener = ContentAssistant.class.getDeclaredMethod("removeContentAssistListener", //$NON-NLS-1$
+                assistListener, int.class);
+            removeListener.setAccessible(true);
+
+            uninstallCloser.invoke(closer);
+            removeListener.invoke(assistant, popup, selector.getInt(null));
+            if (documentListener.get(popup) instanceof IDocumentListener listener)
+            {
+                document.removeDocumentListener(listener);
+                documentListener.set(popup, null);
+            }
+            clearFilterPending(popup);
+            cancelCaretRecompute(viewer);
+            cancelSessionPopupSync(viewer);
+            shell.setVisible(false);
+            return !shell.isDisposed() && !shell.getVisible();
+        }
+        catch (Exception ignored)
+        {
+            hideProposalPopup(popup);
+            return false;
+        }
+    }
+
     // ---- строка Напарника (NaparnikAssistRow) ---------------------------------
 
     /** Показанный список открытого окна; {@code null} — окна нет. */
@@ -4887,6 +4986,7 @@ ensureFilterPending(popup);
             Object listener = Global.getField(assistant, "fAutoAssistListener"); //$NON-NLS-1$
             if (listener != null)
                 Global.invokeVoid(listener, "stop"); //$NON-NLS-1$
+            closeStalePopupBeforeShow(assistant);
             assistant.showPossibleCompletions();
             visible = isPopupVisible(assistant);
             return visible;
@@ -4920,6 +5020,7 @@ ensureFilterPending(popup);
             Object listener = Global.getField(assistant, "fAutoAssistListener"); //$NON-NLS-1$
             if (listener != null)
                 Global.invokeVoid(listener, "stop"); //$NON-NLS-1$
+            closeStalePopupBeforeShow(assistant);
             Object prepared = Global.invoke(assistant, "prepareToShowCompletions", Boolean.TRUE); //$NON-NLS-1$
             if (!Boolean.TRUE.equals(prepared))
                 return false;

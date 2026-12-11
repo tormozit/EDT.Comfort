@@ -511,7 +511,8 @@ lastCaretDocumentStamp = -1;
             {
                 viewer.removeVerifyKeyListener(emptyProposalKeyListener);
                 boolean manualAwait = isManualIrAssistAwaitingWords();
-                boolean preserveOnEnd = manualAwait || isCompletionAutoOpenAwaitingIr();
+                boolean closingStalePopup = ContentAssistPopupSync.isClosingStalePopup(assistant);
+                boolean preserveOnEnd = closingStalePopup || manualAwait || isCompletionAutoOpenAwaitingIr();
                 boolean popupVisible = ContentAssistPopupSync.isPopupVisible(assistant);
                 int endCaret = ContentAssistPopupSync.syncSessionOffsets(assistant, viewer);
                 Display restoreDisplay = viewer != null && viewer.getTextWidget() != null
@@ -546,7 +547,7 @@ boolean inLiteral = endCaret >= 0
                 // авто-открытие, которое иначе сработало бы на вставленный текст.
                 // Закрытие из‑за устаревшего префикса — не apply: следующая буква должна
                 // снова открыть окно.
-                if (skipAutoOpenSuppressForStaleClose)
+                if (closingStalePopup || skipAutoOpenSuppressForStaleClose)
                 {
                     skipAutoOpenSuppressForStaleClose = false;
                     suppressDocumentAutoOpenAfterSession = false;
@@ -605,7 +606,8 @@ boolean inLiteral = endCaret >= 0
                     + processorName(event.processor));
                 if (!preserveOnEnd)
                     processor.invalidateCache();
-                processor.exitIrOnlyManualMode();
+                if (!closingStalePopup)
+                    processor.exitIrOnlyManualMode();
                 SmartFilterTracker.setCurrentFilter("");
                 SmartAssistFilterState.reset();
                 SmartContentAssistProcessor.clearLastComputeCaret();
@@ -7307,7 +7309,12 @@ if (!hadFlag)
                     for (ContentAssistSessionReloader reloader : new java.util.ArrayList<>(INSTALLED.values()))
                     {
                         if (reloader != null && reloader.assistant != null)
+                        {
+                            StyledText text = reloader.viewer.getTextWidget();
+                            if (text != null && !text.isDisposed() && text.isFocusControl())
+                                ContentAssistPopupSync.closeStalePopupBeforeShow(reloader.assistant);
                             ContentAssistPopupSync.ensureEmptyListAllowed(reloader.assistant, true);
+                        }
                     }
                     ContentAssistSessionReloader reloader = openSessionReloader;
                     if (reloader == null)
@@ -7449,11 +7456,20 @@ LITERAL_REPEAT_FROM_COMMAND.set(Boolean.TRUE);
         {
             if (event.type != SWT.KeyDown)
                 return;
+            if ((event.keyCode == SWT.ESC || event.character == SWT.ESC)
+                && event.widget instanceof Control target
+                && ContentAssistPopupSync.leaveStalePopupForTest(assistant, viewer, target))
+            {
+                event.doit = false;
+                event.type = SWT.None;
+                return;
+            }
             if (!isCtrlSpaceKeyEvent(event))
                 return;
             StyledText text = viewer.getTextWidget() instanceof StyledText st ? st : null;
             if (!isOwnWidgetFocused(text))
                 return;
+            ContentAssistPopupSync.closeStalePopupBeforeShow(assistant);
             SmartContentAssistProcessor.markCtrlSpaceInvocation();
             // Признак ручного вызова живёт ровно один такт обработки клавиши: штатная
             // команда Ctrl+Space выполняется в том же dispatch, а её postExecute снимает
