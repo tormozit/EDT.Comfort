@@ -7,6 +7,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
@@ -22,6 +23,7 @@ import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.IProgressMonitor;
+import org.eclipse.core.runtime.OperationCanceledException;
 import org.eclipse.core.runtime.Path;
 import org.eclipse.core.runtime.jobs.IJobChangeEvent;
 import org.eclipse.core.runtime.jobs.Job;
@@ -108,6 +110,11 @@ import com.e1c.g5.dt.core.api.naming.INamingService;
 public final class BslXtextDocumentHook implements IStartup
 {
     private static final String TYPE_MODEL_LOG = "bsl-type-model-1177"; //$NON-NLS-1$
+    private static final Set<TypeModelFailureSite> LOGGED_TYPE_MODEL_FAILURES = ConcurrentHashMap.newKeySet();
+
+    private record TypeModelFailureSite(Class<?> type, List<StackTraceElement> origin)
+    {
+    }
 
     private static final class GlobalExportDiagnostics
     {
@@ -322,25 +329,37 @@ public final class BslXtextDocumentHook implements IStartup
             if (failure == null)
                 Global.tempLog(TYPE_MODEL_LOG, line.toString());
             else
-                Global.tempLogException(TYPE_MODEL_LOG, line.toString(), failure);
+                logTypeModelFailure(line.toString(), failure);
         }
         catch (RuntimeException | LinkageError error)
         {
-            Global.tempLogException(TYPE_MODEL_LOG, phase + " diagnostic failed", error); //$NON-NLS-1$
+            logTypeModelFailure(phase + " diagnostic failed", error); //$NON-NLS-1$
         }
+    }
+
+    private static void logTypeModelFailure(String event, Throwable failure)
+    {
+        String header = event + " error=" + failure; //$NON-NLS-1$
+        if (!(failure instanceof OperationCanceledException))
+        {
+            var stack = failure.getStackTrace();
+            // Сохраняем путь от исключения до места вызова плагина, общий для повторов на разных модулях.
+            var origin = new TypeModelFailureSite(failure.getClass(),
+                List.of(Arrays.copyOf(stack, Math.min(stack.length, 16))));
+            if (LOGGED_TYPE_MODEL_FAILURES.add(origin))
+            {
+                Global.tempLogException(TYPE_MODEL_LOG, header, failure);
+                return;
+            }
+        }
+        Global.tempLog(TYPE_MODEL_LOG, header);
     }
 
     private static void logResourceTypeModel(Object[] event)
     {
         if (!(event[0] instanceof String phase) || !(event[1] instanceof BslResource resource))
             return;
-        Object detail = event[2];
-        String context = null;
-        if ("validation.context".equals(phase)) //$NON-NLS-1$
-            context = "attached=" + (detail != null); //$NON-NLS-1$
-        else if (!(detail instanceof Throwable))
-            context = "cancelled=" + (detail instanceof CancelIndicator indicator && indicator.isCanceled()); //$NON-NLS-1$
-        logTypeModel(null, resource, phase, context, false, detail instanceof Throwable error ? error : null);
+        logTypeModel(null, resource, phase, null, false, event[2] instanceof Throwable error ? error : null);
     }
 
     private static void logUnpersistableReference(Object[] event)

@@ -1351,20 +1351,13 @@ public final class Activator
                             };
                         }
                         boolean update = RESOURCE.equals(target) && "update".equals(name) && "(IILjava/lang/String;)V".equals(desc);
-                        boolean batchLink = RESOURCE.equals(target) && "linkBatched".equals(name)
-                            && "(Lorg/eclipse/xtext/util/CancelIndicator;)V".equals(desc);
                         boolean resolve = RESOURCE.equals(target) && "doResolveCrossReferences".equals(name)
                             && "(Lorg/eclipse/xtext/util/CancelIndicator;Lcom/_1c/g5/v8/bm/integration/IBmModel;)V".equals(desc);
-                        boolean validationContext = RESOURCE.equals(target) && "setContextHolder".equals(name)
-                            && ("(L" + HOLDER + ";)V").equals(desc);
                         boolean prepareDeep = deepAnalysis && "collectAndSaveDescriptions".equals(name)
                             && ("(Lorg/eclipse/emf/ecore/resource/Resource;"
                                 + "Lorg/eclipse/xtext/builder/resourceloader/IResourceLoader$LoadOperation;"
                                 + "Lorg/eclipse/xtext/resource/IResourceDescription$Manager;"
                                 + "Lorg/eclipse/xtext/util/CancelIndicator;Z)Ljava/lang/Runnable;").equals(desc);
-                        boolean validateDeep = deepAnalysis && "performXtextResourceValidation".equals(name)
-                            && ("(Lorg/eclipse/xtext/resource/XtextResource;Lorg/eclipse/core/runtime/IProgressMonitor;"
-                                + "Lorg/eclipse/xtext/util/CancelIndicator;Ljava/util/Map;)V").equals(desc);
                         boolean work = WORK.equals(target) && "exec".equals(name)
                             && desc.startsWith("(Lorg/eclipse/xtext/resource/XtextResource;Lorg/eclipse/xtext/util/CancelIndicator;)");
                         boolean diagnostic = DIAGNOSTICIAN.equals(target) && "doValidateContents".equals(name);
@@ -1372,7 +1365,7 @@ public final class Activator
                         boolean executor = EXECUTOR.equals(target) && "runLanguageChecks".equals(name);
                         boolean publication = VALIDATOR.equals(target) && "notifyListeners".equals(name);
                         if (mv == null || !(update || work || diagnostic || issues || executor || publication
-                            || batchLink || resolve || validationContext || prepareDeep || validateDeep))
+                            || resolve || prepareDeep))
                             return mv;
                         return new MethodVisitor(Opcodes.ASM9, mv)
                         {
@@ -1404,10 +1397,6 @@ public final class Activator
                             {
                                 super.visitCode();
                                 if (issues) { issues("issuesBegin"); sites[3]++; }
-                                if (batchLink) { resourceTypeModel("link.begin", 0, 1); sites[1]++; }
-                                if (resolve) { resourceTypeModel("resolve.begin", 0, 1); sites[2]++; }
-                                if (prepareDeep) { resourceTypeModel("deep.prepare.begin", 1, 4); sites[1]++; }
-                                if (validateDeep) { resourceTypeModel("deep.validate.begin", 1, 3); sites[2]++; }
                                 if (executor)
                                 {
                                     callback(this, "moduleTypeModel", "Consumer");
@@ -1606,17 +1595,6 @@ public final class Activator
 
                             @Override public void visitInsn(int opcode)
                             {
-                                if (opcode == Opcodes.RETURN)
-                                {
-                                    if (batchLink) { resourceTypeModel("link.end", 0, 1); sites[1]++; }
-                                    if (resolve) { resourceTypeModel("resolve.end", 0, 1); sites[2]++; }
-                                    if (validationContext) { resourceTypeModel("validation.context", 0, 1); sites[3]++; }
-                                }
-                                if (prepareDeep && opcode == Opcodes.ARETURN)
-                                {
-                                    resourceTypeModel("deep.prepare.end", 1, 4);
-                                    sites[1]++;
-                                }
                                 if (issues && opcode == Opcodes.ARETURN)
                                 {
                                     issues("issuesEnd");
@@ -1634,7 +1612,7 @@ public final class Activator
                     }
                 }, 0);
                 boolean complete = provider ? sites[0] == 1
-                    : deepAnalysis ? sites[1] == 3 && sites[2] == 1 && sites[4] == 1
+                    : deepAnalysis ? sites[4] == 1
                     : VALIDATOR.equals(target) ? sites[0] == 2
                     : EXECUTOR.equals(target) ? sites[0] == 2
                     : RESOURCE.equals(target) ? sites[0] == 1
@@ -8537,7 +8515,10 @@ public final class Activator
         private static final String PAGE = "com._1c.g5.v8.dt.internal.bsl.ui.documentation.page.PageUtil"; //$NON-NLS-1$
         private static final String RETURN_MEMO = "returnMemo"; //$NON-NLS-1$
         private static final String FORM_LINK_CONTEXT = "formLinkContext"; //$NON-NLS-1$
+        private static final String VALUE_TABLE_ROW_AVAILABLE = "valueTableRowAvailable"; //$NON-NLS-1$
         private static final String CONTEXT_DEF = "com/_1c/g5/v8/dt/mcore/ContextDef"; //$NON-NLS-1$
+        private static final String VALUE_TABLE_DESCRIPTOR = "(Lcom/_1c/g5/v8/dt/mcore/Type;" //$NON-NLS-1$
+            + "Lorg/eclipse/emf/ecore/EObject;Lorg/eclipse/xtext/scoping/IScope;)Lcom/_1c/g5/v8/dt/mcore/Type;"; //$NON-NLS-1$
         /** Закрытый {@code computeReturnTypes} с множеством посещённых: вход запоминания типов возврата. */
         private static final String RETURN_TYPES_DESCRIPTOR = "(Lorg/eclipse/xtext/scoping/IScope;" //$NON-NLS-1$
             + "Lorg/eclipse/xtext/scoping/IScopeProvider;Lorg/eclipse/xtext/naming/IQualifiedNameConverter;" //$NON-NLS-1$
@@ -8552,6 +8533,8 @@ public final class Activator
                 System.getProperties().putIfAbsent(PREFIX + operation, (Function<Object[], Object>) args -> args[0]);
             // null — штатный расчёт; основной бандл подставляет запомненный результат.
             System.getProperties().putIfAbsent(PREFIX + RETURN_MEMO, (Function<Object[], Object>) args -> null);
+            System.getProperties().putIfAbsent(PREFIX + VALUE_TABLE_ROW_AVAILABLE,
+                (BiPredicate<Object, Object>) (source, scope) -> true);
             context.registerService(WeavingHook.class, new FormDataWeaving(), null);
             System.getProperties().put(PREFIX + "early", Boolean.TRUE); //$NON-NLS-1$
         }
@@ -8593,6 +8576,29 @@ public final class Activator
                     String signature, String[] exceptions)
                 {
                     MethodVisitor visitor = super.visitMethod(access, name, descriptor, signature, exceptions);
+                    if (visitor != null && COMMENT.equals(className) && "processValueTableType".equals(name) //$NON-NLS-1$
+                        && VALUE_TABLE_DESCRIPTOR.equals(descriptor) && (access & Opcodes.ACC_STATIC) == 0)
+                    {
+                        touched.set(true);
+                        return new MethodVisitor(Opcodes.ASM9, visitor)
+                        {
+                            @Override public void visitCode()
+                            {
+                                super.visitCode();
+                                var available = new Label();
+                                EarlyWeaving.emitGetProperty(mv, PREFIX + VALUE_TABLE_ROW_AVAILABLE, "java/util/function/BiPredicate"); //$NON-NLS-1$
+                                mv.visitVarInsn(Opcodes.ALOAD, 2);
+                                mv.visitVarInsn(Opcodes.ALOAD, 3);
+                                mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiPredicate", "test", //$NON-NLS-1$ //$NON-NLS-2$
+                                    "(Ljava/lang/Object;Ljava/lang/Object;)Z", true); //$NON-NLS-1$
+                                mv.visitJumpInsn(Opcodes.IFNE, available);
+                                mv.visitVarInsn(Opcodes.ALOAD, 1);
+                                mv.visitInsn(Opcodes.ARETURN);
+                                mv.visitLabel(available);
+                                mv.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+                            }
+                        };
+                    }
                     if (visitor != null && COMMENT.equals(className) && "computeReturnTypes".equals(name) //$NON-NLS-1$
                         && RETURN_TYPES_DESCRIPTOR.equals(descriptor) && (access & Opcodes.ACC_STATIC) == 0)
                     {

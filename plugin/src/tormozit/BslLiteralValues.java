@@ -2855,6 +2855,44 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             return false;
         }
 
+        /** Второй аргумент выбирает колонки из тех же метаданных, из которых строится результат. */
+        private boolean unloadColumnsArgument(Call call)
+        {
+            CallTarget target = pass.callTargets.get(resource).get(call.target);
+            Type owner = EcoreUtil2.getContainerOfType(target.feature(), Type.class);
+            List<Property> columns = BslInvocationTypeRules.unloadSourceColumns(owner);
+            if (columns == null)
+                return false;
+            if (columns.isEmpty() && hasTabularSection(call.sourceTypes))
+                return false;
+            branch("unloadColumnsArgument"); //$NON-NLS-1$
+            addUnloadColumns(columns);
+            for (TypeItem item : call.sourceTypes)
+            {
+                Type receiver = resolve(item);
+                if (receiver == owner)
+                    continue;
+                List<Property> extra = BslInvocationTypeRules.unloadSourceColumns(receiver);
+                if (extra != null)
+                    addUnloadColumns(extra);
+            }
+            List<String> receivers = typeNames(call.sourceTypes);
+            full = !values.isEmpty() && !receivers.isEmpty() && receivers.size() == call.sourceTypes.size()
+                && receivers.stream().allMatch(call.context::equals);
+            Global.tempLog("unload-columns-argument", "validation=" + validation + " context=" + call.context //$NON-NLS-1$
+                + " receivers=" + receivers + " full=" + full + " columns=" + values.values()); //$NON-NLS-1$
+            return true;
+        }
+
+        private void addUnloadColumns(List<Property> columns)
+        {
+            for (Property column : columns)
+            {
+                add(dualName(column));
+                rememberProperty(column);
+            }
+        }
+
         /** Метод модуля, вызываемый в {@code invocation}; иначе {@code null}. Разбор вызовов общий с {@link #describe}. */
         private Method calleeOf(Invocation invocation)
         {
@@ -3016,6 +3054,9 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 full = false;
                 return;
             }
+            if (call.index == 1 && in(method, "Выгрузить", "Unload") && in(parameter, "Колонки", "Columns") //$NON-NLS-1$
+                && unloadColumnsArgument(call))
+                return;
             // Таблица.Индексы.Добавить("Колонки"): колонки берём у самой таблицы.
             if (call.index == 0 && in(method, "Добавить", "Add") //$NON-NLS-1$ //$NON-NLS-2$
                 && call.source instanceof DynamicFeatureAccess indexes
@@ -3034,7 +3075,11 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 else
                     addAll(composition.names());
                 // Колонка с неизвестным именем (Колонки.Добавить(Колонка.Имя)) EDT в тип не заносит — набор неполный.
-                if (!composition.complete() || hasColumnAddWithUnknownName(call))
+                boolean unknownAdd = !composition.complete() || hasColumnAddWithUnknownName(call);
+                Global.tempLog("literal-column-composition", "validation=" + validation + " method=" + method //$NON-NLS-1$
+                    + " position=" + position + " type=" + typeNames(objectTypes) + " unknownAdd=" + unknownAdd //$NON-NLS-1$
+                    + " incompleteProperties=" + incompleteProperties + " columns=" + values.values()); //$NON-NLS-1$
+                if (unknownAdd)
                 {
                     incompleteColumns = true;
                     full = false;
@@ -3116,6 +3161,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             {
                 // Имена форм даёт EDT.
             }
+
             else if (mdOfTypes(objectTypes) != null)
             {
                 MdObject md = mdOfTypes(objectTypes);

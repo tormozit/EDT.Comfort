@@ -64,14 +64,21 @@ import com._1c.g5.v8.dt.ql.DerivedTypeComputerForDbViewQuery;
 import com._1c.g5.v8.dt.ql.model.CommonExpression;
 import com._1c.g5.v8.dt.ql.model.DbViewDescriptionTempTable;
 import com._1c.g5.v8.dt.ql.model.DbViewFieldFieldDefFromQuery;
+import com._1c.g5.v8.dt.ql.model.DbViewFromQuery;
 import com._1c.g5.v8.dt.ql.model.DbViewOuterParamTable;
+import com._1c.g5.v8.dt.ql.model.MultiPartCommonExpression;
+import com._1c.g5.v8.dt.ql.model.NestedTableExpression;
 import com._1c.g5.v8.dt.ql.model.QlFactory;
 import com._1c.g5.v8.dt.ql.model.QlPackage;
 import com._1c.g5.v8.dt.ql.model.QuerySchema;
+import com._1c.g5.v8.dt.ql.model.QuerySchemaNestedQuery;
 import com._1c.g5.v8.dt.ql.model.QuerySchemaOperator;
 import com._1c.g5.v8.dt.ql.model.QuerySchemaSelectQuery;
+import com._1c.g5.v8.dt.ql.model.QuerySchemaTable;
+import com._1c.g5.v8.dt.ql.model.QuerySchemaTableParameter;
 import com._1c.g5.v8.dt.ql.model.QuerySchemaTempTableDescription;
 import com._1c.g5.v8.dt.ql.model.SinglePartCommonExpression;
+import com._1c.g5.v8.dt.ql.model.SinglePartQuerySchemaTable;
 import com._1c.g5.v8.dt.ql.model.UnresolvedDbView;
 import com._1c.g5.v8.dt.ql.typesystem.IDynamicDbViewFieldComputer;
 
@@ -86,8 +93,7 @@ import com._1c.g5.v8.dt.ql.typesystem.IDynamicDbViewFieldComputer;
  * ({@link DbViewDescriptionTempTable}), а {@code ИЗ &Имя} — таблицей-параметром ({@link DbViewOuterParamTable});
  * обе без полей, поле создаётся без типа при первом обращении. {@link #enrich} заполняет их колонками с типами,
  * как ИР делает метаданными источника, — это видят автодополнение, проверка, типы результата и конструктор.
- * Для таблицы-параметра дополнительно связывает голые имена полей ({@code ВЫБРАТЬ Поле}, не {@code Т.Поле}):
- * в таком пакете других источников нет, линкер EDT их не решает.
+ * Связывает имена полей без префикса с единственным источником выборки, когда EDT оставила поле неразрешённым.
  */
 public final class BslTempTableSessions
 {
@@ -194,6 +200,30 @@ public final class BslTempTableSessions
         }
     }
 
+    /** Привязка, которую можно заменить при смене сеанса в той же модели запроса. */
+    private static final class BareFieldBinding extends AdapterImpl
+    {
+        final DbViewElement original;
+        final DbViewFieldDef field;
+
+        BareFieldBinding(DbViewElement original, DbViewFieldDef field)
+        {
+            this.original = original;
+            this.field = field;
+        }
+
+        @Override
+        public boolean isAdapterForType(Object type)
+        {
+            return type == BareFieldBinding.class;
+        }
+    }
+
+    private record SourceFields(List<? extends DbViewElement> fields, DbViewDescriptionTempTable dynamicTable)
+    {
+        static final SourceFields EMPTY = new SourceFields(List.of(), null);
+    }
+
     /**
      * Колонки и типы внешним временным таблицам и таблицам-параметрам ресурса запроса — замена метаданных
      * источника {@code ВременнаяТаблица} ИР. Повторный вызов с другим сеансом снимает прежнее заполнение.
@@ -201,17 +231,24 @@ public final class BslTempTableSessions
     static void enrich(Resource resource, Session session)
     {
         if (resource != null && session != null)
-            enrich(resource.getAllContents(), session);
+            enrich(resource.getAllContents(), session, false);
+    }
+
+    /** При проверке можно запросить у EDT расчёт полей, зависящих от параметров источника. */
+    static void enrichForValidation(Resource resource, Session session)
+    {
+        if (resource != null && session != null)
+            enrich(resource.getAllContents(), session, true);
     }
 
     /** То же для схемы вне ресурса (рабочая копия конструктора). */
     static void enrich(EObject root, Session session)
     {
         if (root != null && session != null)
-            enrich(root.eResource() != null ? root.eResource().getAllContents() : root.eAllContents(), session);
+            enrich(root.eResource() != null ? root.eResource().getAllContents() : root.eAllContents(), session, false);
     }
 
-    private static void enrich(java.util.Iterator<? extends EObject> contents, Session session)
+    private static void enrich(java.util.Iterator<? extends EObject> contents, Session session, boolean forValidation)
     {
         List<DbViewDescriptionTempTable> tables = new ArrayList<>();
         List<SinglePartCommonExpression> bareFields = new ArrayList<>();
@@ -223,97 +260,154 @@ public final class BslTempTableSessions
                 tables.add(table);
             else if (object instanceof SinglePartCommonExpression expression)
                 bareFields.add(expression);
-            else if (object instanceof QuerySchemaTempTableDescription description && description.getTable() != null
-                && description.getTable().getName() != null)
-                parameterByAlias.put(lower(description.getAlias()), lower(description.getTable().getName().substring(
-                    description.getTable().getName().startsWith("&") ? 1 : 0))); //$NON-NLS-1$
+            else if (object instanceof QuerySchemaTempTableDescription description)
+                parameterByAlias.put(lower(description.getAlias()), parameterName(description));
         }
         for (DbViewDescriptionTempTable table : tables)
         {
             Table source = table instanceof DbViewOuterParamTable
-                ? session.parameters().get(parameterByAlias.getOrDefault(lower(table.getName()), "")) //$NON-NLS-1$
+                ? session.parameters().get(table.getMdObject() instanceof QuerySchemaTempTableDescription description
+                    ? parameterName(description) : parameterByAlias.getOrDefault(lower(table.getName()), "")) //$NON-NLS-1$
                 : session.tables().get(lower(table.getName()));
             apply(table, source);
         }
-        // ИЗ &Параметр: линкер не связывает голые имена полей (только Таблица.Поле). После колонок — привязка.
-        List<DbViewOuterParamTable> parameters = new ArrayList<>();
-        for (DbViewDescriptionTempTable table : tables)
-            if (table instanceof DbViewOuterParamTable outer && hasKnownColumns(outer))
-                parameters.add(outer);
-        bindBareParameterFields(bareFields, parameters);
+        bindBareFields(bareFields, forValidation);
     }
 
-    /**
-     * Голое имя поля в пакете с таблицей-параметром: других источников в таком пакете нет, поэтому поле
-     * относится к ней. Линкер EDT к этому моменту уже записал {@link UnresolvedDbView}; {@code Таблица.Поле}
-     * решается через поля таблицы после {@link #apply}. Сбрасываем и {@code computeDbView}, иначе кэш
-     * Unresolved перекрывает новую привязку.
-     */
-    private static void bindBareParameterFields(List<SinglePartCommonExpression> expressions,
-        List<DbViewOuterParamTable> parameters)
+    private static String parameterName(QuerySchemaTempTableDescription description)
     {
-        if (parameters.isEmpty())
-            return;
+        String name = description.getTable() == null ? null : description.getTable().getName();
+        return lower(name != null && name.startsWith("&") ? name.substring(1) : name); //$NON-NLS-1$
+    }
+
+    private static void bindBareFields(List<SinglePartCommonExpression> expressions, boolean forValidation)
+    {
+        Map<QuerySchemaOperator, SourceFields> fieldsByOperator = new IdentityHashMap<>();
         for (SinglePartCommonExpression expression : expressions)
         {
             String name = expression.getContent();
-            if (name == null || name.isBlank())
+            if (name == null || name.isBlank() || expression.eContainer() instanceof MultiPartCommonExpression)
                 continue;
             DbViewElement current = expression.getItemDbView();
-            if (current != null && !(current instanceof UnresolvedDbView))
+            BareFieldBinding binding = (BareFieldBinding)EcoreUtil.getExistingAdapter(expression, BareFieldBinding.class);
+            boolean previouslyBound = binding != null && current == binding.field;
+            if (!previouslyBound && current != null && !(current instanceof UnresolvedDbView))
                 continue;
-            QuerySchemaOperator operator = EcoreUtil2.getContainerOfType(expression, QuerySchemaOperator.class);
-            if (operator == null)
+            QuerySchemaOperator operator = fieldOperator(expression);
+            SourceFields source = operator == null ? SourceFields.EMPTY
+                : fieldsByOperator.computeIfAbsent(operator, key -> soleSourceFields(key, forValidation));
+            DbViewFieldDef field = fieldByName(source, name);
+            if (source != SourceFields.EMPTY)
+                Global.tempLog("query-bare-fields", "resource=" + expression.eResource() + " field=" + name //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    + " bound=" + (field != null) + " dynamicSource=" + (source.dynamicTable() != null)); //$NON-NLS-1$ //$NON-NLS-2$
+            if (previouslyBound && current == field)
                 continue;
-            DbViewFieldDef field = parameterField(operator, name, parameters);
-            if (field == null)
-                continue;
-            boolean deliver = expression.eDeliver();
-            expression.eSetDeliver(false);
-            try
-            {
-                expression.setItemDbView(field);
-                expression.setComputeDbView(null);
-            }
-            finally
-            {
-                expression.eSetDeliver(deliver);
-            }
+            DbViewElement original = previouslyBound ? binding.original : current;
+            if (binding != null)
+                expression.eAdapters().remove(binding);
+            if (field != null)
+                expression.eAdapters().add(new BareFieldBinding(original, field));
+            if (previouslyBound || field != null)
+                setFieldBinding(expression, field != null ? field : original);
         }
     }
 
-    /**
-     * Колонка таблицы-параметра текущего пакета. Пакет узнаём по псевдонимам {@code ИЗ &П КАК Псевдоним}
-     * и по спискам dbview оператора — штатный {@code getDbViewByFrom} для OuterParam бывает пуст.
-     */
-    private static DbViewFieldDef parameterField(QuerySchemaOperator operator, String name,
-        List<DbViewOuterParamTable> parameters)
+    private static QuerySchemaOperator fieldOperator(SinglePartCommonExpression expression)
     {
-        Set<String> aliases = new HashSet<>();
-        for (DbViewDef view : operator.getDbViewByFrom())
-            if (view instanceof DbViewOuterParamTable table && table.getName() != null)
-                aliases.add(lower(table.getName()));
-        for (DbViewDescriptionTempTable table : operator.getDescriptionTempTable())
-            if (table instanceof DbViewOuterParamTable && table.getName() != null)
-                aliases.add(lower(table.getName()));
-        for (var source : operator.getSources())
+        for (EObject container = expression.eContainer(); container != null; container = container.eContainer())
         {
-            if (source.getSource() instanceof QuerySchemaTempTableDescription description
-                && description.getAlias() != null && !description.getAlias().isBlank())
-                aliases.add(lower(description.getAlias()));
-        }
-        if (aliases.isEmpty())
-            return null;
-        for (DbViewOuterParamTable table : parameters)
-        {
-            if (table.getName() == null || !aliases.contains(lower(table.getName())))
-                continue;
-            for (DbViewFieldDef field : table.getFields())
-                if ((name.equalsIgnoreCase(field.getName()) || name.equalsIgnoreCase(field.getNameRu()))
-                    && !isUnknownField(field))
-                    return field;
+            if (container instanceof QuerySchemaOperator operator)
+                return operator;
+            if (container instanceof NestedTableExpression || container instanceof QuerySchemaTableParameter)
+                return null;
         }
         return null;
+    }
+
+    private static SourceFields soleSourceFields(QuerySchemaOperator operator, boolean forValidation)
+    {
+        if (operator.getSources().size() != 1)
+            return SourceFields.EMPTY;
+        var source = operator.getSources().get(0);
+        if (!source.getJoins().isEmpty() || source.getSource() == null)
+            return SourceFields.EMPTY;
+        var syntax = source.getSource();
+        if (syntax instanceof QuerySchemaTable queryTable && queryTable.getTable() != null)
+        {
+            var reference = queryTable.getTable();
+            // EDT хранит описание внешней ВТ в операторе под исходным именем, даже при наличии псевдонима.
+            if (reference instanceof SinglePartQuerySchemaTable && reference.getTableName() != null)
+                for (DbViewDescriptionTempTable table : operator.getDescriptionTempTable())
+                    if (!(table instanceof DbViewOuterParamTable) && reference.getTableName().equalsIgnoreCase(table.getName()))
+                        return temporaryFields(table);
+            if (forValidation && reference.eResource() instanceof XtextResource resource)
+            {
+                // Штатный расчёт учитывает состав колонок виртуальной таблицы с этими параметрами.
+                var computer = resource.getResourceServiceProvider().get(IDynamicDbViewFieldComputer.class);
+                if (computer != null)
+                    return new SourceFields(computer.computeFieldsBySemanticObject(reference), null);
+            }
+            DbViewElement table = reference.getComputeDbView();
+            if (table == null)
+                table = reference.getTableDbView();
+            if (table instanceof com._1c.g5.v8.dt.metadata.dbview.Table columns && !columns.eIsProxy())
+                return new SourceFields(table instanceof DbViewFromQuery from ? from.getActualFields() : columns.getFields(), null);
+        }
+        if (syntax instanceof QuerySchemaNestedQuery nested && nested.getQuery() != null
+            && nested.getQuery().getDbViewByThis() != null)
+            return new SourceFields(nested.getQuery().getDbViewByThis().getActualFields(), null);
+        if (syntax instanceof QuerySchemaTempTableDescription)
+            for (var views : List.of(operator.getDbViewByFrom(), operator.getDescriptionTempTable()))
+                for (DbViewDef view : views)
+                    if (view instanceof DbViewOuterParamTable parameter
+                        && (view.getMdObject() == syntax || lower(view.getName()).equals(lower(syntax.getAlias()))))
+                        return temporaryFields(parameter);
+        Global.tempLog("query-bare-fields", "resource=" + operator.eResource() + " source=" + syntax.eClass().getName() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            + " alias=" + syntax.getAlias() + " columns unavailable"); //$NON-NLS-1$ //$NON-NLS-2$
+        return SourceFields.EMPTY;
+    }
+
+    private static SourceFields temporaryFields(DbViewDescriptionTempTable table)
+    {
+        return new SourceFields(table.getFields(), hasKnownColumns(table) ? null : table);
+    }
+
+    private static DbViewFieldDef fieldByName(SourceFields source, String name)
+    {
+        for (DbViewElement candidate : source.fields())
+            if (candidate instanceof DbViewFieldDef field && !field.eIsProxy()
+                && (name.equalsIgnoreCase(field.getName()) || name.equalsIgnoreCase(field.getNameRu()))
+                && !isUnknownField(field))
+                return field;
+        DbViewDescriptionTempTable table = source.dynamicTable();
+        if (table == null)
+            return null;
+        // Как при обращении Таблица.Поле, EDT может представить поле внешнего источника без сведений о его типе.
+        boolean deliver = table.eDeliver();
+        table.eSetDeliver(false);
+        try
+        {
+            return addField(table, name, McoreFactory.eINSTANCE.createTypeDescription());
+        }
+        finally
+        {
+            table.eSetDeliver(deliver);
+        }
+    }
+
+    private static void setFieldBinding(SinglePartCommonExpression expression, DbViewElement field)
+    {
+        boolean deliver = expression.eDeliver();
+        expression.eSetDeliver(false);
+        try
+        {
+            expression.setItemDbView(field);
+            expression.setComputeDbView(null);
+        }
+        finally
+        {
+            expression.eSetDeliver(deliver);
+        }
     }
 
     /** Одна таблица (поле которой показывается); повтор с тем же сеансом модель не трогает. */
@@ -370,12 +464,7 @@ public final class BslTempTableSessions
                 }
                 else
                 {
-                    DbViewFieldFieldDefFromQuery field = QlFactory.eINSTANCE.createDbViewFieldFieldDefFromQuery();
-                    field.setName(column.name());
-                    field.setNameRu(column.name());
-                    field.setType(type);
-                    field.eAdapters().add(new OwnField(true));
-                    table.getFields().add(field);
+                    addField(table, column.name(), type).eAdapters().add(new OwnField(true));
                 }
             }
             table.eAdapters().add(new Applied(fingerprint, source));
@@ -384,6 +473,16 @@ public final class BslTempTableSessions
         {
             table.eSetDeliver(deliver);
         }
+    }
+
+    private static DbViewFieldDef addField(DbViewDescriptionTempTable table, String name, TypeDescription type)
+    {
+        DbViewFieldFieldDefFromQuery field = QlFactory.eINSTANCE.createDbViewFieldFieldDefFromQuery();
+        field.setName(name);
+        field.setNameRu(name);
+        field.setType(type);
+        table.getFields().add(field);
+        return field;
     }
 
     /**

@@ -137,6 +137,9 @@ public final class BslDocCommentTypeMerge
                     + " typeIdentity=" + Integer.toHexString(System.identityHashCode(formType))); //$NON-NLS-1$
                 return args[0];
             });
+        System.getProperties().put("tormozit.formData.valueTableRowAvailable", //$NON-NLS-1$
+            (java.util.function.BiPredicate<Object, Object>) (source, scope) ->
+                canComputeDocumentedValueTable((EObject)source, (IScope)scope));
         BslMethodParameterTypes.installReturnTypesMemo();
 
         Object prev = System.getProperties().get(BslDocCommentDescriptionFix.PROP_AFTER_PARSE);
@@ -1055,9 +1058,14 @@ public final class BslDocCommentTypeMerge
     /** Расчёт таблицы помещает копию строки в containment, где BM запрещает неразрешённые ссылки. */
     public static boolean canComputeDocumentedValueTable(EObject context, IScope typeScope)
     {
-        var description = typeScope.getSingleElement(QualifiedName.create("ValueTableRow")); //$NON-NLS-1$
+        var description = typeScope == null ? null : typeScope.getSingleElement(QualifiedName.create("ValueTableRow")); //$NON-NLS-1$
         EObject row = description == null ? null : EcoreUtil.resolve(description.getEObjectOrProxy(), context);
-        return row instanceof Type && !row.eIsProxy();
+        boolean available = row instanceof Type && !row.eIsProxy();
+        var resource = context == null ? null : context.eResource();
+        Global.tempLog("bsl-type-model-1177", "value-table.row resource=" //$NON-NLS-1$ //$NON-NLS-2$
+            + (resource == null ? null : resource.getURI()) + " instance=" + System.identityHashCode(resource) //$NON-NLS-1$
+            + " available=" + available + " described=" + (description != null)); //$NON-NLS-1$ //$NON-NLS-2$
+        return available;
     }
 
     public static void logStrictComputedTypes(List<?> types, Object check, EObject object, Environments environments)

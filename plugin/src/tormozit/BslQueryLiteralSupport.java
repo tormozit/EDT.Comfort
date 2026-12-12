@@ -1824,12 +1824,21 @@ final class BslQueryLiteralSupport
      */
     private static void prepareHidden(QlEditor editor, String query, BslTempTableSessions.Session session)
     {
+        prepareHidden(editor, query, session, false);
+    }
+
+    private static void prepareHidden(QlEditor editor, String query, BslTempTableSessions.Session session,
+        boolean forValidation)
+    {
         EmbeddedEditor embedded = editor.getEmbeddedQlEditor();
         if (!query.equals(embedded.getDocument().get()))
             editor.setFullText(query);
         embedded.getDocument().readOnly(resource ->
         {
-            BslTempTableSessions.enrich(resource, session);
+            if (forValidation)
+                BslTempTableSessions.enrichForValidation(resource, session);
+            else
+                BslTempTableSessions.enrich(resource, session);
             return null;
         });
     }
@@ -4496,7 +4505,7 @@ final class BslQueryLiteralSupport
             {
                 return null;
             }
-            BslTempTableSessions.enrich(resource, pending.session());
+            BslTempTableSessions.enrichForValidation(resource, pending.session());
             if (resource instanceof com._1c.g5.v8.dt.ql.dcs.resource.QlDcsResource dcs)
                 dcs.addOptions(DCS_VALIDATION_MODE_OPTION, Boolean.FALSE);
             List<Issue> nativeIssues = resource.getResourceServiceProvider().getResourceValidator()
@@ -4668,7 +4677,7 @@ final class BslQueryLiteralSupport
         {
             QlEditor editor = hiddenEditor(project);
             EmbeddedEditor embedded = editor.getEmbeddedQlEditor();
-            prepareHidden(editor, query, tempTables);
+            prepareHidden(editor, query, tempTables, true);
             return embedded.getDocument().readOnly(resource ->
             {
                 if (resource == null)

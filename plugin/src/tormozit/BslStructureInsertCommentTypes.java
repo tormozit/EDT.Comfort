@@ -6425,6 +6425,9 @@ public final class BslStructureInsertCommentTypes
                 add(inferred, members(owners, access.getName(), call, true, environments));
             }
             List<TypeItem> nativeResult = nativeTypes(call, environments, provided);
+            // Берём допустимые колонки из вычислителя выгрузки, сохраняя полноту найденного списка.
+            if (nativeResult.stream().anyMatch(BslInvocationTypeRules::hasCompleteUnloadColumns))
+                return nativeResult;
             List<TypeItem> computed = owners.isEmpty() ? null
                 : BslInvocationTypeRules.interactiveCollectionAdd(call, owners, inferred, nativeResult);
             if (computed != null)
@@ -7696,7 +7699,6 @@ public final class BslStructureInsertCommentTypes
         @Override
         public void installTypeSystem(Module module, CancelIndicator cancelIndicator)
         {
-            BslXtextDocumentHook.logTypeModel(module, "install.begin", null, false, null); //$NON-NLS-1$
             // Сохранение редакторов при закрытии запускает AutoBuildJob без отмены.
             // Отменяем и штатный первый проход, а не только своё дополнение к нему.
             CancelIndicator shutdownAware = () -> isCanceled(cancelIndicator) || isWorkbenchClosing();
@@ -7737,13 +7739,6 @@ public final class BslStructureInsertCommentTypes
                 BslXtextDocumentHook.logTypeModel(module, "install.end", "complete=" + complete //$NON-NLS-1$ //$NON-NLS-2$
                     + " cancelled=" + cancelled, false, failure); //$NON-NLS-1$
             }
-        }
-
-        @Override
-        public void discardTypeSystem(BslResource resource, Module module)
-        {
-            BslXtextDocumentHook.logTypeModel(module, "discard", null, false, null); //$NON-NLS-1$
-            super.discardTypeSystem(resource, module);
         }
 
         /**
@@ -8275,25 +8270,15 @@ public final class BslStructureInsertCommentTypes
          */
         private void stockInstall(Module module, CancelIndicator cancelIndicator)
         {
-            BslXtextDocumentHook.logTypeModel(module, "native.begin", null, false, null); //$NON-NLS-1$
             java.util.Map<EObject, List<?>> previous = BslDocCommentComputedTypes.captureCalleeReturns(module);
-            Throwable failure = null;
             try
             {
                 resetPartialMethodStates(module, cancelIndicator);
                 super.installTypeSystem(module, cancelIndicator);
             }
-            catch (RuntimeException | Error error)
-            {
-                failure = error;
-                throw error;
-            }
             finally
             {
                 BslDocCommentComputedTypes.releaseCalleeReturns(previous);
-                boolean cancelled = failure == null ? isCanceled(cancelIndicator)
-                    : failure instanceof org.eclipse.core.runtime.OperationCanceledException;
-                BslXtextDocumentHook.logTypeModel(module, "native.end", "cancelled=" + cancelled, false, failure); //$NON-NLS-1$ //$NON-NLS-2$
             }
         }
 
