@@ -21,7 +21,9 @@ import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.Path;
+import org.eclipse.core.runtime.jobs.IJobChangeEvent;
 import org.eclipse.core.runtime.jobs.Job;
+import org.eclipse.core.runtime.jobs.JobChangeAdapter;
 import org.eclipse.emf.common.notify.impl.AdapterImpl;
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
@@ -33,6 +35,7 @@ import org.eclipse.xtext.nodemodel.ICompositeNode;
 import org.eclipse.xtext.nodemodel.INode;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.parser.IParseResult;
+import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import org.eclipse.xtext.ui.editor.model.XtextDocument;
 import org.eclipse.xtext.util.CancelIndicator;
 import org.eclipse.xtext.validation.Issue;
@@ -173,10 +176,138 @@ public final class BslXtextDocumentHook implements IStartup
         private static final java.util.Map<IDocument, java.lang.ref.WeakReference<State>> DOCUMENT_STATES =
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
         private static final ThreadLocal<java.lang.ref.WeakReference<Session>> CHECK_SCOPE = new ThreadLocal<>();
-        /** Вход каждой языковой проверки: выход пишет длительность в тот же стек. */
-        private static final ThreadLocal<java.util.ArrayDeque<Long>> EXTENDED_CHECK_STARTS =
-            ThreadLocal.withInitial(java.util.ArrayDeque::new);
-        private static final String EXTENDED_CHECK_LOG = "extended-module-check"; //$NON-NLS-1$
+
+        /** Замер повторно используемого задания автопроверки редактора BSL. */
+        private static final class AutomaticValidationProbe extends JobChangeAdapter
+        {
+            private static final String LOG = "editor-module-validation"; //$NON-NLS-1$
+            private static final java.nio.file.Path DUMP = java.nio.file.Path.of(
+                "C:/VC/EDT.Comfort/.tmp/slow-derived-validation-stacks.txt"); //$NON-NLS-1$
+            private static final long DELAY_SECONDS = 30L;
+            private static final java.util.concurrent.ScheduledThreadPoolExecutor TIMER = createTimer();
+
+            private final Job job;
+            private final IXtextDocument document;
+            private long sequence;
+            private Run active;
+            private java.util.concurrent.ScheduledFuture<?> pending;
+
+            private record Run(long scheduledAt, String detail)
+            {
+                long elapsedMs()
+                {
+                    return (System.nanoTime() - scheduledAt) / 1_000_000L;
+                }
+            }
+
+            private AutomaticValidationProbe(Job job, IXtextDocument document)
+            {
+                this.job = job;
+                this.document = document;
+            }
+
+            private static java.util.concurrent.ScheduledThreadPoolExecutor createTimer()
+            {
+                var executor = new java.util.concurrent.ScheduledThreadPoolExecutor(1, action -> {
+                    Thread thread = new Thread(action, "Comfort: editor module validation diagnostics"); //$NON-NLS-1$
+                    thread.setDaemon(true);
+                    return thread;
+                });
+                executor.setRemoveOnCancelPolicy(true);
+                return executor;
+            }
+
+            private static void attach(Object source, Object candidate)
+            {
+                if (!(candidate instanceof Job job) || !(source instanceof IXtextDocument document))
+                    return;
+                try
+                {
+                    job.addJobChangeListener(new AutomaticValidationProbe(job, document));
+                }
+                catch (RuntimeException failure)
+                {
+                    Global.tempLog(LOG, "attach-error " + failure); //$NON-NLS-1$
+                }
+            }
+
+            @Override
+            public synchronized void scheduled(IJobChangeEvent event)
+            {
+                if (pending != null)
+                    pending.cancel(false);
+                String detail = " job=" + Integer.toHexString(System.identityHashCode(job)) //$NON-NLS-1$
+                    + " run=" + ++sequence + " module=" + document.getResourceURI(); //$NON-NLS-1$ //$NON-NLS-2$
+                Run run = new Run(System.nanoTime(), detail);
+                active = run;
+                Global.tempLog(LOG, "scheduled" + detail); //$NON-NLS-1$
+                pending = TIMER.schedule(() -> capture(run), DELAY_SECONDS, java.util.concurrent.TimeUnit.SECONDS);
+            }
+
+            @Override
+            public synchronized void running(IJobChangeEvent event)
+            {
+                if (active != null)
+                    Global.tempLog(LOG, "running" + active.detail() + " elapsedMs=" + active.elapsedMs() //$NON-NLS-1$ //$NON-NLS-2$
+                        + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$
+            }
+
+            @Override
+            public synchronized void done(IJobChangeEvent event)
+            {
+                if (active == null)
+                    return;
+                pending.cancel(false);
+                pending = null;
+                Global.tempLog(LOG, "done" + active.detail() + " elapsedMs=" + active.elapsedMs() //$NON-NLS-1$ //$NON-NLS-2$
+                    + " severity=" + event.getResult().getSeverity()); //$NON-NLS-1$
+                active = null;
+            }
+
+            private void capture(Run run)
+            {
+                String trigger;
+                synchronized (this)
+                {
+                    if (active != run || job.getState() == Job.NONE)
+                        return;
+                    trigger = run.detail() + " elapsedMs=" + run.elapsedMs() + " jobState=" + job.getState(); //$NON-NLS-1$ //$NON-NLS-2$
+                }
+                try
+                {
+                    var bean = java.lang.management.ManagementFactory.getThreadMXBean();
+                    var threads = bean.dumpAllThreads(bean.isObjectMonitorUsageSupported(),
+                        bean.isSynchronizerUsageSupported(), 64);
+                    StringBuilder dump = new StringBuilder(java.time.OffsetDateTime.now().toString()).append(trigger);
+                    for (var thread : threads)
+                    {
+                        dump.append("\r\n\r\n\"").append(thread.getThreadName()).append("\" id=") //$NON-NLS-1$ //$NON-NLS-2$
+                            .append(thread.getThreadId()).append(' ').append(thread.getThreadState())
+                            .append(" waitsFor=").append(thread.getLockInfo()) //$NON-NLS-1$
+                            .append(" ownerId=").append(thread.getLockOwnerId()); //$NON-NLS-1$
+                        for (var frame : thread.getStackTrace())
+                            dump.append("\r\n    at ").append(frame); //$NON-NLS-1$
+                        for (var monitor : thread.getLockedMonitors())
+                            dump.append("\r\n    holds ").append(monitor).append(" at ") //$NON-NLS-1$ //$NON-NLS-2$
+                                .append(monitor.getLockedStackFrame());
+                        for (var lock : thread.getLockedSynchronizers())
+                            dump.append("\r\n    holds ").append(lock); //$NON-NLS-1$
+                    }
+                    synchronized (this)
+                    {
+                        if (active != run || job.getState() == Job.NONE)
+                            return;
+                        java.nio.file.Files.createDirectories(DUMP.getParent());
+                        java.nio.file.Files.writeString(DUMP, dump.append("\r\n").toString()); //$NON-NLS-1$
+                        Global.tempLog(LOG, "stack-written" + trigger); //$NON-NLS-1$
+                    }
+                }
+                catch (Exception failure)
+                {
+                    Global.tempLog(LOG, "stack-error" + trigger + " error=" + failure); //$NON-NLS-1$ //$NON-NLS-2$
+                }
+            }
+        }
 
         /** На ресурсе, а не в глобальном кэше: старые AST и закрытые редакторы не удерживаются. */
         private static final class State extends AdapterImpl
@@ -250,6 +381,7 @@ public final class BslXtextDocumentHook implements IStartup
         static void install()
         {
             var properties = System.getProperties();
+            properties.put(PREFIX + "automaticJob", (BiConsumer<Object, Object>) AutomaticValidationProbe::attach);
             properties.put(PREFIX + "before", (java.util.function.Consumer<Object[]>) IncrementalEditorValidation::beforeUpdate);
             properties.put(PREFIX + "mark", (java.util.function.BiConsumer<Object, Object>) IncrementalEditorValidation::mark);
             properties.put(PREFIX + "filter", (java.util.function.BiFunction<Object, Object, Object>) IncrementalEditorValidation::filter);
@@ -278,7 +410,6 @@ public final class BslXtextDocumentHook implements IStartup
             {
                 if (!(event[1] instanceof Module module))
                     return;
-                logExtendedModuleCheck(event, module);
                 if (!(module.eResource() instanceof BslResource resource))
                     return;
                 State state = (State)EcoreUtil.getAdapter(resource.eAdapters(), State.class);
@@ -331,56 +462,6 @@ public final class BslXtextDocumentHook implements IStartup
                 }
                 return original;
             });
-        }
-
-        /**
-         * Каждая языковая проверка сегмента «Расширенная проверка модулей» (и её фаза 2):
-         * код, класс и объект — без порога, иначе долгий проход останется без строки.
-         */
-        private static void logExtendedModuleCheck(Object[] event, Module module)
-        {
-            try
-            {
-                java.util.ArrayDeque<Long> starts = EXTENDED_CHECK_STARTS.get();
-                if (Boolean.TRUE.equals(event[3]))
-                {
-                    starts.push(Long.valueOf(System.nanoTime()));
-                    Global.tempLog(EXTENDED_CHECK_LOG, "begin code=" + event[0] //$NON-NLS-1$
-                        + " check=" + checkType(event[2]) //$NON-NLS-1$
-                        + " object=" + checkTarget(module) //$NON-NLS-1$
-                        + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$
-                    return;
-                }
-                long ms = starts.isEmpty() ? -1L : (System.nanoTime() - starts.pop().longValue()) / 1_000_000L;
-                Global.tempLog(EXTENDED_CHECK_LOG, "end ms=" + ms //$NON-NLS-1$
-                    + " code=" + event[0] //$NON-NLS-1$
-                    + " check=" + checkType(event[2]) //$NON-NLS-1$
-                    + " object=" + checkTarget(module) //$NON-NLS-1$
-                    + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$
-            }
-            catch (RuntimeException error)
-            {
-                Global.tempLog(EXTENDED_CHECK_LOG, "log failed " + error); //$NON-NLS-1$
-            }
-        }
-
-        private static String checkType(Object check)
-        {
-            return check == null ? "null" : check.getClass().getName(); //$NON-NLS-1$
-        }
-
-        private static String checkTarget(Module module)
-        {
-            try
-            {
-                var resource = module.eResource();
-                String uri = resource == null ? "" : String.valueOf(resource.getURI()); //$NON-NLS-1$
-                return module.eClass().getName() + " " + uri; //$NON-NLS-1$
-            }
-            catch (RuntimeException error)
-            {
-                return module.getClass().getName();
-            }
         }
 
         private static State state(BslResource resource)

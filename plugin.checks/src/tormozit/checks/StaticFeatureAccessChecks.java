@@ -55,6 +55,7 @@ import com.e1c.g5.v8.dt.check.settings.IssueType;
 
 import tormozit.BslTemplateTypes;
 import tormozit.ComfortCheckIds;
+import tormozit.DynamicFeatureAccessComputerHook;
 import tormozit.Global;
 
 /**
@@ -83,7 +84,7 @@ public abstract class StaticFeatureAccessChecks extends BasicCheck<Object>
         EVENT_HANDLER(ComfortCheckIds.STATIC_ACCESS_EVENT_HANDLER, "Обработчик события",
             "Недопустимый объект, указанный как обработчик события.", IssueSeverity.MAJOR,
             STATIC),
-        UNKNOWN_MEMBER(ComfortCheckIds.DYNAMIC_ACCESS_UNKNOWN_MEMBER, "Свойство/метод после точки не обнаружено",
+        UNKNOWN_MEMBER(ComfortCheckIds.DYNAMIC_ACCESS_UNKNOWN_MEMBER, "Отсутствующее свойство или метод после точки",
             "Свойство или метод, к которому обращаются через точку, не найден у объекта в части окружений.",
             IssueSeverity.MAJOR, DYNAMIC);
 
@@ -111,9 +112,6 @@ public abstract class StaticFeatureAccessChecks extends BasicCheck<Object>
 
     private static final String STATIC = "bsl-legacy-check-static-feature-access"; //$NON-NLS-1$
     private static final String DYNAMIC = "bsl-legacy-check-dynamic-feature-access"; //$NON-NLS-1$
-
-    /** Функция раннего бандла (#1012): {текст, имя} → «Свойство/метод 'Имя' объекта не обнаружено». */
-    private static final String UNKNOWN_MEMBER_MESSAGE = "tormozit.bslValidator.unknownMemberMessage"; //$NON-NLS-1$
 
     private static final IMessages MESSAGES = IMessages.INSTANCE;
 
@@ -286,25 +284,13 @@ public abstract class StaticFeatureAccessChecks extends BasicCheck<Object>
             if (group == Group.UNKNOWN_MEMBER)
             {
                 if (!notCovered.isEmpty())
-                    issue(unknownMemberMessage(), access, BslPackage.Literals.FEATURE_ACCESS__NAME, -1, notCovered);
+                    issue(DynamicFeatureAccessComputerHook.formatUnknownMemberMessage(access,
+                        MESSAGES.unknown_feature_for_left_part_of_expression(), notCovered), access,
+                        BslPackage.Literals.FEATURE_ACCESS__NAME, -1, notCovered);
                 return;
             }
             for (FeatureEntry entry : entries)
                 checkDynamicFeature(correctParamSet, writableProperty, entry, invocation);
-        }
-
-        private String unknownMemberMessage()
-        {
-            String message = MESSAGES.unknown_feature_for_left_part_of_expression();
-            if (System.getProperties().get(UNKNOWN_MEMBER_MESSAGE) instanceof java.util.function.Function<?, ?> format)
-            {
-                @SuppressWarnings("unchecked")
-                Object formatted = ((java.util.function.Function<Object[], Object>)format)
-                    .apply(new Object[] {message, access.getName()});
-                if (formatted instanceof String text)
-                    return text;
-            }
-            return message;
         }
 
         private void checkDynamicFeature(boolean correctParamSet, boolean writableProperty, FeatureEntry entry,

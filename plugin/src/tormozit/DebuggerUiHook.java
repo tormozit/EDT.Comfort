@@ -1,28 +1,19 @@
 package tormozit;
 
-import java.lang.management.ManagementFactory;
-import java.lang.management.ThreadInfo;
-import java.lang.management.ThreadMXBean;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.WeakHashMap;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
-import java.util.stream.Collectors;
 
 import org.eclipse.core.commands.AbstractHandler;
 import org.eclipse.core.commands.ExecutionEvent;
@@ -33,13 +24,11 @@ import org.eclipse.core.commands.NotHandledException;
 import org.eclipse.debug.core.DebugEvent;
 import org.eclipse.debug.core.DebugPlugin;
 import org.eclipse.debug.core.IDebugEventSetListener;
-import org.eclipse.debug.core.model.IDebugElement;
 import org.eclipse.debug.core.model.IDebugTarget;
 import org.eclipse.debug.ui.AbstractDebugView;
 import org.eclipse.debug.ui.DebugUITools;
 import org.eclipse.jface.action.Action;
 import org.eclipse.jface.action.IAction;
-import org.eclipse.jface.text.IDocument;
 import org.eclipse.jface.text.ITextViewerExtension5;
 import org.eclipse.jface.text.source.ISourceViewer;
 import org.eclipse.jface.viewers.Viewer;
@@ -48,11 +37,8 @@ import org.eclipse.swt.custom.StyledText;
 import org.eclipse.swt.dnd.Clipboard;
 import org.eclipse.swt.dnd.TextTransfer;
 import org.eclipse.swt.dnd.Transfer;
-import org.eclipse.swt.events.PaintEvent;
 import org.eclipse.swt.graphics.Color;
-import org.eclipse.swt.graphics.GC;
 import org.eclipse.swt.graphics.Point;
-import org.eclipse.swt.graphics.Rectangle;
 import org.eclipse.swt.widgets.Display;
 import org.eclipse.swt.widgets.Tree;
 import org.eclipse.swt.widgets.TreeItem;
@@ -113,7 +99,7 @@ private static final String PROCESSOR_IFACE =
     private static final String DEBUG_VIEW_ID = "org.eclipse.debug.ui.DebugView"; //$NON-NLS-1$
     private static final String VIEW_HOOKED_KEY = "tormozit.comfort.debugErrorSuffix.hooked"; //$NON-NLS-1$
     private static final String COPY_COMMAND_KEY = "tormozit.comfort.debugErrorSuffix.copyCommand"; //$NON-NLS-1$
-    private static final String STOCK_STEP_TIMING = "tormozit.debugStep.stockTiming";
+    private static final String INLINE_DEBUG_CALLBACK = "tormozit.inlineDebug.update";
 
     /** Полное описание ошибки по потоку: в модели EDT его хранить негде. */
     private static final Map<Object, String> FULL_TEXTS = Collections.synchronizedMap(new WeakHashMap<>());
@@ -126,14 +112,6 @@ private static final String PROCESSOR_IFACE =
         if (installed)
             return;
         installed = true;
-        System.getProperties().put(STOCK_STEP_TIMING, (Consumer<String>) phase -> stepLog("stock." + phase));
-        System.getProperties().put(STOCK_STEP_TIMING + ".result", (BiConsumer<String, Object>) (phase, value) ->
-            stepLog("stock." + phase + ".result "
-                + (value instanceof Optional<?> optional ? "present=" + optional.isPresent() : "added=" + value)));
-        stepLog("stock.weaving registered=" + System.getProperty(STOCK_STEP_TIMING + ".registered", "false")
-            + " BslSourceDisplay=" + System.getProperty(STOCK_STEP_TIMING + ".BslSourceDisplay", "pending")
-            + " InlineDebuggerService=" + System.getProperty(STOCK_STEP_TIMING + ".InlineDebuggerService", "pending")
-            + " AtPainter=" + System.getProperty(STOCK_STEP_TIMING + ".AtPainter", "pending"));
         IDebugEventSetListener listener = events -> {
             for (DebugEvent event : events)
             {
@@ -146,25 +124,14 @@ private static final String PROCESSOR_IFACE =
         // обрывая запуск остальных хуков плагина (все они в одном расширении org.eclipse.ui.startup).
         Display display = Display.getDefault();
         InlineDebugUpdate inline = new InlineDebugUpdate(display);
-        System.getProperties().put(STOCK_STEP_TIMING + ".deferred",
+        System.getProperties().put(INLINE_DEBUG_CALLBACK,
             (BiFunction<String, Object[], Object>) inline::dispatch);
         display.asyncExec(() ->
         {
             inline.install();
-            new StepTrace(display, inline).install();
+            new StepListener(inline).install();
             installViewHooks();
         });
-    }
-
-    static void stepLog(String message)
-    {
-        Global.tempLog("debug-step", "ns=" + System.nanoTime() + " thread="
-            + Thread.currentThread().getName() + " tid=" + Thread.currentThread().getId() + " " + message);
-    }
-
-    static long stepElapsedMs(long started)
-    {
-        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
     }
 
     private static final class InlineDebugUpdate
@@ -202,13 +169,12 @@ private static final String PROCESSOR_IFACE =
                 IStateListener listener = (state, previous) ->
                 {
                     enabled = Boolean.TRUE.equals(state.getValue());
-                    advance(enabled ? "enabled" : "disabled", false);
+                    advance(false);
                 };
                 toggle.addListener(listener);
                 display.disposeExec(() -> toggle.removeListener(listener));
             }
             display.disposeExec(this::dispose);
-            stepLog("inline.toggleListener installed=" + (toggle != null) + " enabled=" + enabled);
         }
 
         @SuppressWarnings("unchecked")
@@ -230,27 +196,7 @@ private static final String PROCESSOR_IFACE =
                     int end = modelOffset(painter, selection.y);
                     return end >= start ? new Point(start, end) : selection;
                 }
-                case "paintBegin" -> beginPaint((AtPainter) args[0], (PaintEvent) args[1],
-                    (StyledText) args[2], (Map<?, ?>) args[3], (IDocument) args[4]);
-                case "paintCaretResolved" ->
-                {
-                    PaintTrace trace = paintTrace((AtPainter) args[0]);
-                    if (trace != null)
-                        trace.caretResolved = true;
-                }
-                case "paintLineChecked" ->
-                {
-                    AtPainter painter = (AtPainter) args[0];
-                    PaintTrace trace = paintTrace(painter);
-                    if (trace != null)
-                    {
-                        int line = (Integer) args[1];
-                        trace.checkLine(line, widgetLine(painter, line));
-                    }
-                }
-                case "paintDraw" -> recordDraw((AtPainter) args[0], (GC) args[1], (Integer) args[2],
-                    (Integer) args[3], (Integer) args[4], (Integer) args[5]);
-                case "paintEnd" -> endPaint((AtPainter) args[0]);
+                case "resetProjectionLookup" -> resetProjectionLookup((AtPainter) args[0]);
                 case "foreground" ->
                 {
                     Color color = (Color) args[0];
@@ -292,7 +238,6 @@ private static final String PROCESSOR_IFACE =
                 content = () -> nativeListener.accept(new DebugEvent[] {latest});
                 armLocked();
             }
-            stepLog("inline.deferContent count=" + (events.length - immediate.size()));
         }
 
         private void enqueueRender(BslXtextEditor editor, IBslStackFrame frame, Runnable work)
@@ -300,29 +245,23 @@ private static final String PROCESSOR_IFACE =
             if (!enabled)
                 return;
             if (Display.getCurrent() == display && DebugUITools.getDebugContext() != frame)
-            {
-                stepLog("inline.skipUnselected frame=" + System.identityHashCode(frame));
                 return;
-            }
             synchronized (queueLock)
             {
                 render = new Render(editor, frame, work);
                 armLocked();
             }
-            stepLog("inline.deferRender frame=" + System.identityHashCode(frame));
         }
 
-        void advance(String cause, boolean stale)
+        void advance(boolean stale)
         {
-            long generation;
             synchronized (queueLock)
             {
-                generation = ++requestGeneration;
+                requestGeneration++;
                 render = null;
                 content = null;
                 deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(QUIET_MS);
             }
-            stepLog("inline.advance cause=" + cause + " generation=" + generation + " stale=" + stale);
             if (stale && !display.isDisposed())
             {
                 if (Display.getCurrent() == display)
@@ -376,8 +315,6 @@ private static final String PROCESSOR_IFACE =
             Object selected = DebugUITools.getDebugContext();
             boolean ready = enabled && selected instanceof IBslStackFrame frame
                 && frame.isSuspended() && !frame.isTerminated();
-            stepLog("inline.flush generation=" + generation + " ready=" + ready
-                + " content=" + (deferredContent != null) + " render=" + (update != null));
             if (!ready || !isCurrent(generation))
                 return;
             if (update != null && update.frame == selected)
@@ -403,7 +340,6 @@ private static final String PROCESSOR_IFACE =
             if (lastFrame.get() != update.frame)
                 markStale();
             lastFrame = new WeakReference<>(update.frame);
-            long started = System.nanoTime();
             renderViewer = viewer;
             try
             {
@@ -416,7 +352,6 @@ private static final String PROCESSOR_IFACE =
                 changedText = null;
                 if (changed != null && !changed.isDisposed())
                     display.asyncExec(() -> invalidateText(changed));
-                stepLog("inline.renderDone ms=" + stepElapsedMs(started) + " repaint=" + (changed != null));
             }
         }
 
@@ -451,28 +386,14 @@ private static final String PROCESSOR_IFACE =
             if (text.isDisposed())
                 return;
             var area = text.getClientArea();
-            stepLog("inline.redrawRequest widget=" + System.identityHashCode(text) + " area=" + area);
             text.redraw(area.x, area.y, area.width, area.height, false);
         }
 
-        private void beginPaint(AtPainter painter, PaintEvent event, StyledText text, Map<?, ?> labels, IDocument document)
+        private void resetProjectionLookup(AtPainter painter)
         {
             PaintedValues values = painted.get(painter);
             if (values != null)
-                values.paint = new PaintTrace(event, text, painter.isEnabled(), labels.size(), document);
-        }
-
-        private void recordDraw(AtPainter painter, GC gc, int line, int x, int y, int chars)
-        {
-            PaintTrace trace = paintTrace(painter);
-            if (trace != null)
-                trace.record(gc, line, x, y, chars);
-        }
-
-        private PaintTrace paintTrace(AtPainter painter)
-        {
-            PaintedValues values = painted.get(painter);
-            return values != null ? values.paint : null;
+                values.lastMappedModelLine = -1;
         }
 
         private int widgetLine(AtPainter painter, int modelLine)
@@ -480,18 +401,14 @@ private static final String PROCESSOR_IFACE =
             PaintedValues values = painted.get(painter);
             if (values == null || !(values.viewer.get() instanceof ITextViewerExtension5 mapping))
                 return modelLine;
-            PaintTrace trace = values.paint;
-            if (trace != null && trace.lastMappedModelLine == modelLine)
-                return trace.lastMappedWidgetLine;
+            if (values.lastMappedModelLine == modelLine)
+                return values.lastMappedWidgetLine;
             int widgetLine = mapping.modelLine2WidgetLine(modelLine);
             // Скрытая строка может сопоставляться с заголовком свёртки. Штатный painter пропускает индекс за концом.
             if (widgetLine < 0 || mapping.widgetLine2ModelLine(widgetLine) != modelLine)
                 widgetLine = Integer.MAX_VALUE;
-            if (trace != null)
-            {
-                trace.lastMappedModelLine = modelLine;
-                trace.lastMappedWidgetLine = widgetLine;
-            }
+            values.lastMappedModelLine = modelLine;
+            values.lastMappedWidgetLine = widgetLine;
             return widgetLine;
         }
 
@@ -507,128 +424,15 @@ private static final String PROCESSOR_IFACE =
             return widgetOffset;
         }
 
-        private void endPaint(AtPainter painter)
-        {
-            PaintedValues values = painted.get(painter);
-            if (values != null && values.paint != null)
-            {
-                stepLog("inline.paint painter=" + System.identityHashCode(painter) + " " + values.paint.summary());
-                values.paint = null;
-            }
-        }
-
         private record Render(BslXtextEditor editor, IBslStackFrame frame, Runnable work) { }
-
-        /** Одна строка на Paint. Координаты относятся к началу подписи, без повторного измерения текста. */
-        private static final class PaintTrace
-        {
-            private final long started = System.nanoTime();
-            private final int widget;
-            private final boolean enabled;
-            private final boolean visible;
-            private final int labels;
-            private final int widgetLines;
-            private final int documentLines;
-            private final int documentChars;
-            private final int widgetCaret;
-            private final Rectangle client;
-            private final Rectangle clip;
-            private boolean caretResolved;
-            private int linesChecked;
-            private int outsideWidgetLines;
-            private int hiddenByProjection;
-            private int firstLine = Integer.MAX_VALUE;
-            private int lastLine = -1;
-            private int firstWidgetLine = Integer.MAX_VALUE;
-            private int lastWidgetLine = -1;
-            private int lastMappedModelLine = -1;
-            private int lastMappedWidgetLine;
-            private int draws;
-            private int empty;
-            private int clientOrigins;
-            private int clippedOrigins;
-            private int left;
-            private int right;
-            private int outsideY;
-            private String first = "";
-            private String firstInClip = "";
-
-            PaintTrace(PaintEvent event, StyledText text, boolean enabled, int labels, IDocument document)
-            {
-                widget = System.identityHashCode(text);
-                this.enabled = enabled;
-                visible = text.isVisible();
-                this.labels = labels;
-                widgetLines = text.getLineCount();
-                widgetCaret = text.getCaretOffset();
-                documentLines = document != null ? document.getNumberOfLines() : -1;
-                documentChars = document != null ? document.getLength() : -1;
-                client = text.getClientArea();
-                clip = event.gc != null ? event.gc.getClipping() : null;
-            }
-
-            void checkLine(int line, int widgetLine)
-            {
-                linesChecked++;
-                if (widgetLine >= widgetLines)
-                    outsideWidgetLines++;
-                if (widgetLine == Integer.MAX_VALUE)
-                    hiddenByProjection++;
-                else
-                {
-                    firstWidgetLine = Math.min(firstWidgetLine, widgetLine);
-                    lastWidgetLine = Math.max(lastWidgetLine, widgetLine);
-                }
-                firstLine = Math.min(firstLine, line);
-                lastLine = Math.max(lastLine, line);
-            }
-
-            void record(GC gc, int line, int x, int y, int chars)
-            {
-                if (draws++ == 0)
-                    first = location(line, x, y, chars);
-                if (chars == 0)
-                    empty++;
-                if (x < client.x)
-                    left++;
-                else if (x >= client.x + client.width)
-                    right++;
-                if (y < client.y || y >= client.y + client.height)
-                    outsideY++;
-                if (client.contains(x, y))
-                    clientOrigins++;
-                if (clip != null && clip.contains(x, y) && clippedOrigins++ == 0)
-                    firstInClip = location(line, x, y, chars) + " fg=" + gc.getForeground().getRGB()
-                        + " bg=" + gc.getBackground().getRGB() + " alpha=" + gc.getAlpha();
-            }
-
-            String summary()
-            {
-                return "widget=" + widget + " visible=" + visible + " enabled=" + enabled + " labels=" + labels
-                    + " widgetLines=" + widgetLines + " documentLines=" + documentLines + " documentChars="
-                    + documentChars + " widgetCaret=" + widgetCaret + " caretResolved=" + caretResolved
-                    + " linesChecked=" + linesChecked + " outsideWidgetLines=" + outsideWidgetLines
-                    + " hiddenByProjection=" + hiddenByProjection
-                    + " labelLines=" + (linesChecked == 0 ? "-" : (firstLine + 1) + ".." + (lastLine + 1))
-                    + " mappedWidgetLines=" + (lastWidgetLine < 0 ? "-" : (firstWidgetLine + 1) + ".." + (lastWidgetLine + 1))
-                    + " client=" + client + " clip=" + clip + " draws=" + draws + " empty=" + empty
-                    + " originsInClient=" + clientOrigins + " originsInClip=" + clippedOrigins + " left=" + left
-                    + " right=" + right + " outsideY=" + outsideY + " first=[" + first + "] firstInClip=["
-                    + firstInClip + "] ms=" + stepElapsedMs(started);
-            }
-
-            private static String location(int line, int x, int y, int chars)
-            {
-                return "modelLine=" + (line + 1) + " x=" + x + " y=" + y + " chars=" + chars;
-            }
-        }
 
         private static final class PaintedValues
         {
             final WeakReference<StyledText> text;
             final WeakReference<ISourceViewer> viewer;
             final Set<Object> fresh = new HashSet<>();
-            PaintTrace paint;
+            int lastMappedModelLine = -1;
+            int lastMappedWidgetLine;
 
             PaintedValues(StyledText text, ISourceViewer viewer)
             {
@@ -638,26 +442,17 @@ private static final String PROCESSOR_IFACE =
         }
     }
 
-    /** Временная диагностика команд, событий модели и стеков потоков при шаге. */
-    private static final class StepTrace implements IExecutionListener
+    /** Сбрасывает отложенный показ значений, когда отладчик покидает остановленный кадр. */
+    private static final class StepListener implements IExecutionListener
     {
         private static final Set<String> COMMANDS = Set.of("org.eclipse.debug.ui.commands.StepInto",
             "org.eclipse.debug.ui.commands.StepOver", "org.eclipse.debug.ui.commands.StepReturn");
-        private static final long SAMPLE_INTERVAL_MS = 500;
-        private static final int SAMPLES = 10;
-        private static final int STACK_DEPTH = 64;
 
-        private final Display display;
         private final InlineDebugUpdate inline;
-        private final long uiThreadId;
-        private final ThreadMXBean threads = ManagementFactory.getThreadMXBean();
-        private final AtomicLong probe = new AtomicLong();
 
-        StepTrace(Display display, InlineDebugUpdate inline)
+        StepListener(InlineDebugUpdate inline)
         {
-            this.display = display;
             this.inline = inline;
-            this.uiThreadId = display.getThread().getId();
         }
 
         void install()
@@ -666,39 +461,28 @@ private static final String PROCESSOR_IFACE =
             if (commands != null)
                 commands.addExecutionListener(this);
             DebugPlugin.getDefault().addDebugEventListener(this::debugEvents);
-            stepLog("installed commandListener=" + (commands != null));
         }
 
         @Override
         public void preExecute(String commandId, ExecutionEvent event)
         {
             if (COMMANDS.contains(commandId))
-            {
-                stepLog("command.begin " + commandId);
-                inline.advance("command", true);
-                watchThreads();
-            }
+                inline.advance(true);
         }
 
         @Override
         public void postExecuteSuccess(String commandId, Object returnValue)
         {
-            if (COMMANDS.contains(commandId))
-                stepLog("command.end " + commandId);
         }
 
         @Override
         public void postExecuteFailure(String commandId, ExecutionException exception)
         {
-            if (COMMANDS.contains(commandId))
-                stepLog("command.failed " + commandId + " error=" + exception.getClass().getName());
         }
 
         @Override
         public void notHandled(String commandId, NotHandledException exception)
         {
-            if (COMMANDS.contains(commandId))
-                stepLog("command.notHandled " + commandId);
         }
 
         private void debugEvents(DebugEvent[] events)
@@ -706,94 +490,11 @@ private static final String PROCESSOR_IFACE =
             for (DebugEvent event : events)
             {
                 Object source = event.getSource();
-                if (event.getKind() == DebugEvent.CHANGE && event.getDetail() == DebugEvent.CONTENT
-                    && source instanceof IDebugElement)
-                    stepLog("event.content source=" + source.getClass().getName() + "@" + System.identityHashCode(source));
-                if (!(source instanceof IRuntimeDebugClientTarget || source instanceof IRuntimeDebugTargetThread))
-                    continue;
-                if (event.getKind() == DebugEvent.TERMINATE)
-                {
-                    inline.advance("terminate", true);
-                    continue;
-                }
-                if (event.getKind() != DebugEvent.RESUME && event.getKind() != DebugEvent.SUSPEND)
-                    continue;
-                boolean suspended = event.getKind() == DebugEvent.SUSPEND;
-                if (!suspended)
-                    inline.advance("resume", true);
-                String detail = switch (event.getDetail())
-                {
-                    case DebugEvent.STEP_INTO -> "STEP_INTO";
-                    case DebugEvent.STEP_OVER -> "STEP_OVER";
-                    case DebugEvent.STEP_RETURN -> "STEP_RETURN";
-                    case DebugEvent.STEP_END -> "STEP_END";
-                    default -> Integer.toString(event.getDetail());
-                };
-                String subject = source.getClass().getSimpleName() + "@" + System.identityHashCode(source);
-                stepLog("event." + (suspended ? "suspend" : "resume") + " detail=" + detail + " source=" + subject);
-                watchThreads();
-                if (suspended && !display.isDisposed())
-                {
-                    long queued = System.nanoTime();
-                    display.asyncExec(() -> stepLog("ui.afterSuspend source=" + subject
-                        + " queueMs=" + stepElapsedMs(queued)));
-                }
+                int kind = event.getKind();
+                if ((source instanceof IRuntimeDebugClientTarget || source instanceof IRuntimeDebugTargetThread)
+                    && (kind == DebugEvent.RESUME || kind == DebugEvent.TERMINATE))
+                    inline.advance(true);
             }
-        }
-
-        private void watchThreads()
-        {
-            scheduleSample(probe.incrementAndGet(), 1);
-        }
-
-        private void scheduleSample(long id, int sample)
-        {
-            CompletableFuture.delayedExecutor(SAMPLE_INTERVAL_MS, TimeUnit.MILLISECONDS).execute(() ->
-            {
-                if (probe.get() != id || display.isDisposed())
-                    return;
-                sampleThreads(id, sample);
-                if (sample < SAMPLES)
-                    scheduleSample(id, sample + 1);
-            });
-        }
-
-        private void sampleThreads(long id, int sample)
-        {
-            long started = System.nanoTime();
-            ThreadInfo[] snapshot = threads.dumpAllThreads(false, false, STACK_DEPTH);
-            String label = "probe=" + id + " sample=" + sample;
-            stepLog("threads.sample " + label + " snapshotMs=" + stepElapsedMs(started));
-            Set<Long> lockOwners = new HashSet<>();
-            for (ThreadInfo thread : snapshot)
-            {
-                boolean ui = thread.getThreadId() == uiThreadId;
-                if (!ui && Arrays.stream(thread.getStackTrace()).noneMatch(StepTrace::inDebugSourcePath))
-                    continue;
-                logThread(label, ui ? "ui" : "debugWorker", thread);
-                if (thread.getLockOwnerId() >= 0)
-                    lockOwners.add(thread.getLockOwnerId());
-            }
-            for (ThreadInfo thread : snapshot)
-                if (lockOwners.contains(thread.getThreadId()))
-                    logThread(label, "lockOwner", thread);
-        }
-
-        private static boolean inDebugSourcePath(StackTraceElement frame)
-        {
-            String type = frame.getClassName();
-            return type.contains(".BslSourceDisplay") || type.endsWith(".BslModuleLocator")
-                || (type.endsWith(".RuntimeDebugClientTarget")
-                    && (frame.getMethodName().startsWith("step") || "handleCallStackFormed".equals(frame.getMethodName())));
-        }
-
-        private static void logThread(String label, String role, ThreadInfo thread)
-        {
-            String stack = Arrays.stream(thread.getStackTrace()).map(StackTraceElement::toString)
-                .collect(Collectors.joining(" <- "));
-            stepLog(role + ".sample " + label + " sampledThread=" + thread.getThreadName()
-                + " tid=" + thread.getThreadId() + " state=" + thread.getThreadState()
-                + " lock=" + thread.getLockInfo() + " ownerTid=" + thread.getLockOwnerId() + " stack=" + stack);
         }
     }
 
@@ -1073,9 +774,8 @@ private static final String PROCESSOR_IFACE =
             if (!iface.isInstance(processor))
                 return;
             Object proxy = Proxy.newProxyInstance(iface.getClassLoader(), new Class<?>[] { iface },
-                    new EventProcessorInterceptor(processor, System.identityHashCode(target)));
-            boolean ok = Global.setFieldForce(dispatcher, "eventProcessor", proxy); //$NON-NLS-1$
-            stepLog("runtime.hook target=" + System.identityHashCode(target) + " installed=" + ok);
+                    new EventProcessorInterceptor(processor));
+            Global.setFieldForce(dispatcher, "eventProcessor", proxy); //$NON-NLS-1$
         }
         catch (Exception e)
         {
@@ -1086,12 +786,10 @@ private static final String PROCESSOR_IFACE =
     private static final class EventProcessorInterceptor implements InvocationHandler
     {
         private final Object delegate;
-        private final int targetId;
 
-        EventProcessorInterceptor(Object delegate, int targetId)
+        EventProcessorInterceptor(Object delegate)
         {
             this.delegate = delegate;
-            this.targetId = targetId;
         }
 
         @Override
@@ -1100,11 +798,6 @@ private static final String PROCESSOR_IFACE =
             // Все ошибки компиляции приходят одним запросом, а EDT на каждую открывает диалог (#1001).
             if (SHOW_ERROR_METHOD.equals(method.getName()) && args != null && args.length == 3)
                 args[2] = DebugRequestsHook.firstShownError(args[2]);
-            String name = method.getName();
-            boolean trace = "handleCallStackFormed".equals(name) || name.startsWith("handleSuspension");
-            long started = System.nanoTime();
-            if (trace)
-                stepLog("runtime.begin method=" + name + " target=" + targetId);
             Object result;
             try
             {
@@ -1113,11 +806,6 @@ private static final String PROCESSOR_IFACE =
             catch (InvocationTargetException e)
             {
                 throw e.getCause() != null ? e.getCause() : e;
-            }
-            finally
-            {
-                if (trace)
-                    stepLog("runtime.end method=" + name + " target=" + targetId + " ms=" + stepElapsedMs(started));
             }
             // Только после штатной обработки: EDT там сам ставит суффикс, иначе он затрёт наш.
             if (SUSPENSION_METHOD.equals(method.getName()) && args != null && args.length >= 2)

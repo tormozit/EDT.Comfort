@@ -327,21 +327,9 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         if (!(invocation.getMethodAccess() instanceof DynamicFeatureAccess access))
             return null;
         String name = lower(access.getName());
-        if (!name.equals("unload") && !name.equals("выгрузить") //$NON-NLS-1$ //$NON-NLS-2$
-            || invocation.getParams().isEmpty() || !queryResultCall(access.getSource()))
+        if ((!name.equals("unload") && !name.equals("выгрузить")) || invocation.getParams().isEmpty()) //$NON-NLS-1$ //$NON-NLS-2$
             return null;
         return iterationKind(Plan.argumentText(invocation.getParams().get(0)));
-    }
-
-    /** Приёмник выгрузки — вызов, который возвращает результат запроса, а не выборку и не табличную часть. */
-    private static boolean queryResultCall(Expression source)
-    {
-        if (!(source instanceof Invocation invocation)
-            || !(invocation.getMethodAccess() instanceof DynamicFeatureAccess access))
-            return false;
-        String name = lower(access.getName());
-        return name.equals("execute") || name.equals("выполнить") //$NON-NLS-1$ //$NON-NLS-2$
-            || name.equals("getdata") || name.equals("получитьданные"); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     /** Литерал обхода без пробелов: таблица, дерево или {@code null}, если это не он. */
@@ -1144,9 +1132,9 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                     }
                     problems.addAll(plan.unknownFields(cancellation));
                 }
-                catch (QuerySchemaUnavailableException failure)
+                catch (QuerySchemaUnavailableException | PlatformTypeUnavailableException failure)
                 {
-                    // Не кэшируем недоступность: следующий расчёт повторит получение схемы.
+                    // При следующем проходе план строится заново.
                     session.plans.remove(method);
                 }
             }
@@ -2016,6 +2004,16 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         }
     }
 
+    private static final class PlatformTypeUnavailableException extends IllegalStateException
+    {
+        private static final long serialVersionUID = 1L;
+
+        PlatformTypeUnavailableException(String name)
+        {
+            super("Platform type unavailable: " + name); //$NON-NLS-1$
+        }
+    }
+
     private static final class Plan
     {
         final Method method;
@@ -2202,7 +2200,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 }
                 Shape source = shape(access.getSource(), visiting);
                 if (source == null)
-                    return null;
+                    return unloadByParameter(invocation, name);
                 if ((name.equals("get") || name.equals("получить")) && invocation.getParams().size() == 1) //$NON-NLS-1$ //$NON-NLS-2$
                     return indexed(source, invocation.getParams().get(0), visiting);
                 if ((name.equals("getdata") || name.equals("получитьданные")) && invocation.getParams().isEmpty() //$NON-NLS-1$ //$NON-NLS-2$
@@ -2245,6 +2243,17 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                     target == null ? 0 : target.length()));
             }
             return new Shape("QueryTempTable", List.of(new Result(List.copyOf(fields), true, false, List.of(), true))); //$NON-NLS-1$
+        }
+
+        /** Источник выгрузки планом не прослежен: вид берётся из текста параметра {@code Выгрузить}. */
+        private Shape unloadByParameter(Invocation invocation, String name)
+        {
+            if ((!name.equals("unload") && !name.equals("выгрузить")) || invocation.getParams().isEmpty()) //$NON-NLS-1$ //$NON-NLS-2$
+                return null;
+            String kind = iterationKind(argumentText(invocation.getParams().get(0)));
+            if (kind == null)
+                return null;
+            return new Shape(kind, List.of(new Result(List.of(), true, false, List.of(), false)));
         }
 
         /**
@@ -3073,9 +3082,12 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                     elements.getTypes().add(baseType("QueryResult")); //$NON-NLS-1$
                 if (shape.results.stream().anyMatch(Result::dropped))
                 {
-                    Type undefined = baseType("Undefined"); //$NON-NLS-1$
-                    if (undefined != null)
-                        elements.getTypes().add(undefined);
+                    // TypeContainerRef хранит ссылку. Для Неопределено не требуется копия платформенного объекта.
+                    String name = "Undefined"; //$NON-NLS-1$
+                    TypeItem undefined = platformTypeProvider().getProxy(name);
+                    if (undefined == null)
+                        throw new PlatformTypeUnavailableException(name);
+                    elements.getTypes().add(undefined);
                 }
                 type.setCollectionElementTypes(elements);
             }
@@ -3098,6 +3110,8 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
          */
         private Type valueTableType(Result result)
         {
+            // Штатный провайдер помещает строку в TypeContainerDef; ссылку туда помещать нельзя.
+            platformType("ValueTableRow"); //$NON-NLS-1$
             var rsp = org.eclipse.xtext.resource.IResourceServiceProvider.Registry.INSTANCE
                 .getResourceServiceProvider(method.eResource().getURI());
             // Провайдер изменяет собственные методы и свойства. Ссылочный контекст
@@ -3205,6 +3219,9 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         /** То же, что {@link #valueTableType}, для {@code Выгрузить} с обходом по группировкам. */
         private Type valueTreeType(Result result)
         {
+            platformType("ValueTreeColumnCollection"); //$NON-NLS-1$
+            platformType("ValueTreeRowCollection"); //$NON-NLS-1$
+            platformType("ValueTreeRow"); //$NON-NLS-1$
             var rsp = org.eclipse.xtext.resource.IResourceServiceProvider.Registry.INSTANCE
                 .getResourceServiceProvider(method.eResource().getURI());
             Type tree = rsp.get(ValueTreeDynamicContextDefProvider.class)
@@ -3237,15 +3254,20 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
 
         private Type platformType(String name)
         {
+            EObject proxy = platformTypeProvider().getProxy(name);
+            EObject resolved = proxy == null ? null : EcoreUtil.resolve(proxy, method);
+            if (!(resolved instanceof Type type) || type.eIsProxy())
+                throw new PlatformTypeUnavailableException(name);
+            return type;
+        }
+
+        private IEObjectProvider platformTypeProvider()
+        {
             var rsp = org.eclipse.xtext.resource.IResourceServiceProvider.Registry.INSTANCE
                 .getResourceServiceProvider(method.eResource().getURI());
             IRuntimeVersionSupport versions = rsp.get(IRuntimeVersionSupport.class);
             Version version = versions.getRuntimeVersionOrDefault(method, Version.LATEST);
-            var provider = IEObjectProvider.Registry.INSTANCE.get(McorePackage.Literals.TYPE_ITEM, version);
-            EObject resolved = EcoreUtil.resolve(provider.createProxy(name), method);
-            if (!(resolved instanceof Type type) || type.eIsProxy())
-                throw new IllegalStateException("Platform type unavailable: " + name); //$NON-NLS-1$
-            return type;
+            return IEObjectProvider.Registry.INSTANCE.get(McorePackage.Literals.TYPE_ITEM, version);
         }
 
         private void fillFields(Type type, Result result)

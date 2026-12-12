@@ -2,8 +2,11 @@ package tormozit;
 
 import java.lang.instrument.ClassFileTransformer;
 import java.security.ProtectionDomain;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
@@ -155,7 +158,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         System.getProperties().put("tormozit.bslValidator.checkLastMember",
             (Function<Object[], Object>) DynamicFeatureAccessComputerHook::checkLastMember);
         System.getProperties().put("tormozit.bslValidator.unknownMemberDescription", //$NON-NLS-1$
-            (Function<Object[], String>) DynamicFeatureAccessComputerHook::unknownMemberDescription);
+            (java.util.function.BiFunction<Object[], String, String>) DynamicFeatureAccessComputerHook::unknownMemberDescription);
         System.getProperties().put("tormozit.bslValidator.openType", //$NON-NLS-1$
             (Function<Object[], Object>) args -> AbstractTypeMembers.validatorOpenType(
                 args[0], args[1], args[2], args[3], args[4], args.length > 5 ? args[5] : null));
@@ -620,15 +623,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         }).toList();
     }
 
-    /** Смещение узла части цепочки для временного лога {@code access;}; -1 если узла нет. */
-    private static int nodeOf(Object part)
-    {
-        if (!(part instanceof org.eclipse.emf.ecore.EObject object))
-            return -1;
-        ICompositeNode node = NodeModelUtils.findActualNodeFor(object);
-        return node == null ? -1 : node.getOffset();
-    }
-
     /**
      * Итог {@code getLastObject} для {@code BslJavaValidator.checkDynamicFeatureAccessForUnknownLeftPart}:
      * член не найден, а левая часть — закрытая коллекция метаданных, значит обращение ошибочно. Цепочку,
@@ -690,34 +684,21 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         return access.eContainer() instanceof Invocation invocation && invocation.getMethodAccess() == access;
     }
 
-    private static String unknownMemberDescription(Object[] args)
+    /** Возвращает null, если по типу получателя отсутствие члена установить нельзя. */
+    private static String unknownMemberDescription(Object[] args, String fallback)
     {
         if (!(args[2] instanceof FeatureAccess access))
-            return null;
-        String member = isMethodAccess(access) ? "Метод" : "Свойство"; //$NON-NLS-1$ //$NON-NLS-2$
-        String type = unknownMemberTypeName(access, args[3]);
-        String typeSuffix = type == null || type.isBlank() ? "" : " '" + type + "'"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-        return member + " '" + args[1] + "' объекта" + typeSuffix + " не обнаружено"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-    }
-
-    private static String unknownMemberTypeName(FeatureAccess access, Object context)
-    {
+            return fallback;
+        String message = (String)args[0];
+        Object context = args[3];
         try
         {
-            java.util.List<?> types = java.util.List.of();
-            if (context instanceof java.util.List<?> computed)
-                types = computed;
-            else if (context instanceof Environments environments && access instanceof DynamicFeatureAccess dynamic
-                && dynamic.getSource() != null)
-            {
-                TypesComputer computer = typesComputer(access);
-                if (computer != null)
-                    types = computer.computeTypes(dynamic.getSource(), environments);
-            }
-            if (types == null || types.isEmpty() || !(types.get(0) instanceof TypeItem type))
+            java.util.List<?> types = unknownMemberReceiverTypes(access, context);
+            if (types.stream().anyMatch(candidate -> candidate instanceof TypeItem type
+                && isExternalObjectType(McoreUtil.getTypeName(type))))
                 return null;
-            String russian = McoreUtil.getTypeNameRu(type);
-            return MdTypeMapping.translateDottedToRu(russian == null || russian.isBlank() ? McoreUtil.getTypeName(type) : russian);
+
+            return formatUnknownMemberMessage(access, message, types);
         }
         catch (org.eclipse.core.runtime.OperationCanceledException canceled)
         {
@@ -725,8 +706,71 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         }
         catch (RuntimeException | LinkageError failure)
         {
-            return null;
+            return formatUnknownMemberMessage(access, message, java.util.List.of());
         }
+    }
+
+    /** Формат сообщения для уже выданного замечания проверки Комфорта. */
+    public static String formatUnknownMemberMessage(FeatureAccess access, String message, Environments environments)
+    {
+        try
+        {
+            return formatUnknownMemberMessage(access, message, unknownMemberReceiverTypes(access, environments));
+        }
+        catch (org.eclipse.core.runtime.OperationCanceledException canceled)
+        {
+            throw canceled;
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+            return formatUnknownMemberMessage(access, message, java.util.List.of());
+        }
+    }
+
+    private static java.util.List<?> unknownMemberReceiverTypes(FeatureAccess access, Object context)
+    {
+        if (context instanceof java.util.List<?> types)
+            return types;
+        if (context instanceof Environments environments && access instanceof DynamicFeatureAccess dynamic
+            && dynamic.getSource() != null)
+        {
+            TypesComputer computer = typesComputer(access);
+            if (computer != null)
+            {
+                var types = computer.computeTypes(dynamic.getSource(), environments);
+                if (types != null)
+                    return types;
+            }
+        }
+        return java.util.List.of();
+    }
+
+    private static String formatUnknownMemberMessage(FeatureAccess access, String message, java.util.List<?> types)
+    {
+        String name = access.getName();
+        if (message == null || name == null || name.isEmpty())
+            return message;
+        String stockPrefix = "Свойство (метод) объекта не обнаружено"; //$NON-NLS-1$
+        if (!message.startsWith(stockPrefix))
+            return "'" + name + "': " + message; //$NON-NLS-1$ //$NON-NLS-2$
+        String typeName = null;
+        if (!types.isEmpty() && types.get(0) instanceof TypeItem type)
+        {
+            String russian = McoreUtil.getTypeNameRu(type);
+            typeName = MdTypeMapping.translateDottedToRu(
+                russian == null || russian.isBlank() ? McoreUtil.getTypeName(type) : russian);
+        }
+        String member = isMethodAccess(access) ? "Метод" : "Свойство"; //$NON-NLS-1$ //$NON-NLS-2$
+        String typeSuffix = typeName == null || typeName.isBlank() ? "" : " '" + typeName + "'"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        return member + " '" + name + "' объекта" + typeSuffix + " не обнаружено" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            + message.substring(stockPrefix.length());
+    }
+
+    private static boolean isExternalObjectType(String name)
+    {
+        return "ExternalDataProcessor".equals(name) || "ExternalReport".equals(name)
+            || "ExternalDataProcessorObject".equals(name) || "ExternalReportObject".equals(name)
+            || name != null && (name.startsWith("ExternalDataProcessorObject.") || name.startsWith("ExternalReportObject."));
     }
 
     private static boolean isClosedCollection(TypeItem type)
@@ -739,6 +783,54 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
     private static boolean isMetadataCollection(String name)
     {
         return "MetadataObjectCollection".equals(name) || "MetadataObjectPropertyValueCollection".equals(name);
+    }
+
+    /** Общий признак неполноты свойств для обращения через точку и строковый индекс. */
+    static boolean hasIncompletePropertyComposition(Type type, EObject context)
+    {
+        String name = type == null ? null : McoreUtil.getTypeName(type);
+        boolean incomplete;
+        if (name == null)
+            incomplete = true;
+        else if (isClosedCollection(type) || BslLiteralValues.isStyleCollectionType(name) || "PictureLib".equals(name)) //$NON-NLS-1$
+            incomplete = false;
+        else if (AbstractTypeMembers.ABSTRACT_TYPE.equals(name))
+            incomplete = !AbstractTypeMembers.verified;
+        else
+            incomplete = isOpenPropertyType(name, context) || BslLiteralValues.hasUnresolvedPropertyTemplates(type);
+        return incomplete;
+    }
+
+    static Set<Type> incompletePropertyOwners(Collection<Type> types, EObject context)
+    {
+        Set<Type> incomplete = new LinkedHashSet<>();
+        Set<String> refined = new HashSet<>();
+        for (Type type : types)
+            if (hasIncompletePropertyComposition(type, context))
+                incomplete.add(type);
+            else if (type instanceof PropertyType propertyType && !propertyType.getPropertyName().isEmpty())
+                refined.add(McoreUtil.getTypeName(type));
+        // EDT может вернуть отдельно общую декларацию типа и тот же тип с конкретным путём к объекту.
+        incomplete.removeIf(type -> type.eClass() == McorePackage.Literals.TYPE
+            && refined.contains(McoreUtil.getTypeName(type)));
+        return incomplete;
+    }
+
+    private static boolean isOpenPropertyType(String name, EObject context)
+    {
+        if ("Structure".equals(name) || "FixedStructure".equals(name) || "FormAllItems".equals(name) //$NON-NLS-1$
+            || "FormItems".equals(name) || isExternalObjectType(name) || PlatformTemplateTypes.isTemplateName(name)) //$NON-NLS-1$
+            return true;
+        if (isMetadataCollection(name) || METADATA_MANAGERS.contains(name)
+            || context == null || !(context.eResource() instanceof XtextResource resource))
+            return false;
+        var services = resource.getResourceServiceProvider();
+        if (services == null)
+            return false;
+        NamingCollectionServiceProvider collections = services.get(NamingCollectionServiceProvider.class);
+        IRuntimeVersionSupport versions = services.get(IRuntimeVersionSupport.class);
+        return collections != null && versions != null
+            && collections.isNamingCollectionTypeName(name, versions.getRuntimeVersionOrDefault(resource, Version.LATEST));
     }
 
     /**
@@ -963,34 +1055,35 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 for (Object candidate : declared)
                     if (candidate instanceof String text)
                         return text;
-            // ВсеЭлементыФормы в списке открытых типов EDT нет: имя элемента формы — динамическое, набор неполон
-            // даже у формы с элементами (их добавляет код в других модулях). Вместо проверяемого имени
-            // возвращается FormAllItems, которое есть среди типов, — тип пропускается.
             if ("Structure".equals(name) && typeNames instanceof java.util.Collection<?> names //$NON-NLS-1$
-                && names.contains("FormAllItems") && !flaggedIsMethodCall(access, parts, index)) //$NON-NLS-1$
-                return "FormAllItems"; //$NON-NLS-1$
-            // ЭлементыФормы (ПодчиненныеЭлементы группы): имя дочернего элемента — динамическое, состав зависит
-            // от формы, а не от типа. Имя вне списка не проверяется, вызов метода — проверяется.
-            if ("Structure".equals(name) && typeNames instanceof java.util.Collection<?> children //$NON-NLS-1$
-                && children.contains("FormItems") && !flaggedIsMethodCall(access, parts, index)) //$NON-NLS-1$
-                return "FormItems"; //$NON-NLS-1$
-            // Полнота списка свойств определяется тем же правилом, что и у возможных значений литерала.
-            if ("Structure".equals(name) && typeNames instanceof java.util.Collection<?> names //$NON-NLS-1$
-                && receiverTypes instanceof java.util.List<?> types && !flaggedIsMethodCall(access, parts, index))
-                for (Object candidate : types)
-                    if (candidate instanceof Type type)
-                    {
-                        String candidateName = McoreUtil.getTypeName(type);
-                        if (candidateName != null && names.contains(candidateName)
-                            && BslLiteralValues.hasIncompletePropertyComposition(type))
-                            return candidateName;
-                    }
+                && !flaggedIsMethodCall(access, parts, index))
+            {
+                EObject context = access instanceof EObject object ? object : null;
+                Set<String> classifiedNames = new HashSet<>();
+                List<Type> classifiedTypes = new ArrayList<>();
+                if (receiverTypes instanceof java.util.List<?> types)
+                    for (Object candidate : types)
+                        if (candidate instanceof Type type)
+                        {
+                            String candidateName = McoreUtil.getTypeName(type);
+                            if (candidateName != null && names.contains(candidateName))
+                            {
+                                classifiedNames.add(candidateName);
+                                classifiedTypes.add(type);
+                            }
+                        }
+                for (Type incomplete : incompletePropertyOwners(classifiedTypes, context))
+                    return McoreUtil.getTypeName(incomplete);
+                for (Object candidate : names)
+                    if (candidate instanceof String text && !classifiedNames.contains(text)
+                        && isOpenPropertyType(text, context))
+                        return text;
+            }
             // Внешняя обработка/отчёт: экспортные методы и реквизиты — у конкретного объекта, набор типа неполный.
             // Возвращается имя такого типа из набора — тип пропускается для любого члена, в том числе метода.
             if ("Structure".equals(name) && typeNames instanceof java.util.Collection<?> external) //$NON-NLS-1$
                 for (Object candidate : external)
-                    if (candidate instanceof String text
-                        && (text.startsWith("ExternalDataProcessor") || text.startsWith("ExternalReport"))) //$NON-NLS-1$ //$NON-NLS-2$
+                    if (candidate instanceof String text && isExternalObjectType(text))
                         return text;
             // Шаблонный анонимный тип («СправочникОбъектИмяСправочника» от Справочники[Имя].СоздатьЭлемент()):
             // только свои члены, реквизиты зависят от имени, известного только при выполнении.
@@ -998,14 +1091,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 for (Object candidate : generic)
                     if (candidate instanceof String text && PlatformTemplateTypes.isTemplateName(text))
                         return text;
-            // Имена элементов именованной коллекции задаются при выполнении, список свойств типа неполон.
-            // Используем тот же реестр EDT, что DynamicFeatureAccessComputer при создании DerivedProperty.
-            if ("Structure".equals(name) && !flaggedIsMethodCall(access, parts, index)) //$NON-NLS-1$
-            {
-                String collection = namingCollectionName(access, typeNames);
-                if (collection != null)
-                    return collection;
-            }
             // БиблиотекаКартинок: набор членов полный, EDT пропускает тип напрасно — проверяется всегда.
             if ("PictureLib".equals(name)) //$NON-NLS-1$
                 return name + ".comfort-members-complete"; //$NON-NLS-1$
@@ -1014,26 +1099,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             if (ABSTRACT_TYPE.equals(name))
                 return verified ? name + ".comfort-members-merged" : name; //$NON-NLS-1$
             return flaggedIsMethodCall(access, parts, index) ? name + ".comfort-method-checked" : name; //$NON-NLS-1$
-        }
-
-        private static String namingCollectionName(Object access, Object typeNames)
-        {
-            if (!(access instanceof EObject object) || !(object.eResource() instanceof XtextResource resource)
-                || !(typeNames instanceof java.util.Collection<?> names))
-                return null;
-            var services = resource.getResourceServiceProvider();
-            if (services == null)
-                return null;
-            NamingCollectionServiceProvider collections = services.get(NamingCollectionServiceProvider.class);
-            IRuntimeVersionSupport versions = services.get(IRuntimeVersionSupport.class);
-            if (collections == null || versions == null)
-                return null;
-            Version version = versions.getRuntimeVersionOrDefault(resource, Version.LATEST);
-            for (Object candidate : names)
-                if (candidate instanceof String text && !isMetadataCollection(text) && !METADATA_MANAGERS.contains(text)
-                    && collections.isNamingCollectionTypeName(text, version))
-                    return text;
-            return null;
         }
 
         /** Единственный найденный член помечаемой части — свойство без source, объявленное в контексте типа. */

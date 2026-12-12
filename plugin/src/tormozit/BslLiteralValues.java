@@ -8,6 +8,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -124,6 +125,7 @@ import com._1c.g5.v8.dt.mcore.Property;
 import com._1c.g5.v8.dt.mcore.Type;
 import com._1c.g5.v8.dt.mcore.TypeContainer;
 import com._1c.g5.v8.dt.mcore.TypeItem;
+import com._1c.g5.v8.dt.mcore.TypeSet;
 import com._1c.g5.v8.dt.mcore.util.Environments;
 import com._1c.g5.v8.dt.metadata.mdclass.BasicForm;
 import com._1c.g5.v8.dt.metadata.mdclass.BasicDbObject;
@@ -173,8 +175,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
      * ({@code DynamicContextDefProviderForStyleElements} и соседние провайдеры).
      */
     private static final Set<String> STYLE_INDEX_COLLECTIONS = Set.of("StyleColors", "StyleFonts", "StyleBorders"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-    private static final Set<String> DYNAMIC_INDEX_COLLECTIONS = Set.of(
-        "StyleColors", "StyleFonts", "StyleBorders", "PictureLib", "EnumPaletteColors"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$ //$NON-NLS-5$
     private static final String GLOBAL_CONTEXT = "Глобальный"; //$NON-NLS-1$
     /** {@code ИмяПеременнойВозвращаемогоЗначения}. */
     private static final String RETURN_VARIABLE = "Воз073"; //$NON-NLS-1$
@@ -2088,11 +2088,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         }
 
         /** Динамический элемент коллекции важнее одноимённого свойства типа без источника. */
-        void rememberDynamicIndexProperty(Property property)
+        void rememberIndexProperty(Property property, String name)
         {
-            String name = dualName(property);
-            if (name == null || name.isBlank())
-                return;
             String key = lower(name);
             Property known = valueProperties.get(key);
             if (known == null || navigableSource(known) == null && navigableSource(property) != null)
@@ -2338,10 +2335,11 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             full = !values.isEmpty();
         }
 
-        /** Ключи структуры или соответствия в строковом индексе ({@code ЗначенияТекстовогоПеречисленияИзСтруктуры}). */
+        /** Свойства выражения слева от строкового индекса. */
         void indexAccess(IndexAccess access)
         {
-            List<TypeItem> types = BslTemplateTypes.preferCompleteSpreadsheetParameters(typesOf(access.getSource()));
+            Expression owner = access.getSource();
+            List<TypeItem> types = typesOf(owner);
             if (!validation)
             {
                 Map<String, List<TypeItem>> keys = new LinkedHashMap<>();
@@ -2356,32 +2354,15 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 }
                 jsonMapKeys = keys;
             }
-            if (collectStyleIndex(types))
-            {
-                full = true;
-                return;
-            }
-            if (isCompleteSpreadsheetParameters(types))
-            {
-                branch("spreadsheetParameters"); //$NON-NLS-1$
-                addAll(properties(types));
-                completeSpreadsheetParameters = true;
-                full = true;
-            }
-            else if (hasType(types, "Structure", "FixedStructure", "Map", "FixedMap")) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
-            {
-                branch("index"); //$NON-NLS-1$
-                addAll(structureKeyNames(types));
-                // Известные ключи структуры не задают закрытый список её свойств.
-                full = !hasType(types, "Structure", "FixedStructure") && !values.isEmpty(); //$NON-NLS-1$ //$NON-NLS-2$
-            }
             // Таблицы менеджера временных таблиц: М.Таблицы["…"] (ИР стр. 7770, issue 889)
-            else if (!validation && access.getIndex() instanceof StringLiteral literal && hasType(types, "QueryTempTables")) //$NON-NLS-1$
+            if (!validation && access.getIndex() instanceof StringLiteral literal && hasType(types, "QueryTempTables")) //$NON-NLS-1$
             {
                 branch("tempTableIndex"); //$NON-NLS-1$
                 List<String> names = BslTempTableSessions.literalNames(literal, org.eclipse.xtext.util.CancelIndicator.NullImpl);
                 addAll(names != null && !names.isEmpty() ? names : tempTableNames());
+                return;
             }
+            full = collectIndexOwnerProperties(owner, types);
         }
 
         Call describe(EObject target, List<Expression> args, int index)
@@ -3674,57 +3655,88 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 if (owner == null)
                     continue;
                 List<TypeItem> ownerTypes = typesOf(owner);
-                noteIndexedOwners(ownerTypes);
                 // Проверка существования допускает отсутствующий ключ, в том числе через обёртку.
                 // Для автодополнения сохраняем известные свойства; индексное обращение проверяем.
                 if (validation && object instanceof Invocation invocation
                     && isStructurePropertyProbe(invocation.getMethodAccess().getName(), ownerTypes))
                     continue;
-                // Полнота выборки подтверждается моделью запроса, а не числом вычисленных свойств;
-                // шаблонное «ИмяПоля» колонкой не является.
-                if (hasType(ownerTypes, "QueryResultSelection")) //$NON-NLS-1$
-                {
-                    Map<String, List<TypeItem>> columns = BslQueryResultTypes.selectionColumnsOf(owner);
-                    // #region agent log
-                    org.eclipse.xtext.nodemodel.INode ownerNode = NodeModelUtils.findActualNodeFor(owner);
-                    Global.tempLog("literal-selection-fullness", "owner=" //$NON-NLS-1$ //$NON-NLS-2$
-                        + (ownerNode == null ? "?" : NodeModelUtils.getTokenText(ownerNode)) + " validation=" //$NON-NLS-1$ //$NON-NLS-2$
-                        + validation + " columns=" //$NON-NLS-1$
-                        + (columns == null ? "null" : columns.keySet()) + " template=" //$NON-NLS-1$ //$NON-NLS-2$
-                        + structureKeyNames(ownerTypes) + " all=" + objectProperties(ownerTypes)); //$NON-NLS-1$
-                    // #endregion
-                    branch("objectSelection"); //$NON-NLS-1$
-                    if (columns != null)
-                        columns.forEach(this::add);
-                    else
-                        addAll(structureKeyNames(ownerTypes));
-                    full = columns != null && isFullParameterRole(scope, object);
-                    if (full)
-                        return;
+                full = collectIndexOwnerProperties(owner, ownerTypes) && isFullParameterRole(scope, object);
+                if (full)
+                    return;
+            }
+        }
+
+        /**
+         * ИР, ВозможныеТекстовыеЗначенияВыраженияИзТекущегоМетода: тип выражения перед индексом или
+         * вызовом Свойство вычислен в месте обращения; список берём у штатного вычислителя свойств EDT.
+         */
+        boolean collectIndexOwnerProperties(Expression owner, List<TypeItem> ownerTypes)
+        {
+            if (hasType(ownerTypes, "QueryResultSelection")) //$NON-NLS-1$
+            {
+                Map<String, List<TypeItem>> columns = BslQueryResultTypes.selectionColumnsOf(owner);
+                List<String> known = columns == null ? structureKeyNames(ownerTypes) : List.of();
+                // #region agent log
+                Global.tempLog("literal-selection-fullness", "owner=" + text(owner) + " validation=" + validation
+                    + " columns=" + (columns == null ? "null" : columns.keySet()) + " template=" + known);
+                // #endregion
+                branch("objectSelection"); //$NON-NLS-1$
+                if (columns != null)
+                    columns.forEach(this::add);
+                else
+                    addAll(known);
+                return columns != null;
+            }
+            List<TypeItem> types = new ArrayList<>();
+            for (TypeItem item : ownerTypes)
+                if (item instanceof TypeSet set)
+                    types.addAll(set.types(owner));
+                else
+                    types.add(item);
+            types = FormItemTypes.expand(BslTemplateTypes.preferCompleteSpreadsheetParameters(types));
+            noteIndexedOwners(types);
+            if (owner == null || !(owner.eResource() instanceof XtextResource ownerResource)
+                || ownerResource.getResourceServiceProvider() == null)
+                return false;
+            DynamicFeatureAccessComputer computer = ownerResource.getResourceServiceProvider()
+                .get(DynamicFeatureAccessComputer.class);
+            if (computer == null)
+                return false;
+
+            Set<String> names = new LinkedHashSet<>();
+            List<Type> resolvedOwners = new ArrayList<>();
+            for (var pair : computer.getAllProperties(types, ownerResource))
+            {
+                checkCanceled();
+                Type type = resolve(pair.getSecond());
+                if (type == null)
                     continue;
-                }
-                if (object instanceof IndexAccess && collectStyleIndex(ownerTypes))
+                resolvedOwners.add(type);
+                List<TypeItem> singleType = List.of(type);
+                boolean openKeys = hasType(singleType, "Structure", "FixedStructure"); //$NON-NLS-1$ //$NON-NLS-2$
+                Set<String> platform = openKeys || hasType(singleType, "Map", "FixedMap", "ValueTableRow", //$NON-NLS-1$
+                    "ValueTreeRow", "FormDataCollectionItem", "FormDataTreeItem", "FormDataStructureAndCollection")
+                    ? platformPropertyNames(type) : Set.of();
+                for (Property property : pair.getFirst())
                 {
-                    full = isFullParameterRole(scope, object);
-                    if (full)
-                        return;
-                    continue;
-                }
-                List<TypeItem> propertyTypes = BslTemplateTypes.preferCompleteSpreadsheetParameters(ownerTypes);
-                boolean completeParameters = isCompleteSpreadsheetParameters(propertyTypes);
-                List<String> names = objectProperties(propertyTypes);
-                if (!names.isEmpty() || completeParameters)
-                {
-                    branch("objectProperties"); //$NON-NLS-1$
-                    addAll(names);
-                    completeSpreadsheetParameters |= completeParameters;
-                    // Обращение через переменную не делает набор ключей структуры полным.
-                    full = !hasType(ownerTypes, "Structure", "FixedStructure") //$NON-NLS-1$ //$NON-NLS-2$
-                        && isFullParameterRole(scope, object);
-                    if (full)
-                        return;
+                    if (isPropertyNameTemplate(property) || !platform.isEmpty() && platformName(platform, property))
+                        continue;
+                    String name = russian || property.getName() == null || property.getName().isBlank()
+                        ? dualName(property) : property.getName();
+                    if (name.isBlank())
+                        continue;
+                    names.add(name);
+                    rememberIndexProperty(property, name);
                 }
             }
+            Set<Type> incompleteOwners = DynamicFeatureAccessComputerHook.incompletePropertyOwners(resolvedOwners, owner);
+            boolean completeParameters = isCompleteSpreadsheetParameters(types);
+            completeSpreadsheetParameters |= completeParameters;
+            boolean complete = completeParameters
+                || incompleteOwners.isEmpty() && resolvedOwners.size() == types.size() && !names.isEmpty();
+            branch("objectProperties"); //$NON-NLS-1$
+            addAll(names);
+            return complete;
         }
 
         private boolean isCompleteSpreadsheetParameters(List<TypeItem> types)
@@ -3965,79 +3977,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 return values.size() > before;
             }
             return false;
-        }
-
-        /** Свойства объекта; у структуры — только её ключи, без шаблонного «ИмяКлюча». */
-        List<String> objectProperties(List<TypeItem> types)
-        {
-            List<String> names = new ArrayList<>();
-            for (TypeItem item : types)
-            {
-                List<TypeItem> one = List.of(item);
-                // Строка таблицы и элемент коллекции формы: шаблонное платформенное свойство («ИмяКолонки») — не поле.
-                for (String name : hasType(one, "Structure", "FixedStructure", "ValueTableRow", "ValueTreeRow", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
-                    "FormDataCollectionItem", "FormDataTreeItem", "FormDataStructureAndCollection") //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    ? structureKeyNames(one) : properties(one))
-                    addUnique(names, name);
-            }
-            addDynamicIndexNames(types, names);
-            return names;
-        }
-
-        /** Для коллекций стиля EDT возвращает штатные и проектные имена одним списком. */
-        boolean collectStyleIndex(List<TypeItem> types)
-        {
-            if (types.isEmpty())
-                return false;
-            List<TypeItem> owners = new ArrayList<>();
-            for (TypeItem item : types)
-            {
-                Type type = resolve(item);
-                if (type == null || type.getName() == null || !STYLE_INDEX_COLLECTIONS.contains(type.getName()))
-                    return false;
-                owners.add(type);
-            }
-            if (configuration() == null)
-                return false;
-            List<String> names = new ArrayList<>();
-            if (!addDynamicIndexNames(owners, names) || names.isEmpty())
-                return false;
-            branch("styleIndex"); //$NON-NLS-1$
-            addAll(names);
-            return true;
-        }
-
-        /**
-         * Элементы стиля, библиотеки картинок и палитры: штатный список литерала
-         * {@code ЦветаСтиля["…"]} берёт их из {@code getAllProperties}, а не из свойств типа.
-         */
-        boolean addDynamicIndexNames(List<TypeItem> types, List<String> names)
-        {
-            List<TypeItem> owners = new ArrayList<>();
-            for (TypeItem item : types)
-                if (hasType(List.of(item), DYNAMIC_INDEX_COLLECTIONS.toArray(String[]::new)))
-                    owners.add(item);
-            if (owners.isEmpty() || resource == null || resource.getResourceServiceProvider() == null)
-                return false;
-            DynamicFeatureAccessComputer computer = resource.getResourceServiceProvider()
-                .get(DynamicFeatureAccessComputer.class);
-            if (computer == null)
-                return false;
-            int resolvedOwners = 0;
-            for (var pair : computer.getAllProperties(owners, resource))
-            {
-                if (pair == null || pair.getFirst() == null)
-                    continue;
-                resolvedOwners++;
-                for (Property property : pair.getFirst())
-                {
-                    if (property == null || isPropertyNameTemplate(property))
-                        continue;
-                    addUnique(names, dualName(property));
-                    rememberDynamicIndexProperty(property);
-                }
-            }
-            return resolvedOwners == types.size();
         }
 
         /** Ключи структуры: её свойства без шаблонных свойств платформенного типа («ИмяКлюча»). */
@@ -4282,7 +4221,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         /** Неполнота проверяется до отсева платформенных свойств и до обращения к кэшу колонок. */
         void observePropertyComposition(Type type)
         {
-            incompleteProperties |= hasIncompletePropertyComposition(type);
+            incompleteProperties |= DynamicFeatureAccessComputerHook.hasIncompletePropertyComposition(type, module);
         }
 
         /** Свойства контекста типов ({@code ТаблицаСловИзСтруктурыТипа} со словами-свойствами). */
@@ -5141,10 +5080,15 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
     }
 
     /** Платформенный шаблон в контексте означает, что список свойств зависит от метаданных. */
-    static boolean hasIncompletePropertyComposition(Type type)
+    static boolean hasUnresolvedPropertyTemplates(Type type)
     {
         ContextDef context = type != null ? type.getContextDef() : null;
         return context == null || context.allProperties().stream().anyMatch(BslLiteralValues::isMetadataDependentProperty);
+    }
+
+    static boolean isStyleCollectionType(String name)
+    {
+        return name != null && STYLE_INDEX_COLLECTIONS.contains(name);
     }
 
     /** Неспециализированная зависимость от метаданных: флаг или правило MdContextDefInferrer. */
@@ -5161,7 +5105,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
 
     /**
      * Образец произвольного имени. В платформенных декларациях EDT у EnumValueName,
-     * ParameterName и NameOfStyleElement пропущен dependsOnMetadata.
+     * ParameterName, MetadataDescriptionObjectName, AttributeName формы и NameOfStyleElement пропущен dependsOnMetadata.
      */
     private static boolean isPropertyNameTemplate(Property property)
     {
@@ -5173,9 +5117,12 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 && "EnumManagerEnumerationName".equals(declaration.getName())) //$NON-NLS-1$
                 || ("ParameterName".equals(property.getName()) //$NON-NLS-1$
                     && "SpreadsheetDocumentTemplateParameters".equals(declaration.getName())) //$NON-NLS-1$
+                || ("MetadataDescriptionObjectName".equals(property.getName()) //$NON-NLS-1$
+                    && "MetadataObjectCollection".equals(declaration.getName())) //$NON-NLS-1$
+                || ("AttributeName".equals(property.getName()) //$NON-NLS-1$
+                    && "ClientApplicationForm".equals(declaration.getName())) //$NON-NLS-1$
                 || ("NameOfStyleElement".equals(property.getName()) //$NON-NLS-1$
-                    && declaration.getName() != null
-                    && STYLE_INDEX_COLLECTIONS.contains(declaration.getName())))
+                    && isStyleCollectionType(declaration.getName())))
             && EcoreUtil.getURI(declaration).isPlatformPlugin();
     }
 

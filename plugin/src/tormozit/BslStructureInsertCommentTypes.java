@@ -4186,6 +4186,7 @@ public final class BslStructureInsertCommentTypes
      * EDT сужает так только переменную ({@code CreatorTreeState.createTypesByPredicates}: тип из
      * {@code typeScope} по имени, разделённому точками); для {@code А.Б} внутри ветки берём тот же тип вместо
      * вычисленных. Присваивание пути, его начала или корневой переменной в ветке до обращения сужение отменяет.
+     * Сужение следует из условия BSL и действует при любом значении настройки «Расширенный расчет типов».
      * <p>Несколько проверок одного пути через «Или» дают объединение этих типов (#1157). Проверка другого пути
      * в той же скобке на всю ветку не переносится. «И» оставляет только типы, общие для обеих частей;
      * {@code <>} исключает тип. В самом условии это уже действует на правый операнд: после
@@ -4211,8 +4212,7 @@ public final class BslStructureInsertCommentTypes
 
         static List<TypeItem> narrow(List<TypeItem> types, Expression access)
         {
-            if (types == null || types.isEmpty() || access == null
-                || !BslDocCommentComputedTypes.isExtendedTypesEnabled(access))
+            if (types == null || types.isEmpty() || access == null)
                 return types;
             try
             {
@@ -4248,11 +4248,13 @@ public final class BslStructureInsertCommentTypes
 
         private static List<TypeItem> apply(List<TypeItem> types, Expression access, Guard guard)
         {
-            if (guard.kind == GuardKind.BRANCH && guard.branch != null && reassigned(guard.branch, access))
-                return types;
             Set<String> positive = guard.kind == GuardKind.REJECTED ? null : positive(guard.predicate, access);
             Set<String> excluded = guard.kind == GuardKind.REJECTED ? rejected(guard.predicate, access)
                 : excluded(guard.predicate, access);
+            if (positive == null && excluded.isEmpty())
+                return types;
+            if (guard.kind == GuardKind.BRANCH && guard.branch != null && reassigned(guard.branch, access))
+                return types;
             List<TypeItem> result = types;
             if (positive != null)
             {
@@ -4655,8 +4657,12 @@ public final class BslStructureInsertCommentTypes
             return types;
         Variable variable = sourceVariable(access);
         ICompositeNode node = NodeModelUtils.findActualNodeFor(access);
-        return variable == null || node == null ? types
-            : arrayVariableTypes(types, variable, node.getOffset(), environments);
+        if (variable == null || node == null)
+            return types;
+        List<TypeItem> computed = arrayVariableTypes(types, variable, node.getOffset(), environments);
+        // Разрешение члена и unknownLeftPart EDT запрашивают тип переменной в точке перед «.».
+        return access.eContainer() instanceof DynamicFeatureAccess member && member.getSource() == access
+            ? narrowFor(computed, access) : computed;
     }
 
     /**

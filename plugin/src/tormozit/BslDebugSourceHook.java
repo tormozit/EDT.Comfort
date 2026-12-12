@@ -347,10 +347,7 @@ public final class BslDebugSourceHook implements IStartup
 
         void scanNow()
         {
-            long started = System.nanoTime();
             long request = ++revision;
-            int annotationCount = 0;
-            int pointerCount = 0;
             String current = null;
             pointers.keySet().removeIf(annotation -> model.getPosition(annotation) == null);
             List<PointerRequest> requests = new ArrayList<>();
@@ -359,11 +356,9 @@ public final class BslDebugSourceHook implements IStartup
             for (var iterator = model.getAnnotationIterator(); iterator.hasNext();)
             {
                 Annotation annotation = iterator.next();
-                annotationCount++;
                 String type = annotation.getType();
                 if (!CURRENT.equals(type) && !SECONDARY.equals(type) && !UNCERTAIN.equals(type))
                     continue;
-                pointerCount++;
                 try
                 {
                     if (!stackFrameField.getDeclaringClass().isInstance(annotation)
@@ -409,41 +404,24 @@ public final class BslDebugSourceHook implements IStartup
                 markStale(pointer);
             for (PointerRequest item : ready)
                 apply(request, current, item, cachedMapping.matching.at(item.line), cachedMapping, true);
-            if (pointerCount != 0)
-                DebuggerUiHook.stepLog("source.scan " + traceRequest(request) + " annotations=" + annotationCount
-                    + " pointers=" + pointerCount + " cachedRequests=" + ready.size() + " requests=" + requests.size()
-                    + " ms=" + DebuggerUiHook.stepElapsedMs(started));
             if (requests.isEmpty())
                 return;
             String snapshot = current;
             long snapshotStamp = documentStamp(document);
-            long queued = System.nanoTime();
             Job job = Job.create("Комфорт: сопоставление исполняемой строки", monitor ->
             {
-                DebuggerUiHook.stepLog("source.job " + traceRequest(request)
-                    + " queueMs=" + DebuggerUiHook.stepElapsedMs(queued));
                 for (PointerRequest item : requests)
                 {
                     if (closed || item.revision != item.pointer.revision || monitor.isCanceled())
                         continue;
                     Mapping mapping;
                     CachedMapping computed = null;
-                    String trace = traceRequest(request) + " line=" + (item.line + 1);
                     try
                     {
-                        long sourceStarted = System.nanoTime();
-                        DebuggerUiHook.stepLog("source.load.begin " + trace);
                         String original = source(item.pointer.frame, file);
-                        DebuggerUiHook.stepLog("source.load.end " + trace
-                            + " ms=" + DebuggerUiHook.stepElapsedMs(sourceStarted));
                         if (closed || item.revision != item.pointer.revision || monitor.isCanceled())
                             continue;
-                        long diffStarted = System.nanoTime();
-                        DebuggerUiHook.stepLog("source.diff.begin " + trace + " originalChars=" + original.length()
-                            + " editorChars=" + snapshot.length());
                         LineMapping matching = new LineMapping(original, snapshot);
-                        DebuggerUiHook.stepLog("source.diff.end " + trace
-                            + " ms=" + DebuggerUiHook.stepElapsedMs(diffStarted));
                         computed = new CachedMapping(item.pointer.frame.getDebugTarget(),
                             item.pointer.frame.getReference(),
                             item.pointer.frame.getThread().getRuntimeDebugTarget().getConfigVersion(),
@@ -452,7 +430,6 @@ public final class BslDebugSourceHook implements IStartup
                     }
                     catch (StaleSessionMetadataException e)
                     {
-                        DebuggerUiHook.stepLog("source.stale " + trace);
                         DebugViewHook.markSessionMetadataStale(item.pointer.frame);
                         if (!display.isDisposed())
                             display.asyncExec(() ->
@@ -464,22 +441,13 @@ public final class BslDebugSourceHook implements IStartup
                     }
                     catch (Exception e)
                     {
-                        DebuggerUiHook.stepLog("source.failed " + trace + " error=" + e.getClass().getName());
                         mapping = new Mapping(clamp(item.line, lines(snapshot).length), false,
                             "Не удалось получить текст исполняемого модуля из базы");
                     }
                     Mapping result = mapping;
                     CachedMapping calculated = computed;
                     if (!display.isDisposed())
-                    {
-                        long applyQueued = System.nanoTime();
-                        display.asyncExec(() ->
-                        {
-                            DebuggerUiHook.stepLog("source.apply.dequeue " + trace
-                                + " queueMs=" + DebuggerUiHook.stepElapsedMs(applyQueued));
-                            apply(request, snapshot, item, result, calculated, false);
-                        });
-                    }
+                        display.asyncExec(() -> apply(request, snapshot, item, result, calculated, false));
                 }
                 return Status.OK_STATUS;
             });
@@ -513,7 +481,6 @@ public final class BslDebugSourceHook implements IStartup
         void apply(long request, String current, PointerRequest item, Mapping mapping,
             CachedMapping computed, boolean synchronous)
         {
-            long started = System.nanoTime();
             Pointer pointer = item.pointer;
             try
             {
@@ -569,16 +536,6 @@ public final class BslDebugSourceHook implements IStartup
             catch (Exception e)
             {
             }
-            finally
-            {
-                DebuggerUiHook.stepLog("source.apply " + traceRequest(request) + " line=" + (item.line + 1)
-                    + " cached=" + synchronous + " ms=" + DebuggerUiHook.stepElapsedMs(started));
-            }
-        }
-
-        private String traceRequest(long request)
-        {
-            return "editor=" + System.identityHashCode(this) + " request=" + request;
         }
 
         @Override

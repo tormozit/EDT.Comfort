@@ -21,12 +21,14 @@ import org.eclipse.emf.common.notify.impl.AdapterImpl;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.xtext.naming.QualifiedName;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
+import org.eclipse.xtext.scoping.IScope;
 import org.eclipse.xtext.scoping.IScopeProvider;
 import org.eclipse.xtext.util.Tuples;
 import org.eclipse.xtext.resource.IResourceServiceProvider;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Label;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 import org.osgi.framework.Bundle;
@@ -1039,6 +1041,14 @@ public final class BslDocCommentTypeMerge
         return result;
     }
 
+    /** Расчёт таблицы помещает копию строки в containment, где BM запрещает неразрешённые ссылки. */
+    public static boolean canComputeDocumentedValueTable(EObject context, IScope typeScope)
+    {
+        var description = typeScope.getSingleElement(QualifiedName.create("ValueTableRow")); //$NON-NLS-1$
+        EObject row = description == null ? null : EcoreUtil.resolve(description.getEObjectOrProxy(), context);
+        return row instanceof Type && !row.eIsProxy();
+    }
+
     public static void logStrictComputedTypes(List<?> types, Object check, EObject object, Environments environments)
     {
         try
@@ -1326,6 +1336,30 @@ public final class BslDocCommentTypeMerge
                 MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
                 if (mv == null)
                     return null;
+                if ("processValueTableType".equals(name) && descriptor.equals( //$NON-NLS-1$
+                    "(Lcom/_1c/g5/v8/dt/mcore/Type;Lorg/eclipse/emf/ecore/EObject;" //$NON-NLS-1$
+                        + "Lorg/eclipse/xtext/scoping/IScope;)Lcom/_1c/g5/v8/dt/mcore/Type;")) //$NON-NLS-1$
+                {
+                    touched.set(true);
+                    return new MethodVisitor(Opcodes.ASM9, mv)
+                    {
+                        @Override
+                        public void visitCode()
+                        {
+                            super.visitCode();
+                            Label available = new Label();
+                            visitVarInsn(Opcodes.ALOAD, 2);
+                            visitVarInsn(Opcodes.ALOAD, 3);
+                            visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL, "canComputeDocumentedValueTable", //$NON-NLS-1$
+                                "(Lorg/eclipse/emf/ecore/EObject;Lorg/eclipse/xtext/scoping/IScope;)Z", false); //$NON-NLS-1$
+                            visitJumpInsn(Opcodes.IFNE, available);
+                            visitVarInsn(Opcodes.ALOAD, 1);
+                            visitInsn(Opcodes.ARETURN);
+                            visitLabel(available);
+                            visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+                        }
+                    };
+                }
                 if ("computeTypesByLinkPart".equals(name)) //$NON-NLS-1$
                 {
                     final int visitedSlot = singleSetArgumentSlot(descriptor, (access & Opcodes.ACC_STATIC) != 0);
