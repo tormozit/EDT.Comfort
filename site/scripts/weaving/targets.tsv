@@ -43,6 +43,7 @@ early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.validation.BslSuppressionProvide
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.validation.BslSuppressionProvider	tormozit.early.Activator$SuppressionRangesWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.internal.bsl.resource.BslContextDefUpdater	tormozit.early.Activator$ModuleContextDiagnostics
 early	com._1c.g5.v8.dt.bsl.bm.ui	com._1c.g5.v8.dt.bsl.bm.ui.refactoring.BslTextSearchSupplier	tormozit.early.Activator$TextSearchInvocationWeaving
+early	com._1c.g5.v8.dt.bsl.bm.ui	com._1c.g5.v8.dt.bsl.bm.ui.refactoring.BslBmReferenceFinder$MethodLocalElementReferenceFinder	tormozit.early.Activator$LocalReferenceFinderWeaving
 early	com._1c.g5.v8.dt.bsl.comment	com._1c.g5.v8.dt.bsl.documentation.comment.BslDocumentationComment	tormozit.early.Activator$FormDataWeaving
 early	com._1c.g5.v8.dt.bsl.comment	com._1c.g5.v8.dt.bsl.documentation.comment.BslCommentUtils	tormozit.early.Activator$BslDocCommentWeaving
 early	com._1c.g5.v8.dt.bsl.comment	com._1c.g5.v8.dt.bsl.documentation.comment.BslDocumentationComment	tormozit.early.Activator$BslDocCommentWeaving

@@ -754,11 +754,19 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         if (!message.startsWith(stockPrefix))
             return "'" + name + "': " + message; //$NON-NLS-1$ //$NON-NLS-2$
         String typeName = null;
-        if (!types.isEmpty() && types.get(0) instanceof TypeItem type)
+        for (Object candidate : types)
         {
+            if (!(candidate instanceof TypeItem type))
+                continue;
+            String english = McoreUtil.getTypeName(type);
             String russian = McoreUtil.getTypeNameRu(type);
-            typeName = MdTypeMapping.translateDottedToRu(
-                russian == null || russian.isBlank() ? McoreUtil.getTypeName(type) : russian);
+            String displayName = MdTypeMapping.translateDottedToRu(
+                russian == null || russian.isBlank() ? english : russian);
+            if (displayName == null || displayName.isBlank())
+                continue;
+            typeName = displayName;
+            if (!"Undefined".equals(english)) //$NON-NLS-1$
+                break;
         }
         String member = isMethodAccess(access) ? "Метод" : "Свойство"; //$NON-NLS-1$ //$NON-NLS-2$
         String typeSuffix = typeName == null || typeName.isBlank() ? "" : " '" + typeName + "'"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$

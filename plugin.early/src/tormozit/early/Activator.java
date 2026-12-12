@@ -102,6 +102,7 @@ public final class Activator
         context.registerService(WeavingHook.class, new NaparnikWeaving(), null);
         TextSearchInvocationWeaving.install(context);
         ReferenceSearchResultWeaving.install(context);
+        context.registerService(WeavingHook.class, new LocalReferenceFinderWeaving(), null);
         DerivedProgressProjectNames.install(context);
         DerivedCheckCancellation.install(context);
         CheckDurations.install(context);
@@ -6210,6 +6211,103 @@ public final class Activator
                 }
             }, 0);
             return replacements[0] == 1 ? writer.toByteArray() : null;
+        }
+    }
+
+    /** Точка входа из BslBmReferenceFinder.MethodLocalElementReferenceFinder.doProcess. */
+    public static boolean matchesLocalReferenceName(String targetName, String referenceName, Object target)
+    {
+        if (targetName != null)
+            return targetName.equalsIgnoreCase(referenceName);
+        LocalReferenceFinderWeaving.logUnnamedTarget(target, referenceName);
+        return true;
+    }
+
+    /**
+     * В bsl.bm.ui 9.1.600.v202605050943 предварительное сравнение имён падает при null.
+     * Для цели без имени оставляем штатную проверку идентичности объекта в FeatureEntry.
+     */
+    private static final class LocalReferenceFinderWeaving implements WeavingHook
+    {
+        private static final String BUNDLE = "com._1c.g5.v8.dt.bsl.bm.ui"; //$NON-NLS-1$
+        private static final String TARGET =
+            BUNDLE + ".refactoring.BslBmReferenceFinder$MethodLocalElementReferenceFinder"; //$NON-NLS-1$
+        private static final String PROCESS_DESCRIPTOR =
+            "(Lcom/_1c/g5/v8/dt/bsl/model/StaticFeatureAccess;Z)V"; //$NON-NLS-1$
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            if (woven.getState() != WovenClass.TRANSFORMING || !TARGET.equals(woven.getClassName())
+                || !BUNDLE.equals(woven.getBundleWiring().getBundle().getSymbolicName()))
+                return;
+            try
+            {
+                var reader = new ClassReader(woven.getBytes());
+                var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                int[] replacements = {0};
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String descriptor,
+                        String signature, String[] exceptions)
+                    {
+                        MethodVisitor delegate = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        if (!"doProcess".equals(name) || !PROCESS_DESCRIPTOR.equals(descriptor)) //$NON-NLS-1$
+                            return delegate;
+                        return new MethodVisitor(Opcodes.ASM9, delegate)
+                        {
+                            @Override
+                            public void visitMethodInsn(int opcode, String owner, String method, String desc,
+                                boolean isInterface)
+                            {
+                                if (opcode == Opcodes.INVOKEVIRTUAL && "java/lang/String".equals(owner) //$NON-NLS-1$
+                                    && "equalsIgnoreCase".equals(method) && "(Ljava/lang/String;)Z".equals(desc)) //$NON-NLS-1$ //$NON-NLS-2$
+                                {
+                                    visitVarInsn(Opcodes.ALOAD, 0);
+                                    visitFieldInsn(Opcodes.GETFIELD, reader.getClassName(), "localElement", //$NON-NLS-1$
+                                        "Lcom/_1c/g5/v8/dt/mcore/NamedElement;"); //$NON-NLS-1$
+                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, Type.getInternalName(Activator.class),
+                                        "matchesLocalReferenceName", //$NON-NLS-1$
+                                        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Object;)Z", false); //$NON-NLS-1$
+                                    replacements[0]++;
+                                    return;
+                                }
+                                super.visitMethodInsn(opcode, owner, method, desc, isInterface);
+                            }
+                        };
+                    }
+                }, 0);
+                if (replacements[0] != 1)
+                {
+                    WeavingFailures.unmatched(woven, getClass());
+                    return;
+                }
+                woven.getDynamicImports().add("tormozit.early"); //$NON-NLS-1$
+                woven.setBytes(writer.toByteArray());
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                WeavingFailures.failed(woven, getClass(), failure);
+            }
+        }
+
+        private static synchronized void logUnnamedTarget(Object target, String referenceName)
+        {
+            try
+            {
+                var log = diagnosticPath("temp-logs/bsl-local-reference-search.log"); //$NON-NLS-1$
+                java.nio.file.Files.createDirectories(log.getParent());
+                java.nio.file.Files.writeString(log, java.time.OffsetDateTime.now()
+                    + " targetName=null targetClass=" + target.getClass().getName() //$NON-NLS-1$
+                    + " targetIdentity=" + Integer.toHexString(System.identityHashCode(target)) //$NON-NLS-1$
+                    + " referenceName=" + referenceName + "\r\n", //$NON-NLS-1$ //$NON-NLS-2$
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+            }
+            catch (IOException | SecurityException ignored)
+            {
+                // Ошибка записи диагностики не должна прерывать поиск ссылок.
+            }
         }
     }
 
