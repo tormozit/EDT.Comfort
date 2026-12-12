@@ -393,7 +393,7 @@ public final class BslEditorHighlighting
             {
                 if (isCanceled(cancelIndicator))
                     return;
-                if (!(iterator.next() instanceof StringLiteral literal))
+                if (!(iterator.next() instanceof StringLiteral literal) || BslQueryLiteralSupport.isStringReplaceFragment(literal))
                     continue;
                 INode node = NodeModelUtils.findActualNodeFor(literal);
                 if (node == null)

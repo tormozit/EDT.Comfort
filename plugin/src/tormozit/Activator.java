@@ -13,6 +13,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
+import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.Plugin;
 import org.eclipse.core.runtime.Platform;
 import org.eclipse.swt.widgets.Display;
@@ -35,14 +36,17 @@ import org.eclipse.jface.viewers.TreeViewer;
 import org.eclipse.swt.graphics.Image;
 import org.eclipse.ui.plugin.AbstractUIPlugin;
 import org.eclipse.xtext.Keyword;
+import org.eclipse.xtext.util.CancelIndicator;
 import org.eclipse.xtext.EcoreUtil2;
 import org.eclipse.xtext.nodemodel.ICompositeNode;
 import org.eclipse.xtext.nodemodel.ILeafNode;
 import org.eclipse.xtext.nodemodel.INode;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
+import org.eclipse.xtext.resource.XtextResource;
 import org.eclipse.xtext.ui.editor.autoedit.SingleLineTerminalsStrategy;
 import org.eclipse.xtext.ui.editor.contentassist.ContentAssistContext;
 import org.eclipse.xtext.ui.editor.contentassist.ICompletionProposalAcceptor;
+import org.eclipse.xtext.validation.Issue;
 import org.eclipse.jface.text.contentassist.ICompletionProposal;
 import org.osgi.framework.Bundle;
 import org.osgi.framework.BundleContext;
@@ -64,6 +68,7 @@ import com._1c.g5.v8.dt.bsl.model.BslIndexPackage;
 import com._1c.g5.v8.dt.bsl.model.Conditional;
 import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.ModuleContextDefIndex;
+import com._1c.g5.v8.dt.bsl.model.StringLiteral;
 import com._1c.g5.v8.dt.bsl.ui.BslSharedImages;
 import com._1c.g5.v8.dt.metadata.mdclass.AbstractForm;
 import com._1c.g5.v8.dt.metadata.mdclass.BasicFeature;
@@ -2572,23 +2577,44 @@ public class Activator extends AbstractUIPlugin
 
     /**
      * Флажок «Только в редакторах» штатной {@code bsl-ql-hub} (#870): параметр и вызов этой функции
-     * в начале её {@code check} вплетает ранний бандл ({@code QlHubOpenModulesWeaving}). Правило — как у
-     * {@code OpenModulesOnly} проверок Комфорта.
+     * в начале её {@code check} вплетает ранний бандл ({@code QlHubOpenModulesWeaving}). Он же передаёт
+     * полученную схему запроса в подготовку полей, общую с проверкой литерала в редакторе.
      */
     private static final class QlHubOpenModules
     {
         private static final String CALLBACK = "tormozit.qlHub.skip"; //$NON-NLS-1$
+        private static final String PREPARE_SCHEMA = "tormozit.qlHub.prepareSchema"; //$NON-NLS-1$
+        private static final String FILTER_ISSUES = "tormozit.qlHub.filterIssues"; //$NON-NLS-1$
+        private static final String SKIP_QUERY_TYPE = "tormozit.queryLiteral.skipReplaceFragment"; //$NON-NLS-1$
         private static final String PARAMETER = "onlyOpenModules"; //$NON-NLS-1$
 
         static void start()
         {
             System.getProperties().put(CALLBACK, (java.util.function.BiPredicate<Object, Object>)QlHubOpenModules::skip);
+            System.getProperties().put(PREPARE_SCHEMA, (Consumer<Object[]>)QlHubOpenModules::prepareSchema);
+            System.getProperties().put(FILTER_ISSUES,
+                (BiFunction<XtextResource, List<Issue>, List<Issue>>)BslTempTableSessions::filterWildcardFieldIssues);
+            System.getProperties().put(SKIP_QUERY_TYPE, (Predicate<Object>)QlHubOpenModules::skipQueryType);
         }
 
         static void stop()
         {
             // Уже преобразованный класс продолжает обращаться к функции после остановки бандла.
             System.getProperties().put(CALLBACK, (java.util.function.BiPredicate<Object, Object>)(object, parameters) -> false);
+            System.getProperties().put(PREPARE_SCHEMA, (Consumer<Object[]>)args -> {});
+            System.getProperties().put(FILTER_ISSUES, (BiFunction<Object, Object, Object>)(resource, issues) -> issues);
+            System.getProperties().put(SKIP_QUERY_TYPE, (Predicate<Object>)object -> false);
+        }
+
+        private static boolean skipQueryType(Object object)
+        {
+            if (!(object instanceof StringLiteral literal) || !BslQueryLiteralSupport.isStringReplaceFragment(literal))
+                return false;
+            var resource = literal.eResource();
+            var node = NodeModelUtils.getNode(literal);
+            Global.tempLog("query-replace-fragment", "module=" + (resource == null ? null : resource.getURI()) //$NON-NLS-1$ //$NON-NLS-2$
+                + " line=" + (node == null ? -1 : node.getStartLine())); //$NON-NLS-1$
+            return true;
         }
 
         private static boolean skip(Object object, Object parameters)
@@ -2607,6 +2633,50 @@ public class Activator extends AbstractUIPlugin
                 only = true;
             }
             return only && !MassiveChecksExemptionHook.isOpenOrManual(literal.eResource().getURI());
+        }
+
+        private static void prepareSchema(Object[] args)
+        {
+            String context = ""; //$NON-NLS-1$
+            String outcome = "no schema"; //$NON-NLS-1$
+            long start = System.nanoTime();
+            try
+            {
+                if (!(args[0] instanceof StringLiteral literal) || !(args[2] instanceof IProgressMonitor monitor))
+                    return;
+                var module = literal.eResource();
+                var node = NodeModelUtils.getNode(literal);
+                context = " module=" + (module == null ? null : module.getURI()) //$NON-NLS-1$
+                    + " line=" + (node == null ? -1 : node.getStartLine()); //$NON-NLS-1$
+                outcome = "cancelled"; //$NON-NLS-1$
+                if (monitor.isCanceled())
+                    return;
+                outcome = "no schema"; //$NON-NLS-1$
+                if (!(args[1] instanceof com._1c.g5.v8.dt.ql.model.QuerySchema schema) || schema.eResource() == null)
+                    return;
+                var resource = schema.eResource();
+                context += " query=" + resource.getURI(); //$NON-NLS-1$
+                CancelIndicator cancellation = monitor::isCanceled;
+                var session = BslTempTableSessions.compute(literal, cancellation);
+                outcome = "cancelled"; //$NON-NLS-1$
+                if (cancellation.isCanceled())
+                    return;
+                BslTempTableSessions.enrichForValidation(resource, session);
+                outcome = "prepared tables=" + session.tables().size() + " parameters=" + session.parameters().size(); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+            catch (org.eclipse.core.runtime.OperationCanceledException e)
+            {
+                outcome = "cancelled"; //$NON-NLS-1$
+                throw e;
+            }
+            catch (RuntimeException | LinkageError e)
+            {
+                outcome = "failed " + e; //$NON-NLS-1$
+            }
+            finally
+            {
+                Global.tempLog("bsl-ql-hub", outcome + context + " elapsedMs=" + (System.nanoTime() - start) / 1_000_000); //$NON-NLS-1$ //$NON-NLS-2$
+            }
         }
     }
 

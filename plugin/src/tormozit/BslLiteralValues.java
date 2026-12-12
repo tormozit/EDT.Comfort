@@ -2879,8 +2879,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             List<String> receivers = typeNames(call.sourceTypes);
             full = !values.isEmpty() && !receivers.isEmpty() && receivers.size() == call.sourceTypes.size()
                 && receivers.stream().allMatch(call.context::equals);
-            Global.tempLog("unload-columns-argument", "validation=" + validation + " context=" + call.context //$NON-NLS-1$
-                + " receivers=" + receivers + " full=" + full + " columns=" + values.values()); //$NON-NLS-1$
             return true;
         }
 
@@ -3075,11 +3073,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 else
                     addAll(composition.names());
                 // Колонка с неизвестным именем (Колонки.Добавить(Колонка.Имя)) EDT в тип не заносит — набор неполный.
-                boolean unknownAdd = !composition.complete() || hasColumnAddWithUnknownName(call);
-                Global.tempLog("literal-column-composition", "validation=" + validation + " method=" + method //$NON-NLS-1$
-                    + " position=" + position + " type=" + typeNames(objectTypes) + " unknownAdd=" + unknownAdd //$NON-NLS-1$
-                    + " incompleteProperties=" + incompleteProperties + " columns=" + values.values()); //$NON-NLS-1$
-                if (unknownAdd)
+                if (!composition.complete() || hasColumnAddWithUnknownName(call))
                 {
                     incompleteColumns = true;
                     full = false;

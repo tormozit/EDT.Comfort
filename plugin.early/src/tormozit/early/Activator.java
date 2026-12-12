@@ -17,6 +17,7 @@ import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import org.eclipse.osgi.framework.log.FrameworkLog;
@@ -114,6 +115,7 @@ public final class Activator
         NstrEmptyLanguageWeaving.install(context);
         RollbackTransactionWeaving.install(context);
         QlHubOpenModulesWeaving.install(context);
+        QueryLiteralTypeWeaving.install(context);
         SuppressionRangesWeaving.install(context);
         LocationCellTextWeaving.install(context);
         P2InstallOperationWeaving.install(context);
@@ -3826,6 +3828,10 @@ public final class Activator
             (BiFunction<Object, Object, Object>) (check, monitor) -> monitor);
         System.getProperties().put(QlHubOpenModulesWeaving.CALLBACK,
             (java.util.function.BiPredicate<Object, Object>) (object, parameters) -> false);
+        System.getProperties().put(QlHubOpenModulesWeaving.PREPARE_SCHEMA, (Consumer<Object[]>) args -> {});
+        System.getProperties().put(QlHubOpenModulesWeaving.FILTER_ISSUES,
+            (BiFunction<Object, Object, Object>) (resource, issues) -> issues);
+        System.getProperties().put(QueryLiteralTypeWeaving.CALLBACK, (Predicate<Object>) literal -> false);
         System.getProperties().put(SuppressionRangesWeaving.CALLBACK,
             (BiFunction<Object, Object, Object>) (module, ranges) -> ranges);
         System.getProperties().put(LocationCellTextWeaving.CALLBACK,
@@ -4004,6 +4010,8 @@ public final class Activator
     private static final class QlHubOpenModulesWeaving implements WeavingHook
     {
         static final String CALLBACK = "tormozit.qlHub.skip"; //$NON-NLS-1$
+        static final String PREPARE_SCHEMA = "tormozit.qlHub.prepareSchema"; //$NON-NLS-1$
+        static final String FILTER_ISSUES = "tormozit.qlHub.filterIssues"; //$NON-NLS-1$
         private static final String TARGET = "com.e1c.g5.v8.dt.internal.bsl.check.BslQlDelegatingCheck"; //$NON-NLS-1$
         private static final String PARAMETER = "onlyOpenModules"; //$NON-NLS-1$
         private static final String TITLE = "Только в редакторах";
@@ -4013,12 +4021,19 @@ public final class Activator
         private static final String CHECK_DESCRIPTOR = "(Ljava/lang/Object;" //$NON-NLS-1$
             + "Lcom/e1c/g5/v8/dt/check/components/BasicCheck$ResultAcceptor;" //$NON-NLS-1$
             + "Lcom/e1c/g5/v8/dt/check/ICheckParameters;Lorg/eclipse/core/runtime/IProgressMonitor;)V"; //$NON-NLS-1$
+        private static final String SCHEMA_DESCRIPTOR = "(Lcom/_1c/g5/v8/dt/bsl/model/StringLiteral;" //$NON-NLS-1$
+            + "Lorg/eclipse/core/runtime/IProgressMonitor;)Lcom/_1c/g5/v8/dt/ql/model/QuerySchema;"; //$NON-NLS-1$
+        private static final String VALIDATE_RESOURCE_DESCRIPTOR = "(Lorg/eclipse/emf/ecore/resource/Resource;" //$NON-NLS-1$
+            + "Lorg/eclipse/xtext/validation/CheckMode;Lorg/eclipse/xtext/util/CancelIndicator;)Ljava/util/List;"; //$NON-NLS-1$
         private static final String PREDICATE = "java/util/function/BiPredicate"; //$NON-NLS-1$
 
         static void install(BundleContext context)
         {
             System.getProperties().put(CALLBACK,
                 (java.util.function.BiPredicate<Object, Object>) (object, parameters) -> false);
+            System.getProperties().put(PREPARE_SCHEMA, (Consumer<Object[]>) args -> {});
+            System.getProperties().put(FILTER_ISSUES,
+                (BiFunction<Object, Object, Object>) (resource, issues) -> issues);
             context.registerService(WeavingHook.class, new QlHubOpenModulesWeaving(), null);
         }
 
@@ -4031,7 +4046,7 @@ public final class Activator
             {
                 ClassReader reader = new ClassReader(woven.getBytes());
                 ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
-                int[] patched = { 0, 0 };
+                int[] patched = { 0, 0, 0, 0 };
                 reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
                 {
                     @Override
@@ -4071,12 +4086,39 @@ public final class Activator
                                     super.visitInsn(opcode);
                                 }
                             };
+                        if ("checkResourceValidator".equals(name) //$NON-NLS-1$
+                            && descriptor.startsWith("(Lorg/eclipse/xtext/resource/XtextResource;")) //$NON-NLS-1$
+                            return new MethodVisitor(Opcodes.ASM9, mv)
+                            {
+                                @Override
+                                public void visitMethodInsn(int opcode, String owner, String called, String desc,
+                                    boolean isInterface)
+                                {
+                                    super.visitMethodInsn(opcode, owner, called, desc, isInterface);
+                                    if (opcode != Opcodes.INVOKEINTERFACE || !"validate".equals(called) //$NON-NLS-1$
+                                        || !"org/eclipse/xtext/validation/IResourceValidator".equals(owner) //$NON-NLS-1$
+                                        || !VALIDATE_RESOURCE_DESCRIPTOR.equals(desc))
+                                        return;
+                                    // Список после валидатора заменяется до создания маркеров и записи их якорей.
+                                    String function = "java/util/function/BiFunction"; //$NON-NLS-1$
+                                    EarlyWeaving.emitGetProperty(mv, FILTER_ISSUES, function);
+                                    mv.visitInsn(Opcodes.SWAP);
+                                    mv.visitVarInsn(Opcodes.ALOAD, 1);
+                                    mv.visitInsn(Opcodes.SWAP);
+                                    mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, function, "apply", //$NON-NLS-1$
+                                        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", true); //$NON-NLS-1$
+                                    mv.visitTypeInsn(Opcodes.CHECKCAST, "java/util/List"); //$NON-NLS-1$
+                                    patched[3]++;
+                                }
+                            };
                         if (!"check".equals(name) || !CHECK_DESCRIPTOR.equals(descriptor) //$NON-NLS-1$
                             || (access & Opcodes.ACC_STATIC) != 0)
                             return mv;
                         patched[1]++;
                         return new MethodVisitor(Opcodes.ASM9, mv)
                         {
+                            private boolean storeSchema;
+
                             /** {@code if (skip != null && skip.test(object, parameters)) return;} */
                             @Override
                             public void visitCode()
@@ -4099,18 +4141,123 @@ public final class Activator
                                 mv.visitLabel(original);
                                 mv.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
                             }
+
+                            @Override
+                            public void visitMethodInsn(int opcode, String owner, String called, String desc,
+                                boolean isInterface)
+                            {
+                                super.visitMethodInsn(opcode, owner, called, desc, isInterface);
+                                storeSchema = opcode == Opcodes.INVOKEVIRTUAL && TARGET.equals(owner.replace('/', '.'))
+                                    && "getQuerySchema".equals(called) && SCHEMA_DESCRIPTOR.equals(desc); //$NON-NLS-1$
+                            }
+
+                            @Override
+                            public void visitVarInsn(int opcode, int varIndex)
+                            {
+                                super.visitVarInsn(opcode, varIndex);
+                                if (storeSchema && opcode == Opcodes.ASTORE)
+                                {
+                                    // Схема уже получена, штатные диагностики и делегированные проверки ещё не запущены.
+                                    EarlyWeaving.emitGetProperty(mv, PREPARE_SCHEMA, "java/util/function/Consumer"); //$NON-NLS-1$
+                                    mv.visitInsn(Opcodes.ICONST_3);
+                                    mv.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object"); //$NON-NLS-1$
+                                    int[] locals = { 1, varIndex, 4 }; // Литерал, схема, монитор.
+                                    for (int i = 0; i < locals.length; i++)
+                                    {
+                                        mv.visitInsn(Opcodes.DUP);
+                                        mv.visitInsn(Opcodes.ICONST_0 + i);
+                                        mv.visitVarInsn(Opcodes.ALOAD, locals[i]);
+                                        mv.visitInsn(Opcodes.AASTORE);
+                                    }
+                                    mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Consumer", //$NON-NLS-1$
+                                        "accept", "(Ljava/lang/Object;)V", true); //$NON-NLS-1$ //$NON-NLS-2$
+                                    patched[2]++;
+                                }
+                                storeSchema = false;
+                            }
                         };
                     }
                 }, 0);
                 // Публикуем только полную правку известной формы класса.
-                if (patched[0] == 1 && patched[1] == 1)
+                boolean complete = patched[0] == 1 && patched[1] == 1 && patched[2] == 1 && patched[3] == 1;
+                if (complete)
                     woven.setBytes(writer.toByteArray());
                 else
                     WeavingFailures.unmatched(woven, getClass());
-                System.setProperty(CALLBACK + ".status", patched[0] == 1 && patched[1] == 1 //$NON-NLS-1$
-                    ? "woven" : "skipped: parameter=" + patched[0] + " check=" + patched[1]); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                System.setProperty(CALLBACK + ".status", complete ? "woven" //$NON-NLS-1$ //$NON-NLS-2$
+                    : "skipped: parameter=" + patched[0] + " check=" + patched[1] + " schema=" + patched[2] //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                        + " issues=" + patched[3]); //$NON-NLS-1$
             }
             catch (Throwable failure)
+            {
+                WeavingFailures.failed(woven, getClass(), failure);
+                System.setProperty(CALLBACK + ".status", "weave failed: " + failure); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+        }
+    }
+
+    /** QueryDcsTypeComputer вызывает этот же детектор через super. */
+    private static final class QueryLiteralTypeWeaving implements WeavingHook
+    {
+        static final String CALLBACK = "tormozit.queryLiteral.skipReplaceFragment"; //$NON-NLS-1$
+        private static final String TARGET = "com._1c.g5.v8.dt.bsl.stringliteral.contenttypes.QueryTypeComputer"; //$NON-NLS-1$
+        private static final String DESCRIPTOR = "(Lcom/_1c/g5/v8/dt/bsl/model/StringLiteral;" //$NON-NLS-1$
+            + "Ljava/util/List;Ljava/util/Collection;)Z"; //$NON-NLS-1$
+
+        static void install(BundleContext context)
+        {
+            System.getProperties().put(CALLBACK, (Predicate<Object>) literal -> false);
+            context.registerService(WeavingHook.class, new QueryLiteralTypeWeaving(), null);
+        }
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            if (woven.getState() != WovenClass.TRANSFORMING || !TARGET.equals(woven.getClassName()))
+                return;
+            try
+            {
+                ClassReader reader = new ClassReader(woven.getBytes());
+                ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                boolean[] patched = { false };
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String descriptor,
+                        String signature, String[] exceptions)
+                    {
+                        MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        if (!"computeIsValidForSupportedType".equals(name) || !DESCRIPTOR.equals(descriptor) //$NON-NLS-1$
+                            || (access & Opcodes.ACC_STATIC) != 0)
+                            return mv;
+                        patched[0] = true;
+                        return new MethodVisitor(Opcodes.ASM9, mv)
+                        {
+                            @Override
+                            public void visitCode()
+                            {
+                                super.visitCode();
+                                String predicate = "java/util/function/Predicate"; //$NON-NLS-1$
+                                EarlyWeaving.emitGetProperty(mv, CALLBACK, predicate);
+                                mv.visitVarInsn(Opcodes.ALOAD, 1);
+                                mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, predicate, "test", "(Ljava/lang/Object;)Z", true); //$NON-NLS-1$ //$NON-NLS-2$
+                                Label original = new Label();
+                                mv.visitJumpInsn(Opcodes.IFEQ, original);
+                                mv.visitInsn(Opcodes.ICONST_0);
+                                mv.visitInsn(Opcodes.IRETURN);
+                                mv.visitLabel(original);
+                                mv.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+                            }
+                        };
+                    }
+                }, 0);
+                if (patched[0])
+                    woven.setBytes(writer.toByteArray());
+                else
+                    WeavingFailures.unmatched(woven, getClass());
+                System.setProperty(CALLBACK + ".status", patched[0] ? "woven" : "skipped: method missing"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            }
+            catch (RuntimeException | LinkageError failure)
             {
                 WeavingFailures.failed(woven, getClass(), failure);
                 System.setProperty(CALLBACK + ".status", "weave failed: " + failure); //$NON-NLS-1$ //$NON-NLS-2$

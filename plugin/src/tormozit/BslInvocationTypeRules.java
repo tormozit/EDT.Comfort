@@ -1102,7 +1102,7 @@ public class BslInvocationTypeRules
                 return null;
             String ownerName = typeName(owner);
             boolean singleSet = receivers.stream().allMatch(item -> ownerName.equals(typeName(resolve(item))));
-            return completeUnload(unloadSourceColumns(owner), singleSet, ownerName, "record-set-unload-columns"); //$NON-NLS-1$
+            return completeUnload(unloadSourceColumns(owner), singleSet);
         }
 
         List<TypeItem> tabularSectionUnload(List<TypeItem> receivers, List<TypeItem> sections)
@@ -1118,12 +1118,11 @@ public class BslInvocationTypeRules
                 else
                     mergeColumnNames(available, columns);
             }
-            List<TypeItem> result = completeUnload(available, known, sections.stream().map(Call::typeName).toList().toString(),
-                "tabular-section-unload-columns"); //$NON-NLS-1$
+            List<TypeItem> result = completeUnload(available, known);
             return result != null ? result : copyColumns();
         }
 
-        private List<TypeItem> completeUnload(List<Property> available, boolean known, String source, String logTopic)
+        private List<TypeItem> completeUnload(List<Property> available, boolean known)
         {
             Expression argument = param(1);
             String names = argument == null ? "" : stringValue(argument); //$NON-NLS-1$
@@ -1142,10 +1141,6 @@ public class BslInvocationTypeRules
                 columns.getContextDef().getProperties().removeIf(Property::isDependsOnMetadata);
                 table.eAdapters().add(new CompleteUnloadColumns());
             }
-            Global.tempLog(logTopic, "result owner=" + source + " knownSourceColumns=" + known //$NON-NLS-1$
-                + " mask=" + names + " complete=" + (table != null) + " available=" + available.size() //$NON-NLS-1$
-                + " filterResolved=" + filterResolved //$NON-NLS-1$
-                + " resultColumns=" + columnsForResult.stream().map(Property::getName).toList()); //$NON-NLS-1$
             return table == null ? null : List.of(table);
         }
 

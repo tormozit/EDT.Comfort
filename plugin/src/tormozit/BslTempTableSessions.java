@@ -73,12 +73,15 @@ import com._1c.g5.v8.dt.ql.model.QlPackage;
 import com._1c.g5.v8.dt.ql.model.QuerySchema;
 import com._1c.g5.v8.dt.ql.model.QuerySchemaNestedQuery;
 import com._1c.g5.v8.dt.ql.model.QuerySchemaOperator;
+import com._1c.g5.v8.dt.ql.model.QuerySchemaOrderExpression;
 import com._1c.g5.v8.dt.ql.model.QuerySchemaSelectQuery;
 import com._1c.g5.v8.dt.ql.model.QuerySchemaTable;
 import com._1c.g5.v8.dt.ql.model.QuerySchemaTableParameter;
 import com._1c.g5.v8.dt.ql.model.QuerySchemaTempTableDescription;
+import com._1c.g5.v8.dt.ql.model.QuerySchemaTotalControlPoint;
 import com._1c.g5.v8.dt.ql.model.SinglePartCommonExpression;
 import com._1c.g5.v8.dt.ql.model.SinglePartQuerySchemaTable;
+import com._1c.g5.v8.dt.ql.model.StarExpression;
 import com._1c.g5.v8.dt.ql.model.UnresolvedDbView;
 import com._1c.g5.v8.dt.ql.typesystem.IDynamicDbViewFieldComputer;
 
@@ -534,6 +537,86 @@ public final class BslTempTableSessions
             }
         }
         return issues;
+    }
+
+    /**
+     * При ВЫБРАТЬ * часть выходных колонок может быть неизвестна EDT. Штатный CommonExpressionChecker
+     * сообщает Field not found в сортировке и итогах, потому что эти выражения лежат вне QuerySchemaOperator.
+     */
+    static List<Issue> filterWildcardFieldIssues(XtextResource resource, List<Issue> issues)
+    {
+        if (issues == null || issues.isEmpty())
+            return issues;
+        List<Issue> filtered = new ArrayList<>(issues);
+        filtered.removeIf(issue -> suppressWildcardFieldIssue(resource, issue));
+        return filtered;
+    }
+
+    private static boolean suppressWildcardFieldIssue(XtextResource resource, Issue issue)
+    {
+        if (!"Field not found".equals(issue.getCode())) //$NON-NLS-1$
+            return false;
+        var uri = issue.getUriToProblem();
+        String source = null;
+        try
+        {
+            if (uri != null && uri.hasFragment() && uri.trimFragment().equals(resource.getURI())
+                && resource.getEObject(uri.fragment()) instanceof CommonExpression field)
+                source = unknownWildcardSource(field);
+        }
+        catch (RuntimeException | LinkageError e)
+        {
+            Global.tempLog("query-wildcard-validation", "failed resource=" + resource.getURI() + " issue=" + uri //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " offset=" + issue.getOffset() + " " + e); //$NON-NLS-1$ //$NON-NLS-2$
+            return false;
+        }
+        Global.tempLog("query-wildcard-validation", "resource=" + resource.getURI() + " issue=" + uri //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            + " offset=" + issue.getOffset() + " suppressed=" + (source != null) + " source=" + source //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            + " message=" + issue.getMessage()); //$NON-NLS-1$
+        return source != null;
+    }
+
+    private static String unknownWildcardSource(CommonExpression field)
+    {
+        for (EObject current = field; current.eContainer() != null; current = current.eContainer())
+        {
+            EObject parent = current.eContainer();
+            if (parent instanceof QuerySchemaOperator || parent instanceof QuerySchemaSelectQuery)
+                return null;
+            boolean order = parent instanceof QuerySchemaOrderExpression item && item.getItem() == current;
+            boolean totals = parent instanceof QuerySchemaTotalControlPoint item && item.getExpression() == current;
+            if (!order && !totals)
+                continue;
+            if (!(parent.eContainer() instanceof QuerySchemaSelectQuery query) || query.getOperators().isEmpty()
+                || (totals && query.getOperators().size() != 1))
+                return null;
+            // Сортировка объединения использует имена колонок первого оператора, как QlScopeProvider.
+            return unknownWildcardSource(query.getOperators().get(0), field);
+        }
+        return null;
+    }
+
+    private static String unknownWildcardSource(QuerySchemaOperator operator, CommonExpression field)
+    {
+        if (operator.getSelectFields().stream().noneMatch(item -> item.getExpression() instanceof StarExpression))
+            return null;
+        CommonExpression expression = field.eContainer() instanceof MultiPartCommonExpression outer ? outer : field;
+        String qualifier = expression instanceof MultiPartCommonExpression part
+            ? part.getSourceTable() == null ? "" : part.getSourceTable().getFullContent() : null; //$NON-NLS-1$
+        for (DbViewDef source : operator.getDbViewByFrom())
+        {
+            String alias = source.getName();
+            if (qualifier != null && !qualifier.equalsIgnoreCase(alias) && !qualifier.equalsIgnoreCase(source.getNameRu()))
+                continue;
+            if (source instanceof DbViewOuterParamTable parameter && !hasKnownColumns(parameter))
+                return alias;
+            if (source.getMdObject() instanceof SinglePartQuerySchemaTable reference)
+                for (DbViewDescriptionTempTable table : operator.getDescriptionTempTable())
+                    if (!(table instanceof DbViewOuterParamTable) && !hasKnownColumns(table)
+                        && table.getName() != null && table.getName().equalsIgnoreCase(reference.getTableName()))
+                        return alias;
+        }
+        return null;
     }
 
     /** Колонки временной таблицы получены из сеанса, а не созданы EDT по отдельным обращениям. */

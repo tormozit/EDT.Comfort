@@ -123,6 +123,7 @@ import com._1c.g5.v8.dt.bsl.common.DefaultStringLiteralTextProvider;
 import com._1c.g5.v8.dt.bsl.model.BinaryExpression;
 import com._1c.g5.v8.dt.bsl.model.BinaryOperation;
 import com._1c.g5.v8.dt.bsl.model.BslPackage;
+import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.Module;
 import com._1c.g5.v8.dt.bsl.model.StringLiteral;
 import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
@@ -511,11 +512,25 @@ final class BslQueryLiteralSupport
             && binary.getOperation() == BinaryOperation.PLUS;
     }
 
+    /** Второй и третий аргументы вызовов СтрЗаменить…/StrReplace… — фрагменты поиска и замены. */
+    static boolean isStringReplaceFragment(StringLiteral literal)
+    {
+        if (!(literal.eContainer() instanceof Invocation invocation) || invocation.getMethodAccess() == null)
+            return false;
+        String name = invocation.getMethodAccess().getName();
+        if (name == null || !(name.regionMatches(true, 0, "СтрЗаменить", 0, "СтрЗаменить".length()) //$NON-NLS-1$ //$NON-NLS-2$
+            || name.regionMatches(true, 0, "StrReplace", 0, "StrReplace".length()))) //$NON-NLS-1$ //$NON-NLS-2$
+            return false;
+        int argument = invocation.getParams().indexOf(literal);
+        return argument == 1 || argument == 2;
+    }
+
     /** Текст читается через lines(false), как в BslQlDelegatingCheck.getQueryText. */
     private static boolean shouldSkipHubCheck(Object object)
     {
         return isConcatenatedLiteral(object) || object instanceof StringLiteral literal
-            && "ВЫБРАТЬ".equalsIgnoreCase(String.join("\n", literal.lines(false)).strip()); //$NON-NLS-1$ //$NON-NLS-2$
+            && (isStringReplaceFragment(literal)
+                || "ВЫБРАТЬ".equalsIgnoreCase(String.join("\n", literal.lines(false)).strip())); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     /** Мост через JDK Predicate: бандлу EDT не нужна зависимость от Комфорт. */
@@ -1157,7 +1172,7 @@ final class BslQueryLiteralSupport
         var helper = module.getResourceServiceProvider().get(EObjectAtOffsetHelper.class);
         StringLiteral literal = EcoreUtil2.getContainerOfType(BslNodeLookup.containedAt(helper, module, offset),
             StringLiteral.class);
-        if (literal == null)
+        if (literal == null || isStringReplaceFragment(literal))
             return ""; //$NON-NLS-1$
         var schema = BslQueryResultTypes.literalSchema(literal, CancelIndicator.NullImpl);
         if (schema == null || !(schema.eResource() instanceof XtextResource resource)
@@ -4123,9 +4138,7 @@ final class BslQueryLiteralSupport
                         coverage = candidate;
                 }
                 String query = lit.text.toString();
-                // Склеенный литерал не проверяется; подавленный «//@skip-check bsl-ql-hub» — тоже,
-                // как и штатная проверка хаба (issue 870).
-                boolean skipValidation = flags.concatenated().contains(start) || flags.suppressed().contains(start);
+                boolean skipValidation = flags.excluded().contains(start) || flags.suppressed().contains(start);
                 // Проверка — фоновая, путём хаба (concatenatedLiterals); UI только раскладывает отметки.
                 QueryValidation validation = skipValidation
                     ? new QueryValidation(query, List.of(), List.of(), List.of()) : flags.validations().get(start);
@@ -4473,12 +4486,12 @@ final class BslQueryLiteralSupport
     private static record ConcatenatedState(String key, LiteralFlags result) {}
 
     /**
-     * Фоновый проход по видимым литералам. {@code concatenated}, {@code suppressed} — открывающие кавычки
-     * литералов, которые живая проверка пропускает: склеенные операцией «+» и подавленные комментарием
+     * Фоновый проход по видимым литералам. {@code excluded} — открывающие кавычки склеенных литералов
+     * и фрагментов СтрЗаменить. {@code suppressed} — литералы, подавленные комментарием
      * {@code //@skip-check bsl-ql-hub} (или {@code @skip-all}). {@code validations} — проверки остальных
      * по открывающей кавычке (нет ключа — сбой проверки). {@code fresh} — среди них есть новые, не из кэша.
      */
-    private static record LiteralFlags(Set<Integer> concatenated, Set<Integer> suppressed,
+    private static record LiteralFlags(Set<Integer> excluded, Set<Integer> suppressed,
         Map<Integer, QueryValidation> validations, boolean fresh)
     {
         static final LiteralFlags EMPTY = new LiteralFlags(Set.of(), Set.of(), Map.of(), false);
@@ -4510,6 +4523,7 @@ final class BslQueryLiteralSupport
                 dcs.addOptions(DCS_VALIDATION_MODE_OPTION, Boolean.FALSE);
             List<Issue> nativeIssues = resource.getResourceServiceProvider().getResourceValidator()
                 .validate(resource, CheckMode.ALL, CancelIndicator.NullImpl);
+            nativeIssues = BslTempTableSessions.filterWildcardFieldIssues(resource, nativeIssues);
             List<Issue> issues = nativeIssues == null ? new ArrayList<>() : new ArrayList<>(nativeIssues);
             issues.addAll(BslTempTableSessions.validateFields(resource));
             var parsed = resource.getParseResult();
@@ -4621,7 +4635,7 @@ final class BslQueryLiteralSupport
                 if (nodes.isEmpty() || nodes.get(0).getOffset() != openQuote
                     || closeQuote >= 0 && nodes.get(nodes.size() - 1).getEndOffset() != closeQuote + 1)
                     return null;
-                if (isConcatenatedLiteral(model))
+                if (isConcatenatedLiteral(model) || isStringReplaceFragment(model))
                     result.add(openQuote);
                 else if (isHubSuppressed(model, suppressionRanges))
                     suppressed.add(openQuote);
@@ -4661,7 +4675,7 @@ final class BslQueryLiteralSupport
             ISSUES_CACHE.put(validationKey(project, item.session(), item.text()), validation);
             validations.put(item.openQuote(), validation);
         }
-        return new LiteralFlags(flags.concatenated(), flags.suppressed(), Map.copyOf(validations), !pending.isEmpty());
+        return new LiteralFlags(flags.excluded(), flags.suppressed(), Map.copyOf(validations), !pending.isEmpty());
     }
 
     /** Ключ кэша проверки: проект, временные таблицы менеджера и текст запроса без различия переводов строк. */
@@ -4684,6 +4698,7 @@ final class BslQueryLiteralSupport
                     return null;
                 IResourceValidator validator = resource.getResourceServiceProvider().getResourceValidator();
                 List<Issue> nativeIssues = validator.validate(resource, CheckMode.NORMAL_AND_FAST, CancelIndicator.NullImpl);
+                nativeIssues = BslTempTableSessions.filterWildcardFieldIssues(resource, nativeIssues);
                 List<Issue> issues = nativeIssues == null ? new ArrayList<>() : new ArrayList<>(nativeIssues);
                 issues.addAll(BslTempTableSessions.validateFields(resource));
                 var parsed = resource.getParseResult();
