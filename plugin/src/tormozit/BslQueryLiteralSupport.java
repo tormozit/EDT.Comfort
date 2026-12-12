@@ -4503,9 +4503,6 @@ final class BslQueryLiteralSupport
                 .validate(resource, CheckMode.ALL, CancelIndicator.NullImpl);
             List<Issue> issues = nativeIssues == null ? new ArrayList<>() : new ArrayList<>(nativeIssues);
             issues.addAll(BslTempTableSessions.validateFields(resource));
-            Global.tempLog(BslTempTableSessions.PARAMETER_LOG, "validate offset=" + pending.openQuote() //$NON-NLS-1$
-                + " resource=" + resource.getURI() + " parameters=" + pending.session().parameters().keySet() //$NON-NLS-1$ //$NON-NLS-2$
-                + " issues=" + issues.stream().map(issue -> issue.getCode() + ": " + issue.getMessage()).toList()); //$NON-NLS-1$ //$NON-NLS-2$
             var parsed = resource.getParseResult();
             var root = parsed == null ? null : parsed.getRootNode();
             return new QueryValidation(root == null ? pending.text() : root.getText(), List.copyOf(issues),
@@ -4513,8 +4510,6 @@ final class BslQueryLiteralSupport
         }
         catch (RuntimeException | LinkageError e)
         {
-            Global.tempLog(BslTempTableSessions.PARAMETER_LOG, "validate failed offset=" + pending.openQuote() //$NON-NLS-1$
-                + " error=" + e); //$NON-NLS-1$
             return null;
         }
     }

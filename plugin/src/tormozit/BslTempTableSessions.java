@@ -57,6 +57,8 @@ import com._1c.g5.v8.dt.mcore.TypeDescription;
 import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.McoreFactory;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
+import com._1c.g5.v8.dt.metadata.dbview.DbViewDef;
+import com._1c.g5.v8.dt.metadata.dbview.DbViewElement;
 import com._1c.g5.v8.dt.metadata.dbview.DbViewFieldDef;
 import com._1c.g5.v8.dt.ql.DerivedTypeComputerForDbViewQuery;
 import com._1c.g5.v8.dt.ql.model.CommonExpression;
@@ -66,8 +68,11 @@ import com._1c.g5.v8.dt.ql.model.DbViewOuterParamTable;
 import com._1c.g5.v8.dt.ql.model.QlFactory;
 import com._1c.g5.v8.dt.ql.model.QlPackage;
 import com._1c.g5.v8.dt.ql.model.QuerySchema;
+import com._1c.g5.v8.dt.ql.model.QuerySchemaOperator;
 import com._1c.g5.v8.dt.ql.model.QuerySchemaSelectQuery;
 import com._1c.g5.v8.dt.ql.model.QuerySchemaTempTableDescription;
+import com._1c.g5.v8.dt.ql.model.SinglePartCommonExpression;
+import com._1c.g5.v8.dt.ql.model.UnresolvedDbView;
 import com._1c.g5.v8.dt.ql.typesystem.IDynamicDbViewFieldComputer;
 
 /**
@@ -81,6 +86,8 @@ import com._1c.g5.v8.dt.ql.typesystem.IDynamicDbViewFieldComputer;
  * ({@link DbViewDescriptionTempTable}), а {@code ИЗ &Имя} — таблицей-параметром ({@link DbViewOuterParamTable});
  * обе без полей, поле создаётся без типа при первом обращении. {@link #enrich} заполняет их колонками с типами,
  * как ИР делает метаданными источника, — это видят автодополнение, проверка, типы результата и конструктор.
+ * Для таблицы-параметра дополнительно связывает голые имена полей ({@code ВЫБРАТЬ Поле}, не {@code Т.Поле}):
+ * в таком пакете других источников нет, линкер EDT их не решает.
  */
 public final class BslTempTableSessions
 {
@@ -124,7 +131,6 @@ public final class BslTempTableSessions
     }
 
     static final Session EMPTY = new Session(Map.of(), Map.of(), ""); //$NON-NLS-1$
-    static final String PARAMETER_LOG = "query-table-parameters"; //$NON-NLS-1$
 
     private static Session session(Map<String, Table> tables, Map<String, Table> parameters)
     {
@@ -208,12 +214,15 @@ public final class BslTempTableSessions
     private static void enrich(java.util.Iterator<? extends EObject> contents, Session session)
     {
         List<DbViewDescriptionTempTable> tables = new ArrayList<>();
+        List<SinglePartCommonExpression> bareFields = new ArrayList<>();
         Map<String, String> parameterByAlias = new HashMap<>();
         while (contents.hasNext())
         {
             EObject object = contents.next();
             if (object instanceof DbViewDescriptionTempTable table)
                 tables.add(table);
+            else if (object instanceof SinglePartCommonExpression expression)
+                bareFields.add(expression);
             else if (object instanceof QuerySchemaTempTableDescription description && description.getTable() != null
                 && description.getTable().getName() != null)
                 parameterByAlias.put(lower(description.getAlias()), lower(description.getTable().getName().substring(
@@ -225,12 +234,86 @@ public final class BslTempTableSessions
                 ? session.parameters().get(parameterByAlias.getOrDefault(lower(table.getName()), "")) //$NON-NLS-1$
                 : session.tables().get(lower(table.getName()));
             apply(table, source);
-            if (table instanceof DbViewOuterParamTable)
-                Global.tempLog(PARAMETER_LOG, "apply resource=" + table.eResource() + " alias=" + table.getName() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " parameter=" + parameterByAlias.get(lower(table.getName())) //$NON-NLS-1$
-                    + " matched=" + (source != null) + " fields=" //$NON-NLS-1$ //$NON-NLS-2$
-                    + table.getFields().stream().map(DbViewFieldDef::getName).toList());
         }
+        // ИЗ &Параметр: линкер не связывает голые имена полей (только Таблица.Поле). После колонок — привязка.
+        List<DbViewOuterParamTable> parameters = new ArrayList<>();
+        for (DbViewDescriptionTempTable table : tables)
+            if (table instanceof DbViewOuterParamTable outer && hasKnownColumns(outer))
+                parameters.add(outer);
+        bindBareParameterFields(bareFields, parameters);
+    }
+
+    /**
+     * Голое имя поля в пакете с таблицей-параметром: других источников в таком пакете нет, поэтому поле
+     * относится к ней. Линкер EDT к этому моменту уже записал {@link UnresolvedDbView}; {@code Таблица.Поле}
+     * решается через поля таблицы после {@link #apply}. Сбрасываем и {@code computeDbView}, иначе кэш
+     * Unresolved перекрывает новую привязку.
+     */
+    private static void bindBareParameterFields(List<SinglePartCommonExpression> expressions,
+        List<DbViewOuterParamTable> parameters)
+    {
+        if (parameters.isEmpty())
+            return;
+        for (SinglePartCommonExpression expression : expressions)
+        {
+            String name = expression.getContent();
+            if (name == null || name.isBlank())
+                continue;
+            DbViewElement current = expression.getItemDbView();
+            if (current != null && !(current instanceof UnresolvedDbView))
+                continue;
+            QuerySchemaOperator operator = EcoreUtil2.getContainerOfType(expression, QuerySchemaOperator.class);
+            if (operator == null)
+                continue;
+            DbViewFieldDef field = parameterField(operator, name, parameters);
+            if (field == null)
+                continue;
+            boolean deliver = expression.eDeliver();
+            expression.eSetDeliver(false);
+            try
+            {
+                expression.setItemDbView(field);
+                expression.setComputeDbView(null);
+            }
+            finally
+            {
+                expression.eSetDeliver(deliver);
+            }
+        }
+    }
+
+    /**
+     * Колонка таблицы-параметра текущего пакета. Пакет узнаём по псевдонимам {@code ИЗ &П КАК Псевдоним}
+     * и по спискам dbview оператора — штатный {@code getDbViewByFrom} для OuterParam бывает пуст.
+     */
+    private static DbViewFieldDef parameterField(QuerySchemaOperator operator, String name,
+        List<DbViewOuterParamTable> parameters)
+    {
+        Set<String> aliases = new HashSet<>();
+        for (DbViewDef view : operator.getDbViewByFrom())
+            if (view instanceof DbViewOuterParamTable table && table.getName() != null)
+                aliases.add(lower(table.getName()));
+        for (DbViewDescriptionTempTable table : operator.getDescriptionTempTable())
+            if (table instanceof DbViewOuterParamTable && table.getName() != null)
+                aliases.add(lower(table.getName()));
+        for (var source : operator.getSources())
+        {
+            if (source.getSource() instanceof QuerySchemaTempTableDescription description
+                && description.getAlias() != null && !description.getAlias().isBlank())
+                aliases.add(lower(description.getAlias()));
+        }
+        if (aliases.isEmpty())
+            return null;
+        for (DbViewOuterParamTable table : parameters)
+        {
+            if (table.getName() == null || !aliases.contains(lower(table.getName())))
+                continue;
+            for (DbViewFieldDef field : table.getFields())
+                if ((name.equalsIgnoreCase(field.getName()) || name.equalsIgnoreCase(field.getNameRu()))
+                    && !isUnknownField(field))
+                    return field;
+        }
+        return null;
     }
 
     /** Одна таблица (поле которой показывается); повтор с тем же сеансом модель не трогает. */
@@ -438,10 +521,7 @@ public final class BslTempTableSessions
     {
         if (literal == null)
             return EMPTY;
-        boolean enabled = BslDocCommentComputedTypes.isExtendedTypesEnabled(literal);
-        Global.tempLog(PARAMETER_LOG, "compute resource=" + literal.eResource() + " offset=" + start(literal) //$NON-NLS-1$ //$NON-NLS-2$
-            + " enabled=" + enabled); //$NON-NLS-1$
-        if (!enabled)
+        if (!BslDocCommentComputedTypes.isExtendedTypesEnabled(literal))
             return EMPTY;
         Cached cached = cachedSession(literal);
         long generation = BslQueryResultTypes.metadataGeneration();
@@ -449,11 +529,7 @@ public final class BslTempTableSessions
             ? BslSourceModelCache.stamp(literal.eResource()) : null;
         if (cached != null && cached.generation == generation && current(cached, literal.eResource())
             && (sourceStamp == null || cached.sourceStamp == sourceStamp))
-        {
-            Global.tempLog(PARAMETER_LOG, "cached offset=" + start(literal) //$NON-NLS-1$
-                + " parameters=" + cached.session.parameters().keySet()); //$NON-NLS-1$
             return cached.session;
-        }
         Analysis analysis = new Analysis(literal, cancellation);
         Session result;
         try
@@ -464,9 +540,8 @@ public final class BslTempTableSessions
         {
             throw cancelled;
         }
-        catch (RuntimeException | LinkageError failure)
+        catch (RuntimeException | LinkageError e)
         {
-            Global.tempLog(PARAMETER_LOG, "compute failed offset=" + start(literal) + " error=" + failure); //$NON-NLS-1$ //$NON-NLS-2$
             result = EMPTY;
         }
         Cached computed = new Cached(Map.copyOf(analysis.dependencies), generation, sourceStamp, result);
@@ -647,9 +722,6 @@ public final class BslTempTableSessions
         Session run()
         {
             QueryUse use = queryOf(current, this);
-            Global.tempLog(PARAMETER_LOG, "context offset=" + start(current) + " method=" //$NON-NLS-1$ //$NON-NLS-2$
-                + (use == null ? null : use.method().getName()) + " receiver=" //$NON-NLS-1$
-                + (use == null ? null : use.query()) + " before=" + (use == null ? -1 : use.position())); //$NON-NLS-1$
             if (use == null)
                 return EMPTY;
             List<Batch> batches = query(use.method(), use.query(), use.position(), 0);
@@ -970,13 +1042,7 @@ public final class BslTempTableSessions
             List<Column> columns = new ArrayList<>();
             List<TypeItem> valueTypes = types.computeTypes(value, method.environments());
             if (valueTypes.isEmpty() && BslStructureInsertCommentTypes.interactiveTypesActive())
-            {
                 valueTypes = BslStructureInsertCommentTypes.interactiveExpressionTypes(value, method.environments());
-                Global.tempLog(PARAMETER_LOG, "computed argument method=" + method.getName() + " offset=" + start(value) //$NON-NLS-1$ //$NON-NLS-2$
-                    + " parameter=" + parameter + " types=" + valueTypes.stream().map(McoreUtil::getTypeName).toList()); //$NON-NLS-1$ //$NON-NLS-2$
-            }
-            Global.tempLog(PARAMETER_LOG, "argument method=" + method.getName() + " offset=" + start(value) //$NON-NLS-1$ //$NON-NLS-2$
-                + " parameter=" + parameter + " types=" + valueTypes.stream().map(McoreUtil::getTypeName).toList()); //$NON-NLS-1$ //$NON-NLS-2$
             for (TypeItem item : valueTypes)
             {
                 EObject resolved = EcoreUtil.resolve(item, value);
@@ -1003,14 +1069,9 @@ public final class BslTempTableSessions
                         columns.add(new Column(name, type, null));
                     }
                     if (!columns.isEmpty())
-                    {
-                        Global.tempLog(PARAMETER_LOG, "columns parameter=" + parameter + " names=" //$NON-NLS-1$ //$NON-NLS-2$
-                            + columns.stream().map(Column::name).toList());
                         return columns;
-                    }
                 }
             }
-            Global.tempLog(PARAMETER_LOG, "columns parameter=" + parameter + " names=[]"); //$NON-NLS-1$ //$NON-NLS-2$
             return columns;
         }
 
