@@ -124,6 +124,7 @@ public final class BslTempTableSessions
     }
 
     static final Session EMPTY = new Session(Map.of(), Map.of(), ""); //$NON-NLS-1$
+    static final String PARAMETER_LOG = "query-table-parameters"; //$NON-NLS-1$
 
     private static Session session(Map<String, Table> tables, Map<String, Table> parameters)
     {
@@ -224,6 +225,11 @@ public final class BslTempTableSessions
                 ? session.parameters().get(parameterByAlias.getOrDefault(lower(table.getName()), "")) //$NON-NLS-1$
                 : session.tables().get(lower(table.getName()));
             apply(table, source);
+            if (table instanceof DbViewOuterParamTable)
+                Global.tempLog(PARAMETER_LOG, "apply resource=" + table.eResource() + " alias=" + table.getName() //$NON-NLS-1$ //$NON-NLS-2$
+                    + " parameter=" + parameterByAlias.get(lower(table.getName())) //$NON-NLS-1$
+                    + " matched=" + (source != null) + " fields=" //$NON-NLS-1$ //$NON-NLS-2$
+                    + table.getFields().stream().map(DbViewFieldDef::getName).toList());
         }
     }
 
@@ -396,8 +402,8 @@ public final class BslTempTableSessions
 
     // ---- Расчёт сеанса литерала ------------------------------------------------------------------------
 
-    /** Готовый сеанс литерала: действителен, пока не изменились методы, которые читал расчёт. */
-    private record Cached(Map<Method, Integer> dependencies, long generation, Session session) {}
+    /** Расчёт с фактическими параметрами также зависит от текста вызывающего кода. */
+    private record Cached(Map<Method, Integer> dependencies, long generation, Object sourceStamp, Session session) {}
 
     /**
      * Кэш принадлежит самому литералу, без статического корня. Cached.dependencies держит методы
@@ -430,12 +436,24 @@ public final class BslTempTableSessions
     /** Сеанс литерала-текста запроса. Вызывающий держит readOnly документа модуля. */
     static Session compute(StringLiteral literal, CancelIndicator cancellation)
     {
-        if (literal == null || !BslDocCommentComputedTypes.isExtendedTypesEnabled(literal))
+        if (literal == null)
+            return EMPTY;
+        boolean enabled = BslDocCommentComputedTypes.isExtendedTypesEnabled(literal);
+        Global.tempLog(PARAMETER_LOG, "compute resource=" + literal.eResource() + " offset=" + start(literal) //$NON-NLS-1$ //$NON-NLS-2$
+            + " enabled=" + enabled); //$NON-NLS-1$
+        if (!enabled)
             return EMPTY;
         Cached cached = cachedSession(literal);
         long generation = BslQueryResultTypes.metadataGeneration();
-        if (cached != null && cached.generation == generation && current(cached.dependencies))
+        Object sourceStamp = BslStructureInsertCommentTypes.interactiveTypesActive()
+            ? BslSourceModelCache.stamp(literal.eResource()) : null;
+        if (cached != null && cached.generation == generation && current(cached, literal.eResource())
+            && (sourceStamp == null || cached.sourceStamp == sourceStamp))
+        {
+            Global.tempLog(PARAMETER_LOG, "cached offset=" + start(literal) //$NON-NLS-1$
+                + " parameters=" + cached.session.parameters().keySet()); //$NON-NLS-1$
             return cached.session;
+        }
         Analysis analysis = new Analysis(literal, cancellation);
         Session result;
         try
@@ -448,17 +466,19 @@ public final class BslTempTableSessions
         }
         catch (RuntimeException | LinkageError failure)
         {
-            // сбой анализа — литерал без внешних таблиц
+            Global.tempLog(PARAMETER_LOG, "compute failed offset=" + start(literal) + " error=" + failure); //$NON-NLS-1$ //$NON-NLS-2$
             result = EMPTY;
         }
-        Cached computed = new Cached(Map.copyOf(analysis.dependencies), generation, result);
+        Cached computed = new Cached(Map.copyOf(analysis.dependencies), generation, sourceStamp, result);
         sessionCache(literal, true).value = computed;
         return result;
     }
 
-    private static boolean current(Map<Method, Integer> dependencies)
+    private static boolean current(Cached cached, Resource resource)
     {
-        for (var entry : dependencies.entrySet())
+        if (cached.sourceStamp != null && (resource == null || cached.sourceStamp != BslSourceModelCache.stamp(resource)))
+            return false;
+        for (var entry : cached.dependencies.entrySet())
             if (entry.getKey().eResource() == null || entry.getValue() != textHash(entry.getKey()))
                 return false;
         return true;
@@ -627,6 +647,9 @@ public final class BslTempTableSessions
         Session run()
         {
             QueryUse use = queryOf(current, this);
+            Global.tempLog(PARAMETER_LOG, "context offset=" + start(current) + " method=" //$NON-NLS-1$ //$NON-NLS-2$
+                + (use == null ? null : use.method().getName()) + " receiver=" //$NON-NLS-1$
+                + (use == null ? null : use.query()) + " before=" + (use == null ? -1 : use.position())); //$NON-NLS-1$
             if (use == null)
                 return EMPTY;
             List<Batch> batches = query(use.method(), use.query(), use.position(), 0);
@@ -934,7 +957,7 @@ public final class BslTempTableSessions
                 if (types == null)
                     types = IResourceServiceProvider.Registry.INSTANCE
                         .getResourceServiceProvider(method.eResource().getURI()).get(TypesComputer.class);
-                List<Column> columns = valueTableColumns(types, method, invocation.getParams().get(1));
+                List<Column> columns = valueTableColumns(types, method, invocation.getParams().get(1), parameter);
                 if (!columns.isEmpty())
                     tables.put(lower(parameter), new Table(parameter, columns, null));
             }
@@ -942,10 +965,19 @@ public final class BslTempTableSessions
         }
 
         /** {@code ТаблицаИзОписанияПараметраЗапроса}: колонки таблицы значений — значения параметра. */
-        private static List<Column> valueTableColumns(TypesComputer types, Method method, Expression value)
+        private static List<Column> valueTableColumns(TypesComputer types, Method method, Expression value, String parameter)
         {
             List<Column> columns = new ArrayList<>();
-            for (TypeItem item : types.computeTypes(value, method.environments()))
+            List<TypeItem> valueTypes = types.computeTypes(value, method.environments());
+            if (valueTypes.isEmpty() && BslStructureInsertCommentTypes.interactiveTypesActive())
+            {
+                valueTypes = BslStructureInsertCommentTypes.interactiveExpressionTypes(value, method.environments());
+                Global.tempLog(PARAMETER_LOG, "computed argument method=" + method.getName() + " offset=" + start(value) //$NON-NLS-1$ //$NON-NLS-2$
+                    + " parameter=" + parameter + " types=" + valueTypes.stream().map(McoreUtil::getTypeName).toList()); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+            Global.tempLog(PARAMETER_LOG, "argument method=" + method.getName() + " offset=" + start(value) //$NON-NLS-1$ //$NON-NLS-2$
+                + " parameter=" + parameter + " types=" + valueTypes.stream().map(McoreUtil::getTypeName).toList()); //$NON-NLS-1$ //$NON-NLS-2$
+            for (TypeItem item : valueTypes)
             {
                 EObject resolved = EcoreUtil.resolve(item, value);
                 if (!(resolved instanceof Type table) || table.eIsProxy()
@@ -971,9 +1003,14 @@ public final class BslTempTableSessions
                         columns.add(new Column(name, type, null));
                     }
                     if (!columns.isEmpty())
+                    {
+                        Global.tempLog(PARAMETER_LOG, "columns parameter=" + parameter + " names=" //$NON-NLS-1$ //$NON-NLS-2$
+                            + columns.stream().map(Column::name).toList());
                         return columns;
+                    }
                 }
             }
+            Global.tempLog(PARAMETER_LOG, "columns parameter=" + parameter + " names=[]"); //$NON-NLS-1$ //$NON-NLS-2$
             return columns;
         }
 
@@ -1170,7 +1207,7 @@ public final class BslTempTableSessions
             if (cancellation.isCanceled())
                 throw new org.eclipse.core.runtime.OperationCanceledException();
             Cached cached = cachedSession(literal);
-            if (!caretMethod && (cached == null || !current(cached.dependencies))
+            if (!caretMethod && (cached == null || !current(cached, resource))
                 || caretMethod && Analysis.queryOf(literal, probe) == null)
                 continue;
             var lines = NodeModelUtils.findNodesForFeature(literal, BslPackage.Literals.STRING_LITERAL__LINES);

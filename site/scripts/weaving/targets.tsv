@@ -1,5 +1,6 @@
 # stage	bundle	class (alternatives separated by |)	hook
 early	org.eclipse.xtext.ui	org.eclipse.xtext.ui.editor.formatting2.ContentFormatter	tormozit.early.Activator$StockTimingWeaving
+early	org.eclipse.xtext.builder	org.eclipse.xtext.builder.clustering.CopiedResourceDescription$1	tormozit.early.Activator$GlobalExportUriWeaving
 early	org.eclipse.xtext.ui	org.eclipse.xtext.ui.editor.formatting2.ContentFormatter$FormattingUnitOfWork	tormozit.early.Activator$StockTimingWeaving
 early	com.e1c.g5.v8.dt.formatter.bsl.ui	com.e1c.g5.v8.dt.formatter.bsl.ui.BslContentFormatter	tormozit.early.Activator$StockTimingWeaving
 early	org.eclipse.xtext	org.eclipse.xtext.formatting2.AbstractFormatter2	tormozit.early.Activator$StockTimingWeaving
@@ -26,6 +27,7 @@ early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.parser.antlr.BslParser	tormozit.
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.parser.antlr.BslPartialParsingHelper	tormozit.early.Activator$EarlyWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.parser.antlr.CustomBslParser	tormozit.early.Activator$EarlyWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.BslResource	tormozit.early.Activator$IncrementalEditorValidationWeaving
+early	com._1c.g5.v8.dt.bsl.bm.ui	com._1c.g5.v8.dt.internal.bsl.bm.ui.deepanalysis.BslDeepAnalisysService	tormozit.early.Activator$IncrementalEditorValidationWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.ContextDefBuilder	tormozit.early.Activator$ModuleContextDiagnostics
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer	tormozit.early.Activator$DynamicFeatureWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.TypesComputer	tormozit.early.Activator$ArrayElementTypesWeaving

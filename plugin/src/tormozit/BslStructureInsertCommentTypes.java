@@ -7696,12 +7696,14 @@ public final class BslStructureInsertCommentTypes
         @Override
         public void installTypeSystem(Module module, CancelIndicator cancelIndicator)
         {
+            BslXtextDocumentHook.logTypeModel(module, "install.begin", null, false, null); //$NON-NLS-1$
             // Сохранение редакторов при закрытии запускает AutoBuildJob без отмены.
             // Отменяем и штатный первый проход, а не только своё дополнение к нему.
             CancelIndicator shutdownAware = () -> isCanceled(cancelIndicator) || isWorkbenchClosing();
             boolean scopeOwner = beginExportVarsScope();
             Resource resource = module == null ? null : module.eResource();
             boolean complete = false;
+            Throwable failure = null;
             boolean queryScopeOwner = BslQueryResultTypes.beginOpenModuleCalculation(module);
             try (InteractiveTypesScope ignored = suspendInteractiveTypes())
             {
@@ -7714,6 +7716,11 @@ public final class BslStructureInsertCommentTypes
                     throw new org.eclipse.core.runtime.OperationCanceledException();
                 complete = !isCanceled(shutdownAware);
             }
+            catch (RuntimeException | Error error)
+            {
+                failure = error;
+                throw error;
+            }
             finally
             {
                 BslQueryResultTypes.endOpenModuleCalculation(queryScopeOwner);
@@ -7725,7 +7732,18 @@ public final class BslStructureInsertCommentTypes
                         INCOMPLETE_RESOURCES.add(resource);
                 }
                 endExportVarsScope(scopeOwner);
+                boolean cancelled = !complete && (failure == null
+                    || failure instanceof org.eclipse.core.runtime.OperationCanceledException);
+                BslXtextDocumentHook.logTypeModel(module, "install.end", "complete=" + complete //$NON-NLS-1$ //$NON-NLS-2$
+                    + " cancelled=" + cancelled, false, failure); //$NON-NLS-1$
             }
+        }
+
+        @Override
+        public void discardTypeSystem(BslResource resource, Module module)
+        {
+            BslXtextDocumentHook.logTypeModel(module, "discard", null, false, null); //$NON-NLS-1$
+            super.discardTypeSystem(resource, module);
         }
 
         /**
@@ -8257,15 +8275,25 @@ public final class BslStructureInsertCommentTypes
          */
         private void stockInstall(Module module, CancelIndicator cancelIndicator)
         {
+            BslXtextDocumentHook.logTypeModel(module, "native.begin", null, false, null); //$NON-NLS-1$
             java.util.Map<EObject, List<?>> previous = BslDocCommentComputedTypes.captureCalleeReturns(module);
+            Throwable failure = null;
             try
             {
                 resetPartialMethodStates(module, cancelIndicator);
                 super.installTypeSystem(module, cancelIndicator);
             }
+            catch (RuntimeException | Error error)
+            {
+                failure = error;
+                throw error;
+            }
             finally
             {
                 BslDocCommentComputedTypes.releaseCalleeReturns(previous);
+                boolean cancelled = failure == null ? isCanceled(cancelIndicator)
+                    : failure instanceof org.eclipse.core.runtime.OperationCanceledException;
+                BslXtextDocumentHook.logTypeModel(module, "native.end", "cancelled=" + cancelled, false, failure); //$NON-NLS-1$ //$NON-NLS-2$
             }
         }
 

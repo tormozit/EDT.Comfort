@@ -126,6 +126,17 @@ public final class BslDocCommentTypeMerge
                     ? skipVisitedLinkTarget(args[0] instanceof EObject target ? target : null, visited)
                     : args[0];
             });
+        System.getProperties().put("tormozit.formData.formLinkContext", //$NON-NLS-1$
+            (java.util.function.Function<Object[], Object>) args -> {
+                var form = args[1] instanceof EObject object ? object.eResource() : null;
+                var source = args[2] instanceof EObject object ? object.eResource() : null;
+                Object formType = args.length > 3 ? args[3] : null;
+                Global.tempLog("bsl-type-model-1177", "form-link.context resource=" //$NON-NLS-1$ //$NON-NLS-2$
+                    + (source == null ? null : source.getURI()) + " instance=" + System.identityHashCode(source) //$NON-NLS-1$
+                    + " form=" + (form == null ? null : form.getURI()) + " available=" + (args[0] != null) //$NON-NLS-1$ //$NON-NLS-2$
+                    + " typeIdentity=" + Integer.toHexString(System.identityHashCode(formType))); //$NON-NLS-1$
+                return args[0];
+            });
         BslMethodParameterTypes.installReturnTypesMemo();
 
         Object prev = System.getProperties().get(BslDocCommentDescriptionFix.PROP_AFTER_PARSE);
@@ -1147,7 +1158,7 @@ public final class BslDocCommentTypeMerge
         extended.setIterable(contexts.stream().anyMatch(Type::isIterable));
         // Типы элементов объединения: иначе итератор «Для каждого» получает элементы только от
         // не-объединённых типов, а объединённые варианты коллекции теряются (TypeSystemUtil).
-        LinkedHashSet<com._1c.g5.v8.dt.mcore.TypeItem> elementTypes = new LinkedHashSet<>();
+        LinkedHashSet<TypeItem> elementTypes = new LinkedHashSet<>();
         for (Type type : contexts)
         {
             com._1c.g5.v8.dt.mcore.TypeContainer container = type.getCollectionElementTypes();
@@ -1157,9 +1168,17 @@ public final class BslDocCommentTypeMerge
         if (!elementTypes.isEmpty())
         {
             com._1c.g5.v8.dt.mcore.TypeContainerDef elements =
-                com._1c.g5.v8.dt.mcore.McoreFactory.eINSTANCE.createTypeContainerDef();
-            elements.getTypes().addAll(elementTypes);
+                McoreFactory.eINSTANCE.createTypeContainerDef();
+            // Здесь types — containment. Добавление оригиналов вынимает их из исходной модели EDT.
+            var sourceContainers = elementTypes.stream().map(TypeItem::eContainer).toList();
+            var copier = new EcoreUtil.Copier(false, true);
+            Collection<TypeItem> copies = copier.copyAll(elementTypes);
+            copier.copyReferences();
+            elements.getTypes().addAll(copies);
             extended.setCollectionElementTypes(elements);
+            Global.tempLog("bsl-type-model-1177", "merge.collection-elements type=" + en //$NON-NLS-1$ //$NON-NLS-2$
+                + " copies=" + copies.size() + " sourceContainersPreserved=" //$NON-NLS-1$ //$NON-NLS-2$
+                + sourceContainers.equals(elementTypes.stream().map(TypeItem::eContainer).toList()));
         }
         // Штатная проверка EDT запрещает обмен, если хотя бы один вариант непередаваем.
         extended.setExchangeWithServer(contexts.stream().allMatch(Type::isExchangeWithServer));

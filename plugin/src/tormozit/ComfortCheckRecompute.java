@@ -697,8 +697,12 @@ public final class ComfortCheckRecompute
         boolean scheduled = manager.updateDerivedData((session, model) ->
         {
             for (IFile moduleFile : files)
-                if (markLanguageSelectedChecks(session, moduleFile, L_CHECKS_SEGMENT, checkIds))
+            {
+                boolean ok = markLanguageSelectedChecks(session, moduleFile, L_CHECKS_SEGMENT, checkIds);
+                BslXtextDocumentHook.logTypeModelRecheck(moduleFile, "selected-checks", ok); //$NON-NLS-1$
+                if (ok)
                     marked[0]++;
+            }
         }, 0L, "comfort-common-module-assign"); //$NON-NLS-1$
         if (!scheduled || marked[0] == 0)
             return false;
@@ -821,6 +825,7 @@ public final class ComfortCheckRecompute
                 {
                     boolean okL = markLanguageFullRebuild(session, moduleFile, L_CHECKS_SEGMENT, checkIds);
                     boolean okCl = markLanguageFullRebuild(session, moduleFile, CL_CHECKS_SEGMENT, checkIds);
+                    BslXtextDocumentHook.logTypeModelRecheck(moduleFile, "object", okL || okCl); //$NON-NLS-1$
                     if (okL || okCl)
                         marked[0]++;
                 }

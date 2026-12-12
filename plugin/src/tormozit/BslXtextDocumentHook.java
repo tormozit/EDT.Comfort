@@ -1,6 +1,7 @@
 package tormozit;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -9,6 +10,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
 
@@ -24,10 +26,12 @@ import org.eclipse.core.runtime.Path;
 import org.eclipse.core.runtime.jobs.IJobChangeEvent;
 import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.core.runtime.jobs.JobChangeAdapter;
+import org.eclipse.emf.common.notify.Adapter;
 import org.eclipse.emf.common.notify.impl.AdapterImpl;
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.EStructuralFeature;
+import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.jface.text.IDocument;
 import org.eclipse.xtext.EcoreUtil2;
@@ -35,9 +39,13 @@ import org.eclipse.xtext.nodemodel.ICompositeNode;
 import org.eclipse.xtext.nodemodel.INode;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.parser.IParseResult;
+import org.eclipse.xtext.resource.IEObjectDescription;
+import org.eclipse.xtext.resource.IResourceDescription;
+import org.eclipse.xtext.resource.impl.ResourceDescriptionsProvider;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import org.eclipse.xtext.ui.editor.model.XtextDocument;
 import org.eclipse.xtext.util.CancelIndicator;
+import org.eclipse.xtext.util.Triple;
 import org.eclipse.xtext.validation.Issue;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.widgets.Display;
@@ -63,9 +71,13 @@ import com._1c.g5.v8.bm.integration.event.IBmSyncEventListener;
 import com._1c.g5.v8.dt.bsl.model.BslContextDef;
 import com._1c.g5.v8.dt.bsl.documentation.comment.BslMultiLineCommentDocumentationProvider;
 import com._1c.g5.v8.dt.bsl.model.BslIndexPackage;
+import com._1c.g5.v8.dt.bsl.model.FeatureEntry;
 import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.Module;
 import com._1c.g5.v8.dt.bsl.model.ModuleContextDefIndex;
+import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
+import com._1c.g5.v8.dt.bsl.model.Variable;
+import com._1c.g5.v8.dt.bsl.model.typesytem.TypeSystemMode;
 import com._1c.g5.v8.dt.bsl.resource.BslLightClusteringBuilderStateCallback;
 import com._1c.g5.v8.dt.bsl.resource.BslResource;
 import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
@@ -95,6 +107,290 @@ import com.e1c.g5.dt.core.api.naming.INamingService;
  */
 public final class BslXtextDocumentHook implements IStartup
 {
+    private static final String TYPE_MODEL_LOG = "bsl-type-model-1177"; //$NON-NLS-1$
+
+    private static final class GlobalExportDiagnostics
+    {
+        private static final String LOG = "bsl-global-exports"; //$NON-NLS-1$
+        private static final String INDEX = "org.eclipse.xtext.builder.clustering.CurrentDescriptions"; //$NON-NLS-1$
+
+        static void install()
+        {
+            var properties = System.getProperties();
+            properties.put("tormozit.globalExport.export", (BiConsumer<Object, Object>) GlobalExportDiagnostics::exported); //$NON-NLS-1$
+            properties.put("tormozit.globalExport.register", (BiConsumer<Object, Object>) GlobalExportDiagnostics::registered); //$NON-NLS-1$
+            properties.put("tormozit.globalExport.lookup", (BiConsumer<Object, Object>) GlobalExportDiagnostics::lookedUp); //$NON-NLS-1$
+        }
+
+        private static boolean tracked(String name)
+        {
+            return "ПараметрыПриложения".equalsIgnoreCase(name) //$NON-NLS-1$
+                || "ПроверитьТекущиеНапоминания".equalsIgnoreCase(name) //$NON-NLS-1$
+                || "ПодключитьОбработчикОбновленияСтатусаПереходаВСервис".equalsIgnoreCase(name); //$NON-NLS-1$
+        }
+
+        private static void exported(Object value, Object module)
+        {
+            try
+            {
+                if (value instanceof IEObjectDescription description && tracked(description.getName().getLastSegment()))
+                    log("export module=" + module + " " + describe(description)); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+            catch (RuntimeException | LinkageError error)
+            {
+                Global.tempLogException(LOG, "export diagnostic failed", error); //$NON-NLS-1$
+            }
+        }
+
+        private static void registered(Object index, Object value)
+        {
+            try
+            {
+                if (!(value instanceof IResourceDescription.Delta delta) || !trackedModule(delta.getUri()))
+                    return;
+                var description = delta.getNew();
+                String kind = description == null ? "removed" : description.getClass().getName(); //$NON-NLS-1$
+                List<String> exports = new ArrayList<>();
+                // Копия уже содержит готовые описания. Чтение живого описания может запустить их расчёт.
+                boolean copied = "org.eclipse.xtext.builder.clustering.CopiedResourceDescription".equals(kind); //$NON-NLS-1$
+                if (copied)
+                    for (IEObjectDescription item : description.getExportedObjects())
+                        if (tracked(item.getName().getLastSegment()))
+                            exports.add(describe(item));
+                log("register module=" + delta.getUri() + " index=" + System.identityHashCode(index) //$NON-NLS-1$ //$NON-NLS-2$
+                    + " resourceSet=" + System.identityHashCode(index instanceof Adapter adapter ? adapter.getTarget() : null) //$NON-NLS-1$
+                    + " description=" + kind + " exports=" + (copied ? exports : "unread")); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            }
+            catch (RuntimeException | LinkageError error)
+            {
+                Global.tempLogException(LOG, "register diagnostic failed", error); //$NON-NLS-1$
+            }
+        }
+
+        private static boolean trackedModule(URI uri)
+        {
+            String path = uri.toString();
+            return path.endsWith("/Configuration/ManagedApplicationModule.bsl") //$NON-NLS-1$
+                || path.endsWith("/Configuration/OrdinaryApplicationModule.bsl") //$NON-NLS-1$
+                || path.endsWith("/CommonModules/НапоминанияПользователяГлобальный/Module.bsl") //$NON-NLS-1$
+                || path.endsWith("/CommonModules/МиграцияПриложенийГлобальный/Module.bsl"); //$NON-NLS-1$
+        }
+
+        private static void lookedUp(Object value, Object input)
+        {
+            try
+            {
+                if (!(input instanceof Triple<?, ?, ?> triple) || !(triple.getFirst() instanceof FeatureEntry entry)
+                    || !(entry.eContainer() instanceof StaticFeatureAccess access) || !tracked(access.getName())
+                    || !(value instanceof List<?> results))
+                    return;
+                Resource resource = entry.eResource();
+                var resourceSet = resource == null ? null : resource.getResourceSet();
+                var options = resourceSet == null ? Map.of() : resourceSet.getLoadOptions();
+                var index = resourceSet == null ? null : resourceSet.eAdapters().stream()
+                    .filter(adapter -> INDEX.equals(adapter.getClass().getName())).findFirst().orElse(null);
+                List<String> targets = new ArrayList<>(results.size());
+                for (Object result : results)
+                    if (result instanceof EObject object)
+                        targets.add(String.valueOf(object.eIsProxy() ? EcoreUtil.getURI(object)
+                            : object.eResource() == null ? null : object.eResource().getURI()));
+                log("lookup name=" + access.getName() + " resource=" + (resource == null ? null : resource.getURI()) //$NON-NLS-1$ //$NON-NLS-2$
+                    + " line=" + (triple.getThird() instanceof INode node ? node.getStartLine() : -1) //$NON-NLS-1$
+                    + " resourceSet=" + System.identityHashCode(resourceSet) //$NON-NLS-1$
+                    + " index=" + System.identityHashCode(index) //$NON-NLS-1$
+                    + " build=" + BslUtil.isBuildOperationResourceSet(resourceSet) //$NON-NLS-1$
+                    + " builderScope=" + options.containsKey(ResourceDescriptionsProvider.NAMED_BUILDER_SCOPE) //$NON-NLS-1$
+                    + " liveScope=" + options.containsKey(ResourceDescriptionsProvider.LIVE_SCOPE) //$NON-NLS-1$
+                    + " environments=" + entry.getEnvironments() + " results=" + results.size() + " targets=" + targets); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            }
+            catch (RuntimeException | LinkageError error)
+            {
+                Global.tempLogException(LOG, "lookup diagnostic failed", error); //$NON-NLS-1$
+            }
+        }
+
+        private static String describe(IEObjectDescription description)
+        {
+            return description.getName() + " uri=" + description.getEObjectURI() //$NON-NLS-1$
+                + " keys=" + Arrays.toString(description.getUserDataKeys()); //$NON-NLS-1$
+        }
+
+        private static void log(String message)
+        {
+            Global.tempLog(LOG, message + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$
+        }
+    }
+
+    private static Object normalizeGlobalExportUri(Object candidate, Object resourceUri)
+    {
+        if (!(candidate instanceof URI uri) || !uri.isRelative() || !uri.hasEmptyPath()
+            || !(resourceUri instanceof URI base) || !base.isPlatformResource()
+            || !"bsl".equalsIgnoreCase(base.fileExtension())) //$NON-NLS-1$
+            return candidate;
+        String fragment = uri.fragment();
+        if (fragment == null || !(fragment.startsWith("/0/@contextDef/@methods.") //$NON-NLS-1$
+            || fragment.startsWith("/0/@contextDef/@properties."))) //$NON-NLS-1$
+            return candidate;
+
+        // CopiedResourceDescription хранит прокси, а LightStateBasedContainer сравнивает URI его файла с проектом.
+        URI resolved = uri.resolve(base);
+        Global.tempLog("bsl-global-exports", "copy.uri original=" + uri + " resolved=" + resolved); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        return resolved;
+    }
+
+    /** Снимок уже записанных состояний. Чтение не инициирует расчёт или разрешение типов. */
+    static void logTypeModel(Module module, String phase, String detail, boolean inspectVariables, Throwable failure)
+    {
+        logTypeModel(module, null, phase, detail, inspectVariables, failure);
+    }
+
+    private static void logTypeModel(Module module, Resource resource, String phase, String detail,
+        boolean inspectVariables, Throwable failure)
+    {
+        try
+        {
+            if (resource == null && module != null)
+                resource = module.eResource();
+            BslResource bsl = resource instanceof BslResource value ? value : null;
+            var parse = bsl == null ? null : bsl.getParseResult();
+            if (module == null && parse != null && parse.getRootASTElement() instanceof Module parsed)
+                module = parsed;
+            var resourceSet = resource == null ? null : resource.getResourceSet();
+            StringBuilder line = new StringBuilder(phase)
+                .append(" resource=").append(resource == null ? null : resource.getURI()) //$NON-NLS-1$
+                .append(" instance=").append(System.identityHashCode(resource)) //$NON-NLS-1$
+                .append(" module=").append(System.identityHashCode(module)) //$NON-NLS-1$
+                .append(" resourceSet=").append(System.identityHashCode(resourceSet)) //$NON-NLS-1$
+                .append(" build=").append(BslUtil.isBuildOperationResourceSet(resourceSet)) //$NON-NLS-1$
+                .append(" thread=").append(Thread.currentThread().getName()); //$NON-NLS-1$
+            if (bsl != null)
+            {
+                line.append(" parse=").append(System.identityHashCode(parse)) //$NON-NLS-1$
+                    .append(" initialized=").append(bsl.isFullyInitialized()) //$NON-NLS-1$
+                    .append(" linkedBatch=").append(bsl.isLinkedBatch()) //$NON-NLS-1$
+                    .append(" partial=").append(bsl.isOnlyMethodReparse()) //$NON-NLS-1$
+                    .append(" deep=").append(bsl.isDeepAnalysing()) //$NON-NLS-1$
+                    .append(" singleThread=").append(BslResource.isSingleThreadMode()) //$NON-NLS-1$
+                    .append(" validationContext=").append(bsl.getContextHolder() != null); //$NON-NLS-1$
+            }
+            if (inspectVariables && module != null)
+            {
+                int variables = 0;
+                int normalProviders = 0;
+                int normalStates = 0;
+                int normalTypes = 0;
+                int lightProviders = 0;
+                int lightWithoutTypesWithNormal = 0;
+                var contents = module.eAllContents();
+                while (contents.hasNext())
+                {
+                    if (!(contents.next() instanceof Variable variable))
+                        continue;
+                    variables++;
+                    var collector = variable.getTypeStateProvider();
+                    if (collector == null)
+                        continue;
+                    var normal = collector.get(TypeSystemMode.NORMAL);
+                    boolean hasNormalTypes = false;
+                    if (normal != null)
+                    {
+                        normalProviders++;
+                        var states = normal.getAll();
+                        if (!states.isEmpty())
+                            normalStates++;
+                        hasNormalTypes = states.stream().anyMatch(state -> state != null && state.hasTypes());
+                        if (hasNormalTypes)
+                            normalTypes++;
+                    }
+                    var light = collector.get(TypeSystemMode.LIGHT);
+                    if (light != null)
+                    {
+                        lightProviders++;
+                        if (hasNormalTypes && light.getAll().stream().noneMatch(state -> state != null && state.hasTypes()))
+                            lightWithoutTypesWithNormal++;
+                    }
+                }
+                line.append(" variables=").append(variables) //$NON-NLS-1$
+                    .append(" withNormalProvider=").append(normalProviders) //$NON-NLS-1$
+                    .append(" withNormalStates=").append(normalStates) //$NON-NLS-1$
+                    .append(" withNormalTypes=").append(normalTypes) //$NON-NLS-1$
+                    .append(" withLightProvider=").append(lightProviders) //$NON-NLS-1$
+                    .append(" emptyLightWithNormalTypes=").append(lightWithoutTypesWithNormal); //$NON-NLS-1$
+            }
+            if (detail != null)
+                line.append(' ').append(detail);
+            if (failure == null)
+                Global.tempLog(TYPE_MODEL_LOG, line.toString());
+            else
+                Global.tempLogException(TYPE_MODEL_LOG, line.toString(), failure);
+        }
+        catch (RuntimeException | LinkageError error)
+        {
+            Global.tempLogException(TYPE_MODEL_LOG, phase + " diagnostic failed", error); //$NON-NLS-1$
+        }
+    }
+
+    private static void logResourceTypeModel(Object[] event)
+    {
+        if (!(event[0] instanceof String phase) || !(event[1] instanceof BslResource resource))
+            return;
+        Object detail = event[2];
+        String context = null;
+        if ("validation.context".equals(phase)) //$NON-NLS-1$
+            context = "attached=" + (detail != null); //$NON-NLS-1$
+        else if (!(detail instanceof Throwable))
+            context = "cancelled=" + (detail instanceof CancelIndicator indicator && indicator.isCanceled()); //$NON-NLS-1$
+        logTypeModel(null, resource, phase, context, false, detail instanceof Throwable error ? error : null);
+    }
+
+    private static void logUnpersistableReference(Object[] event)
+    {
+        String header = "derived.reference.rejected thread=" + Thread.currentThread().getName() //$NON-NLS-1$
+            + " feature=" + (event[2] instanceof EStructuralFeature feature ? feature.getName() : event[2]) //$NON-NLS-1$
+            + " targetIdentity=" + Integer.toHexString(System.identityHashCode(event[0])); //$NON-NLS-1$
+        Global.tempLog(TYPE_MODEL_LOG, header + " source=" + describeReferenceObject(event[1]) //$NON-NLS-1$
+            + " target=" + describeReferenceObject(event[0])); //$NON-NLS-1$
+    }
+
+    private static String describeReferenceObject(Object value)
+    {
+        if (!(value instanceof EObject object))
+            return String.valueOf(value);
+        var result = new StringBuilder();
+        try
+        {
+            for (EObject current = object; current != null; current = current.eContainer())
+            {
+                if (!result.isEmpty())
+                    result.append(" <- "); //$NON-NLS-1$
+                result.append(current.eClass().getName());
+                if (current instanceof org.eclipse.emf.ecore.InternalEObject proxy && current.eIsProxy())
+                {
+                    result.append('(').append(proxy.eProxyURI()).append(')');
+                    break;
+                }
+                var name = current.eClass().getEStructuralFeature("name"); //$NON-NLS-1$
+                if (name != null && current.eGet(name, false) instanceof String text)
+                    result.append('(').append(text).append(')');
+                if (current instanceof IBmObject bm)
+                    result.append('#').append(bm.bmGetId());
+            }
+            Resource resource = object.eResource();
+            return result.append(" resource=").append(resource == null ? null : resource.getURI()).toString(); //$NON-NLS-1$
+        }
+        catch (RuntimeException | LinkageError error)
+        {
+            return result.append(" diagnosticError=").append(error).toString(); //$NON-NLS-1$
+        }
+    }
+
+    static void logTypeModelRecheck(IFile moduleFile, String mode, boolean marked)
+    {
+        Global.tempLog(TYPE_MODEL_LOG, "comfort.recheck resource=" //$NON-NLS-1$
+            + URI.createPlatformResourceURI(moduleFile.getFullPath().toString(), true)
+            + " mode=" + mode + " marked=" + marked); //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
     /** Совпадает с {@code EarlyWeaving.PROP_SKIP_WAIT} раннего бандла. */
     static final String PROP_SKIP_WAIT = "tormozit.bslXtextDoc.skipWaitUpdatingDataModel"; //$NON-NLS-1$
     /** Совпадает с {@code EarlyWeaving.PROP_ASSIST_READ_DEPTH}: глубина вплетённого чтения на потоке. */
@@ -141,6 +437,9 @@ public final class BslXtextDocumentHook implements IStartup
      */
     public static void install()
     {
+        System.getProperties().put("tormozit.globalExport.copyUri", //$NON-NLS-1$
+            (BiFunction<Object, Object, Object>) BslXtextDocumentHook::normalizeGlobalExportUri);
+        GlobalExportDiagnostics.install();
         IncrementalEditorValidation.install();
         System.getProperties().put(PROP_SKIP_WAIT,
             (BooleanSupplier) BslXtextDocumentHook::skipWaitUpdatingDataModel);
@@ -389,6 +688,17 @@ public final class BslXtextDocumentHook implements IStartup
             properties.put(PREFIX + "issuesBegin", (java.util.function.BiConsumer<Object, Object>) IncrementalEditorValidation::issuesBegin);
             properties.put(PREFIX + "issuesEnd", (java.util.function.BiConsumer<Object, Object>) IncrementalEditorValidation::issuesEnd);
             properties.put(PREFIX + "graph", (java.util.function.BiFunction<Object, Object, Object>) IncrementalEditorValidation::graph);
+            properties.put(PREFIX + "moduleTypeModel", (java.util.function.Consumer<Object[]>) event -> //$NON-NLS-1$
+            {
+                if (event[0] instanceof Module module)
+                    logTypeModel(module, "checks.begin", "manualWindow=" + MassiveChecksExemptionHook.isManual(event[1]) //$NON-NLS-1$ //$NON-NLS-2$
+                        + " cancelled=" + (event[2] instanceof IProgressMonitor monitor && monitor.isCanceled()), //$NON-NLS-1$
+                        true, null);
+            });
+            properties.put(PREFIX + "resourceTypeModel", //$NON-NLS-1$
+                (java.util.function.Consumer<Object[]>) BslXtextDocumentHook::logResourceTypeModel);
+            properties.put("tormozit.typeModel.unpersistableReference", //$NON-NLS-1$
+                (java.util.function.Consumer<Object[]>) BslXtextDocumentHook::logUnpersistableReference);
             properties.put(PREFIX + "commentScope", (java.util.function.BiFunction<Object, Object, Object>) (original, target) ->
             {
                 Session session = session(target);

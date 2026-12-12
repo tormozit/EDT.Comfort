@@ -4184,11 +4184,6 @@ public class FormEditorHook implements IStartup
             PageState state = STATES.get(page);
             if (state != null && state.resolved.get(item) == source)
                 state.resolved.put(item, updated);
-            // #region agent log #1007 — строка на каждую подмену поля (после неё кеш обновлён)
-            Global.tempLog("form-title-1007", item.getName() + " поле набора подменено: кеш title=" //$NON-NLS-1$ //$NON-NLS-2$
-                + Source.listFieldTitle(source.listField, "ru") + " текущее title=" //$NON-NLS-1$ //$NON-NLS-2$
-                + Source.listFieldTitle(live, "ru")); //$NON-NLS-1$
-            // #endregion
             return updated;
         }
 
