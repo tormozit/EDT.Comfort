@@ -2593,7 +2593,7 @@ public class Activator extends AbstractUIPlugin
             System.getProperties().put(CALLBACK, (java.util.function.BiPredicate<Object, Object>)QlHubOpenModules::skip);
             System.getProperties().put(PREPARE_SCHEMA, (Consumer<Object[]>)QlHubOpenModules::prepareSchema);
             System.getProperties().put(FILTER_ISSUES,
-                (BiFunction<XtextResource, List<Issue>, List<Issue>>)BslTempTableSessions::filterWildcardFieldIssues);
+                (BiFunction<XtextResource, List<Issue>, List<Issue>>)BslTempTableSessions::filterExternalTableIssues);
             System.getProperties().put(SKIP_QUERY_TYPE, (Predicate<Object>)QlHubOpenModules::skipQueryType);
         }
 

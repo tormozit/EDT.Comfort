@@ -4523,7 +4523,7 @@ final class BslQueryLiteralSupport
                 dcs.addOptions(DCS_VALIDATION_MODE_OPTION, Boolean.FALSE);
             List<Issue> nativeIssues = resource.getResourceServiceProvider().getResourceValidator()
                 .validate(resource, CheckMode.ALL, CancelIndicator.NullImpl);
-            nativeIssues = BslTempTableSessions.filterWildcardFieldIssues(resource, nativeIssues);
+            nativeIssues = BslTempTableSessions.filterExternalTableIssues(resource, nativeIssues);
             List<Issue> issues = nativeIssues == null ? new ArrayList<>() : new ArrayList<>(nativeIssues);
             issues.addAll(BslTempTableSessions.validateFields(resource));
             var parsed = resource.getParseResult();
@@ -4698,7 +4698,7 @@ final class BslQueryLiteralSupport
                     return null;
                 IResourceValidator validator = resource.getResourceServiceProvider().getResourceValidator();
                 List<Issue> nativeIssues = validator.validate(resource, CheckMode.NORMAL_AND_FAST, CancelIndicator.NullImpl);
-                nativeIssues = BslTempTableSessions.filterWildcardFieldIssues(resource, nativeIssues);
+                nativeIssues = BslTempTableSessions.filterExternalTableIssues(resource, nativeIssues);
                 List<Issue> issues = nativeIssues == null ? new ArrayList<>() : new ArrayList<>(nativeIssues);
                 issues.addAll(BslTempTableSessions.validateFields(resource));
                 var parsed = resource.getParseResult();

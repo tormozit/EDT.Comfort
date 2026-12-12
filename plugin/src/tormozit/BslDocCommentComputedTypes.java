@@ -50,6 +50,7 @@ import com._1c.g5.v8.dt.bsl.documentation.comment.TextPart;
 import com._1c.g5.v8.dt.bsl.documentation.comment.BslMultiLineCommentDocumentationProvider;
 import com._1c.g5.v8.dt.bsl.documentation.comment.BslDocumentationComment.ReturnSection;
 import com._1c.g5.v8.dt.bsl.documentation.comment.TypeSection;
+import com._1c.g5.v8.dt.bsl.common.DefaultStringLiteralTextProvider;
 import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.Block;
 import com._1c.g5.v8.dt.bsl.model.BinaryExpression;
@@ -59,6 +60,7 @@ import com._1c.g5.v8.dt.bsl.model.BracketPreprocessorExpression;
 import com._1c.g5.v8.dt.bsl.model.Expression;
 import com._1c.g5.v8.dt.bsl.model.FeatureEntry;
 import com._1c.g5.v8.dt.bsl.model.Conditional;
+import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.IfStatement;
 import com._1c.g5.v8.dt.bsl.model.IfPreprocessor;
 import com._1c.g5.v8.dt.bsl.model.Invocation;
@@ -3468,6 +3470,119 @@ public final class BslDocCommentComputedTypes
         }
     }
 
+    /** Сохраняет штатный расчёт выходного параметра для платформенного метода структуры. */
+    public static boolean ignoreStructurePropertyOutput(boolean ignore,
+        com._1c.g5.v8.dt.mcore.Method method, List<Expression> args, Environments environments,
+        int index, TypesComputer computer)
+    {
+        if (!ignore || !StructurePropertyOutput.matches(method, args, index))
+            return ignore;
+        try
+        {
+            return !StructurePropertyOutput.isStructureMethod(method, args, environments, computer);
+        }
+        catch (org.eclipse.core.runtime.OperationCanceledException canceled)
+        {
+            throw canceled;
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+            return ignore;
+        }
+    }
+
+    /** Тип известного ключа берём из контекста структуры, иначе оставляем тип платформенного параметра. */
+    public static List<TypeItem> structurePropertyOutputTypes(List<TypeItem> declared,
+        com._1c.g5.v8.dt.mcore.Method method, List<Expression> args, Environments environments,
+        int index, TypesComputer computer)
+    {
+        if (!StructurePropertyOutput.matches(method, args, index))
+            return declared;
+
+        try
+        {
+            if (args.get(0) instanceof StringLiteral literal
+                && StructurePropertyOutput.isStructureMethod(method, args, environments, computer))
+            {
+                List<TypeItem> values = StructurePropertyOutput.keyTypes(args, environments, computer, literal);
+                if (!values.isEmpty())
+                    return values;
+            }
+            return declared;
+        }
+        catch (org.eclipse.core.runtime.OperationCanceledException canceled)
+        {
+            throw canceled;
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+            return declared;
+        }
+    }
+
+    private static final class StructurePropertyOutput
+    {
+        static boolean matches(com._1c.g5.v8.dt.mcore.Method method, List<Expression> args, int index)
+        {
+            return index == 1 && args.size() == 2 && args.get(1) instanceof StaticFeatureAccess output
+                && output.eContainer() instanceof Invocation call
+                && call.getMethodAccess() instanceof DynamicFeatureAccess access
+                && ("Свойство".equalsIgnoreCase(access.getName()) || "Property".equalsIgnoreCase(access.getName()))
+                && !(method instanceof com._1c.g5.v8.dt.bsl.model.BslContextDefMethod);
+        }
+
+        static boolean isStructureMethod(com._1c.g5.v8.dt.mcore.Method method, List<Expression> args,
+            Environments environments, TypesComputer computer)
+        {
+            for (EObject owner = method.eContainer(); owner != null; owner = owner.eContainer())
+                if (owner instanceof TypeItem type)
+                    return isStructure(type);
+            List<TypeItem> receivers = receiverTypes(args, environments, computer);
+            return !receivers.isEmpty() && receivers.stream().allMatch(StructurePropertyOutput::isStructure);
+        }
+
+        private static boolean isStructure(TypeItem type)
+        {
+            String name = McoreUtil.getTypeName(type);
+            return "Structure".equals(name) || "FixedStructure".equals(name);
+        }
+
+        private static List<TypeItem> receiverTypes(List<Expression> args, Environments environments,
+            TypesComputer computer)
+        {
+            Invocation call = (Invocation)args.get(1).eContainer();
+            DynamicFeatureAccess access = (DynamicFeatureAccess)call.getMethodAccess();
+            return access.getSource() == null ? List.of() : computer.computeTypes(access.getSource(), environments);
+        }
+
+        static List<TypeItem> keyTypes(List<Expression> args, Environments environments,
+            TypesComputer computer, StringLiteral literal)
+        {
+            String key = new DefaultStringLiteralTextProvider(literal).getText();
+            if (key == null || key.isEmpty())
+                return List.of();
+
+            var result = new java.util.LinkedHashSet<TypeItem>();
+            for (TypeItem item : receiverTypes(args, environments, computer))
+            {
+                if (item == null || !isStructure(item))
+                    return List.of();
+                EObject resolved = item.eIsProxy() ? EcoreUtil.resolve(item, literal) : item;
+                if (!(resolved instanceof com._1c.g5.v8.dt.mcore.Type type) || type.eIsProxy()
+                    || type.getContextDef() == null)
+                    return List.of();
+                var property = type.getContextDef().allProperties().stream()
+                    .filter(candidate -> key.equalsIgnoreCase(candidate.getName())
+                        || key.equalsIgnoreCase(candidate.getNameRu()))
+                    .findFirst().orElse(null);
+                if (property == null || property.getTypes().isEmpty())
+                    return List.of();
+                result.addAll(property.getTypes());
+            }
+            return List.copyOf(result);
+        }
+    }
+
     /**
      * Инструментализация {@code CreatorTreeState}: начальные состояния неявных переменных; в хвост
      * {@code isReplaceTypesByDocumentationComment} добавляется наш ответ, который умеет
@@ -3490,6 +3605,41 @@ public final class BslDocCommentComputedTypes
                 MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
                 String creator = TARGET_CREATOR.replace('.', '/');
                 String predicateInfo = creator + "$PredicateTypeInformation";
+                String platformMethod = "Lcom/_1c/g5/v8/dt/mcore/Method;";
+                String environments = "Lcom/_1c/g5/v8/dt/mcore/util/Environments;";
+                if (mv != null && "createStateForVariableFromParam".equals(name)
+                    && ("(" + platformMethod + "Ljava/util/List;" + environments + "I)V").equals(descriptor))
+                    return new MethodVisitor(Opcodes.ASM9, mv)
+                    {
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String method, String desc,
+                            boolean isInterface)
+                        {
+                            super.visitMethodInsn(opcode, owner, method, desc, isInterface);
+                            boolean ignore = opcode == Opcodes.INVOKEVIRTUAL && "isIgnoreOutState".equals(method)
+                                && "()Z".equals(desc)
+                                && "com/_1c/g5/v8/dt/bsl/typesystem/TypeSystemProperties".equals(owner);
+                            boolean types = opcode == Opcodes.INVOKEVIRTUAL && "getMethodParamType".equals(method)
+                                && ("(" + platformMethod + "Lcom/_1c/g5/v8/dt/mcore/ParamSet;I)Ljava/util/List;").equals(desc)
+                                && "com/_1c/g5/v8/dt/bsl/typesystem/ExportMethodTypeProvider".equals(owner);
+                            if (!ignore && !types)
+                                return;
+                            String computer = "Lcom/_1c/g5/v8/dt/bsl/resource/TypesComputer;";
+                            visitVarInsn(Opcodes.ALOAD, 1);
+                            visitVarInsn(Opcodes.ALOAD, 2);
+                            visitVarInsn(Opcodes.ALOAD, 3);
+                            // Индекс параметра в слоте 6 в проверенных версиях CreatorTreeState.
+                            visitVarInsn(Opcodes.ILOAD, 6);
+                            visitVarInsn(Opcodes.ALOAD, 0);
+                            visitFieldInsn(Opcodes.GETFIELD, creator, "computerTypes", computer);
+                            String result = ignore ? "Z" : "Ljava/util/List;";
+                            visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL,
+                                ignore ? "ignoreStructurePropertyOutput" : "structurePropertyOutputTypes",
+                                "(" + result + platformMethod + "Ljava/util/List;" + environments + "I" + computer
+                                    + ")" + result, false);
+                            touched.set(true);
+                        }
+                    };
                 if (mv != null && "createTypeStateByPredicate".equals(name)
                     && ("(Lcom/_1c/g5/v8/dt/mcore/Environmental;L" + predicateInfo
                         + ";Ljava/util/List;II)V").equals(descriptor))

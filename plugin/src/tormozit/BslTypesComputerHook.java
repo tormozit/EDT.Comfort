@@ -15,9 +15,11 @@ import org.objectweb.asm.Opcodes;
 
 import com._1c.g5.v8.dt.bsl.model.BinaryExpression;
 import com._1c.g5.v8.dt.bsl.model.BinaryOperation;
+import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
 import com._1c.g5.v8.dt.bsl.util.BslUtil;
 import com._1c.g5.v8.dt.mcore.McorePackage;
 import com._1c.g5.v8.dt.mcore.TypeItem;
+import com._1c.g5.v8.dt.mcore.util.Environments;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
 import com._1c.g5.v8.dt.platform.IEObjectProvider;
 import com._1c.g5.v8.dt.platform.version.IRuntimeVersionSupport;
@@ -49,15 +51,19 @@ final class BslTypesComputerHook
             installed.set(false);
     }
 
-    /** EDT для пустой левой части или Arbitrary возвращает только Number, теряя строковый вариант. */
     private static Object afterBinaryTypes(Object[] args)
     {
         BinaryExpression expression = (BinaryExpression)args[1];
-        if (expression.getOperation() != BinaryOperation.PLUS)
-            return args[0];
-        // Штатный _compute уже вычислил левую часть; повторный обход удваивает работу на каждом +.
+        // Штатный _compute уже вычислил левую часть выражения.
         @SuppressWarnings("unchecked")
         List<TypeItem> left = (List<TypeItem>)args[0];
+        if (expression.getOperation() == BinaryOperation.MINUS)
+            return subtractionTypes(left, expression, (TypesComputer)args[3], (Environments)args[4],
+                (IRuntimeVersionSupport)args[2]);
+        if (expression.getOperation() != BinaryOperation.PLUS)
+            return left;
+
+        // Для пустой левой части или Arbitrary EDT теряет строковый вариант.
         boolean unknown = left.isEmpty();
         for (TypeItem item : left)
         {
@@ -67,13 +73,42 @@ final class BslTypesComputerHook
         if (!unknown)
             return args[0];
         List<TypeItem> result = new ArrayList<>(left);
-        IRuntimeVersionSupport versions = (IRuntimeVersionSupport)args[2];
-        Version version = versions.getRuntimeVersionOrDefault(expression, Version.LATEST);
-        IEObjectProvider provider = IEObjectProvider.Registry.INSTANCE.get(McorePackage.Literals.TYPE_ITEM, version);
+        IEObjectProvider provider = typeProvider(expression, (IRuntimeVersionSupport)args[2]);
         for (String name : List.of("Number", "String")) //$NON-NLS-1$ //$NON-NLS-2$
             if (result.stream().noneMatch(item -> name.equals(McoreUtil.getTypeName(item))))
                 result.addAll(BslUtil.getTypeByName(name, provider));
         return result;
+    }
+
+    private static List<TypeItem> subtractionTypes(List<TypeItem> left, BinaryExpression expression,
+        TypesComputer computer, Environments environments, IRuntimeVersionSupport versions)
+    {
+        if (left.stream().noneMatch(BslTypesComputerHook::isDate))
+            return left;
+
+        List<TypeItem> right = computer.computeTypes(expression.getRight(), environments);
+        if (right.stream().noneMatch(BslTypesComputerHook::isDate))
+            return left;
+
+        // Для вычитания EDT выводит Number из пустого набора или из любого типа кроме Date.
+        if (right.stream().allMatch(BslTypesComputerHook::isDate))
+            return left.stream().filter(item -> !isDate(item)).toList();
+
+        List<TypeItem> result = new ArrayList<>(left);
+        if (left.stream().allMatch(BslTypesComputerHook::isDate))
+            result.addAll(BslUtil.getTypeByName("Number", typeProvider(expression, versions))); //$NON-NLS-1$
+        return result;
+    }
+
+    private static boolean isDate(TypeItem item)
+    {
+        return "Date".equals(McoreUtil.getTypeName(item)); //$NON-NLS-1$
+    }
+
+    private static IEObjectProvider typeProvider(BinaryExpression expression, IRuntimeVersionSupport versions)
+    {
+        Version version = versions.getRuntimeVersionOrDefault(expression, Version.LATEST);
+        return IEObjectProvider.Registry.INSTANCE.get(McorePackage.Literals.TYPE_ITEM, version);
     }
 
     /**

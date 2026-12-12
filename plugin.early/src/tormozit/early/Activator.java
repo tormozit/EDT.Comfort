@@ -4205,7 +4205,6 @@ public final class Activator
         private static final String EOBJECT = "org/eclipse/emf/ecore/EObject"; //$NON-NLS-1$
         private static final String PACKAGE_QUERY = "comfort$findPackageQuery"; //$NON-NLS-1$
         private static final String PACKAGE_QUERY_DESC = "(L" + EOBJECT + ";)L" + EOBJECT + ";"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-        private static final String STATUS = "tormozit.queryTemporaryTableScope.status"; //$NON-NLS-1$
 
         @Override
         public void weave(WovenClass woven)
@@ -4260,17 +4259,14 @@ public final class Activator
                 if (replacements[0] != 1)
                 {
                     WeavingFailures.unmatched(woven, getClass());
-                    System.setProperty(STATUS, "unmatched: " + replacements[0]); //$NON-NLS-1$
                     return;
                 }
                 emitFindPackageQuery(writer);
                 woven.setBytes(writer.toByteArray());
-                System.setProperty(STATUS, "woven"); //$NON-NLS-1$
             }
             catch (RuntimeException | LinkageError failure)
             {
                 WeavingFailures.failed(woven, getClass(), failure);
-                System.setProperty(STATUS, "failed: " + failure); //$NON-NLS-1$
             }
         }
 

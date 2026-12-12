@@ -71,6 +71,7 @@ import com._1c.g5.v8.dt.ql.model.NestedTableExpression;
 import com._1c.g5.v8.dt.ql.model.QlFactory;
 import com._1c.g5.v8.dt.ql.model.QlPackage;
 import com._1c.g5.v8.dt.ql.model.QuerySchema;
+import com._1c.g5.v8.dt.ql.model.QuerySchemaDropTableQuery;
 import com._1c.g5.v8.dt.ql.model.QuerySchemaNestedQuery;
 import com._1c.g5.v8.dt.ql.model.QuerySchemaOperator;
 import com._1c.g5.v8.dt.ql.model.QuerySchemaOrderExpression;
@@ -84,6 +85,7 @@ import com._1c.g5.v8.dt.ql.model.SinglePartQuerySchemaTable;
 import com._1c.g5.v8.dt.ql.model.StarExpression;
 import com._1c.g5.v8.dt.ql.model.UnresolvedDbView;
 import com._1c.g5.v8.dt.ql.typesystem.IDynamicDbViewFieldComputer;
+import com._1c.g5.v8.dt.ql.validation.IErrorCode;
 
 /**
  * Сеансы менеджера временных таблиц и таблицы-параметры литерала запроса без ИР (issue 889): перенос веток
@@ -540,40 +542,39 @@ public final class BslTempTableSessions
     }
 
     /**
-     * При ВЫБРАТЬ * часть выходных колонок может быть неизвестна EDT. Штатный CommonExpressionChecker
-     * сообщает Field not found в сортировке и итогах, потому что эти выражения лежат вне QuerySchemaOperator.
+     * Убирает проверку существования таблицы при УНИЧТОЖИТЬ и учитывает неизвестные
+     * выходные колонки при сортировке и итогах после ВЫБРАТЬ *.
      */
-    static List<Issue> filterWildcardFieldIssues(XtextResource resource, List<Issue> issues)
+    static List<Issue> filterExternalTableIssues(XtextResource resource, List<Issue> issues)
     {
         if (issues == null || issues.isEmpty())
             return issues;
         List<Issue> filtered = new ArrayList<>(issues);
-        filtered.removeIf(issue -> suppressWildcardFieldIssue(resource, issue));
+        filtered.removeIf(issue -> suppressExternalTableIssue(resource, issue));
         return filtered;
     }
 
-    private static boolean suppressWildcardFieldIssue(XtextResource resource, Issue issue)
+    private static boolean suppressExternalTableIssue(XtextResource resource, Issue issue)
     {
-        if (!"Field not found".equals(issue.getCode())) //$NON-NLS-1$
+        boolean dropIssue = IErrorCode.tempTableNotFound.equals(issue.getCode());
+        if (!dropIssue && !IErrorCode.fieldNotFound.equals(issue.getCode()))
             return false;
         var uri = issue.getUriToProblem();
-        String source = null;
-        String context = "resource=" + resource.getURI() + " issue=" + uri + " offset=" + issue.getOffset(); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-        context += " temporaryTableScope=" + System.getProperty("tormozit.queryTemporaryTableScope.status"); //$NON-NLS-1$ //$NON-NLS-2$
+        if (uri == null || !uri.hasFragment() || !uri.trimFragment().equals(resource.getURI()))
+            return false;
         try
         {
-            if (uri != null && uri.hasFragment() && uri.trimFragment().equals(resource.getURI())
-                && resource.getEObject(uri.fragment()) instanceof CommonExpression field)
-                source = unknownWildcardSource(field);
+            EObject target = resource.getEObject(uri.fragment());
+            if (dropIssue)
+                return target instanceof QuerySchemaDropTableQuery drop && drop.getTable() != null
+                    && drop.getTable().getFullTableName() != null;
+            return target instanceof CommonExpression field && unknownWildcardSource(field) != null;
         }
         catch (RuntimeException | LinkageError e)
         {
-            Global.tempLog("query-unresolved-field", context + " failed=" + e + " message=" + issue.getMessage()); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            // Если модель недоступна, оставляем штатное сообщение EDT.
             return false;
         }
-        Global.tempLog("query-unresolved-field", context + " suppressed=" + (source != null) + " source=" + source //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            + " message=" + issue.getMessage()); //$NON-NLS-1$
-        return source != null;
     }
 
     private static String unknownWildcardSource(CommonExpression field)

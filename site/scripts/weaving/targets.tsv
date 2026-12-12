@@ -131,6 +131,7 @@ early	com.e1c.g5.dt.applications	com.e1c.g5.dt.internal.applications.Application
 early	com.e1c.g5.dt.applications	com.e1c.g5.dt.internal.applications.ApplicationManager$AsynchronousApplicationCleaner	tormozit.early.Activator$ApplicationResetDiagnostics
 early	com.e1c.g5.dt.cloud.auth.p2.ui	com.e1c.g5.dt.cloud.auth.p2.ui.SwtDialogLoginFacade	tormozit.early.Activator$PortalLoginFacadeWeaving
 early	com.e1c.g5.v8.dt.bsl.check	com.e1c.g5.v8.dt.internal.bsl.check.BslQlDelegatingCheck	tormozit.early.Activator$QlHubOpenModulesWeaving
+early	com._1c.g5.v8.dt.ql	com._1c.g5.v8.dt.ql.resource.QlDerivedStateComputer	tormozit.early.Activator$QueryTemporaryTableScopeWeaving
 early	com.e1c.g5.v8.dt.check	com.e1c.g5.v8.dt.internal.check.CheckExecutor	tormozit.early.Activator$CheckDurations
 early	com.e1c.g5.v8.dt.check	com.e1c.g5.v8.dt.internal.check.CheckExecutor	tormozit.early.Activator$CheckExecutorEnabledWeaving
 early	com.e1c.g5.v8.dt.check	com.e1c.g5.v8.dt.internal.check.CheckExecutor	tormozit.early.Activator$IncrementalEditorValidationWeaving
