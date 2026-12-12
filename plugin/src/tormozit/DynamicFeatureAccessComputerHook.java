@@ -1,5 +1,6 @@
 package tormozit;
 
+import java.io.IOException;
 import java.lang.instrument.ClassFileTransformer;
 import java.security.ProtectionDomain;
 import java.util.ArrayList;
@@ -7,14 +8,19 @@ import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 
+import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.emf.ecore.util.EcoreUtil;
+import org.eclipse.swt.widgets.Display;
 import org.eclipse.ui.IStartup;
 import org.eclipse.xtext.resource.XtextResource;
 import org.eclipse.emf.ecore.EStructuralFeature;
@@ -55,6 +61,10 @@ import com._1c.g5.v8.dt.bsl.typesystem.NamingCollectionServiceProvider;
 import com._1c.g5.v8.dt.mcore.ContextDef;
 import com._1c.g5.v8.dt.mcore.McorePackage;
 import com._1c.g5.v8.dt.platform.IEObjectProvider;
+import com._1c.g5.v8.dt.platform.doc.PlatformDocPage;
+import com._1c.g5.v8.dt.platform.doc.PlatformDocProvider;
+import com._1c.g5.v8.dt.platform.doc.PlatformDocTreeNodeId;
+import com._1c.g5.v8.dt.platform.doc.PlatformDocTreeNodeShortId;
 import com._1c.g5.v8.dt.platform.version.IRuntimeVersionSupport;
 import com._1c.g5.v8.dt.platform.version.Version;
 import com._1c.g5.v8.dt.mcore.Method;
@@ -145,12 +155,14 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 SpecialMemberTemplates.withoutMetadataNameTemplate(
                     SpecialMemberTemplates.withoutGenericFormItems(args[0]))));
         System.getProperties().put("tormozit.dynamicFeatureAccess.formItemTypes", //$NON-NLS-1$
-            (Function<Object[], Object>) FormItemTypes::expand);
+            (Function<Object[], Object>) args -> AbstractTypeMembers.withNodeOwners(FormItemTypes.expand(args), args[1],
+                null, false));
         System.getProperties().put("tormozit.dynamicFeatureAccess.methodTypes", //$NON-NLS-1$
-            (Function<Object[], Object>) args -> AbstractTypeMembers.withChildren(FormItemTypes.expand(args), args[1], args[2]));
+            (Function<Object[], Object>) args -> AbstractTypeMembers.withNodeOwners(
+                AbstractTypeMembers.withChildren(FormItemTypes.expand(args), args[1], args[2]), args[1], args[2], true));
         System.getProperties().put("tormozit.dynamicFeatureAccess.propertyTypes", //$NON-NLS-1$
-            (Function<Object[], Object>) args -> AbstractTypeMembers.withPropertyOwners(FormItemTypes.expand(args), args[1],
-                args[2]));
+            (Function<Object[], Object>) args -> AbstractTypeMembers.withNodeOwners(
+                AbstractTypeMembers.withPropertyOwners(FormItemTypes.expand(args), args[1], args[2]), args[1], args[2], false));
         System.getProperties().put("tormozit.dynamicFeatureAccess.partTypes", //$NON-NLS-1$
             (Function<Object[], Object>) DynamicFeatureAccessComputerHook::partTypes);
         System.getProperties().put("tormozit.dynamicFeatureAccess.lastObject", //$NON-NLS-1$
@@ -1027,6 +1039,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
     private static final class AbstractTypeMembers
     {
         private static final String ABSTRACT_TYPE = "MetadataObject"; //$NON-NLS-1$
+        // Коды страниц «СписокУзловDOM» и «СписокУзловHTML» в синтакс-помощнике.
+        private static final Map<String, Integer> NODE_LIST_CODES = Map.of("DOMNode", 1060, "HTMLNode", 1764); //$NON-NLS-1$ //$NON-NLS-2$
         private static final java.util.Map<Type, java.util.List<java.lang.ref.WeakReference<Type>>> CHILDREN =
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
         private static final ThreadLocal<Boolean> BUSY = new ThreadLocal<>();
@@ -1234,6 +1248,63 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                     && ABSTRACT_TYPE.equals(type.getName()))
                     return type;
             return null;
+        }
+
+        /** Расширяются только получатели текущего обращения. Сами выражения сохраняют тип узла. */
+        static Object withNodeOwners(Object types, Object resource, Object memberName, boolean method)
+        {
+            if (!(types instanceof Collection<?> receivers) || !(resource instanceof XtextResource model))
+                return types;
+            List<Object> expanded = null;
+            for (Object candidate : receivers)
+            {
+                if (!(candidate instanceof TypeItem item))
+                    continue;
+                String name = FormItemTypes.segmentOf(item);
+                Integer collectionCode = name == null ? null : NODE_LIST_CODES.get(name);
+                if (collectionCode == null)
+                    continue;
+                try
+                {
+                    if (!(EcoreUtil.resolve(item, model) instanceof Type owner) || owner.eIsProxy()
+                        || !name.equals(owner.getName()))
+                        continue;
+                    // Общий член уже имеет штатную сигнатуру, в том числе тип узла и Неопределено.
+                    if (memberName != null && declaresMember(owner, memberName, method))
+                        continue;
+                    List<Type> alternatives = NodeDocumentation.types(model, owner, collectionCode);
+                    for (Type child : alternatives)
+                    {
+                        if (memberName != null && !declaresMember(child, memberName, method))
+                            continue;
+                        if (expanded == null)
+                            expanded = new ArrayList<>(receivers);
+                        if (!expanded.contains(child))
+                            expanded.add(child);
+                    }
+                }
+                catch (org.eclipse.core.runtime.OperationCanceledException canceled)
+                {
+                    throw canceled;
+                }
+                catch (RuntimeException | LinkageError failure)
+                {
+                    // При недоступной модели оставляем штатные типы и уже найденные варианты.
+                }
+            }
+            return expanded != null ? expanded : types;
+        }
+
+        private static boolean declaresMember(Type owner, Object memberName, boolean method)
+        {
+            if (method)
+                return methodNamed(owner, memberName) != null;
+            if (!(memberName instanceof String name) || owner.getContextDef() == null)
+                return false;
+            for (Property property : owner.getContextDef().getProperties())
+                if (name.equalsIgnoreCase(property.getName()) || name.equalsIgnoreCase(property.getNameRu()))
+                    return true;
+            return false;
         }
 
         private static Method methodNamed(Type type, Object memberName)
@@ -1560,6 +1631,96 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 current = parent.getParentType();
             }
             return false;
+        }
+    }
+
+    /** Типы элементов берутся из одноимённого раздела документации версии проекта (#1189). */
+    private static final class NodeDocumentation
+    {
+        private static final Pattern TYPE_LINK = Pattern.compile(
+            "\\bhref\\s*=\\s*[\"'](?:[^\"']*/)?(SyntaxHelperContext/[^\"']+)[\"']"); //$NON-NLS-1$
+        private static final Map<PageKey, List<String>> NAMES = new ConcurrentHashMap<>();
+        private static final Set<PageKey> LOADING = ConcurrentHashMap.newKeySet();
+
+        private record PageKey(Version version, int collectionCode) {}
+
+        static List<Type> types(XtextResource resource, Type owner, int collectionCode)
+        {
+            IRuntimeVersionSupport versions = resource.getResourceServiceProvider().get(IRuntimeVersionSupport.class);
+            Version version = versions.getRuntimeVersionOrDefault(resource, Version.LATEST);
+            List<String> names = names(new PageKey(version, collectionCode));
+            if (names.isEmpty())
+                return List.of();
+            IEObjectProvider platform = IEObjectProvider.Registry.INSTANCE.get(McorePackage.Literals.TYPE_ITEM, version);
+            List<Type> resolved = new ArrayList<>();
+            for (String name : names)
+            {
+                var description = platform == null ? null : platform.getEObjectDescription(name);
+                if (description != null && EcoreUtil.resolve(description.getEObjectOrProxy(), owner) instanceof Type child
+                    && !child.eIsProxy())
+                    resolved.add(child);
+            }
+            return resolved;
+        }
+
+        private static List<String> names(PageKey key)
+        {
+            List<String> cached = NAMES.get(key);
+            if (cached != null)
+                return cached;
+            if (Display.getCurrent() == null && !BslStructureInsertCommentTypes.interactiveTypesActive())
+            {
+                List<String> loaded = NAMES.computeIfAbsent(key, NodeDocumentation::readNames);
+                return loaded == null ? List.of() : loaded;
+            }
+            if (LOADING.add(key))
+                Job.createSystem("Комфорт: документация списка узлов", monitor ->
+                {
+                    try
+                    {
+                        NAMES.computeIfAbsent(key, NodeDocumentation::readNames);
+                    }
+                    finally
+                    {
+                        LOADING.remove(key);
+                    }
+                }).schedule();
+            return List.of();
+        }
+
+        private static List<String> readNames(PageKey key)
+        {
+            try
+            {
+                if (!(BslSyntaxAssist.injected(PlatformDocProvider.class.getName()) instanceof PlatformDocProvider docs))
+                    return null;
+                Version version = key.version();
+                var tree = docs.getTree(version);
+                var collection = tree.getNode(PlatformDocTreeNodeShortId.fromType(key.collectionCode()));
+                String html = collection == null ? null : docs.loadPage(collection.getPath(), version, "ru") //$NON-NLS-1$
+                    .getValue(PlatformDocPage.COLLECTION_ELEMENTS);
+                Set<String> names = new LinkedHashSet<>();
+                if (html != null)
+                {
+                    var links = TYPE_LINK.matcher(html);
+                    while (links.find())
+                    {
+                        var node = tree.getNode(links.group(1));
+                        if (node != null && node.getId() != null && node.getId().getObjectType() == PlatformDocTreeNodeId.OBJECT
+                            && node.getId().getSubObjectType() == 0 && node.getElementName(false) != null)
+                            names.add(node.getElementName(false));
+                    }
+                }
+                return List.copyOf(names);
+            }
+            catch (org.eclipse.core.runtime.OperationCanceledException canceled)
+            {
+                throw canceled;
+            }
+            catch (IOException | RuntimeException | LinkageError failure)
+            {
+                return null;
+            }
         }
     }
 
