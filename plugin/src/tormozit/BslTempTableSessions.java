@@ -558,6 +558,8 @@ public final class BslTempTableSessions
             return false;
         var uri = issue.getUriToProblem();
         String source = null;
+        String context = "resource=" + resource.getURI() + " issue=" + uri + " offset=" + issue.getOffset(); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        context += " temporaryTableScope=" + System.getProperty("tormozit.queryTemporaryTableScope.status"); //$NON-NLS-1$ //$NON-NLS-2$
         try
         {
             if (uri != null && uri.hasFragment() && uri.trimFragment().equals(resource.getURI())
@@ -566,12 +568,10 @@ public final class BslTempTableSessions
         }
         catch (RuntimeException | LinkageError e)
         {
-            Global.tempLog("query-wildcard-validation", "failed resource=" + resource.getURI() + " issue=" + uri //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " offset=" + issue.getOffset() + " " + e); //$NON-NLS-1$ //$NON-NLS-2$
+            Global.tempLog("query-unresolved-field", context + " failed=" + e + " message=" + issue.getMessage()); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             return false;
         }
-        Global.tempLog("query-wildcard-validation", "resource=" + resource.getURI() + " issue=" + uri //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            + " offset=" + issue.getOffset() + " suppressed=" + (source != null) + " source=" + source //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        Global.tempLog("query-unresolved-field", context + " suppressed=" + (source != null) + " source=" + source //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             + " message=" + issue.getMessage()); //$NON-NLS-1$
         return source != null;
     }

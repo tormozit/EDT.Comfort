@@ -2608,13 +2608,7 @@ public class Activator extends AbstractUIPlugin
 
         private static boolean skipQueryType(Object object)
         {
-            if (!(object instanceof StringLiteral literal) || !BslQueryLiteralSupport.isStringReplaceFragment(literal))
-                return false;
-            var resource = literal.eResource();
-            var node = NodeModelUtils.getNode(literal);
-            Global.tempLog("query-replace-fragment", "module=" + (resource == null ? null : resource.getURI()) //$NON-NLS-1$ //$NON-NLS-2$
-                + " line=" + (node == null ? -1 : node.getStartLine())); //$NON-NLS-1$
-            return true;
+            return object instanceof StringLiteral literal && BslQueryLiteralSupport.isStringReplaceFragment(literal);
         }
 
         private static boolean skip(Object object, Object parameters)
@@ -2637,45 +2631,28 @@ public class Activator extends AbstractUIPlugin
 
         private static void prepareSchema(Object[] args)
         {
-            String context = ""; //$NON-NLS-1$
-            String outcome = "no schema"; //$NON-NLS-1$
-            long start = System.nanoTime();
             try
             {
                 if (!(args[0] instanceof StringLiteral literal) || !(args[2] instanceof IProgressMonitor monitor))
                     return;
-                var module = literal.eResource();
-                var node = NodeModelUtils.getNode(literal);
-                context = " module=" + (module == null ? null : module.getURI()) //$NON-NLS-1$
-                    + " line=" + (node == null ? -1 : node.getStartLine()); //$NON-NLS-1$
-                outcome = "cancelled"; //$NON-NLS-1$
                 if (monitor.isCanceled())
                     return;
-                outcome = "no schema"; //$NON-NLS-1$
                 if (!(args[1] instanceof com._1c.g5.v8.dt.ql.model.QuerySchema schema) || schema.eResource() == null)
                     return;
                 var resource = schema.eResource();
-                context += " query=" + resource.getURI(); //$NON-NLS-1$
                 CancelIndicator cancellation = monitor::isCanceled;
                 var session = BslTempTableSessions.compute(literal, cancellation);
-                outcome = "cancelled"; //$NON-NLS-1$
                 if (cancellation.isCanceled())
                     return;
                 BslTempTableSessions.enrichForValidation(resource, session);
-                outcome = "prepared tables=" + session.tables().size() + " parameters=" + session.parameters().size(); //$NON-NLS-1$ //$NON-NLS-2$
             }
             catch (org.eclipse.core.runtime.OperationCanceledException e)
             {
-                outcome = "cancelled"; //$NON-NLS-1$
                 throw e;
             }
             catch (RuntimeException | LinkageError e)
             {
-                outcome = "failed " + e; //$NON-NLS-1$
-            }
-            finally
-            {
-                Global.tempLog("bsl-ql-hub", outcome + context + " elapsedMs=" + (System.nanoTime() - start) / 1_000_000); //$NON-NLS-1$ //$NON-NLS-2$
+                // EDT продолжит штатную проверку схемы.
             }
         }
     }

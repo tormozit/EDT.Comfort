@@ -114,6 +114,7 @@ public final class Activator
         EmptyExceptStatementWeaving.install(context);
         NstrEmptyLanguageWeaving.install(context);
         RollbackTransactionWeaving.install(context);
+        context.registerService(WeavingHook.class, new QueryTemporaryTableScopeWeaving(), null);
         QlHubOpenModulesWeaving.install(context);
         QueryLiteralTypeWeaving.install(context);
         SuppressionRangesWeaving.install(context);
@@ -4193,6 +4194,120 @@ public final class Activator
                 WeavingFailures.failed(woven, getClass(), failure);
                 System.setProperty(CALLBACK + ".status", "weave failed: " + failure); //$NON-NLS-1$ //$NON-NLS-2$
             }
+        }
+    }
+
+    /** Ограничивает поиск объявленных ВТ запросами перед текущим пакетом, в том числе для вложенной выборки. */
+    private static final class QueryTemporaryTableScopeWeaving implements WeavingHook
+    {
+        private static final String TARGET = "com._1c.g5.v8.dt.ql.resource.QlDerivedStateComputer"; //$NON-NLS-1$
+        private static final String MODEL = "com/_1c/g5/v8/dt/ql/model/"; //$NON-NLS-1$
+        private static final String EOBJECT = "org/eclipse/emf/ecore/EObject"; //$NON-NLS-1$
+        private static final String PACKAGE_QUERY = "comfort$findPackageQuery"; //$NON-NLS-1$
+        private static final String PACKAGE_QUERY_DESC = "(L" + EOBJECT + ";)L" + EOBJECT + ";"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        private static final String STATUS = "tormozit.queryTemporaryTableScope.status"; //$NON-NLS-1$
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            if (woven.getState() != WovenClass.TRANSFORMING || !TARGET.equals(woven.getClassName()))
+                return;
+            try
+            {
+                ClassReader reader = new ClassReader(woven.getBytes());
+                ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                int[] replacements = { 0 };
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String descriptor,
+                        String signature, String[] exceptions)
+                    {
+                        MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        if (!"getAllNamesOfTempTables".equals(name) //$NON-NLS-1$
+                            || !("(L" + MODEL + "QuerySchemaOperator;)Ljava/util/Collection;").equals(descriptor)) //$NON-NLS-1$ //$NON-NLS-2$
+                            return mv;
+                        return new MethodVisitor(Opcodes.ASM9, mv)
+                        {
+                            private boolean selectQueryLiteral;
+
+                            @Override
+                            public void visitLdcInsn(Object value)
+                            {
+                                selectQueryLiteral = org.objectweb.asm.Type.getObjectType(MODEL + "QuerySchemaSelectQuery") //$NON-NLS-1$
+                                    .equals(value);
+                                super.visitLdcInsn(value);
+                            }
+
+                            @Override
+                            public void visitMethodInsn(int opcode, String owner, String called, String desc,
+                                boolean isInterface)
+                            {
+                                super.visitMethodInsn(opcode, owner, called, desc, isInterface);
+                                if (selectQueryLiteral && opcode == Opcodes.INVOKESTATIC
+                                    && "org/eclipse/xtext/EcoreUtil2".equals(owner) && "getContainerOfType".equals(called) //$NON-NLS-1$ //$NON-NLS-2$
+                                    && ("(L" + EOBJECT + ";Ljava/lang/Class;)L" + EOBJECT + ";").equals(desc)) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                                {
+                                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, reader.getClassName(),
+                                        PACKAGE_QUERY, PACKAGE_QUERY_DESC, false);
+                                    replacements[0]++;
+                                }
+                                selectQueryLiteral = false;
+                            }
+                        };
+                    }
+                }, 0);
+                if (replacements[0] != 1)
+                {
+                    WeavingFailures.unmatched(woven, getClass());
+                    System.setProperty(STATUS, "unmatched: " + replacements[0]); //$NON-NLS-1$
+                    return;
+                }
+                emitFindPackageQuery(writer);
+                woven.setBytes(writer.toByteArray());
+                System.setProperty(STATUS, "woven"); //$NON-NLS-1$
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                WeavingFailures.failed(woven, getClass(), failure);
+                System.setProperty(STATUS, "failed: " + failure); //$NON-NLS-1$
+            }
+        }
+
+        /** Как QlScopeProvider, берём запрос, который непосредственно входит в QuerySchema. */
+        private static void emitFindPackageQuery(ClassWriter writer)
+        {
+            MethodVisitor mv = writer.visitMethod(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC,
+                PACKAGE_QUERY, PACKAGE_QUERY_DESC, null, null);
+            Label loop = new Label();
+            Label ascend = new Label();
+            Label original = new Label();
+            mv.visitCode();
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitVarInsn(Opcodes.ASTORE, 1);
+            mv.visitLabel(loop);
+            mv.visitFrame(Opcodes.F_APPEND, 1, new Object[] { EOBJECT }, 0, null);
+            mv.visitVarInsn(Opcodes.ALOAD, 1);
+            mv.visitJumpInsn(Opcodes.IFNULL, original);
+            mv.visitVarInsn(Opcodes.ALOAD, 1);
+            mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, EOBJECT, "eContainer", "()L" + EOBJECT + ";", true); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            mv.visitVarInsn(Opcodes.ASTORE, 2);
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitTypeInsn(Opcodes.INSTANCEOF, MODEL + "QuerySchema"); //$NON-NLS-1$
+            mv.visitJumpInsn(Opcodes.IFEQ, ascend);
+            mv.visitVarInsn(Opcodes.ALOAD, 1);
+            mv.visitInsn(Opcodes.ARETURN);
+            mv.visitLabel(ascend);
+            mv.visitFrame(Opcodes.F_APPEND, 1, new Object[] { EOBJECT }, 0, null);
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitVarInsn(Opcodes.ASTORE, 1);
+            mv.visitJumpInsn(Opcodes.GOTO, loop);
+            mv.visitLabel(original);
+            mv.visitFrame(Opcodes.F_CHOP, 1, null, 0, null);
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitInsn(Opcodes.ARETURN);
+            mv.visitMaxs(0, 0);
+            mv.visitEnd();
         }
     }
 
