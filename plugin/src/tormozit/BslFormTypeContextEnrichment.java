@@ -259,10 +259,11 @@ public final class BslFormTypeContextEnrichment
         {
             TypesComputer computer = (TypesComputer)args[3];
             Environments environments = (Environments)args[4];
-            Method method = EcoreUtil2.getContainerOfType(access, Method.class);
-            Expression assigned = precedingAssignment(method, access, property);
-            List<TypeItem> computed = assigned == null ? List.of() : computer.computeTypes(assigned, environments);
             Module module = EcoreUtil2.getContainerOfType(access, Module.class);
+            Method method = EcoreUtil2.getContainerOfType(access, Method.class);
+            SimpleStatement assigned = precedingAssignment(method, access, property);
+            List<TypeItem> computed = assigned == null || module == null ? List.of()
+                : BslDocCommentComputedTypes.assignmentValueTypes(assigned, module, computer, environments);
             var node = NodeModelUtils.findActualNodeFor(access);
             computed = BslStructureInsertCommentTypes.moduleAssignmentTypes(module, property, computed,
                 node == null ? -1 : node.getOffset(), environments, access.getName(), property.getName(),
@@ -282,17 +283,31 @@ public final class BslFormTypeContextEnrichment
         return "Arbitrary".equals(McoreUtil.getTypeName(type)); //$NON-NLS-1$
     }
 
-    private static Expression precedingAssignment(Method method, StaticFeatureAccess access, DerivedProperty property)
+    private static SimpleStatement precedingAssignment(Method method, StaticFeatureAccess access,
+        DerivedProperty property)
     {
         if (method == null)
             return null;
-        Expression assigned = null;
+        Statement current = EcoreUtil2.getContainerOfType(access, Statement.class);
+        if (current instanceof SimpleStatement simple && simple.getLeft() == access && simple.getRight() != null)
+            return simple;
+        // Соседние операторы в одной ветке имеют общий список, даже если его владелец не метод.
+        if (current != null && current.eContainer() != method && current.eContainmentFeature().isMany()
+            && !writesAttribute(current, property)
+            && current.eContainer().eGet(current.eContainmentFeature()) instanceof List<?> statements)
+        {
+            int position = statements.indexOf(current);
+            if (position > 0 && statements.get(position - 1) instanceof SimpleStatement previous
+                && previous.getRight() != null && refersToAttribute(previous.getLeft(), property))
+                return previous;
+        }
+        SimpleStatement assigned = null;
         for (Statement statement : method.getStatements())
         {
             if (EcoreUtil.isAncestor(statement, access))
                 return writesAttribute(statement, property) ? null : assigned;
             if (statement instanceof SimpleStatement simple && refersToAttribute(simple.getLeft(), property))
-                assigned = simple.getRight();
+                assigned = simple.getRight() == null ? null : simple;
             else if (writesAttribute(statement, property))
                 assigned = null;
         }

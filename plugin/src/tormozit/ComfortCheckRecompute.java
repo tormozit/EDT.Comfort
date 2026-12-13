@@ -699,7 +699,6 @@ public final class ComfortCheckRecompute
             for (IFile moduleFile : files)
             {
                 boolean ok = markLanguageSelectedChecks(session, moduleFile, L_CHECKS_SEGMENT, checkIds);
-                BslXtextDocumentHook.logTypeModelRecheck(moduleFile, "selected-checks", ok); //$NON-NLS-1$
                 if (ok)
                     marked[0]++;
             }
@@ -825,7 +824,6 @@ public final class ComfortCheckRecompute
                 {
                     boolean okL = markLanguageFullRebuild(session, moduleFile, L_CHECKS_SEGMENT, checkIds);
                     boolean okCl = markLanguageFullRebuild(session, moduleFile, CL_CHECKS_SEGMENT, checkIds);
-                    BslXtextDocumentHook.logTypeModelRecheck(moduleFile, "object", okL || okCl); //$NON-NLS-1$
                     if (okL || okCl)
                         marked[0]++;
                 }
@@ -1291,20 +1289,6 @@ public final class ComfortCheckRecompute
             markLanguageFullRebuild(session, moduleFile, L_CHECKS_SEGMENT, checkIds);
             markLanguageFullRebuild(session, moduleFile, CL_CHECKS_SEGMENT, checkIds);
         }, 0L, "comfort-module-context-checks"); //$NON-NLS-1$
-    }
-
-    static void invalidateUnknownLiteralCheck(IFile moduleFile)
-    {
-        IProject project = moduleFile.getProject();
-        String checkId = ComfortCheckIds.BSL_UNKNOWN_LITERAL;
-        if (!project.isAccessible() || !enabledCheckIds(project).contains(checkId))
-            return;
-        IDerivedDataManagerProvider provider = Global.getOsgiService(IDerivedDataManagerProvider.class);
-        IDerivedDataManager manager = provider == null ? null : provider.get(project);
-        if (manager != null)
-            manager.updateDerivedData((session, model) ->
-                markLanguageSelectedChecks(session, moduleFile, L_CHECKS_SEGMENT, Set.of(checkId)),
-                0L, "comfort-unknown-literal-dependency"); //$NON-NLS-1$
     }
 
     /** Класс контекста языковых проверок из непубличного пакета бандла проверок. */

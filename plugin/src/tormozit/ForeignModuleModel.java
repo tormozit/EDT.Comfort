@@ -1,14 +1,20 @@
 package tormozit;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
 
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.ResourcesPlugin;
+import org.eclipse.core.runtime.CoreException;
+import org.eclipse.core.runtime.IProgressMonitor;
+import org.eclipse.core.runtime.IStatus;
 import org.eclipse.core.runtime.Path;
+import org.eclipse.core.runtime.QualifiedName;
 import org.eclipse.core.runtime.Status;
 import org.eclipse.core.runtime.jobs.IJobChangeEvent;
 import org.eclipse.core.runtime.jobs.ISchedulingRule;
@@ -27,8 +33,10 @@ import org.eclipse.ui.PlatformUI;
 import org.eclipse.xtext.resource.XtextResource;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 
+import com._1c.g5.v8.bm.core.BmPlatform;
 import com._1c.g5.v8.dt.bsl.resource.BslResource;
 import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
+import com._1c.g5.v8.dt.core.platform.IBmModelManager;
 
 /**
  * Модель BSL-модуля с рассчитанными типами для фоновых досчётов, которым не хватает копии модуля
@@ -43,7 +51,55 @@ import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
 final class ForeignModuleModel
 {
     /** Подготовка одной модели может обслужить несколько вызывающих модулей. */
-    private static final Map<URI, Set<URI>> PENDING = new HashMap<>();
+    private static final Map<Dependency, Set<LiteralValidationBatch>> PENDING = new HashMap<>();
+    private static final Object PREPARATION_FAMILY = new Object();
+    private static volatile BmPlatform stoppedPlatform;
+    private static volatile boolean stopping;
+    private static final QualifiedName LITERAL_VALIDATION =
+        new QualifiedName("tormozit.comfort", "literal-validation");
+
+    private record Dependency(URI uri, long stamp)
+    {
+    }
+
+    /** Состояние хранится в IFile на время сессии, модели из кэша здесь не удерживаются. */
+    private static final class LiteralValidationBatch
+    {
+        private final URI consumer;
+        private final IFile file;
+        private final String revision;
+        private final Map<URI, Long> prepared = new HashMap<>();
+        private final Set<Dependency> waiting = new HashSet<>();
+        private boolean progressed;
+
+        private LiteralValidationBatch(URI consumer, IFile file, String revision)
+        {
+            this.consumer = consumer;
+            this.file = file;
+            this.revision = revision;
+        }
+
+        private boolean add(Dependency dependency)
+        {
+            // Вытеснение модели из LRU не даёт нового повода перепроверять тот же текст.
+            return !Long.valueOf(dependency.stamp()).equals(prepared.get(dependency.uri()))
+                && waiting.add(dependency);
+        }
+
+        private boolean complete(Dependency dependency, boolean ready)
+        {
+            waiting.remove(dependency);
+            if (ready)
+            {
+                prepared.put(dependency.uri(), dependency.stamp());
+                progressed = true;
+            }
+            if (!waiting.isEmpty() || !progressed)
+                return false;
+            progressed = false;
+            return true;
+        }
+    }
 
     /** Расчёты по одному: модель BSL на общих ресурсах не потокобезопасна. */
     static final ISchedulingRule SERIAL = new ISchedulingRule()
@@ -68,6 +124,56 @@ final class ForeignModuleModel
 
     private ForeignModuleModel()
     {
+    }
+
+    static void startPreparations()
+    {
+        stoppedPlatform = null;
+        stopping = false;
+    }
+
+    static void stopPreparations()
+    {
+        stopping = true;
+        Job.getJobManager().cancel(PREPARATION_FAMILY);
+    }
+
+    private static BmPlatform bmPlatform()
+    {
+        IBmModelManager manager = Global.getOsgiService(IBmModelManager.class);
+        return manager == null ? null : manager.getBmPlatform();
+    }
+
+    private static boolean preparationsAllowed()
+    {
+        if (stopping || (PlatformUI.isWorkbenchRunning() && PlatformUI.getWorkbench().isClosing()))
+            return false;
+        BmPlatform failed = stoppedPlatform;
+        if (failed == null)
+            return true;
+        BmPlatform current = bmPlatform();
+        return current != null && current != failed;
+    }
+
+    private static boolean isBmPlatformStopped(Throwable error)
+    {
+        for (Throwable cause = error; cause != null; cause = cause.getCause())
+        {
+            if (!(cause instanceof IllegalStateException))
+                continue;
+            StackTraceElement[] frames = cause.getStackTrace();
+            if (frames.length == 0)
+                continue;
+            StackTraceElement top = frames[0];
+            // beginTransaction бросает это, когда состояние платформы не RUNNING.
+            // Это не повод гасить всю очередь: соседние задания ещё считаются.
+            if (("com._1c.g5.v8.bm.core.internal.SynchronizedPlatformOrchestrator".equals(top.getClassName())
+                && "beginTransaction".equals(top.getMethodName()))
+                || ("com._1c.g5.v8.bm.core.internal.engine.BmEngineDelegate".equals(top.getClassName())
+                    && "checkPlatformActive".equals(top.getMethodName())))
+                return true;
+        }
+        return false;
     }
 
     static IFile fileOf(URI uri)
@@ -99,7 +205,16 @@ final class ForeignModuleModel
             return null;
         var prepared = Activator.prepareBslModule(source, file, false);
         if (prepared.resource() == null && prepareMissing && !Activator.isPreparingBslModule())
-            request(source, file, null);
+        {
+            Job job;
+            synchronized (PENDING)
+            {
+                job = preparationsAllowed()
+                    ? queuePreparation(new Dependency(source, file.getModificationStamp()), file, null) : null;
+            }
+            if (job != null)
+                job.schedule();
+        }
         return prepared.resource();
     }
 
@@ -131,67 +246,129 @@ final class ForeignModuleModel
         return file == null ? null : read(source, file, null, resource -> resource.getEObject(uri.fragment())).value();
     }
 
-    static void prepareForLiteralCheck(URI consumer, Set<URI> dependencies)
+    /** Холодная зависимость входит в текущую проверку проекта, как и остальной расчёт типов. */
+    static XtextResource prepareForProjectLiteralCheck(URI dependency, Runnable checkCanceled)
     {
-        if (!isBslResource(consumer))
-            return;
-        for (URI uri : dependencies)
-        {
-            IFile file = fileOf(uri);
-            Global.tempLog("literal-validation-cold", "request consumer=" + consumer + " dependency=" + uri
-                + " file=" + (file != null));
-            if (file != null)
-                request(uri, file, consumer);
-        }
+        IFile file = fileOf(dependency);
+        if (file == null || !preparationsAllowed())
+            return null;
+        return Activator.prepareProjectBslModule(dependency, file, checkCanceled).resource();
     }
 
-    private static void request(URI uri, IFile file, URI consumer)
+    static void prepareForEditorLiteralCheck(URI consumer, Set<URI> dependencies)
     {
-        synchronized (PENDING)
+        IFile file = isBslResource(consumer) ? fileOf(consumer) : null;
+        if (file == null || dependencies.isEmpty() || !preparationsAllowed())
+            return;
+        var documents = BslQueryResultTypes.openDocuments(consumer);
+        if (documents.isEmpty())
+            return;
+        String revision = stamp(file, documents.get(0));
+        List<Job> jobs = new ArrayList<>();
+        try
         {
-            Set<URI> existing = PENDING.get(uri);
-            if (existing != null)
+            synchronized (PENDING)
             {
-                if (consumer != null)
-                    existing.add(consumer);
-                return;
+                if (!preparationsAllowed())
+                    return;
+                var batch = (LiteralValidationBatch)file.getSessionProperty(LITERAL_VALIDATION);
+                if (batch == null || !batch.revision.equals(revision))
+                {
+                    batch = new LiteralValidationBatch(consumer, file, revision);
+                    file.setSessionProperty(LITERAL_VALIDATION, batch);
+                }
+                // Зарегистрировать все зависимости до завершения любого фонового расчёта.
+                for (URI uri : dependencies)
+                {
+                    IFile target = fileOf(uri);
+                    if (target == null)
+                        continue;
+                    var dependency = new Dependency(uri, target.getModificationStamp());
+                    if (!batch.add(dependency))
+                        continue;
+                    Job job = queuePreparation(dependency, target, batch);
+                    if (job != null)
+                        jobs.add(job);
+                }
             }
-            Set<URI> consumers = new HashSet<>();
+        }
+        catch (CoreException ignored)
+        {
+        }
+        jobs.forEach(Job::schedule);
+    }
+
+    /** Вызывается под PENDING. Планирование новой задачи выполняется после выхода из блокировки. */
+    private static Job queuePreparation(Dependency dependency, IFile file, LiteralValidationBatch consumer)
+    {
+        Set<LiteralValidationBatch> consumers = PENDING.get(dependency);
+        if (consumers != null)
+        {
             if (consumer != null)
                 consumers.add(consumer);
-            PENDING.put(uri, consumers);
+            return null;
         }
-        Job job = Job.create("Комфорт: подготовка модели модуля", monitor -> {
-            if (monitor.isCanceled())
-                return Status.CANCEL_STATUS;
-            return Activator.prepareBslModule(uri, file, true).resource() != null
-                ? Status.OK_STATUS : Status.CANCEL_STATUS;
-        });
+        Set<LiteralValidationBatch> subscribers = new HashSet<>();
+        if (consumer != null)
+            subscribers.add(consumer);
+        PENDING.put(dependency, subscribers);
+        URI uri = dependency.uri();
+        Job job = new Job("Комфорт: подготовка модели модуля")
+        {
+            @Override public boolean belongsTo(Object family)
+            {
+                return family == PREPARATION_FAMILY;
+            }
+
+            @Override protected IStatus run(IProgressMonitor monitor)
+            {
+                if (monitor.isCanceled() || !preparationsAllowed() || file.getModificationStamp() != dependency.stamp())
+                    return Status.CANCEL_STATUS;
+                try
+                {
+                    return Activator.prepareBslModule(uri, file, true).resource() != null
+                        ? Status.OK_STATUS : Status.CANCEL_STATUS;
+                }
+                catch (RuntimeException | LinkageError error)
+                {
+                    // Гонка списка адаптеров и отмена расчёта не должны открывать диалог Eclipse.
+                    if (isBmPlatformStopped(error)
+                        || error instanceof NullPointerException
+                        || error instanceof java.util.ConcurrentModificationException
+                        || error instanceof org.eclipse.core.runtime.OperationCanceledException)
+                        return Status.CANCEL_STATUS;
+                    throw error;
+                }
+            }
+        };
         job.addJobChangeListener(new JobChangeAdapter()
         {
             @Override
             public void done(IJobChangeEvent event)
             {
-                Set<URI> consumers;
+                boolean allowed = preparationsAllowed();
+                boolean ready = allowed && event.getResult().isOK();
+                boolean current = allowed && file.getModificationStamp() == dependency.stamp();
+                List<LiteralValidationBatch> rechecks = new ArrayList<>();
                 synchronized (PENDING)
                 {
-                    consumers = PENDING.remove(uri);
+                    PENDING.remove(dependency);
+                    for (LiteralValidationBatch batch : subscribers)
+                        if (batch.complete(dependency, ready && current) && allowed)
+                            rechecks.add(batch);
                 }
-                boolean ready = event.getResult().isOK();
-                for (URI dependent : consumers)
+                for (LiteralValidationBatch batch : rechecks)
                 {
-                    Global.tempLog("literal-validation-cold", "prepared dependency=" + uri + " consumer="
-                        + dependent + " status=" + event.getResult());
-                    if (!ready)
-                        continue;
                     try
                     {
-                        recheckLiteralConsumer(dependent);
+                        var documents = BslQueryResultTypes.openDocuments(batch.consumer);
+                        boolean currentRevision = !documents.isEmpty()
+                            && batch.revision.equals(stamp(batch.file, documents.get(0)));
+                        if (currentRevision)
+                            documents.forEach(ContentAssistSessionReloader::restartEditorValidation);
                     }
-                    catch (RuntimeException | LinkageError error)
+                    catch (RuntimeException | LinkageError ignored)
                     {
-                        Global.tempLog("literal-validation-cold", "recheck failed consumer=" + dependent
-                            + " error=" + error);
                     }
                 }
                 if (ready)
@@ -200,21 +377,7 @@ final class ForeignModuleModel
         });
         job.setRule(SERIAL);
         job.setSystem(true);
-        job.schedule();
-    }
-
-    private static void recheckLiteralConsumer(URI consumer)
-    {
-        var documents = BslQueryResultTypes.openDocuments(consumer);
-        Global.tempLog("literal-validation-cold", "recheck consumer=" + consumer + " editors=" + documents.size());
-        for (var document : documents)
-            ContentAssistSessionReloader.restartEditorValidation(document);
-        if (documents.isEmpty())
-        {
-            IFile file = fileOf(consumer);
-            if (file != null)
-                ComfortCheckRecompute.invalidateUnknownLiteralCheck(file);
-        }
+        return job;
     }
 
     /** Документ уже открытого редактора модуля или {@code null}. Только UI-поток. */

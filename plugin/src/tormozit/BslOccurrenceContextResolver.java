@@ -6,6 +6,8 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import java.awt.BasicStroke;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
@@ -558,9 +560,16 @@ public final class BslOccurrenceContextResolver
         String resolved = ""; //$NON-NLS-1$
         try
         {
-            synchronized (projectModelLock(file.getProject()))
+            int dotOffset = dotBefore(content, offset);
+            resolved = readPreparedSnapshot(file, true, () -> content,
+                resource -> resolveTypeFromModel(resource, file, content, dotOffset, offset));
+            if (resolved == null)
             {
-                resolved = resolveTypeFromModel(file, content, dotBefore(content, offset), offset);
+                synchronized (projectModelLock(file.getProject()))
+                {
+                    XtextResource disk = loadLinkedResource(file);
+                    resolved = disk != null ? resolveTypeFromModel(disk, file, content, dotOffset, offset) : "";
+                }
             }
         }
         catch (Exception | LinkageError e)
@@ -571,6 +580,34 @@ public final class BslOccurrenceContextResolver
         resolved = uniqueParentTypes(resolved);
         putBounded(TYPE_CACHE, key, resolved);
         return resolved;
+    }
+
+    private static <T> T readPreparedSnapshot(IFile file, boolean loadMissing, Supplier<String> readText,
+        Function<BslResource, T> reader)
+    {
+        URI uri = URI.createPlatformResourceURI(file.getFullPath().toString(), true);
+        try
+        {
+            var prepared = Activator.prepareBslModule(uri, file, loadMissing);
+            if (!(prepared.resource() instanceof BslResource bsl) || bsl.getLock() == null)
+                return null;
+            String text = readText.get();
+            synchronized (bsl.getLock())
+            {
+                // Смещения относятся к переданному тексту, который может отличаться от модели редактора.
+                var parse = bsl.getParseResult();
+                boolean sameText = text != null && parse != null && parse.getRootNode() != null
+                    && text.equals(parse.getRootNode().getText());
+                Global.tempLog("occurrence-module-model", "uri=" + uri + " source=" + prepared.source()
+                    + " sameText=" + sameText);
+                return sameText ? reader.apply(bsl) : null;
+            }
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+            Global.tempLog("occurrence-module-model", "uri=" + uri + " error=" + failure);
+            return null;
+        }
     }
 
     /** Одинаковые имена из разных окружений показываем один раз, в исходном порядке. */
@@ -640,14 +677,18 @@ public final class BslOccurrenceContextResolver
         String fragment = sourceUri.fragment();
         if (fragment == null || fragment.isEmpty())
             return null;
+        int[] cached = readPreparedSnapshot(file, false, () -> BslModuleMethodResolver.moduleText(file),
+            resource -> referenceNodeRegion(resource, reference, indexInList, referenceFirst, targetName, fragment));
+        if (cached != null)
+            return cached;
         synchronized (projectModelLock(file.getProject()))
         {
-            return referenceNodeRegionLocked(file, sourceUri, reference, indexInList, referenceFirst,
+            return referenceNodeRegionLocked(file, reference, indexInList, referenceFirst,
                 targetName, fragment);
         }
     }
 
-    private static int[] referenceNodeRegionLocked(IFile file, URI sourceUri, EReference reference,
+    private static int[] referenceNodeRegionLocked(IFile file, EReference reference,
         int indexInList, boolean referenceFirst, String targetName, String fragment)
     {
         try
@@ -663,6 +704,20 @@ public final class BslOccurrenceContextResolver
             Resource resource = resourceSet.getResource(moduleUri, true);
             if (!(resource instanceof BslResource bslResource))
                 return null;
+            return referenceNodeRegion(bslResource, reference, indexInList, referenceFirst, targetName, fragment);
+        }
+        catch (Exception | LinkageError e)
+        {
+            logType("  referenceNodeRegion EX: " + e); //$NON-NLS-1$
+            return null;
+        }
+    }
+
+    private static int[] referenceNodeRegion(BslResource resource, EReference reference,
+        int indexInList, boolean referenceFirst, String targetName, String fragment)
+    {
+        try
+        {
             // Xtext-поиск ссылок: getSourceEObjectUri() — обычный EMF-фрагмент, resource.getEObject
             // возвращает ТОЧНОЕ обращение (StaticFeatureAccess «Форма»). BslResource.getSourceEObject
             // (для BslReferenceMatch) отображает фрагмент на «исходную» модель и на xtext-фрагменте
@@ -680,7 +735,7 @@ public final class BslOccurrenceContextResolver
                 }
             }
             if (source == null)
-                source = bslResource.getSourceEObject(fragment);
+                source = resource.getSourceEObject(fragment);
             if (source == null)
                 return null;
             INode node = referenceNode(source, reference, indexInList, referenceFirst);
@@ -846,7 +901,7 @@ public final class BslOccurrenceContextResolver
      *
      * @return {@code null}, если файл не модуль BSL или набор ресурсов недоступен
      */
-    static XtextResource loadLinkedResource(IFile file)
+    private static XtextResource loadLinkedResource(IFile file)
     {
         URI uri = URI.createPlatformResourceURI(file.getFullPath().toString(), true);
         IResourceServiceProvider provider =
@@ -878,11 +933,9 @@ public final class BslOccurrenceContextResolver
         return xtextResource;
     }
 
-    private static String resolveTypeFromModel(IFile file, String content, int dotOffset, int offset)
+    private static String resolveTypeFromModel(XtextResource xtextResource, IFile file, String content,
+        int dotOffset, int offset)
     {
-        XtextResource xtextResource = loadLinkedResource(file);
-        if (xtextResource == null)
-            return ""; //$NON-NLS-1$
         String kind = syntaxKind(content, offset, 1);
         if (KIND_LITERAL.equals(kind))
             return BslQueryLiteralSupport.occurrenceParentType(xtextResource, content, offset);

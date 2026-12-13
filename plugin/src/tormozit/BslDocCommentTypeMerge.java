@@ -126,17 +126,6 @@ public final class BslDocCommentTypeMerge
                     ? skipVisitedLinkTarget(args[0] instanceof EObject target ? target : null, visited)
                     : args[0];
             });
-        System.getProperties().put("tormozit.formData.formLinkContext", //$NON-NLS-1$
-            (java.util.function.Function<Object[], Object>) args -> {
-                var form = args[1] instanceof EObject object ? object.eResource() : null;
-                var source = args[2] instanceof EObject object ? object.eResource() : null;
-                Object formType = args.length > 3 ? args[3] : null;
-                Global.tempLog("bsl-type-model-1177", "form-link.context resource=" //$NON-NLS-1$ //$NON-NLS-2$
-                    + (source == null ? null : source.getURI()) + " instance=" + System.identityHashCode(source) //$NON-NLS-1$
-                    + " form=" + (form == null ? null : form.getURI()) + " available=" + (args[0] != null) //$NON-NLS-1$ //$NON-NLS-2$
-                    + " typeIdentity=" + Integer.toHexString(System.identityHashCode(formType))); //$NON-NLS-1$
-                return args[0];
-            });
         System.getProperties().put("tormozit.formData.valueTableRowAvailable", //$NON-NLS-1$
             (java.util.function.BiPredicate<Object, Object>) (source, scope) ->
                 canComputeDocumentedValueTable((EObject)source, (IScope)scope));
@@ -1060,12 +1049,7 @@ public final class BslDocCommentTypeMerge
     {
         var description = typeScope == null ? null : typeScope.getSingleElement(QualifiedName.create("ValueTableRow")); //$NON-NLS-1$
         EObject row = description == null ? null : EcoreUtil.resolve(description.getEObjectOrProxy(), context);
-        boolean available = row instanceof Type && !row.eIsProxy();
-        var resource = context == null ? null : context.eResource();
-        Global.tempLog("bsl-type-model-1177", "value-table.row resource=" //$NON-NLS-1$ //$NON-NLS-2$
-            + (resource == null ? null : resource.getURI()) + " instance=" + System.identityHashCode(resource) //$NON-NLS-1$
-            + " available=" + available + " described=" + (description != null)); //$NON-NLS-1$ //$NON-NLS-2$
-        return available;
+        return row instanceof Type && !row.eIsProxy();
     }
 
     public static void logStrictComputedTypes(List<?> types, Object check, EObject object, Environments environments)
@@ -1178,15 +1162,11 @@ public final class BslDocCommentTypeMerge
             com._1c.g5.v8.dt.mcore.TypeContainerDef elements =
                 McoreFactory.eINSTANCE.createTypeContainerDef();
             // Здесь types — containment. Добавление оригиналов вынимает их из исходной модели EDT.
-            var sourceContainers = elementTypes.stream().map(TypeItem::eContainer).toList();
             var copier = new EcoreUtil.Copier(false, true);
             Collection<TypeItem> copies = copier.copyAll(elementTypes);
             copier.copyReferences();
             elements.getTypes().addAll(copies);
             extended.setCollectionElementTypes(elements);
-            Global.tempLog("bsl-type-model-1177", "merge.collection-elements type=" + en //$NON-NLS-1$ //$NON-NLS-2$
-                + " copies=" + copies.size() + " sourceContainersPreserved=" //$NON-NLS-1$ //$NON-NLS-2$
-                + sourceContainers.equals(elementTypes.stream().map(TypeItem::eContainer).toList()));
         }
         // Штатная проверка EDT запрещает обмен, если хотя бы один вариант непередаваем.
         extended.setExchangeWithServer(contexts.stream().allMatch(Type::isExchangeWithServer));

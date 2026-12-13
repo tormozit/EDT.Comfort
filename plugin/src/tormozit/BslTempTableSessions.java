@@ -302,9 +302,6 @@ public final class BslTempTableSessions
             SourceFields source = operator == null ? SourceFields.EMPTY
                 : fieldsByOperator.computeIfAbsent(operator, key -> soleSourceFields(key, forValidation));
             DbViewFieldDef field = fieldByName(source, name);
-            if (source != SourceFields.EMPTY)
-                Global.tempLog("query-bare-fields", "resource=" + expression.eResource() + " field=" + name //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    + " bound=" + (field != null) + " dynamicSource=" + (source.dynamicTable() != null)); //$NON-NLS-1$ //$NON-NLS-2$
             if (previouslyBound && current == field)
                 continue;
             DbViewElement original = previouslyBound ? binding.original : current;
@@ -367,8 +364,6 @@ public final class BslTempTableSessions
                     if (view instanceof DbViewOuterParamTable parameter
                         && (view.getMdObject() == syntax || lower(view.getName()).equals(lower(syntax.getAlias()))))
                         return temporaryFields(parameter);
-        Global.tempLog("query-bare-fields", "resource=" + operator.eResource() + " source=" + syntax.eClass().getName() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            + " alias=" + syntax.getAlias() + " columns unavailable"); //$NON-NLS-1$ //$NON-NLS-2$
         return SourceFields.EMPTY;
     }
 

@@ -2008,12 +2008,10 @@ public class SmartCompletionProposal implements
                 {
                     String prefix = document.get(start, caret - start);
                     adjusted = preserveLiteralListWhitespace(prefix, repl);
-                    Global.tempLog("literal-auto-open", "apply.whitespace start=" + start + " caret=" + caret
-                        + " prefix=[" + prefix + "] before=[" + repl + "] after=[" + adjusted + "]");
                 }
                 catch (BadLocationException e)
                 {
-                    Global.tempLog("literal-auto-open", "apply.whitespace error=" + e);
+                    // Документ изменился во время вставки.
                 }
             }
             if (repl == null || repl.equals(adjusted))

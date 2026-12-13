@@ -10,6 +10,7 @@ import java.util.Collection;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -1797,7 +1798,7 @@ public final class BslStructureInsertCommentTypes
     }
 
     /** Флажок «старый формат комментария» проекта модуля, как его читает {@code BslTreeTypeSystem}. */
-    private static boolean oldCommentFormat(Module module)
+    static boolean oldCommentFormat(Module module)
     {
         Resource resource = module.eResource();
         IResourceServiceProvider rsp = resource == null || resource.getURI() == null ? null
@@ -2954,13 +2955,8 @@ public final class BslStructureInsertCommentTypes
      * значений) с новым свойством.
      */
     private static void fillProperty(Invocation invocation, String key,
-        Collection<TypeItem> commentTypes, String description)
-    {
-        fillProperty(invocation, key, commentTypes, description, true);
-    }
-
-    private static void fillProperty(Invocation invocation, String key,
-        Collection<TypeItem> commentTypes, String description, boolean writeDescription)
+        Collection<TypeItem> commentTypes, String description, boolean writeDescription,
+        Map<Module, List<Variable>> variablesByModule)
     {
         Variable variable = sourceVariable(
             ((DynamicFeatureAccess)invocation.getMethodAccess()).getSource());
@@ -3027,7 +3023,7 @@ public final class BslStructureInsertCommentTypes
         // Состав определяемого типа попадает в одну строку, а проверка после Если
         // читает другую. Перенос только в состояния на этом Добавить и ниже по тексту.
         if (!definedTypes.isEmpty())
-            propagateColumnTypes(variable, key, definedTypes, invocation);
+            propagateColumnTypes(variable, key, definedTypes, invocation, variablesByModule);
     }
 
     /**
@@ -3082,7 +3078,8 @@ public final class BslStructureInsertCommentTypes
      * других методов, уже держащие этот объект (возврат функции посчитан раньше),
      * переводятся на копию: иначе проверка члена видит узкий тип до {@code Добавить}.
      */
-    private static void propagateColumnTypes(Variable variable, String key, List<TypeItem> types, EObject context)
+    private static void propagateColumnTypes(Variable variable, String key, List<TypeItem> types, EObject context,
+        Map<Module, List<Variable>> variablesByModule)
     {
         ICompositeNode born = NodeModelUtils.findActualNodeFor(context);
         VariableTypeStateProviderCollector collector = variable.getTypeStateProvider();
@@ -3152,7 +3149,7 @@ public final class BslStructureInsertCommentTypes
             }
         }
         if (!clones.isEmpty())
-            retargetColumnTypes(variable, home, bornAt, earlierStates, clones, rows);
+            retargetColumnTypes(variable, home, bornAt, earlierStates, clones, rows, variablesByModule);
         // Проверка члена читает типы свойства, которое было выше Добавить.
         // В само свойство состав не пишем — иначе он появится и выше по тексту.
         ColumnMerges.remember(EcoreUtil2.getContainerOfType(variable, Module.class), home, bornAt, earlier, types);
@@ -3334,7 +3331,7 @@ public final class BslStructureInsertCommentTypes
      */
     private static void retargetColumnTypes(Variable source, Method home, int bornAt,
         java.util.Set<VariableTypeState> earlierStates, java.util.Map<TypeItem, TypeItem> clones,
-        java.util.Map<TypeItem, TypeItem> rows)
+        java.util.Map<TypeItem, TypeItem> rows, Map<Module, List<Variable>> variablesByModule)
     {
         Module module = EcoreUtil2.getContainerOfType(source, Module.class);
         if (module == null)
@@ -3342,7 +3339,10 @@ public final class BslStructureInsertCommentTypes
         java.util.Map<TypeItem, TypeItem> replace = new java.util.IdentityHashMap<>();
         replace.putAll(clones);
         replace.putAll(rows);
-        for (Variable variable : EcoreUtil2.getAllContentsOfType(module, Variable.class))
+        // Проход меняет состояния типов. Состав переменных в AST остаётся прежним.
+        List<Variable> variables = variablesByModule.computeIfAbsent(module,
+            current -> EcoreUtil2.getAllContentsOfType(current, Variable.class));
+        for (Variable variable : variables)
         {
             VariableTypeStateProviderCollector collector = variable.getTypeStateProvider();
             if (collector == null)
@@ -3445,6 +3445,7 @@ public final class BslStructureInsertCommentTypes
             return false;
         if (root instanceof Module module)
             ColumnMerges.clear(module);
+        Map<Module, List<Variable>> variablesByModule = new IdentityHashMap<>();
         boolean changed = false;
         for (Invocation invocation : EcoreUtil2.getAllContentsOfType(root, Invocation.class))
         {
@@ -3453,7 +3454,7 @@ public final class BslStructureInsertCommentTypes
             String key = insertedKey(invocation);
             if (key == null)
                 continue;
-            fillProperty(invocation, key, List.of(), null, false);
+            fillProperty(invocation, key, List.of(), null, false, variablesByModule);
             changed = true;
         }
         return changed;
@@ -3983,6 +3984,7 @@ public final class BslStructureInsertCommentTypes
 
         void run(BmOperationContext context)
         {
+            Map<Module, List<Variable>> variablesByModule = new IdentityHashMap<>();
             for (Invocation invocation : candidates)
             {
                 String key = insertedKey(invocation);
@@ -3999,7 +4001,8 @@ public final class BslStructureInsertCommentTypes
                     List<String> lines = sideCommentLines(statement);
                     String description = sideCommentDescription(lines);
                     // Описание без типа (// - …) тоже должно дойти до свойства.
-                    fillProperty(invocation, key, commentTypes == null ? List.of() : commentTypes, description);
+                    fillProperty(invocation, key, commentTypes == null ? List.of() : commentTypes, description,
+                        true, variablesByModule);
                 }
                 catch (Throwable failure)
                 {
@@ -4595,7 +4598,7 @@ public final class BslStructureInsertCommentTypes
                         continue;
                     writer = writer.intersect(environments);
                 }
-                List<TypeItem> types = computer.computeTypes(candidate.getRight(),
+                List<TypeItem> types = BslDocCommentComputedTypes.assignmentValueTypes(candidate, module, computer,
                     writer != null ? writer : environments);
                 for (TypeItem item : types)
                     if (item != null)
@@ -4794,6 +4797,35 @@ public final class BslStructureInsertCommentTypes
         return filtered;
     }
 
+    private record Branch(IfStatement statement, Conditional arm) {}
+
+    /** Операторы «Иначе» лежат прямо в IfStatement, у остальных веток есть свой Conditional. */
+    private static List<Branch> branchPath(EObject object, Method method)
+    {
+        List<Branch> path = new ArrayList<>();
+        for (EObject child = object; child != null && child != method; child = child.eContainer())
+            if (child.eContainer() instanceof IfStatement statement)
+                path.add(new Branch(statement, child instanceof Conditional arm ? arm : null));
+        java.util.Collections.reverse(path);
+        return path;
+    }
+
+    private static List<Branch> branchPathAt(Method method, int offset)
+    {
+        ICompositeNode node = NodeModelUtils.findActualNodeFor(method);
+        ILeafNode leaf = node == null ? null : BslNodeLookup.leafAt(node, offset);
+        return leaf == null ? List.of() : branchPath(NodeModelUtils.findActualSemanticObjectFor(leaf), method);
+    }
+
+    private static boolean conflicts(List<Branch> mutationPath, List<Branch> readPath)
+    {
+        for (Branch mutation : mutationPath)
+            for (Branch read : readPath)
+                if (mutation.statement() == read.statement() && mutation.arm() != read.arm())
+                    return true;
+        return false;
+    }
+
     /**
      * ИР: СобратьДинамическиеСвойстваОбъекта, ветка таблицы/дерева значений:
      * Колонки.Ссылка.Имя = "Начало" и Колонки[Индекс].Имя = НовоеИмя.
@@ -4912,7 +4944,6 @@ public final class BslStructureInsertCommentTypes
         private record CallIndexKey(Module module) {}
         private record ReturnIndexKey(Method method) {}
         private record ColumnChange(EObject source, String name, String oldName, boolean keepOriginal) {}
-        private record Branch(IfStatement statement, Conditional arm) {}
 
         /**
          * Вызовы модуля по имени метода, без учёта регистра, в порядке текста. Без индекса каждый
@@ -5127,33 +5158,6 @@ public final class BslStructureInsertCommentTypes
                     || container instanceof com._1c.g5.v8.dt.bsl.model.IfPreprocessor)
                     return false;
             return true;
-        }
-
-        /** Операторы «Иначе» лежат прямо в IfStatement, у остальных веток есть свой Conditional. */
-        private static List<Branch> branchPath(EObject object, Method method)
-        {
-            List<Branch> path = new ArrayList<>();
-            for (EObject child = object; child != null && child != method; child = child.eContainer())
-                if (child.eContainer() instanceof IfStatement statement)
-                    path.add(new Branch(statement, child instanceof Conditional arm ? arm : null));
-            java.util.Collections.reverse(path);
-            return path;
-        }
-
-        private static List<Branch> branchPathAt(Method method, int offset)
-        {
-            ICompositeNode node = NodeModelUtils.findActualNodeFor(method);
-            ILeafNode leaf = node == null ? null : BslNodeLookup.leafAt(node, offset);
-            return leaf == null ? List.of() : branchPath(NodeModelUtils.findActualSemanticObjectFor(leaf), method);
-        }
-
-        private static boolean conflicts(List<Branch> mutationPath, List<Branch> readPath)
-        {
-            for (Branch mutation : mutationPath)
-                for (Branch read : readPath)
-                    if (mutation.statement() == read.statement() && mutation.arm() != read.arm())
-                        return true;
-            return false;
         }
 
         /** Прежнее имя колонки: Колонки.Имя.Имя или Колонки["Имя"].Имя; иначе {@code null}. */
@@ -5622,22 +5626,27 @@ public final class BslStructureInsertCommentTypes
                 if (method == null || !(method.eResource() instanceof XtextResource resource))
                     return types;
                 Method owner = method;
+                List<Branch> readPath = branchPathAt(owner, offset);
                 List<SimpleStatement> statements = PLANS.get(owner, resource,
                     () -> EcoreUtil2.getAllContentsOfType(owner, SimpleStatement.class));
                 // Как в ColumnRenames: присваивания до последней перезаписи самой переменной не действуют
                 int from = 0;
                 for (SimpleStatement statement : statements)
                     if (statement.getLeft() instanceof StaticFeatureAccess access && sourceVariable(access) == variable
-                        && end(statement) <= offset)
+                        && end(statement) <= offset && !conflicts(branchPath(statement, owner), readPath))
                         from = Math.max(from, end(statement));
                 List<Kind> kinds = new ArrayList<>();
+                int lastKindWrite = from;
                 for (SimpleStatement statement : statements)
                     if (statement.getLeft() instanceof DynamicFeatureAccess property && isKindProperty(property))
                     {
                         int statementEnd = end(statement);
                         if (statementEnd > from && statementEnd <= offset && sameEnvironment(statement, environments)
-                            && isKindOf(property, variable))
-                            kinds.add(new Kind(statementEnd, statement.getRight()));
+                            && isKindOf(property, variable) && !conflicts(branchPath(statement, owner), readPath))
+                        {
+                            lastKindWrite = Math.max(lastKindWrite, statementEnd);
+                            kinds.add(new Kind(statementEnd, statement.getRight(), false));
+                        }
                     }
                 // ИР МожноПрименитьПрисвоениеТипаИзЕсли: «Если Поле.Вид = … Тогда» — внутри ветки и дальше по условию,
                 // если до него только «И»; как сужение по «Если ТипЗнч(Поле) = Тип(…) Тогда» в EDT
@@ -5645,15 +5654,17 @@ public final class BslStructureInsertCommentTypes
                     () -> EcoreUtil2.getAllContentsOfType(owner, BinaryExpression.class));
                 for (BinaryExpression comparison : comparisons)
                 {
-                    if (comparison.getOperation() != BinaryOperation.EQ || end(comparison) <= from
-                        || end(comparison) >= offset || !sameEnvironment(comparison, environments))
+                    if (comparison.getOperation() != BinaryOperation.EQ)
+                        continue;
+                    int comparisonEnd = end(comparison);
+                    if (comparisonEnd <= from || comparisonEnd >= offset || !sameEnvironment(comparison, environments))
                         continue;
                     Expression value = isKindOf(comparison.getLeft(), variable) ? comparison.getRight()
                         : isKindOf(comparison.getRight(), variable) ? comparison.getLeft() : null;
                     com._1c.g5.v8.dt.bsl.model.Conditional branch = value != null ? guardedBranch(comparison) : null;
                     ICompositeNode node = branch != null ? NodeModelUtils.findActualNodeFor(branch) : null;
-                    if (node != null && offset <= node.getEndOffset())
-                        kinds.add(new Kind(end(comparison), value));
+                    if (node != null && offset <= node.getEndOffset() && comparisonEnd > lastKindWrite)
+                        kinds.add(new Kind(comparisonEnd, value, true));
                 }
                 if (kinds.isEmpty())
                     return types;
@@ -5667,7 +5678,8 @@ public final class BslStructureInsertCommentTypes
                 TypeItem chosen = null;
                 for (int index = kinds.size() - 1; index >= 0; index--)
                 {
-                    KindKey key = kindKey(kinds.get(index).value(), bases);
+                    Kind candidate = kinds.get(index);
+                    KindKey key = kindKey(candidate.value(), bases);
                     TypeItem extension = key == null ? null : kindIndex.get(key);
                     if (extension == null)
                         continue;
@@ -5681,6 +5693,9 @@ public final class BslStructureInsertCommentTypes
                         break;
                     }
                     chosen = extension;
+                    // Действующее условие устанавливает вид независимо от присваиваний до проверки.
+                    if (candidate.guarded())
+                        break;
                 }
                 if (base == null)
                     return types;
@@ -5698,7 +5713,7 @@ public final class BslStructureInsertCommentTypes
             }
         }
 
-        private static record Kind(int end, Expression value) {}
+        private record Kind(int end, Expression value, boolean guarded) {}
 
         private static boolean isKindProperty(DynamicFeatureAccess property)
         {
@@ -7705,7 +7720,6 @@ public final class BslStructureInsertCommentTypes
             boolean scopeOwner = beginExportVarsScope();
             Resource resource = module == null ? null : module.eResource();
             boolean complete = false;
-            Throwable failure = null;
             boolean queryScopeOwner = BslQueryResultTypes.beginOpenModuleCalculation(module);
             try (InteractiveTypesScope ignored = suspendInteractiveTypes())
             {
@@ -7718,11 +7732,6 @@ public final class BslStructureInsertCommentTypes
                     throw new org.eclipse.core.runtime.OperationCanceledException();
                 complete = !isCanceled(shutdownAware);
             }
-            catch (RuntimeException | Error error)
-            {
-                failure = error;
-                throw error;
-            }
             finally
             {
                 BslQueryResultTypes.endOpenModuleCalculation(queryScopeOwner);
@@ -7734,10 +7743,6 @@ public final class BslStructureInsertCommentTypes
                         INCOMPLETE_RESOURCES.add(resource);
                 }
                 endExportVarsScope(scopeOwner);
-                boolean cancelled = !complete && (failure == null
-                    || failure instanceof org.eclipse.core.runtime.OperationCanceledException);
-                BslXtextDocumentHook.logTypeModel(module, "install.end", "complete=" + complete //$NON-NLS-1$ //$NON-NLS-2$
-                    + " cancelled=" + cancelled, false, failure); //$NON-NLS-1$
             }
         }
 

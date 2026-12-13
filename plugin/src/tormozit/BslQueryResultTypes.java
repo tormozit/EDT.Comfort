@@ -62,6 +62,7 @@ import com._1c.g5.v8.dt.bsl.common.DefaultStringLiteralTextProvider;
 import com._1c.g5.v8.dt.bsl.model.BslDerivedPropertySource;
 import com._1c.g5.v8.dt.bsl.model.BslFactory;
 import com._1c.g5.v8.dt.bsl.model.Expression;
+import com._1c.g5.v8.dt.bsl.model.ForEachStatement;
 import com._1c.g5.v8.dt.bsl.model.IndexAccess;
 import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.LoopStatement;
@@ -443,6 +444,55 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         QUERY_CACHE_ONLY.set(Boolean.TRUE);
         try
         {
+            return columnNames(plan, target);
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+            return null;
+        }
+        finally
+        {
+            QUERY_CACHE_ONLY.remove();
+        }
+    }
+
+    private static Map<String, List<TypeItem>> columnNames(Plan plan, Expression target)
+    {
+        Shape shape = plan.shape(target, Collections.newSetFromMap(new IdentityHashMap<>()));
+        if (shape == null || shape.results.isEmpty()
+            || (!shape.kind.equals("QueryResult") && !shape.kind.equals("ValueTable") //$NON-NLS-1$ //$NON-NLS-2$
+                && !shape.kind.equals("ValueTree"))) //$NON-NLS-1$
+            return null;
+        Result result = shape.results.get(0);
+        if (!result.ordinary)
+            return null;
+        Map<String, List<TypeItem>> names = new java.util.LinkedHashMap<>();
+        for (Field field : result.fields)
+        {
+            String name = field.nameRu != null && !field.nameRu.isBlank() ? field.nameRu : field.name;
+            if (name != null && !name.isBlank())
+                names.putIfAbsent(name, field.types != null ? field.types : List.of());
+        }
+        return names;
+    }
+
+    /**
+     * Полнота колонок выражения из плана запроса. {@code null} — плана нет или это не таблица,
+     * дерево и не результат запроса. {@code false} — проекция неполная (звезда из неизвестного источника).
+     */
+    static Boolean queryColumnsComplete(Expression expression)
+    {
+        Expression target = columnSource(expression);
+        if (target == null)
+            return null;
+        Method method = EcoreUtil2.getContainerOfType(target, Method.class);
+        Session session = session(target.eResource(), false);
+        Plan plan = session == null || method == null ? null : session.plans.get(method);
+        if (plan == null)
+            return null;
+        QUERY_CACHE_ONLY.set(Boolean.TRUE);
+        try
+        {
             Shape shape = plan.shape(target, Collections.newSetFromMap(new IdentityHashMap<>()));
             if (shape == null || shape.results.isEmpty()
                 || (!shape.kind.equals("QueryResult") && !shape.kind.equals("ValueTable") //$NON-NLS-1$ //$NON-NLS-2$
@@ -450,15 +500,8 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 return null;
             Result result = shape.results.get(0);
             if (!result.ordinary)
-                return null;
-            Map<String, List<TypeItem>> names = new java.util.LinkedHashMap<>();
-            for (Field field : result.fields)
-            {
-                String name = field.nameRu != null && !field.nameRu.isBlank() ? field.nameRu : field.name;
-                if (name != null && !name.isBlank())
-                    names.putIfAbsent(name, field.types != null ? field.types : List.of());
-            }
-            return names;
+                return Boolean.FALSE;
+            return result.columnsComplete;
         }
         catch (RuntimeException | LinkageError failure)
         {
@@ -2147,8 +2190,10 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                     if (hasLoopWrite(variable, expression, false))
                         return null;
                     SimpleStatement assignment = lastAssignment(variable, expression, false, -1);
-                    return assignment == null || !dominates(assignment, expression)
-                        ? null : shape(assignment.getRight(), visiting);
+                    if (assignment != null && dominates(assignment, expression))
+                        return shape(assignment.getRight(), visiting);
+                    // Строка цикла наследует неизвестность колонок коллекции.
+                    return loopCollection(variable, expression, visiting);
                 }
                 // Временная таблица менеджера: М.Таблицы["Вт"], М.Таблицы.Найти("Вт") (issue 889)
                 if (BslTempTableSessions.isTempTableExpression(expression))
@@ -2158,7 +2203,12 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 // Вложенное поле выборки — результат запроса, строки выгруженной таблицы — таблица значений.
                 if (expression instanceof DynamicFeatureAccess fieldAccess && fieldAccess.getName() != null)
                 {
+                    String featureName = lower(fieldAccess.getName());
                     Shape owner = shape(fieldAccess.getSource(), visiting);
+                    // Строки выгруженного дерева — тот же состав колонок, включая неизвестность.
+                    if (owner != null && owner.kind.equals("ValueTree") //$NON-NLS-1$
+                        && (featureName.equals("строки") || featureName.equals("rows"))) //$NON-NLS-1$ //$NON-NLS-2$
+                        return owner;
                     if (owner == null || owner.results.size() != 1
                         || !(owner.kind.equals("QueryResultSelection") || owner.kind.equals("ValueTableRow"))) //$NON-NLS-1$ //$NON-NLS-2$
                         return null;
@@ -2284,6 +2334,8 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             if (source == null)
                 return null;
             Integer position = integerValue(index, visiting);
+            if (source.kind.equals("ValueTree")) //$NON-NLS-1$
+                return source;
             if (position == null)
                 return null;
             if (source.kind.equals("ValueTable") && position >= 0) //$NON-NLS-1$
@@ -2554,6 +2606,22 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 }
             }
             return false;
+        }
+
+        /**
+         * Переменная цикла: колонки строки те же, что у коллекции, в том числе когда они неизвестны.
+         */
+        private Shape loopCollection(Variable variable, Expression use, Set<EObject> visiting)
+        {
+            for (EObject container = use; container != null; container = container.eContainer())
+            {
+                if (!(container instanceof ForEachStatement loop))
+                    continue;
+                if (variable(loop.getVariableAccess()) != variable)
+                    continue;
+                return shape(loop.getCollection(), visiting);
+            }
+            return null;
         }
 
         /**

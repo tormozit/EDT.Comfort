@@ -5036,8 +5036,6 @@ return EMPTY;
             ? Integer.compare("Убыв".equals(left.getDisplayString()) ? 0 : 1,
                 "Убыв".equals(right.getDisplayString()) ? 0 : 1)
             : leftDirection ? -1 : 1;
-        Global.tempLog("literal-auto-open", "sortDirections.compare first=[" + displayString(left)
-            + "] second=[" + displayString(right) + "] result=" + result);
         return result;
     }
 
@@ -5065,8 +5063,6 @@ return EMPTY;
             new SortDirectionProposal("Убыв", key + 1), new SortDirectionProposal("Возр", key + 1) });
         literalArgTyped = "";
         literalArgListConfirmed = true;
-        Global.tempLog("literal-auto-open", "sortDirections caret=" + caret + " key=" + key
-            + " order=[Убыв, Возр]");
     }
 
     /**
@@ -5170,9 +5166,6 @@ return EMPTY;
             LiteralOutside now = of(doc, key);
             boolean current = now != null && recorded.before.equals(now.before)
                 && recorded.after.equals(now.after) && recorded.delimiter == now.delimiter;
-            Global.tempLog("literal-auto-open", "cache.context key=" + key + " current=" + current
-                + " delimiterBefore=" + (int)recorded.delimiter
-                + " delimiterNow=" + (now != null ? (int)now.delimiter : -1));
             return current;
         }
     }
@@ -5248,31 +5241,6 @@ return EMPTY;
         return typed;
     }
 
-    /** Временная диагностика: первые отображаемые строки списка литерала. */
-    static String literalArgSample(ICompletionProposal[] list)
-    {
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; list != null && i < list.length && i < 3; i++)
-        {
-            ICompletionProposal p = unwrapProposal(list[i]);
-            sb.append('[').append(p != null ? p.getDisplayString() : "null").append(']'); //$NON-NLS-1$
-        }
-        // Пункт со «СправочникСсылка.» — как он выглядит в отображении и в замене.
-        for (int i = 0; list != null && i < list.length; i++)
-        {
-            ICompletionProposal p = unwrapProposal(list[i]);
-            String display = p != null ? p.getDisplayString() : null;
-            if (display != null && display.contains("СправочникСсылка")) //$NON-NLS-1$
-            {
-                sb.append(" ref=[").append(display).append(']'); //$NON-NLS-1$
-                if (p instanceof org.eclipse.xtext.ui.editor.contentassist.ConfigurableCompletionProposal cp)
-                    sb.append(" repl=[").append(cp.getReplacementString()).append(']'); //$NON-NLS-1$
-                break;
-            }
-        }
-        return sb.toString();
-    }
-
     /**
      * Режим без ИР, каретка в строковом литерале, а списка текущего сегмента нет и
      * это не Ctrl+Space: запросить список в фоне (публикация откроет или обновит окно).
@@ -5333,8 +5301,6 @@ return EMPTY;
         int count = list != null ? literalArgSourceVariantCount : 0;
         boolean premium = list != null && BslExpectedTypePremiums.hasAutoOpenWord(doc, caret);
         boolean allowed = count > 0 && count <= LITERAL_QUOTE_AUTO_OPEN_LIMIT || premium;
-        Global.tempLog("literal-auto-open", "quoteGate caret=" + caret + " count=" + count
-            + " premium=" + premium + " allowed=" + allowed);
         return allowed;
     }
 
@@ -5408,14 +5374,8 @@ return EMPTY;
         int quote = literalArgKeyAt(doc, caret);
         String method = BslAssistSourceHeuristics.literalCallMethodName(doc, caret);
         String typed = quote >= 0 ? literalTyped(doc, quote, caret) : null;
-        Global.tempLog("literal-auto-open", "request why=" + why + " caret=" + caret
-            + " key=" + quote + " method=" + method + " typed=[" + typed + "]"
-            + " busy=" + literalArgBusy + " epoch=" + literalArgEpoch);
         if (quote < 0 || typed == null)
-        {
-            Global.tempLog("literal-auto-open", "skip reason=noSegment caret=" + caret);
             return false;
-        }
         if (sortDirectionKeyAt(doc, caret) == quote)
             prepareSortDirections(doc, caret, quote);
         if (literalArgPopupBaseForCaret(viewer, caret) != null)
@@ -5447,21 +5407,14 @@ return EMPTY;
             return true;
         }
         if (isLiteralArgKnownEmpty(doc, quote, typed))
-        {
-            Global.tempLog("literal-auto-open", "skip reason=knownEmpty key=" + quote
-                + " typed=[" + typed + "] emptyTyped=[" + literalArgEmptyTyped + "]");
             return false;
-        }
         if (BslQueryLiteralSupport.segmentKeyAt(doc, caret) == quote)
             return scheduleQueryLiteralList(viewer, doc, quote, onReady);
         if (isQuerySetParameterCall(method))
             return scheduleQueryParameterList(viewer, doc, quote, caret, onReady);
         warmBslDocumentListener(viewer);
         if (!BslDataEventGuard.install(doc))
-        {
-            Global.tempLog("literal-auto-open", "skip reason=noGuard key=" + quote);
             return false;
-        }
         if (literalArgJob != null)
             literalArgJob.cancel();
         final int epoch = ++literalArgEpoch;
@@ -5523,10 +5476,6 @@ return EMPTY;
                         error = e.getClass().getSimpleName() + ": " + e.getMessage(); //$NON-NLS-1$
                         raw = EMPTY;
                     }
-                    Global.tempLog("literal-auto-open", "computed epoch=" + epoch + " key=" + quote
-                        + " probe=" + (quote + 1) + " error=" + error
-                        + " count=" + (raw != null ? raw.length : -1)
-                        + " sample=" + literalArgSample(raw));
                     if (error != null)
                     {
                         return Status.CANCEL_STATUS;
@@ -5542,19 +5491,6 @@ return EMPTY;
                         // неизвестен — само окно не открываем (ф = "" давал «ВЫБРАТЬ»). Пустоту не
                         // публикуем: она заслонила бы список Ctrl+Space в этом литерале.
                         boolean known = TextNameProposals.hasNativeVariants(list) && list.length > 0;
-                        Global.tempLog("literal-auto-open", "result epoch=" + epoch + " key=" + quote
-                            + " currentEpoch=" + literalArgEpoch + " known=" + known
-                            + " count=" + list.length + " sample=" + literalArgSample(list));
-                        for (ICompletionProposal proposal : list)
-                        {
-                            ICompletionProposal rawProposal = unwrapProposal(proposal);
-                            Global.tempLog("literal-auto-open", "row key=" + quote
-                                + " class=" + (rawProposal != null ? rawProposal.getClass().getName() : "null")
-                                + " template=" + isTemplateProposal(rawProposal)
-                                + " templateImage=" + (rawProposal != null && rawProposal.getImage()
-                                    == BslSharedImages.getImage("com._1c.g5.v8.dt.bsl.ui/obj16/templateprop_co.png"))
-                                + " display=[" + (rawProposal != null ? rawProposal.getDisplayString() : "null") + "]");
-                        }
                         if (known)
                         {
                             publishLiteralArgList(viewer, epoch, quote, doc, list, dataEvents, tSchedule);
@@ -5879,9 +5815,6 @@ return EMPTY;
             literalArgEmptyTyped = literalArgJobTyped;
             literalArgEmptyOutside = literalArgJobOutside;
         }
-        Global.tempLog("literal-auto-open", "publish epoch=" + epoch + " key=" + quote
-            + " liveCaret=" + liveCaret + " drop=" + drop + " count=" + list.length
-            + " onReady=" + (onReady != null));
         if (drop != null)
         {
             return;

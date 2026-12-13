@@ -1,6 +1,8 @@
 package tormozit;
 
 import java.lang.instrument.ClassFileTransformer;
+import java.lang.ref.Reference;
+import java.lang.ref.WeakReference;
 import java.security.ProtectionDomain;
 import java.util.Collection;
 import java.util.ArrayList;
@@ -8,12 +10,18 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
 import org.eclipse.core.runtime.IProgressMonitor;
+import org.eclipse.core.runtime.OperationCanceledException;
 import org.eclipse.core.runtime.Plugin;
 import org.eclipse.core.runtime.Platform;
 import org.eclipse.swt.widgets.Display;
@@ -151,6 +159,7 @@ public class Activator extends AbstractUIPlugin
 
         super.start(context);
         instance = this;
+        ForeignModuleModel.startPreparations();
         BslFormatterHook.installStockTimingCallback();
         PortalLoginNotifications.install();
         RightsEditDialogHook.start(context);
@@ -344,6 +353,7 @@ public class Activator extends AbstractUIPlugin
     @Override
     public void stop(BundleContext context) throws Exception
     {
+        ForeignModuleModel.stopPreparations();
         NaparnikManualModeHook.stopServiceRecovery();
         BslLiteralValues.stopTypeNameCache();
         FunctionReturnTypes.stopLocalContextInvalidation();
@@ -1542,17 +1552,26 @@ public class Activator extends AbstractUIPlugin
     /** Фоновая подготовка членов: та же связанная модель, что у ссылок «см.». */
     static PreparedBslModule prepareBslModule(URI uri, org.eclipse.core.resources.IFile file, boolean loadMissing)
     {
+        uri = uri.trimFragment();
         Resource nativeResource = DocCommentLinks.peekNativeResource(uri);
         if (DocCommentLinks.ready(nativeResource))
             return new PreparedBslModule((XtextResource)nativeResource, "edt");
-        XtextResource cached = DocCommentLinks.cachedResource(uri, file, nativeResource);
+        PreparedBslModule cached = DocCommentLinks.findCached(uri, file, nativeResource);
         if (cached != null)
-            return new PreparedBslModule(cached, "cache");
+            return cached;
         if (!loadMissing || Display.getCurrent() != null || isPreparingBslModule())
             return new PreparedBslModule(null, "miss");
         PreparedBslModule prepared = rebuildBslModule(uri, file);
         return prepared.resource() == null || DocCommentLinks.sameSource(nativeResource, prepared.resource())
             ? prepared : new PreparedBslModule(null, "source-changed");
+    }
+
+    static PreparedBslModule prepareProjectBslModule(URI uri, org.eclipse.core.resources.IFile file,
+        Runnable checkCanceled)
+    {
+        if (Display.getCurrent() != null || isPreparingBslModule())
+            return prepareBslModule(uri, file, false);
+        return DocCommentLinks.prepareForProject(uri.trimFragment(), file, checkCanceled);
     }
 
     static boolean isPreparingBslModule()
@@ -1585,6 +1604,8 @@ public class Activator extends AbstractUIPlugin
         private static final String DOCUMENTATION_NODE = "tormozit.docCommentLink.documentationNode"; //$NON-NLS-1$
         /** Готовых моделей целей: одна модель крупного модуля — единицы мегабайт. */
         private static final int MODELS_MAX = 64;
+        /** Под MODELS. Вытесненная модель остаётся доступна, пока её держит другой потребитель. */
+        private static final Map<URI, CachedModel> EVICTED_MODELS = new java.util.WeakHashMap<>();
         /**
          * Связанные модули, LRU. Мягкие ссылки позволяют освободить модели при нехватке кучи.
          */
@@ -1596,16 +1617,92 @@ public class Activator extends AbstractUIPlugin
                 @Override
                 protected boolean removeEldestEntry(java.util.Map.Entry<URI, CachedModel> eldest)
                 {
-                    return size() > MODELS_MAX;
+                    if (size() <= MODELS_MAX)
+                        return false;
+                    CachedModel cached = eldest.getValue();
+                    XtextResource resource = cached.resource().get();
+                    // Берём ключ из ресурса: слабый ключ живёт как минимум столько же, сколько модель.
+                    if (resource != null && eldest.getKey().equals(resource.getURI()))
+                        EVICTED_MODELS.put(resource.getURI(), new CachedModel(cached.stamp(), new WeakReference<>(resource)));
+                    return true;
                 }
             });
         private static final java.util.Set<URI> PENDING = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        private static final Map<URI, CompletableFuture<ProjectLoad>> PROJECT_LOADS = new ConcurrentHashMap<>();
         private static final ThreadLocal<Boolean> PREPARING = new ThreadLocal<>();
         private static long modelsRevision;
 
         private record Model(long stamp, long revision, XtextResource resource) {}
 
-        private record CachedModel(long stamp, java.lang.ref.SoftReference<XtextResource> resource) {}
+        private record CachedModel(long stamp, Reference<XtextResource> resource) {}
+
+        private record ProjectLoad(long stamp, long revision, PreparedBslModule prepared) {}
+
+        private static PreparedBslModule prepareForProject(URI uri, org.eclipse.core.resources.IFile file,
+            Runnable checkCanceled)
+        {
+            for (;;)
+            {
+                checkCanceled.run();
+                var attempt = new CompletableFuture<ProjectLoad>();
+                var current = PROJECT_LOADS.putIfAbsent(uri, attempt);
+                if (current == null)
+                {
+                    ProjectLoad loaded = null;
+                    try
+                    {
+                        long stamp = file.getModificationStamp();
+                        long revision = modelsRevision();
+                        var prepared = prepareBslModule(uri, file, true);
+                        loaded = new ProjectLoad(stamp, revision, prepared);
+                        return prepared;
+                    }
+                    finally
+                    {
+                        PROJECT_LOADS.remove(uri, attempt);
+                        attempt.complete(loaded);
+                    }
+                }
+
+                // Ведущий расчёт выполняется в потоке штатной проверки с собственным ResourceSet.
+                // Ожидающий не захватывает блокировку кэша и отменяет только собственное ожидание.
+                ProjectLoad loaded = awaitProjectLoad(current, checkCanceled);
+                if (loaded == null || loaded.stamp() != file.getModificationStamp()
+                    || loaded.revision() != modelsRevision())
+                    continue;
+                var prepared = loaded.prepared();
+                XtextResource resource = prepared.resource();
+                if (resource == null || ready(resource) && sameSource(peekNativeResource(uri), resource))
+                    return new PreparedBslModule(resource, "shared:" + prepared.source());
+            }
+        }
+
+        private static ProjectLoad awaitProjectLoad(CompletableFuture<ProjectLoad> current, Runnable checkCanceled)
+        {
+            for (;;)
+            {
+                checkCanceled.run();
+                try
+                {
+                    ProjectLoad loaded = current.get(100, TimeUnit.MILLISECONDS);
+                    checkCanceled.run();
+                    return loaded;
+                }
+                catch (TimeoutException ignored)
+                {
+                    // Дать штатной отмене остановить ожидание до завершения подготовки.
+                }
+                catch (InterruptedException interrupted)
+                {
+                    Thread.currentThread().interrupt();
+                    throw new OperationCanceledException();
+                }
+                catch (ExecutionException impossible)
+                {
+                    throw new IllegalStateException(impossible.getCause());
+                }
+            }
+        }
 
         private static long modelsRevision()
         {
@@ -1621,6 +1718,7 @@ public class Activator extends AbstractUIPlugin
             {
                 modelsRevision++;
                 MODELS.clear();
+                EVICTED_MODELS.clear();
             }
         }
 
@@ -1630,6 +1728,7 @@ public class Activator extends AbstractUIPlugin
             {
                 modelsRevision++;
                 MODELS.remove(uri.trimFragment());
+                EVICTED_MODELS.remove(uri.trimFragment());
             }
         }
 
@@ -1639,9 +1738,20 @@ public class Activator extends AbstractUIPlugin
             {
                 if (model.revision() != modelsRevision)
                     return false;
+                EVICTED_MODELS.remove(uri);
                 MODELS.put(uri, new CachedModel(model.stamp(), new java.lang.ref.SoftReference<>(model.resource())));
                 return true;
             }
+        }
+
+        private static PreparedBslModule findCached(URI uri, org.eclipse.core.resources.IFile file,
+            Resource nativeResource)
+        {
+            XtextResource cached = cachedResource(uri, file, nativeResource);
+            if (cached != null)
+                return new PreparedBslModule(cached, "cache");
+            XtextResource evicted = evictedResource(uri, file, nativeResource);
+            return evicted == null ? null : new PreparedBslModule(evicted, "evicted-cache");
         }
 
         private static XtextResource cachedResource(URI uri, org.eclipse.core.resources.IFile file, Resource nativeResource)
@@ -1655,6 +1765,32 @@ public class Activator extends AbstractUIPlugin
                 return null;
             }
             return sameSource(nativeResource, resource) ? resource : null;
+        }
+
+        private static XtextResource evictedResource(URI uri, org.eclipse.core.resources.IFile file,
+            Resource nativeResource)
+        {
+            CachedModel cached;
+            long revision;
+            synchronized (MODELS)
+            {
+                cached = EVICTED_MODELS.get(uri);
+                revision = modelsRevision;
+            }
+            if (cached == null)
+                return null;
+            XtextResource resource = cached.resource().get();
+            if (resource == null || cached.stamp() != file.getModificationStamp()
+                || !uri.equals(resource.getURI()) || !ready(resource))
+            {
+                synchronized (MODELS)
+                {
+                    EVICTED_MODELS.remove(uri, cached);
+                }
+                return null;
+            }
+            return sameSource(nativeResource, resource)
+                && rememberModel(uri, new Model(cached.stamp(), revision, resource)) ? resource : null;
         }
 
         static void start()
@@ -2121,10 +2257,10 @@ public class Activator extends AbstractUIPlugin
                 var file = ForeignModuleModel.fileOf(uri.trimFragment());
                 if (file == null)
                     return null;
-                XtextResource cached = cachedResource(uri.trimFragment(), file, nativeResource);
+                PreparedBslModule cached = findCached(uri.trimFragment(), file, nativeResource);
                 if (cached != null)
                 {
-                    result = findMethod(cached, name);
+                    result = findMethod(cached.resource(), name);
                     return result;
                 }
                 Resource parsed = parsedModule(nativeResource) != null ? nativeResource : existing;

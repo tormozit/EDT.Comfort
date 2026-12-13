@@ -33,6 +33,7 @@ import org.eclipse.xtext.scoping.IScopeProvider;
 import org.eclipse.xtext.naming.QualifiedName;
 import org.eclipse.swt.widgets.Shell;
 import org.eclipse.xtext.resource.IResourceServiceProvider;
+import org.eclipse.xtext.resource.XtextResource;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.ClassWriter;
@@ -45,6 +46,7 @@ import org.osgi.framework.FrameworkUtil;
 import org.osgi.framework.hooks.weaving.WeavingHook;
 import org.osgi.framework.hooks.weaving.WovenClass;
 
+import com._1c.g5.v8.dt.bsl.documentation.comment.BslCommentUtils;
 import com._1c.g5.v8.dt.bsl.documentation.comment.BslDocumentationComment;
 import com._1c.g5.v8.dt.bsl.documentation.comment.TextPart;
 import com._1c.g5.v8.dt.bsl.documentation.comment.BslMultiLineCommentDocumentationProvider;
@@ -176,7 +178,8 @@ public final class BslDocCommentComputedTypes
     private static final String SIDE_PARSE_DESC =
         "(Ljava/util/List;Z)L" + COMMENT_INTERNAL + ";"; //$NON-NLS-1$ //$NON-NLS-2$
     private static final String AFTER_SIDE_DESC =
-        "(Ljava/lang/Object;)Ljava/lang/Object;"; //$NON-NLS-1$
+        "(Ljava/lang/Object;Ljava/util/List;)Ljava/lang/Object;"; //$NON-NLS-1$
+    private static final String SIDE_COMMENT_HEADER = "//Returns:"; //$NON-NLS-1$
     /** {@code parseTemplateComment(BslContextDefMethod, boolean)} — путь {@code см.} через экспорт. */
     private static final String CTX_METHOD_DESC =
         "com._1c.g5.v8.dt.bsl.model.BslContextDefMethod"; //$NON-NLS-1$
@@ -1087,7 +1090,31 @@ public final class BslDocCommentComputedTypes
         }
     }
 
-    /** Объявленный возврат имеет приоритет: если он есть, ничего не трогаем. */
+    /** Нарезка бокового комментария в синтетической секции, которую создаёт TypeSystemUtil. */
+    private static int sideCommentSeparator(List<String> lines)
+    {
+        return lines.size() == 2 && SIDE_COMMENT_HEADER.equals(lines.get(0)) && lines.get(1).startsWith("//") //$NON-NLS-1$
+            ? lines.get(1).indexOf('-', 2) : -1;
+    }
+
+    /** Передаёт штатному парсеру только часть бокового комментария с типами. */
+    public static List<String> sideCommentTypeLines(List<String> lines)
+    {
+        int separator = sideCommentSeparator(lines);
+        if (separator < 0)
+            return lines;
+        String line = lines.get(1);
+        String declaration = line.substring(2, separator).strip();
+        if (declaration.isEmpty())
+            return List.of(SIDE_COMMENT_HEADER, "//"); //$NON-NLS-1$
+        // Одиночная ссылка разбирается EDT отдельно, без разделителя старого формата.
+        boolean reference = declaration.indexOf(',') < 0 && (declaration.regionMatches(true, 0, "см.", 0, 3) //$NON-NLS-1$
+            || declaration.regionMatches(true, 0, "See ", 0, 4)); //$NON-NLS-1$
+        String typeLine = reference ? line.substring(0, separator).stripTrailing()
+            : line.substring(0, separator + 1) + " "; //$NON-NLS-1$
+        return List.of(SIDE_COMMENT_HEADER, typeLine);
+    }
+
     /**
      * Хвост {@code parseTemplateComment(List, boolean)} — разбора бокового комментария
      * (в строке присваивания: {@code Ф = Кукма(); // ^, Массив}). Типы такого комментария EDT
@@ -1095,13 +1122,27 @@ public final class BslDocCommentComputedTypes
      * Запоминаем знак для следующего за этим вопроса «замещать ли рассчитанный тип».
      *
      * @param comment разобранный комментарий
-     * @return тот же комментарий, без изменений
+     * @param lines исходные строки комментария с описанием
+     * @return разобранный комментарий с восстановленным описанием
      */
-    public static Object afterParseSideComment(Object comment)
+    public static Object afterParseSideComment(Object comment, List<String> lines)
     {
         try
         {
             sideCommentMark.set(Integer.valueOf(comment == null ? MARK_NONE : returnMark(comment)));
+            int separator = sideCommentSeparator(lines);
+            if (separator >= 0 && comment instanceof BslDocumentationComment documentation)
+            {
+                String line = lines.get(1);
+                String afterSeparator = line.substring(separator + 1);
+                String text = afterSeparator.stripLeading();
+                if (!text.isEmpty())
+                {
+                    // Секция возврата разрешает ссылки как типы. Описание хранится отдельно от неё.
+                    var description = documentation.getDescription();
+                    description.addPart(new TextPart(description, 1, line.length() - text.length(), text));
+                }
+            }
         }
         catch (Throwable ignored)
         {
@@ -1124,19 +1165,84 @@ public final class BslDocCommentComputedTypes
     {
         try
         {
-            if (!replace || !(context instanceof EObject eObject))
-                return replace;
             Integer mark = sideCommentMark.get();
-            if (mark == null || mark.intValue() != MARK_FORCE)
-                return replace;
-            if (!isExtendedTypesEnabled(resolveProject(eObject)))
-                return replace;
-            return false;
+            return context instanceof EObject eObject
+                ? shouldReplaceSideComment(replace, eObject, mark == null ? MARK_NONE : mark.intValue())
+                : replace;
         }
         catch (Throwable ignored)
         {
         }
         return replace;
+    }
+
+    private static boolean shouldReplaceSideComment(boolean replace, EObject context, int mark)
+    {
+        return replace && (mark != MARK_FORCE || !isExtendedTypesEnabled(context));
+    }
+
+    /**
+     * Тип значения, записанного оператором присваивания. Читает боковой комментарий теми же
+     * средствами EDT, что и CreatorTreeState, и применяет общее правило замещения.
+     */
+    static List<TypeItem> assignmentValueTypes(SimpleStatement assignment, Module module, TypesComputer computer,
+        Environments environments)
+    {
+        Expression value = assignment.getRight();
+        Block block = org.eclipse.xtext.EcoreUtil2.getContainerOfType(value, Block.class);
+        ICompositeNode blockNode = block == null ? null : NodeModelUtils.findActualNodeFor(block);
+        ICompositeNode valueNode = NodeModelUtils.findActualNodeFor(value);
+        Resource resource = module.eResource();
+        Collection<TypeItem> documented = List.of();
+        boolean replace = false;
+        if (blockNode != null && valueNode != null && resource instanceof XtextResource xtext)
+        {
+            boolean oldFormat = BslStructureInsertCommentTypes.oldCommentFormat(module);
+            List<String> lines = TypeSystemUtil.getCommentAfterObject(value, blockNode, oldFormat);
+            if (lines != null && !lines.isEmpty())
+            {
+                var services = xtext.getResourceServiceProvider();
+                IScopeProvider scopes = services.get(IScopeProvider.class);
+                IScope typeScope = scopes.getScope(module, McorePackage.Literals.ABSTRACT_METHOD__RET_VAL_TYPE);
+                Integer previousMark = sideCommentMark.get();
+                try
+                {
+                    BslDocumentationComment comment = BslCommentUtils.parseTemplateComment(lines, oldFormat);
+                    documented = comment.computeReturnTypes(typeScope, scopes,
+                        services.get(IQualifiedNameConverter.class),
+                        services.get(BslMultiLineCommentDocumentationProvider.class),
+                        services.get(IV8ProjectManager.class), oldFormat, value, null);
+                    replace = !documented.isEmpty() && shouldReplaceSideComment(
+                        isReplaceTypesByDocumentationComment(resolveProject(assignment)), assignment,
+                        returnMark(comment));
+                }
+                finally
+                {
+                    if (previousMark == null)
+                        sideCommentMark.remove();
+                    else
+                        sideCommentMark.set(previousMark);
+                }
+            }
+        }
+        List<TypeItem> types = new ArrayList<>(documented);
+        if (!replace)
+        {
+            try
+            {
+                List<TypeItem> computed = computer.computeTypes(value, environments);
+                if (computed != null)
+                    for (TypeItem item : computed)
+                        if (item != null)
+                            types.add(item);
+            }
+            catch (NullPointerException ignored)
+            {
+                // EDT может получить пустую запись разрешения члена в незавершённой модели.
+                // Это присваивание не должно прерывать сбор типов из остальных присваиваний.
+            }
+        }
+        return types;
     }
 
     /**
@@ -2764,15 +2870,31 @@ public final class BslDocCommentComputedTypes
                     return mv;
                 if (SIDE_PARSE_DESC.equals(descriptor))
                 {
-                    // Боковой комментарий: метода тут нет, считать по телу нечего — только
-                    // запоминаем знак управления слиянием для следующего вопроса EDT.
                     return new MethodVisitor(Opcodes.ASM9, mv)
                     {
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String method, String desc,
+                            boolean isInterface)
+                        {
+                            if (opcode == Opcodes.INVOKEVIRTUAL && COMMENT_INTERNAL.equals(owner)
+                                && ("parse".equals(method) || "parseOldFormat".equals(method)) //$NON-NLS-1$ //$NON-NLS-2$
+                                && "(Ljava/util/List;Ljava/util/List;)V".equals(desc)) //$NON-NLS-1$
+                            {
+                                // Перед вызовом на стеке: комментарий, строки, имена параметров.
+                                super.visitInsn(Opcodes.SWAP);
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL, "sideCommentTypeLines", //$NON-NLS-1$
+                                    "(Ljava/util/List;)Ljava/util/List;", false); //$NON-NLS-1$
+                                super.visitInsn(Opcodes.SWAP);
+                            }
+                            super.visitMethodInsn(opcode, owner, method, desc, isInterface);
+                        }
+
                         @Override
                         public void visitInsn(int opcode)
                         {
                             if (opcode == Opcodes.ARETURN)
                             {
+                                super.visitVarInsn(Opcodes.ALOAD, 0);
                                 visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL,
                                     "afterParseSideComment", AFTER_SIDE_DESC, false); //$NON-NLS-1$
                                 visitTypeInsn(Opcodes.CHECKCAST, COMMENT_INTERNAL);
