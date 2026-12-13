@@ -3659,10 +3659,6 @@ public final class ProblemViewHook implements IStartup
             IProject workspaceProject = event.getProject().getWorkspaceProject();
             boolean ready = started && !event.isProjectClosing();
             Boolean previous = projectReadiness.put(workspaceProject != null ? workspaceProject : event.getProject(), ready);
-            if (!java.util.Objects.equals(previous, ready))
-                Global.incidentLog("context", "project.ready project=" + event.getProject() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " workspaceProject=" + workspaceProject + " started=" + started //$NON-NLS-1$ //$NON-NLS-2$
-                    + " closing=" + event.isProjectClosing()); //$NON-NLS-1$
             // У события может не быть связанного IProject рабочей области.
             // Такие события не участвуют в выборе активного проекта панели.
             if (workspaceProject == null)
