@@ -72,8 +72,8 @@ public final class Activator
         StockTimingWeaving.install(context);
         InlineDebuggerWeaving.install(context);
         IncidentDiagnostics.install(context);
-        BslPoolDiagnostics.install(context);
-        ResourceAdapterDiagnostics.install(context);
+        BslPoolWeaving.install(context);
+        ResourceAdapterWeaving.install(context);
         BslVariableScopeWeaving.install(context);
         FormModuleDiagnostics.install(context);
         GlobalExportUriWeaving.install(context);
@@ -1145,158 +1145,43 @@ public final class Activator
         }
     }
 
-    /** Точка входа из фабрик пулов EDT. */
-    public static void observeBslPool(Object provider, ForkJoinPool pool, ForkJoinPool previous, String activity)
-    {
-        observeBslPool(provider, pool, previous, activity, false, false);
-    }
-
-    private static void observeBslPool(Object provider, ForkJoinPool pool, ForkJoinPool previous, String activity,
-        boolean reused, boolean keptPrevious)
-    {
-        try
-        {
-            BslPoolDiagnostics.record(provider, pool, previous, activity, reused, keptPrevious);
-        }
-        catch (RuntimeException ignored)
-        {
-            // Сбой диагностики не должен отменять создание пула EDT.
-        }
-    }
-
     /** Пулы EDT остаются доступны заданиям, которые уже получили ссылку на них. */
     public static ForkJoinPool selectBslPool(int parallelism, ForkJoinPool.ForkJoinWorkerThreadFactory factory,
-        Thread.UncaughtExceptionHandler handler, boolean asyncMode, Object provider, ForkJoinPool previous, String activity)
+        Thread.UncaughtExceptionHandler handler, boolean asyncMode, Object provider, ForkJoinPool previous)
     {
         ForkJoinPool pool;
-        boolean reused;
-        synchronized (BslPoolDiagnostics.PROVIDER_POOLS)
+        synchronized (BslPoolWeaving.PROVIDER_POOLS)
         {
-            var pools = BslPoolDiagnostics.PROVIDER_POOLS.computeIfAbsent(provider, key -> new java.util.HashMap<>());
+            var pools = BslPoolWeaving.PROVIDER_POOLS.computeIfAbsent(provider, key -> new java.util.HashMap<>());
             if (previous != null && !previous.isShutdown())
                 pools.putIfAbsent(previous.getParallelism(), previous);
             pool = pools.get(parallelism);
-            reused = pool != null && !pool.isShutdown();
-            if (!reused)
+            if (pool == null || pool.isShutdown())
             {
                 pool = new ForkJoinPool(parallelism, factory, handler, asyncMode);
                 pools.put(parallelism, pool);
             }
         }
-        observeBslPool(provider, pool, previous, activity, reused, previous != null && !previous.isShutdown());
         return pool;
     }
 
-    private static final class BslPoolDiagnostics implements WeavingHook
+    private static final class BslPoolWeaving implements WeavingHook
     {
         private static final String PROVIDER = "com._1c.g5.v8.dt.bsl.bm.common.BslBmThreadPoolServiceProvider";
-        private static final String UTIL = "com._1c.g5.v8.dt.bsl.util.BslUtil";
         private static final String POOL = "Ljava/util/concurrent/ForkJoinPool;";
         private static final String POOL_ARGS = "ILjava/util/concurrent/ForkJoinPool$ForkJoinWorkerThreadFactory;"
             + "Ljava/lang/Thread$UncaughtExceptionHandler;Z";
-        private static final String TOPIC = "bsl-pools";
-        // Значение отмечает заменённые пулы, ключ не продлевает жизнь пула.
-        private static final Map<ForkJoinPool, Boolean> POOLS = new WeakHashMap<>();
         private static final Map<Object, Map<Integer, ForkJoinPool>> PROVIDER_POOLS = new WeakHashMap<>();
-        private static final StackWalker WALKER = StackWalker.getInstance();
-        private static long created;
-        private static long replaced;
-        private static long reusedCount;
 
         static void install(BundleContext context)
         {
-            context.registerService(WeavingHook.class, new BslPoolDiagnostics(), null);
-            IncidentDiagnostics.instance.record(TOPIC, "observer.installed");
-            IncidentDiagnostics.instance.timer.schedule(new java.util.TimerTask()
-            {
-                @Override public void run() { sample(); }
-            }, 10000, 10000);
-        }
-
-        private static String identity(Object object)
-        {
-            return object == null ? "none" : Integer.toHexString(System.identityHashCode(object));
-        }
-
-        private static void record(Object provider, ForkJoinPool pool, ForkJoinPool previous, String activity,
-            boolean reused, boolean keptPrevious)
-        {
-            synchronized (POOLS)
-            {
-                POOLS.put(pool, false);
-                if (reused)
-                    reusedCount++;
-                else
-                    created++;
-                if (previous != null && previous != pool)
-                {
-                    POOLS.put(previous, !keptPrevious);
-                    replaced++;
-                }
-            }
-            String caller = reused ? "" : " caller=" + WALKER.walk(frames -> frames.skip(2).limit(9)
-                .map(frame -> frame.getClassName() + "." + frame.getMethodName())
-                .collect(java.util.stream.Collectors.joining(" <- ")));
-            String old = previous == null ? "" : " oldWorkers=" + previous.getPoolSize()
-                + " oldParallelism=" + previous.getParallelism() + " oldShutdown=" + previous.isShutdown();
-            IncidentDiagnostics.instance.record(TOPIC, "pool=" + identity(pool) + " parallelism="
-                + pool.getParallelism() + " provider=" + identity(provider) + " activity=" + activity
-                + " reused=" + reused + " previous=" + identity(previous) + " keptPrevious=" + keptPrevious + old + caller);
-        }
-
-        private static void sample()
-        {
-            long workers = 0, active = 0, queued = 0, retiredWorkers = 0;
-            long retiredActive = 0, retiredQueued = 0;
-            int live = 0, retired = 0, retiredNotShutdown = 0;
-            long allocations, replacements, reuses;
-            synchronized (POOLS)
-            {
-                for (var entry : POOLS.entrySet())
-                {
-                    ForkJoinPool pool = entry.getKey();
-                    if (pool == null || pool.isTerminated())
-                        continue;
-                    live++;
-                    int size = pool.getPoolSize();
-                    int working = pool.getActiveThreadCount();
-                    long tasks = pool.getQueuedSubmissionCount() + pool.getQueuedTaskCount();
-                    workers += size;
-                    active += working;
-                    queued += tasks;
-                    if (entry.getValue())
-                    {
-                        retired++;
-                        retiredWorkers += size;
-                        retiredActive += working;
-                        retiredQueued += tasks;
-                        if (!pool.isShutdown())
-                            retiredNotShutdown++;
-                    }
-                }
-                allocations = created;
-                replacements = replaced;
-                reuses = reusedCount;
-            }
-            IncidentDiagnostics.instance.record(TOPIC, "sample created=" + allocations + " replaced=" + replacements
-                + " reused=" + reuses + " live=" + live + " workers=" + workers + " active=" + active + " queued=" + queued
-                + " retired=" + retired + " retiredNotShutdown=" + retiredNotShutdown
-                + " retiredWorkers=" + retiredWorkers + " retiredActive=" + retiredActive
-                + " retiredQueued=" + retiredQueued);
-        }
-
-        private static void emitObserverCall(MethodVisitor visitor)
-        {
-            visitor.visitMethodInsn(Opcodes.INVOKESTATIC, "tormozit/early/Activator", "observeBslPool",
-                "(Ljava/lang/Object;" + POOL + POOL + "Ljava/lang/String;)V", false);
+            context.registerService(WeavingHook.class, new BslPoolWeaving(), null);
         }
 
         @Override
         public void weave(WovenClass woven)
         {
-            String target = woven.getClassName();
-            boolean provider = PROVIDER.equals(target);
-            if (woven.getState() != WovenClass.TRANSFORMING || (!provider && !UTIL.equals(target)))
+            if (woven.getState() != WovenClass.TRANSFORMING || !PROVIDER.equals(woven.getClassName()))
                 return;
             try
             {
@@ -1310,28 +1195,9 @@ public final class Activator
                         String[] exceptions)
                     {
                         var visitor = super.visitMethod(access, name, descriptor, signature, exceptions);
-                        if (!provider && "getExecutorService".equals(name) && ("()" + POOL).equals(descriptor))
-                            return new MethodVisitor(Opcodes.ASM9, visitor)
-                            {
-                                @Override public void visitInsn(int opcode)
-                                {
-                                    if (opcode == Opcodes.ARETURN)
-                                    {
-                                        super.visitInsn(Opcodes.DUP);
-                                        super.visitInsn(Opcodes.ACONST_NULL);
-                                        super.visitInsn(Opcodes.SWAP);
-                                        super.visitInsn(Opcodes.ACONST_NULL);
-                                        super.visitLdcInsn("BslUtil.getExecutorService");
-                                        emitObserverCall(this);
-                                        sites[0]++;
-                                    }
-                                    super.visitInsn(opcode);
-                                }
-
-                            };
                         boolean constructor = "<init>".equals(name) && "()V".equals(descriptor);
                         boolean start = "startActivity".equals(name) && ("(Ljava/lang/String;)" + POOL).equals(descriptor);
-                        if (!provider || (!constructor && !start))
+                        if (!constructor && !start)
                             return visitor;
                         return new MethodVisitor(Opcodes.ASM9, visitor)
                         {
@@ -1368,9 +1234,8 @@ public final class Activator
                                     super.visitVarInsn(Opcodes.ALOAD, 0);
                                     super.visitVarInsn(Opcodes.ALOAD, 0);
                                     super.visitFieldInsn(Opcodes.GETFIELD, reader.getClassName(), "pool", POOL);
-                                    super.visitVarInsn(Opcodes.ALOAD, 1);
                                     super.visitMethodInsn(Opcodes.INVOKESTATIC, "tormozit/early/Activator", "selectBslPool",
-                                        "(" + POOL_ARGS + "Ljava/lang/Object;" + POOL + "Ljava/lang/String;)" + POOL, false);
+                                        "(" + POOL_ARGS + "Ljava/lang/Object;" + POOL + ")" + POOL, false);
                                     sites[3]++;
                                     return;
                                 }
@@ -1381,22 +1246,13 @@ public final class Activator
                             {
                                 if (constructor && opcode == Opcodes.PUTFIELD && reader.getClassName().equals(owner)
                                     && "pool".equals(field) && POOL.equals(desc))
-                                {
-                                    super.visitInsn(Opcodes.DUP2);
-                                    super.visitVarInsn(Opcodes.ALOAD, 0);
-                                    super.visitFieldInsn(Opcodes.GETFIELD, owner, field, desc);
-                                    super.visitLdcInsn("provider.init");
-                                    emitObserverCall(this);
                                     sites[0]++;
-                                }
                                 super.visitFieldInsn(opcode, owner, field, desc);
                             }
                         };
                     }
                 }, 0);
-                IncidentDiagnostics.instance.record(TOPIC, "weave class=" + target + " factory=" + sites[0]
-                    + " reuse=" + sites[3]);
-                if (sites[0] != 1 || (provider && (sites[1] != 1 || sites[2] != 1 || sites[3] != 1)))
+                if (sites[0] != 1 || sites[1] != 1 || sites[2] != 1 || sites[3] != 1)
                 {
                     WeavingFailures.unmatched(woven, getClass());
                     return;
@@ -1409,24 +1265,6 @@ public final class Activator
                 WeavingFailures.failed(woven, getClass(), error);
             }
         }
-    }
-
-    /** Точка входа из операций над списком адаптеров EMF. */
-    public static void observeResourceAdapterList(Object owner, Object list, Object[] data, int size,
-        boolean safe, String action, Object adapter)
-    {
-        ResourceAdapterDiagnostics.record(owner, list, data, size, safe, action,
-            " adapter=" + ResourceAdapterDiagnostics.identity(adapter));
-    }
-
-    /** Записывает состояние списка в момент чтения пустой ячейки перед штатным вызовом адаптера. */
-    public static void observeNullResourceAdapter(Object[] snapshot, int index, Object adapter,
-        Object owner, Object list, Object[] data, int size, boolean safe)
-    {
-        if (adapter == null)
-            ResourceAdapterDiagnostics.record(owner, list, data, size, safe, "lookup.null",
-                " snapshot=" + ResourceAdapterDiagnostics.identity(snapshot) + " snapshotLength=" + snapshot.length
-                    + " index=" + index);
     }
 
     private static final MethodHandle ADAPTER_TYPE_NONE = MethodHandles.dropArguments(
@@ -1534,8 +1372,8 @@ public final class Activator
         throw torn;
     }
 
-    /** Точный ресурс, в чей список Xtext добавляет адаптер при промахе своего кэша. */
-    public static boolean addObservedXtextCacheAdapter(List<Object> adapters, Object adapter, Object resource)
+    /** Синхронизирует добавление адаптера Xtext с остальными изменениями списка. */
+    public static boolean addXtextCacheAdapter(List<Object> adapters, Object adapter)
     {
         if (adapters == null)
             return false;
@@ -1543,23 +1381,19 @@ public final class Activator
         // grow копирует size элементов из массива, который другой поток уже укоротил.
         synchronized (adapters)
         {
-            ResourceAdapterDiagnostics.recordCacheAdd("begin", resource, adapters, adapter, "");
             ArrayIndexOutOfBoundsException torn = null;
             for (int attempt = 0; attempt < 4; attempt++)
             {
                 repairAdapterList(adapters);
                 try
                 {
-                    boolean added = adapters.add(adapter);
-                    ResourceAdapterDiagnostics.recordCacheAdd("end", resource, adapters, adapter, " added=" + added);
-                    return added;
+                    return adapters.add(adapter);
                 }
                 catch (ArrayIndexOutOfBoundsException error)
                 {
                     torn = error;
                 }
             }
-            ResourceAdapterDiagnostics.recordCacheAdd("failed", resource, adapters, adapter, " error=" + torn);
             throw torn;
         }
     }
@@ -1623,97 +1457,15 @@ public final class Activator
         }
     }
 
-    private static final class ResourceAdapterDiagnostics implements WeavingHook
+    private static final class ResourceAdapterWeaving implements WeavingHook
     {
-        private static final String TOPIC = "resource-adapters";
         private static final String TARGET = "org.eclipse.emf.common.notify.impl.BasicNotifierImpl$EAdapterList";
         private static final String CACHE = "org.eclipse.xtext.util.OnChangeEvictingCache";
         private static final String GET_OR_CREATE = "(Lorg/eclipse/emf/ecore/resource/Resource;)"
             + "Lorg/eclipse/xtext/util/OnChangeEvictingCache$CacheAdapter;";
-        private static final String STATE_ARGS = "Ljava/lang/Object;Ljava/lang/Object;[Ljava/lang/Object;IZ";
-        private static final StackWalker WALKER = StackWalker.getInstance();
-        private static final ClassValue<java.util.Optional<java.lang.reflect.Method>> GET_URI = new ClassValue<>()
-        {
-            @Override protected java.util.Optional<java.lang.reflect.Method> computeValue(Class<?> owner)
-            {
-                try
-                {
-                    Class<?> resource = Class.forName("org.eclipse.emf.ecore.resource.Resource", false,
-                        owner.getClassLoader());
-                    if (resource.isAssignableFrom(owner))
-                        return java.util.Optional.of(resource.getMethod("getURI"));
-                }
-                catch (ReflectiveOperationException | LinkageError ignored)
-                {
-                    // Список принадлежит объекту, который не использует API ресурсов Ecore.
-                }
-                return java.util.Optional.empty();
-            }
-        };
-
         static void install(BundleContext context)
         {
-            context.registerService(WeavingHook.class, new ResourceAdapterDiagnostics(), null);
-            IncidentDiagnostics.instance.record(TOPIC, "observer.installed");
-        }
-
-        private static String identity(Object object)
-        {
-            return object == null ? "none" : Integer.toHexString(System.identityHashCode(object));
-        }
-
-        private static void recordCacheAdd(String phase, Object resource, List<?> adapters, Object adapter, String detail)
-        {
-            try
-            {
-                var getter = GET_URI.get(resource.getClass()).orElse(null);
-                Object uri = getter == null ? null : getter.invoke(resource);
-                IncidentDiagnostics.instance.record(TOPIC, "xtext.cache.add." + phase + " uri=" + uri
-                    + " resource=" + identity(resource) + " list=" + identity(adapters) + " size=" + adapters.size()
-                    + " adapter=" + identity(adapter) + detail);
-            }
-            catch (ReflectiveOperationException | RuntimeException | LinkageError ignored)
-            {
-                // Ошибка сбора диагностики не должна менять ход операций Xtext.
-            }
-        }
-
-        private static void record(Object owner, Object list, Object[] data, int size, boolean safe,
-            String action, String detail)
-        {
-            if (owner == null)
-                return;
-            try
-            {
-                var getter = GET_URI.get(owner.getClass()).orElse(null);
-                if (getter == null)
-                    return;
-                Object uri = getter.invoke(owner);
-                String caller = WALKER.walk(frames -> frames.skip(2).limit(9)
-                    .map(frame -> frame.getClassName() + "." + frame.getMethodName() + ":" + frame.getLineNumber())
-                    .collect(java.util.stream.Collectors.joining(" <- ")));
-                IncidentDiagnostics.instance.record(TOPIC, action + " uri=" + uri + " resource=" + identity(owner)
-                    + " list=" + identity(list) + " data=" + identity(data) + " size=" + size
-                    + " capacity=" + (data == null ? 0 : data.length) + " safe=" + safe + detail
-                    + " caller=" + caller);
-            }
-            catch (ReflectiveOperationException | RuntimeException | LinkageError ignored)
-            {
-                // Ошибка сбора диагностики не должна менять ход операций EMF.
-            }
-        }
-
-        private static void emitState(MethodVisitor visitor, String owner)
-        {
-            visitor.visitVarInsn(Opcodes.ALOAD, 0);
-            visitor.visitFieldInsn(Opcodes.GETFIELD, owner, "notifier", "Lorg/eclipse/emf/common/notify/Notifier;");
-            visitor.visitVarInsn(Opcodes.ALOAD, 0);
-            visitor.visitVarInsn(Opcodes.ALOAD, 0);
-            visitor.visitFieldInsn(Opcodes.GETFIELD, owner, "data", "[Ljava/lang/Object;");
-            visitor.visitVarInsn(Opcodes.ALOAD, 0);
-            visitor.visitFieldInsn(Opcodes.GETFIELD, owner, "size", "I");
-            visitor.visitVarInsn(Opcodes.ALOAD, 0);
-            visitor.visitFieldInsn(Opcodes.GETFIELD, owner, "safe", "Z");
+            context.registerService(WeavingHook.class, new ResourceAdapterWeaving(), null);
         }
 
         private static boolean locksAdapterArray(String name)
@@ -1754,27 +1506,11 @@ public final class Activator
                         var visitor = super.visitMethod(access, name, descriptor, signature, exceptions);
                         return new MethodVisitor(Opcodes.ASM9, visitor)
                         {
-                            private void recordState(String action, boolean hasAdapter)
-                            {
-                                emitState(mv, owner);
-                                super.visitLdcInsn(action);
-                                if (hasAdapter)
-                                    super.visitVarInsn(Opcodes.ALOAD, 2);
-                                else
-                                    super.visitInsn(Opcodes.ACONST_NULL);
-                                super.visitMethodInsn(Opcodes.INVOKESTATIC, "tormozit/early/Activator",
-                                    "observeResourceAdapterList", "(" + STATE_ARGS + "Ljava/lang/String;Ljava/lang/Object;)V",
-                                    false);
-                            }
-
                             @Override public void visitCode()
                             {
                                 super.visitCode();
                                 if (("didAdd".equals(name) || "didRemove".equals(name)) && "(ILjava/lang/Object;)V".equals(descriptor))
-                                {
-                                    recordState(name, true);
                                     sites[0]++;
-                                }
                             }
 
                             @Override public void visitMethodInsn(int opcode, String target, String method,
@@ -1791,10 +1527,7 @@ public final class Activator
                                 }
                                 if (opcode == Opcodes.INVOKEVIRTUAL && owner.equals(target)
                                     && "ensureSafety".equals(method) && "()V".equals(desc))
-                                {
-                                    recordState(name + ".begin", false);
                                     sites[1]++;
-                                }
                                 super.visitMethodInsn(opcode, target, method, desc, isInterface);
                             }
 
@@ -1803,33 +1536,18 @@ public final class Activator
                                 super.visitFieldInsn(opcode, target, field, desc);
                                 if (opcode == Opcodes.PUTFIELD && owner.equals(target) && "data".equals(field)
                                     && ("data".equals(name) || "ensureSafety".equals(name)))
-                                {
-                                    recordState(name + ".publish", false);
                                     sites[2]++;
-                                }
                             }
 
                             @Override public void visitInsn(int opcode)
                             {
                                 if (opcode == Opcodes.AALOAD && "getAdapterForType".equals(name))
-                                {
-                                    // Сохранить ссылку на тот массив и индекс, которые использовал сам EMF.
-                                    super.visitInsn(Opcodes.DUP2);
-                                    super.visitInsn(Opcodes.AALOAD);
-                                    super.visitInsn(Opcodes.DUP_X2);
-                                    emitState(mv, owner);
-                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, "tormozit/early/Activator",
-                                        "observeNullResourceAdapter", "([Ljava/lang/Object;ILjava/lang/Object;" + STATE_ARGS + ")V",
-                                        false);
                                     sites[3]++;
-                                    return;
-                                }
                                 super.visitInsn(opcode);
                             }
                         };
                     }
                 }, 0);
-                IncidentDiagnostics.instance.record(TOPIC, "weave sites=" + java.util.Arrays.toString(sites));
                 if (sites[0] != 2 || sites[1] == 0 || sites[2] == 0 || sites[3] != 1 || sites[4] != 1)
                 {
                     WeavingFailures.unmatched(woven, getClass());
@@ -1870,9 +1588,8 @@ public final class Activator
                                     && "org/eclipse/emf/common/util/EList".equals(owner)
                                     && "add".equals(method) && "(Ljava/lang/Object;)Z".equals(descriptor))
                                 {
-                                    super.visitVarInsn(Opcodes.ALOAD, 1);
                                     super.visitMethodInsn(Opcodes.INVOKESTATIC, "tormozit/early/Activator",
-                                        "addObservedXtextCacheAdapter", "(Ljava/util/List;Ljava/lang/Object;Ljava/lang/Object;)Z", false);
+                                        "addXtextCacheAdapter", "(Ljava/util/List;Ljava/lang/Object;)Z", false);
                                     sites[0]++;
                                     return;
                                 }
@@ -1891,8 +1608,6 @@ public final class Activator
                         };
                     }
                 }, 0);
-                IncidentDiagnostics.instance.record(TOPIC, "xtext.cache.weave addSites=" + sites[0]
-                    + " findSites=" + sites[1]);
                 if (sites[0] != 1 || sites[1] != 1)
                 {
                     WeavingFailures.unmatched(woven, getClass());
@@ -1908,20 +1623,14 @@ public final class Activator
         }
     }
 
-    /** Временные журналы инцидентов с ротацией по 4 МиБ. */
+    /** Временные журналы инцидентов с ротацией по 1 МиБ и одной архивной копией. */
     private static final class IncidentDiagnostics
     {
         private static final String CALLBACK = "tormozit.incident.diagnostic";
         private static final java.nio.file.Path FILE = diagnosticPath("incident-logs/diagnostic.log");
-        private static final java.nio.file.Path BSL_POOLS_FILE = diagnosticPath("incident-logs/bsl-pools.log");
-        private static final java.nio.file.Path RESOURCE_ADAPTERS_FILE = diagnosticPath("incident-logs/resource-adapters.log");
-        private static final long FILE_LIMIT = 4L * 1024 * 1024;
+        private static final long FILE_LIMIT = 1024L * 1024;
         private static IncidentDiagnostics instance;
         private final java.util.concurrent.ConcurrentLinkedQueue<String> lines =
-            new java.util.concurrent.ConcurrentLinkedQueue<>();
-        private final java.util.concurrent.ConcurrentLinkedQueue<String> bslPoolLines =
-            new java.util.concurrent.ConcurrentLinkedQueue<>();
-        private final java.util.concurrent.ConcurrentLinkedQueue<String> resourceAdapterLines =
             new java.util.concurrent.ConcurrentLinkedQueue<>();
         private final java.util.Timer timer = new java.util.Timer("Комфорт: диагностика инцидентов", true);
         private final FrameworkLog fallback;
@@ -1960,21 +1669,13 @@ public final class Activator
             int length = text.length();
             if (length > 4096)
                 text = text.substring(0, 4096) + " originalChars=" + length;
-            var queue = switch (topic)
-            {
-                case BslPoolDiagnostics.TOPIC -> bslPoolLines;
-                case ResourceAdapterDiagnostics.TOPIC -> resourceAdapterLines;
-                default -> lines;
-            };
-            queue.add(java.time.OffsetDateTime.now() + " pid=" + ProcessHandle.current().pid() + " [" + Thread.currentThread().getName()
+            lines.add(java.time.OffsetDateTime.now() + " pid=" + ProcessHandle.current().pid() + " [" + Thread.currentThread().getName()
                 + "] " + topic + " " + text.replace('\r', ' ').replace('\n', ' ') + "\r\n");
         }
 
         private synchronized void flush()
         {
             flush(lines, FILE, "diagnostic");
-            flush(bslPoolLines, BSL_POOLS_FILE, "bsl-pools");
-            flush(resourceAdapterLines, RESOURCE_ADAPTERS_FILE, "resource-adapters");
         }
 
         private void flush(java.util.Queue<String> queue, java.nio.file.Path file, String stem)
@@ -2003,9 +1704,6 @@ public final class Activator
                 if (java.nio.file.Files.exists(file) && java.nio.file.Files.size(file) + bytes.length > FILE_LIMIT)
                 {
                     var previous = file.resolveSibling(stem + ".1.log");
-                    if (java.nio.file.Files.exists(previous))
-                        java.nio.file.Files.move(previous, file.resolveSibling(stem + ".2.log"),
-                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
                     java.nio.file.Files.move(file, previous, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
                 }
                 java.nio.file.Files.write(file, bytes, java.nio.file.StandardOpenOption.CREATE,
@@ -2659,7 +2357,6 @@ public final class Activator
     private static final class ModuleContextDiagnostics implements WeavingHook
     {
         private static final String PREFIX = "tormozit.moduleContext.";
-        private static final String BUILDER = "com._1c.g5.v8.dt.bsl.resource.ContextDefBuilder";
         private static final String UPDATER = "com._1c.g5.v8.dt.internal.bsl.resource.BslContextDefUpdater";
         private static final String SAVE_DESC = "(Lcom/_1c/g5/v8/dt/bsl/model/BslContextDef;Ljava/lang/String;"
             + "Lcom/_1c/g5/v8/bm/core/IBmTransaction;)V";
@@ -2673,8 +2370,6 @@ public final class Activator
 
         static void install(BundleContext context)
         {
-            System.getProperties().put(PREFIX + "built", (java.util.function.BiConsumer<Object, Object>)
-                (module, result) -> capture(new Object[] {"build", result, null, null, module}));
             System.getProperties().put(PREFIX + "publish", (Consumer<Object[]>) event ->
             {
                 try
@@ -2798,32 +2493,20 @@ public final class Activator
         @Override public void weave(WovenClass woven)
         {
             String owner = woven.getClassName();
-            if (woven.getState() != WovenClass.TRANSFORMING || !(BUILDER.equals(owner) || UPDATER.equals(owner)))
+            if (woven.getState() != WovenClass.TRANSFORMING || !UPDATER.equals(owner))
                 return;
             try
             {
                 var reader = new ClassReader(woven.getBytes());
                 var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
                 int[] matches = {0};
-                boolean[] moduleField = {false};
                 reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
                 {
-                    @Override public FieldVisitor visitField(int access, String name, String descriptor,
-                        String signature, Object value)
-                    {
-                        if (name.equals("module") && descriptor.equals("Lcom/_1c/g5/v8/dt/bsl/model/Module;"))
-                            moduleField[0] = true;
-                        return super.visitField(access, name, descriptor, signature, value);
-                    }
-
                     @Override public MethodVisitor visitMethod(int access, String name, String desc,
                         String signature, String[] exceptions)
                     {
                         var original = super.visitMethod(access, name, desc, signature, exceptions);
-                        boolean build = BUILDER.equals(owner) && moduleField[0] && name.equals("build")
-                            && desc.equals("()Lcom/_1c/g5/v8/dt/mcore/ContextDef;");
-                        boolean save = UPDATER.equals(owner) && name.equals("doSave") && desc.equals(SAVE_DESC);
-                        if (!build && !save)
+                        if (!name.equals("doSave") || !desc.equals(SAVE_DESC))
                             return original;
                         matches[0]++;
                         return new MethodVisitor(Opcodes.ASM9, original)
@@ -2851,25 +2534,12 @@ public final class Activator
                             @Override public void visitCode()
                             {
                                 super.visitCode();
-                                if (save)
-                                    emit("publish.before");
+                                emit("publish.before");
                             }
 
                             @Override public void visitInsn(int opcode)
                             {
-                                if (build && opcode == Opcodes.ARETURN)
-                                {
-                                    super.visitInsn(Opcodes.DUP);
-                                    EarlyWeaving.emitGetProperty(this.mv, PREFIX + "built", "java/util/function/BiConsumer");
-                                    super.visitInsn(Opcodes.SWAP);
-                                    super.visitVarInsn(Opcodes.ALOAD, 0);
-                                    super.visitFieldInsn(Opcodes.GETFIELD, BUILDER.replace('.', '/'), "module",
-                                        "Lcom/_1c/g5/v8/dt/bsl/model/Module;");
-                                    super.visitInsn(Opcodes.SWAP);
-                                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer", "accept",
-                                        "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
-                                }
-                                if (save && opcode == Opcodes.RETURN)
+                                if (opcode == Opcodes.RETURN)
                                     emit("publish.after");
                                 super.visitInsn(opcode);
                             }
@@ -2877,7 +2547,7 @@ public final class Activator
                             @Override public void visitMethodInsn(int opcode, String target, String method,
                                 String descriptor, boolean isInterface)
                             {
-                                if (save && target.equals("com/_1c/g5/v8/dt/bsl/model/ModuleContextDefIndex")
+                                if (target.equals("com/_1c/g5/v8/dt/bsl/model/ModuleContextDefIndex")
                                     && method.equals("setContextDef")
                                     && descriptor.equals("(Lcom/_1c/g5/v8/dt/bsl/model/BslContextDef;)V"))
                                 {
@@ -4509,7 +4179,6 @@ public final class Activator
             (BiFunction<Object, String, String>) (manager, title) -> title);
         System.getProperties().put(CheckDurations.CALLBACK + ".begin", (Consumer<Object>) check -> {}); //$NON-NLS-1$
         System.getProperties().put(CheckDurations.CALLBACK + ".end", (Consumer<Object>) check -> {}); //$NON-NLS-1$
-        System.getProperties().put(CheckDurations.CALLBACK + ".target", (BiConsumer<Object, Object>) (check, object) -> {});
         System.getProperties().put(CheckDurations.CALLBACK + ".monitor", //$NON-NLS-1$
             (BiFunction<Object, Object, Object>) (check, monitor) -> monitor);
         System.getProperties().put(QlHubOpenModulesWeaving.CALLBACK,
@@ -6048,13 +5717,7 @@ public final class Activator
     private static final class CheckSchedulerWeaving implements WeavingHook
     {
         private static final String TARGET = "com.e1c.g5.v8.dt.internal.check.CheckScheduler";
-        private static final String TRIGGER = TARGET + "$TriggerListener";
-        private static final String SYNC = TARGET + "$LanguageChangeResourceListener";
         private static final String EXECUTOR = "tormozit.checkScheduler.fullRebuild.executor";
-        /** BiConsumer: вид события, ресурс или дельта сборки. Бандл проверок Activator не видит. */
-        private static final String CHANGE = "tormozit.checkResource.change";
-        /** Consumer: проект, для которого сбрасываются отложенные проверки модулей. */
-        private static final String FLUSH = "tormozit.checkResource.flush";
         private static final String STATUS = EXECUTOR + ".status";
         private static final String METHOD = "scheduleModelScopedFullRebuild";
         private static final String DESCRIPTOR = "(Lorg/eclipse/core/resources/IProject;Ljava/util/Set;"
@@ -6064,9 +5727,6 @@ public final class Activator
         static void install(BundleContext context)
         {
             System.getProperties().put(EXECUTOR, (java.util.concurrent.Executor) Runnable::run);
-            System.getProperties().put(CHANGE, (java.util.function.BiConsumer<Object, Object>) (kind, target) ->
-                logCheckResourceChange(String.valueOf(kind), target));
-            System.getProperties().put(FLUSH, (java.util.function.Consumer<Object>) Activator::logPostponedLanguageChecks);
             System.setProperty(STATUS, "installed; waiting for CheckScheduler");
             context.registerService(WeavingHook.class, new CheckSchedulerWeaving(), null);
         }
@@ -6074,15 +5734,7 @@ public final class Activator
         @Override
         public void weave(WovenClass woven)
         {
-            if (woven.getState() != WovenClass.TRANSFORMING)
-                return;
-            String type = woven.getClassName();
-            if (TRIGGER.equals(type) || SYNC.equals(type))
-            {
-                weaveResourceListener(woven);
-                return;
-            }
-            if (!TARGET.equals(type))
+            if (woven.getState() != WovenClass.TRANSFORMING || !TARGET.equals(woven.getClassName()))
                 return;
             try
             {
@@ -6099,65 +5751,6 @@ public final class Activator
             }
         }
 
-        /** Кто меняет ресурс, из-за которого сборка снова ставит проверку модулей. */
-        private static void weaveResourceListener(WovenClass woven)
-        {
-            ClassReader reader = new ClassReader(woven.getBytes());
-            ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
-            int[] hits = {0};
-            boolean trigger = TRIGGER.equals(woven.getClassName());
-            reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
-            {
-                @Override
-                public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions)
-                {
-                    MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
-                    String kind = null;
-                    if (trigger && "resourceChanged".equals(name)
-                        && "(Lorg/eclipse/core/resources/IResourceChangeEvent;)V".equals(descriptor))
-                        kind = "build";
-                    else if (!trigger && "resourceSynchronized".equals(name)
-                        && "(Lorg/eclipse/core/resources/IFile;)V".equals(descriptor))
-                        kind = "synchronized";
-                    else if (!trigger && "fileDeleted".equals(name)
-                        && "(Lorg/eclipse/core/runtime/IPath;)V".equals(descriptor))
-                        kind = "deleted";
-                    if (kind == null)
-                        return mv;
-                    hits[0]++;
-                    String logged = kind;
-                    return new MethodVisitor(Opcodes.ASM9, mv)
-                    {
-                        @Override
-                        public void visitCode()
-                        {
-                            super.visitCode();
-                            EarlyWeaving.emitGetProperty(mv, CHANGE, "java/util/function/BiConsumer");
-                            super.visitInsn(Opcodes.DUP);
-                            Label missing = new Label();
-                            Label done = new Label();
-                            super.visitJumpInsn(Opcodes.IFNULL, missing);
-                            super.visitLdcInsn(logged);
-                            super.visitVarInsn(Opcodes.ALOAD, 1);
-                            super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer", "accept",
-                                "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
-                            super.visitJumpInsn(Opcodes.GOTO, done);
-                            super.visitLabel(missing);
-                            super.visitFrame(Opcodes.F_SAME1, 0, null, 1, new Object[] {"java/util/function/BiConsumer"});
-                            super.visitInsn(Opcodes.POP);
-                            super.visitLabel(done);
-                            super.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
-                        }
-                    };
-                }
-            }, 0);
-            int expected = trigger ? 1 : 2;
-            if (hits[0] == expected)
-                woven.setBytes(writer.toByteArray());
-            else
-                WeavingFailures.unmatched(woven, CheckSchedulerWeaving.class);
-        }
-
         private static byte[] instrument(byte[] bytes)
         {
             ClassReader reader = new ClassReader(bytes);
@@ -6169,32 +5762,6 @@ public final class Activator
                 public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions)
                 {
                     MethodVisitor original = super.visitMethod(access, name, descriptor, signature, exceptions);
-                    if ("schedulePostponedLanguageChecks".equals(name)
-                        && "(Lcom/_1c/g5/v8/dt/core/platform/IDtProject;)V".equals(descriptor))
-                    {
-                        return new MethodVisitor(Opcodes.ASM9, original)
-                        {
-                            @Override
-                            public void visitCode()
-                            {
-                                super.visitCode();
-                                EarlyWeaving.emitGetProperty(this, FLUSH, "java/util/function/Consumer");
-                                super.visitInsn(Opcodes.DUP);
-                                Label missing = new Label();
-                                Label done = new Label();
-                                super.visitJumpInsn(Opcodes.IFNULL, missing);
-                                super.visitVarInsn(Opcodes.ALOAD, 1);
-                                super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Consumer", "accept",
-                                    "(Ljava/lang/Object;)V", true);
-                                super.visitJumpInsn(Opcodes.GOTO, done);
-                                super.visitLabel(missing);
-                                super.visitFrame(Opcodes.F_SAME1, 0, null, 1, new Object[] {"java/util/function/Consumer"});
-                                super.visitInsn(Opcodes.POP);
-                                super.visitLabel(done);
-                                super.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
-                            }
-                        };
-                    }
                     if (!METHOD.equals(name) || !DESCRIPTOR.equals(descriptor) || (access & Opcodes.ACC_STATIC) != 0)
                         return original;
                     matches[0]++;
@@ -6335,14 +5902,10 @@ public final class Activator
         private static final String WRAPPER = "tormozit$timedCheck"; //$NON-NLS-1$
         private static final String WRAPPER_DESCRIPTOR = "(L" + CHECK + ";" + CHECK_DESCRIPTOR.substring(1); //$NON-NLS-1$ //$NON-NLS-2$
         private static final int MAX_DEPTH = 64;
-        private static final String UNKNOWN_LITERAL = "tormozit.checks.BslUnknownLiteralCheck";
-        private static final String VALUE_TYPE = "tormozit.checks.BslValueTypeCheck";
 
         private final Map<Object, java.util.concurrent.atomic.LongAdder> totals =
             new java.util.concurrent.ConcurrentHashMap<>();
         private final ThreadLocal<Calls> calls = ThreadLocal.withInitial(Calls::new);
-
-        private record BslSample(String check, String uri, int ast, long started, long startedCpu) {}
 
         /** Идущие вызовы потока: вложенная проверка вычитается из собственного времени внешней. */
         private static final class Calls
@@ -6350,7 +5913,6 @@ public final class Activator
             final Object[] checks = new Object[MAX_DEPTH];
             final long[] starts = new long[MAX_DEPTH];
             final long[] nested = new long[MAX_DEPTH];
-            final BslSample[] samples = new BslSample[MAX_DEPTH];
             int depth;
         }
 
@@ -6359,7 +5921,6 @@ public final class Activator
             var hook = new CheckDurations();
             System.getProperties().put(CALLBACK + ".begin", (Consumer<Object>) hook::begin); //$NON-NLS-1$
             System.getProperties().put(CALLBACK + ".end", (Consumer<Object>) hook::end); //$NON-NLS-1$
-            System.getProperties().put(CALLBACK + ".target", (BiConsumer<Object, Object>) hook::target);
             System.getProperties().put(CALLBACK + ".totals", //$NON-NLS-1$
                 (java.util.function.Supplier<Map<Object, Long>>) hook::totals);
             System.getProperties().put(CALLBACK + ".monitor", //$NON-NLS-1$
@@ -6375,42 +5936,7 @@ public final class Activator
                 stack.depth = 0;
             stack.checks[stack.depth] = check;
             stack.nested[stack.depth] = 0;
-            stack.samples[stack.depth] = null;
             stack.starts[stack.depth++] = System.nanoTime();
-        }
-
-        private void target(Object check, Object module)
-        {
-            String name = check.getClass().getName();
-            if (!UNKNOWN_LITERAL.equals(name) && !VALUE_TYPE.equals(name))
-                return;
-            Calls stack = calls.get();
-            if (stack.depth == 0 || stack.checks[stack.depth - 1] != check)
-                return;
-            String uri;
-            try
-            {
-                Object resource = ModuleContextDiagnostics.call(module, "eResource");
-                uri = String.valueOf(ModuleContextDiagnostics.call(resource, "getURI"));
-            }
-            catch (ReflectiveOperationException | RuntimeException | LinkageError failure)
-            {
-                uri = "unavailable(" + failure.getClass().getSimpleName() + ")";
-            }
-            stack.samples[stack.depth - 1] = new BslSample(check.getClass().getSimpleName(), uri,
-                System.identityHashCode(module), System.nanoTime(), currentThreadCpu());
-        }
-
-        private static long currentThreadCpu()
-        {
-            try
-            {
-                return java.lang.management.ManagementFactory.getThreadMXBean().getCurrentThreadCpuTime();
-            }
-            catch (RuntimeException | LinkageError failure)
-            {
-                return -1;
-            }
         }
 
         private void end(Object check)
@@ -6422,8 +5948,6 @@ public final class Activator
                 int top = --stack.depth;
                 Object current = stack.checks[top];
                 stack.checks[top] = null;
-                BslSample sample = stack.samples[top];
-                stack.samples[top] = null;
                 if (current != check)
                     continue;
                 long elapsed = now - stack.starts[top];
@@ -6431,14 +5955,6 @@ public final class Activator
                     .add(elapsed - stack.nested[top]);
                 if (top > 0)
                     stack.nested[top - 1] += elapsed;
-                if (sample != null)
-                {
-                    long cpu = currentThreadCpu();
-                    long cpuNanos = cpu < 0 || sample.startedCpu() < 0 ? -1 : cpu - sample.startedCpu();
-                    IncidentDiagnostics.instance.record("expensive-bsl-check", "check=" + sample.check()
-                        + " elapsedNs=" + (now - sample.started()) + " cpuNs=" + cpuNanos
-                        + " ast=" + Integer.toHexString(sample.ast()) + " module=" + sample.uri());
-                }
                 return;
             }
         }
@@ -6526,11 +6042,6 @@ public final class Activator
             mv.visitVarInsn(Opcodes.ASTORE, 5);
             emitCallback(mv, ".begin"); //$NON-NLS-1$
             mv.visitLabel(start);
-            EarlyWeaving.emitGetProperty(mv, CALLBACK + ".target", "java/util/function/BiConsumer");
-            mv.visitVarInsn(Opcodes.ALOAD, 0);
-            mv.visitVarInsn(Opcodes.ALOAD, 1);
-            mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer",
-                "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
             for (int i = 0; i < 6; i++)
                 mv.visitVarInsn(Opcodes.ALOAD, i);
             mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, CHECK, "check", CHECK_DESCRIPTOR, true); //$NON-NLS-1$
@@ -7114,7 +6625,7 @@ public final class Activator
             {
                 var reader = new ClassReader(woven.getBytes());
                 var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
-                int[] calls = {0, 0, 0, 0};
+                int[] calls = {0};
                 reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
                 {
                     @Override
@@ -7122,64 +6633,16 @@ public final class Activator
                         String signature, String[] exceptions)
                     {
                         var original = super.visitMethod(access, name, desc, signature, exceptions);
-                        boolean scheduleJob = name.equals("scheduleJob") && desc.equals( //$NON-NLS-1$
-                            "(Ljava/lang/String;Lcom/_1c/g5/v8/derived/pipeline/PipelineSegmentStatus;)V"); //$NON-NLS-1$
-                        boolean updateJob = name.equals("updateJob") && desc.equals( //$NON-NLS-1$
-                            "(Ljava/lang/String;Lcom/_1c/g5/v8/derived/pipeline/PipelineSegmentStatus;)V"); //$NON-NLS-1$
-                        boolean statusChanged = name.equals("statusChanged") && desc.equals( //$NON-NLS-1$
-                            "(Lcom/_1c/g5/v8/derived/DerivedDataStatus;)V"); //$NON-NLS-1$
-                        if (!scheduleJob && !updateJob && !statusChanged)
+                        if (!name.equals("scheduleJob") || !desc.equals( //$NON-NLS-1$
+                            "(Ljava/lang/String;Lcom/_1c/g5/v8/derived/pipeline/PipelineSegmentStatus;)V")) //$NON-NLS-1$
                             return original;
+
                         return new MethodVisitor(Opcodes.ASM9, original)
                         {
-                            @Override
-                            public void visitCode()
-                            {
-                                super.visitCode();
-                                if (scheduleJob || updateJob)
-                                {
-                                    super.visitVarInsn(Opcodes.ALOAD, 1);
-                                    super.visitVarInsn(Opcodes.ALOAD, 2);
-                                    if (scheduleJob)
-                                    {
-                                        super.visitVarInsn(Opcodes.ALOAD, 0);
-                                        super.visitFieldInsn(Opcodes.GETFIELD, TARGET.replace('.', '/'),
-                                            "jobs", "Ljava/util/Map;"); //$NON-NLS-1$ //$NON-NLS-2$
-                                        super.visitVarInsn(Opcodes.ALOAD, 1);
-                                        super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/Map", "get", //$NON-NLS-1$ //$NON-NLS-2$
-                                            "(Ljava/lang/Object;)Ljava/lang/Object;", true); //$NON-NLS-1$
-                                    }
-                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, "tormozit/early/Activator", //$NON-NLS-1$
-                                        scheduleJob ? "derivedProgressSchedule" : "derivedProgressUpdate", //$NON-NLS-1$ //$NON-NLS-2$
-                                        scheduleJob
-                                            ? "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V" //$NON-NLS-1$
-                                            : "(Ljava/lang/String;Ljava/lang/Object;)V", //$NON-NLS-1$
-                                        false);
-                                    calls[scheduleJob ? 1 : 2]++;
-                                }
-                                else
-                                {
-                                    super.visitVarInsn(Opcodes.ALOAD, 1);
-                                    super.visitMethodInsn(Opcodes.INVOKEVIRTUAL,
-                                        "com/_1c/g5/v8/derived/DerivedDataStatus", "getPipelineStatus", //$NON-NLS-1$ //$NON-NLS-2$
-                                        "()Lcom/_1c/g5/v8/derived/pipeline/PipelineStatus;", false); //$NON-NLS-1$
-                                    super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Enum", "name", //$NON-NLS-1$ //$NON-NLS-2$
-                                        "()Ljava/lang/String;", false); //$NON-NLS-1$
-                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, "tormozit/early/Activator", //$NON-NLS-1$
-                                        "derivedProgressStatus", "(Ljava/lang/String;)V", false); //$NON-NLS-1$ //$NON-NLS-2$
-                                    calls[3]++;
-                                }
-                            }
-
                             @Override
                             public void visitMethodInsn(int opcode, String owner, String method,
                                 String descriptor, boolean isInterface)
                             {
-                                if (!scheduleJob)
-                                {
-                                    super.visitMethodInsn(opcode, owner, method, descriptor, isInterface);
-                                    return;
-                                }
                                 super.visitMethodInsn(opcode, owner, method, descriptor, isInterface);
                                 if (opcode != Opcodes.INVOKEINTERFACE || !owner.equals(
                                     "com/_1c/g5/v8/internal/derived/IComputationTaskManager") //$NON-NLS-1$
@@ -7206,17 +6669,13 @@ public final class Activator
                         };
                     }
                 }, 0);
-                boolean traced = calls[0] == 1 && calls[1] == 1 && calls[2] == 1 && calls[3] == 1;
-                if (traced)
-                {
-                    woven.getDynamicImports().add("tormozit.early"); //$NON-NLS-1$
+                boolean applied = calls[0] == 1;
+                if (applied)
                     woven.setBytes(writer.toByteArray());
-                }
                 else
                     WeavingFailures.unmatched(woven, getClass());
-                System.setProperty(CALLBACK + ".status", traced //$NON-NLS-1$
-                    ? "woven" : "skipped: name=" + calls[0] //$NON-NLS-1$ //$NON-NLS-2$
-                        + " schedule=" + calls[1] + " update=" + calls[2] + " status=" + calls[3]); //$NON-NLS-1$ //$NON-NLS-2$
+                System.setProperty(CALLBACK + ".status", applied //$NON-NLS-1$
+                    ? "woven" : "skipped: name=" + calls[0]); //$NON-NLS-1$ //$NON-NLS-2$
             }
             catch (RuntimeException failure)
             {
@@ -7269,35 +6728,12 @@ public final class Activator
                                 if (run && opcode == Opcodes.INVOKEINTERFACE
                                     && "org/eclipse/core/runtime/IProgressMonitor".equals(owner)
                                     && "done".equals(method) && "()V".equals(descriptor))
-                                {
-                                    super.visitInsn(Opcodes.DUP);
-                                    super.visitVarInsn(Opcodes.ASTORE, 4);
-                                    emitJobExit("derivedProgressDone");
                                     sites[2]++;
-                                }
                                 super.visitMethodInsn(opcode, owner, method, descriptor, isInterface);
-                            }
-
-                            private void emitJobExit(String callback)
-                            {
-                                super.visitVarInsn(Opcodes.ALOAD, 0);
-                                super.visitFieldInsn(Opcodes.GETFIELD, job, "overallPartCount", "I");
-                                super.visitVarInsn(Opcodes.ALOAD, 0);
-                                super.visitFieldInsn(Opcodes.GETFIELD, job, "invalidPartCount", "I");
-                                super.visitVarInsn(Opcodes.ALOAD, 0);
-                                super.visitFieldInsn(Opcodes.GETFIELD, job, "worked", "I");
-                                super.visitVarInsn(Opcodes.ALOAD, 0);
-                                super.visitFieldInsn(Opcodes.GETFIELD, job, "currentStatusString", "Ljava/lang/String;");
-                                super.visitMethodInsn(Opcodes.INVOKESTATIC, "tormozit/early/Activator", callback,
-                                    "(IIILjava/lang/String;)V", false);
                             }
 
                             @Override public void visitFieldInsn(int opcode, String owner, String field, String desc)
                             {
-                                if (run && opcode == Opcodes.GETSTATIC
-                                    && "org/eclipse/core/runtime/Status".equals(owner)
-                                    && "CANCEL_STATUS".equals(field))
-                                    emitJobExit("derivedProgressCanceled");
                                 if (run && opcode == Opcodes.PUTFIELD && job.equals(owner) && "worked".equals(field)
                                     && "I".equals(desc))
                                 {
@@ -7344,213 +6780,6 @@ public final class Activator
         IncidentDiagnostics.instance.record("derived-progress-job", "create job="
             + Integer.toHexString(System.identityHashCode(job)) + " title=" + title
             + " total=" + total + " remaining=" + remaining + " unknown=" + unknown);
-        int pct = total > 0 ? (total - remaining) * 100 / total : -1;
-        derivedProgressTrace("create title=" + title + " total=" + total + " remaining=" + remaining
-            + " pct=" + pct + " unknown=" + unknown + " job=" + Integer.toHexString(System.identityHashCode(job)));
-    }
-
-    /**
-     * Временный безусловный лог скачка прогресса проверок: закрытие индикатора на пустой очереди
-     * и следующая задача с новым объёмом. Не удалять до подтверждения исправления.
-     */
-    private static final java.nio.file.Path DERIVED_PROGRESS_JUMP_LOG =
-        diagnosticPath("temp-logs/derived-progress-jump.log");
-    private static final java.util.concurrent.ConcurrentHashMap<String, int[]> derivedProgressUnits =
-        new java.util.concurrent.ConcurrentHashMap<>();
-    private static volatile String derivedProgressPipeline;
-
-    public static void derivedProgressStatus(String pipelineStatus)
-    {
-        boolean terminal = "EMPTY".equals(pipelineStatus) || "BLOCKED".equals(pipelineStatus);
-        if (terminal || !java.util.Objects.equals(pipelineStatus, derivedProgressPipeline))
-            derivedProgressTrace("status pipeline=" + pipelineStatus
-                + (terminal ? " indicators-cleared" : ""));
-        derivedProgressPipeline = pipelineStatus;
-    }
-
-    public static void derivedProgressSchedule(String segment, Object status, Object existingJob)
-    {
-        int[] units = derivedProgressUnits(status);
-        int[] prev = derivedProgressUnits.get(segment);
-        String stack = "";
-        if (prev != null && prev[1] == 0)
-            stack = derivedProgressStack();
-        derivedProgressRemember(segment, "schedule", units[0], units[1],
-            " replace=" + (existingJob != null) + stack);
-    }
-
-    public static void derivedProgressUpdate(String segment, Object status)
-    {
-        int[] units = derivedProgressUnits(status);
-        derivedProgressRemember(segment, "update", units[0], units[1], "");
-    }
-
-    public static void derivedProgressDone(int total, int remaining, int worked, String title)
-    {
-        derivedProgressTrace("done title=" + title + " total=" + total + " remaining=" + remaining
-            + " worked=" + worked + " job-closed");
-    }
-
-    public static void derivedProgressCanceled(int total, int remaining, int worked, String title)
-    {
-        derivedProgressTrace("canceled title=" + title + " total=" + total + " remaining=" + remaining
-            + " worked=" + worked);
-    }
-
-    private static void derivedProgressRemember(String segment, String event, int total, int remaining, String extra)
-    {
-        int[] prev = derivedProgressUnits.put(segment, new int[] {total, remaining});
-        int prevTotal = prev == null ? -1 : prev[0];
-        int prevRemaining = prev == null ? -1 : prev[1];
-        int pct = total > 0 ? (total - remaining) * 100 / total : -1;
-        int prevPct = prevTotal > 0 ? (prevTotal - prevRemaining) * 100 / prevTotal : -1;
-        String drop = pct >= 0 && prevPct >= 0 && pct < prevPct ? " DROP" : "";
-        derivedProgressTrace(event + " segment=" + segment + " total=" + total + " remaining=" + remaining
-            + " pct=" + pct + " prev=" + prevTotal + "/" + prevRemaining + " prevPct=" + prevPct + drop + extra);
-    }
-
-    private static int[] derivedProgressUnits(Object status)
-    {
-        try
-        {
-            int total = ((Integer) status.getClass().getMethod("getTotalUnitsOfWork").invoke(status)).intValue();
-            int remaining = ((Integer) status.getClass().getMethod("getRemainingUnitsOfWork").invoke(status)).intValue();
-            return new int[] {total, remaining};
-        }
-        catch (ReflectiveOperationException failure)
-        {
-            derivedProgressTrace("units-failed " + failure);
-            return new int[] {-1, -1};
-        }
-    }
-
-    private static final java.nio.file.Path CHECK_RESOURCE_LOG = diagnosticPath("temp-logs/check-resource-change.log");
-
-    /** Сборка проекта: какие ресурсы в дельте и чей стек дошёл до TriggerListener. */
-    public static void logCheckResourceChange(String kind, Object target)
-    {
-        StringBuilder line = new StringBuilder();
-        line.append(kind);
-        if ("build".equals(kind))
-            appendBuildEvent(line, target);
-        else
-            line.append(" target=").append(target);
-        line.append(checkResourceStack());
-        appendCheckResourceLog(line.toString());
-    }
-
-    /** Сброс отложенных проверок модулей: стек того, кто их ставит в очередь. */
-    public static void logPostponedLanguageChecks(Object project)
-    {
-        appendCheckResourceLog("flush project=" + project + checkResourceStack());
-    }
-
-    private static void appendBuildEvent(StringBuilder line, Object event)
-    {
-        if (event == null)
-        {
-            line.append(" event=null");
-            return;
-        }
-        try
-        {
-            int type = ((Integer) event.getClass().getMethod("getType").invoke(event)).intValue();
-            line.append(" type=").append(type);
-            if (type == 16)
-                line.append("(POST_BUILD)");
-            line.append(" source=").append(event.getClass().getMethod("getSource").invoke(event));
-            Object delta = event.getClass().getMethod("getDelta").invoke(event);
-            int[] count = {0};
-            if (delta != null)
-                appendResourceDelta(line, delta, 0, count);
-            if (count[0] == 0)
-                line.append(" delta=empty");
-        }
-        catch (ReflectiveOperationException failure)
-        {
-            line.append(" reflect-failed ").append(failure);
-        }
-    }
-
-    private static void appendResourceDelta(StringBuilder line, Object delta, int depth, int[] count)
-        throws ReflectiveOperationException
-    {
-        if (count[0] >= 40 || depth > 8)
-            return;
-        int kind = ((Integer) delta.getClass().getMethod("getKind").invoke(delta)).intValue();
-        int flags = ((Integer) delta.getClass().getMethod("getFlags").invoke(delta)).intValue();
-        if (kind != 0)
-        {
-            count[0]++;
-            line.append(" | ").append(delta.getClass().getMethod("getFullPath").invoke(delta));
-            line.append(" kind=").append(kind).append(" flags=0x").append(Integer.toHexString(flags));
-            if ((flags & 0x100) != 0)
-                line.append(",CONTENT");
-            if ((flags & 0x20000) != 0)
-                line.append(",MARKERS");
-        }
-        Object children = delta.getClass().getMethod("getAffectedChildren").invoke(delta);
-        if (children instanceof Object[] nested)
-            for (Object child : nested)
-                appendResourceDelta(line, child, depth + 1, count);
-    }
-
-    private static String checkResourceStack()
-    {
-        StringBuilder stack = new StringBuilder();
-        StackWalker.getInstance().walk(frames ->
-        {
-            frames.skip(2).limit(18).forEach(frame -> stack.append(" | ")
-                .append(frame.getClassName()).append('.').append(frame.getMethodName())
-                .append(':').append(frame.getLineNumber()));
-            return null;
-        });
-        return stack.toString();
-    }
-
-    private static synchronized void appendCheckResourceLog(String text)
-    {
-        try
-        {
-            java.nio.file.Files.createDirectories(CHECK_RESOURCE_LOG.getParent());
-            java.nio.file.Files.writeString(CHECK_RESOURCE_LOG,
-                java.time.OffsetDateTime.now() + " [" + Thread.currentThread().getName() + "] " + text + "\r\n",
-                java.nio.charset.StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.CREATE,
-                java.nio.file.StandardOpenOption.APPEND);
-        }
-        catch (Exception ignored)
-        {
-            // Диагностика не должна останавливать сборку и проверку.
-        }
-    }
-
-    private static String derivedProgressStack()
-    {
-        StringBuilder stack = new StringBuilder();
-        StackWalker.getInstance().walk(frames ->
-        {
-            frames.skip(2).limit(12).forEach(frame -> stack.append(" | ")
-                .append(frame.getClassName()).append('.').append(frame.getMethodName())
-                .append(':').append(frame.getLineNumber()));
-            return null;
-        });
-        return stack.toString();
-    }
-
-    private static synchronized void derivedProgressTrace(String line)
-    {
-        try
-        {
-            java.nio.file.Files.createDirectories(DERIVED_PROGRESS_JUMP_LOG.getParent());
-            java.nio.file.Files.writeString(DERIVED_PROGRESS_JUMP_LOG,
-                java.time.OffsetDateTime.now() + " [" + Thread.currentThread().getName() + "] " + line + "\r\n",
-                java.nio.charset.StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.CREATE,
-                java.nio.file.StandardOpenOption.APPEND);
-        }
-        catch (Exception ignored)
-        {
-            // Диагностика не должна останавливать индикатор.
-        }
     }
 
     /** Повторная постановка задачи может уменьшить оценку выполненного объёма за этот проход. */

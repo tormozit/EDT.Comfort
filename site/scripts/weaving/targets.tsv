@@ -29,7 +29,6 @@ early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.parser.antlr.BslPartialParsingHe
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.parser.antlr.CustomBslParser	tormozit.early.Activator$EarlyWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.BslResource	tormozit.early.Activator$IncrementalEditorValidationWeaving
 early	com._1c.g5.v8.dt.bsl.bm.ui	com._1c.g5.v8.dt.internal.bsl.bm.ui.deepanalysis.BslDeepAnalisysService	tormozit.early.Activator$IncrementalEditorValidationWeaving
-early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.ContextDefBuilder	tormozit.early.Activator$ModuleContextDiagnostics
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer	tormozit.early.Activator$DynamicFeatureWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.TypesComputer	tormozit.early.Activator$ArrayElementTypesWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.TypesComputer	tormozit.early.Activator$TypeComputationWeaving
@@ -165,10 +164,9 @@ early	com.e1c.g5.dt.core.legacy	com.e1c.g5.dt.core.legacy.internal.platform.Plat
 early	com.e1c.g5.dt.core.legacy	com.e1c.g5.dt.core.legacy.internal.platform.PlatformObjectManager	tormozit.early.Activator$PlatformModelUriWeaving
 early	com._1c.g5.v8.dt.debug.ui	com._1c.g5.v8.dt.internal.debug.ui.inlinedebug.InlineDebuggerService	tormozit.early.Activator$InlineDebuggerWeaving
 early	com._1c.g5.v8.dt.common.ui	com._1c.g5.v8.dt.common.ui.text.AtPainter	tormozit.early.Activator$InlineDebuggerWeaving
-early	com._1c.g5.v8.dt.bsl.bm	com._1c.g5.v8.dt.bsl.bm.common.BslBmThreadPoolServiceProvider	tormozit.early.Activator$BslPoolDiagnostics
-early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.util.BslUtil	tormozit.early.Activator$BslPoolDiagnostics
-early	org.eclipse.emf.common	org.eclipse.emf.common.notify.impl.BasicNotifierImpl$EAdapterList	tormozit.early.Activator$ResourceAdapterDiagnostics
-early	org.eclipse.xtext.util	org.eclipse.xtext.util.OnChangeEvictingCache	tormozit.early.Activator$ResourceAdapterDiagnostics
+early	com._1c.g5.v8.dt.bsl.bm	com._1c.g5.v8.dt.bsl.bm.common.BslBmThreadPoolServiceProvider	tormozit.early.Activator$BslPoolWeaving
+early	org.eclipse.emf.common	org.eclipse.emf.common.notify.impl.BasicNotifierImpl$EAdapterList	tormozit.early.Activator$ResourceAdapterWeaving
+early	org.eclipse.xtext.util	org.eclipse.xtext.util.OnChangeEvictingCache	tormozit.early.Activator$ResourceAdapterWeaving
 early	com._1c.g5.v8.bm.core	com._1c.g5.v8.bm.core.internal.transaction.TransactionService	tormozit.early.Activator$UnpersistableReferenceDiagnostics
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.typesystem.BslTreeTypeSystem	tormozit.early.Activator$ExpressionTypeContributionsWeaving
 early	com._1c.g5.v8.dt.bsl.model	com._1c.g5.v8.dt.bsl.model.typesytem.VariableTypeState	tormozit.early.Activator$VariableTypeStateChildrenWeaving
