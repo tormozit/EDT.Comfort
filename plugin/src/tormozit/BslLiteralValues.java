@@ -2804,6 +2804,41 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             return false;
         }
 
+        /**
+         * Параметр колонок — непустой строковый литерал, и каждое имя есть в типе результата.
+         * Тогда неполнота источника на результат не переносится.
+         */
+        private boolean copiedColumnList(Invocation invocation, DynamicFeatureAccess access, List<TypeItem> resultTypes)
+        {
+            if (!in(access.getName(), "Скопировать", "Copy", "СкопироватьКолонки", "CopyColumns", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+                "Выгрузить", "Unload", "ВыгрузитьКолонки", "UnloadColumns")) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+                return false;
+            boolean second = in(access.getName(), "Скопировать", "Copy", "Выгрузить", "Unload"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+            int index = second ? 1 : 0;
+            if (index >= invocation.getParams().size())
+                return false;
+            String names = literalText(invocation.getParams().get(index));
+            if (names.isBlank())
+                return false;
+            List<String> known = columns(resultTypes);
+            for (String part : names.split(",", -1)) //$NON-NLS-1$
+            {
+                String columnName = part.trim();
+                if (columnName.isEmpty())
+                    return false;
+                boolean found = false;
+                for (String column : known)
+                    if (column.equalsIgnoreCase(columnName))
+                    {
+                        found = true;
+                        break;
+                    }
+                if (!found)
+                    return false;
+            }
+            return true;
+        }
+
         /** Происхождение таблицы или её строки: имя, результат функции, получение строки и индекс. */
         private boolean expressionHasUnknownMembers(Expression expression, boolean columns, int procedureDepth, int depth)
         {
@@ -2820,6 +2855,9 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     && isTableType(typesOf(access.getSource())))
                 {
                     List<TypeItem> resultTypes = typesOf(invocation);
+                    // Явный список колонок Скопировать/Выгрузить задаёт состав результата целиком.
+                    if (copiedColumnList(invocation, access, resultTypes))
+                        return false;
                     if (hasType(resultTypes, "ValueTableRow", "ValueTreeRow")
                         || hasType(elementTypes(resultTypes), "ValueTableRow", "ValueTreeRow")
                         || in(access.getName(), "НайтиСтроки", "FindRows"))
@@ -2835,7 +2873,21 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 boolean unknown = expressionHasUnknownMembers(index.getSource(), true, procedureDepth, depth);
                 return unknown;
             }
-            return false;
+            // Тип «ТаблицаЗначений» без колонок в модели: комментарий, поле структуры, параметр.
+            // Пустой список — не полный состав. Исключение — конструктор «Новый ТаблицаЗначений».
+            return columns && openDeclaredTable(expression);
+        }
+
+        /** Таблица или строка без конкретных колонок и не собранная конструктором в коде. */
+        private boolean openDeclaredTable(Expression expression)
+        {
+            if (expression == null || expression instanceof OperatorStyleCreator
+                || rootedInValueTableConstructor(expression))
+                return false;
+            List<TypeItem> types = typesOf(expression);
+            if (!isTableType(types))
+                return false;
+            return columns(types).isEmpty();
         }
 
         /** Список колонок берётся из тех же метаданных, из которых строится результат выгрузки. */
@@ -3083,13 +3135,16 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     : BslQueryResultTypes.columnNamesOf(columnReceiver);
                 if (planned != null)
                     planned.forEach(this::add);
-                // «Родитель» и «Строки» не колонки. Неизвестный состав при этом остаётся неполным.
-                replaceStock = true;
+                // «Родитель» и «Строки» не колонки. Неполный состав не подменяет штатный список:
+                // иначе пустой или частичный набор выглядит полным.
+                Expression completenessSource = columnListOwner(columnReceiver);
+                boolean closed = composition.complete()
+                    && !Boolean.FALSE.equals(BslQueryResultTypes.queryColumnsComplete(completenessSource))
+                    && !hasColumnAddWithUnknownName(call);
+                replaceStock = closed;
                 // Колонка с неизвестным именем (Колонки.Добавить(Колонка.Имя)) EDT в тип не заносит — набор неполный.
                 // Неполная проекция запроса тоже не проверяется, даже если шаблон «ИмяКолонки» снят.
-                Expression completenessSource = columnListOwner(columnReceiver);
-                if (Boolean.FALSE.equals(BslQueryResultTypes.queryColumnsComplete(completenessSource))
-                    || !composition.complete() || hasColumnAddWithUnknownName(call))
+                if (!closed)
                 {
                     incompleteColumns = true;
                     full = false;
@@ -4361,8 +4416,14 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         ColumnComposition columnComposition(List<TypeItem> types, Expression source)
         {
             List<String> names = columns(types);
-            boolean complete = !expressionHasUnknownMembers(columnListOwner(source), true, 0, 0);
-            return new ColumnComposition(names, complete);
+            Expression owner = columnListOwner(source);
+            boolean unknown = expressionHasUnknownMembers(owner, true, 0, 0);
+            // Нет колонок в типе — состав неизвестен, откуда бы ни взялась таблица.
+            // Полный пустой состав есть только у «Новый ТаблицаЗначений» / «Новый ДеревоЗначений».
+            boolean declaredOpen = names.isEmpty() && !rootedInValueTableConstructor(owner);
+            if (declaredOpen)
+                Global.tempLog("copy-columns", "open-declared " + text(owner)); //$NON-NLS-1$
+            return new ColumnComposition(names, !unknown && !declaredOpen);
         }
 
         /** Таблица, чьи колонки читает обращение к {@code Строки}, {@code Колонки} или {@code Индексы}. */
@@ -5149,6 +5210,61 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         if (access instanceof DynamicFeatureAccess dynamic)
             return dynamic.getFeatureEntries();
         return List.of();
+    }
+
+    /**
+     * Выражение — {@code Новый ТаблицаЗначений}/{@code Новый ДеревоЗначений} или переменная,
+     * которой присваивается только такой конструктор. Пустой состав тогда действительно пуст.
+     * Любой другой источник без колонок в типе (комментарий, поле структуры, параметр) — нет.
+     */
+    static boolean rootedInValueTableConstructor(Expression expression)
+    {
+        return rootedInValueTableConstructor(expression, new HashSet<>());
+    }
+
+    private static boolean rootedInValueTableConstructor(Expression expression, Set<String> seenNames)
+    {
+        if (expression instanceof OperatorStyleCreator creator)
+            return isValueTableCreator(creator);
+        if (!(expression instanceof StaticFeatureAccess access) || access.getName() == null
+            || !IDENTIFIER.matcher(text(access)).matches() || !seenNames.add(access.getName().toLowerCase(Locale.ROOT)))
+            return false;
+        EObject scope = EcoreUtil2.getContainerOfType(expression, Method.class);
+        if (scope == null)
+            scope = EcoreUtil2.getContainerOfType(expression, Module.class);
+        if (scope == null)
+            return false;
+        boolean constructed = false;
+        boolean other = false;
+        for (var iterator = scope.eAllContents(); iterator.hasNext();)
+        {
+            if (!(iterator.next() instanceof SimpleStatement statement))
+                continue;
+            if (!(statement.getLeft() instanceof StaticFeatureAccess left)
+                || !access.getName().equalsIgnoreCase(left.getName()))
+                continue;
+            Expression right = statement.getRight();
+            if (right instanceof OperatorStyleCreator creator && isValueTableCreator(creator))
+                constructed = true;
+            else if (right != null && rootedInValueTableConstructor(right, seenNames))
+                constructed = true;
+            else if (right != null)
+                other = true;
+        }
+        return constructed && !other;
+    }
+
+    private static boolean isValueTableCreator(OperatorStyleCreator creator)
+    {
+        Type type = creator.getType();
+        if (type != null && type.eIsProxy())
+            type = (Type)EcoreUtil.resolve(type, creator);
+        if (type == null)
+            return false;
+        String name = type.getName();
+        String nameRu = type.getNameRu();
+        return "ValueTable".equals(name) || "ValueTree".equals(name) //$NON-NLS-1$ //$NON-NLS-2$
+            || "ТаблицаЗначений".equals(nameRu) || "ДеревоЗначений".equals(nameRu); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     private static boolean isSimpleName(Expression expression)

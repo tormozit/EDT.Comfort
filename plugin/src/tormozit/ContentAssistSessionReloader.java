@@ -3205,8 +3205,10 @@ boolean inLiteral = endCaret >= 0
             int len = Math.min(end, doc.getLength());
             return model.length() >= len && model.regionMatches(0, doc.get(0, len), 0, len);
         }
-        catch (org.eclipse.jface.text.BadLocationException e)
+        catch (org.eclipse.jface.text.BadLocationException | IndexOutOfBoundsException e)
         {
+            // GapTextStore кидает IndexOutOfBoundsException, если длину и массив
+            // прочитали в разные моменты правки. Это не совпадение текста.
             return false;
         }
     }
@@ -3231,7 +3233,17 @@ boolean inLiteral = endCaret >= 0
             return false;
         org.eclipse.xtext.parser.IParseResult parse = resource.getParseResult();
         ICompositeNode root = parse != null ? parse.getRootNode() : null;
-        return root != null && root.getText().equals(doc.get());
+        if (root == null)
+            return false;
+        try
+        {
+            return root.getText().equals(doc.get());
+        }
+        catch (IndexOutOfBoundsException e)
+        {
+            // См. modelTextMatchesUpTo: чтение документа попало на сдвиг разрыва.
+            return false;
+        }
     }
 
     /**

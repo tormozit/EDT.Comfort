@@ -1,8 +1,6 @@
 package tormozit;
 
-import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationHandler;
-import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.Collections;
@@ -47,15 +45,19 @@ import org.eclipse.ui.IWorkbenchPart;
 import org.eclipse.ui.IWorkbenchPartReference;
 import org.eclipse.ui.IWorkbenchWindow;
 import org.eclipse.ui.PlatformUI;
+import org.eclipse.xtext.nodemodel.ICompositeNode;
+import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.resource.IResourceServiceProvider;
 import org.eclipse.xtext.resource.XtextResource;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import org.eclipse.xtext.util.concurrent.IUnitOfWork;
+import com._1c.g5.v8.dt.bsl.common.EventItemType;
 import com._1c.g5.v8.dt.bsl.common.IBslModuleTextInsertInfo;
 import com._1c.g5.v8.dt.bsl.common.IModuleExtensionService;
 import com._1c.g5.v8.dt.bsl.common.IModuleExtensionServiceProvider;
 import com._1c.g5.v8.dt.bsl.contextdef.IBslModuleContextDefService;
 import com._1c.g5.v8.dt.bsl.core.IParentPreprocessor;
+import com._1c.g5.v8.dt.bsl.model.DeclareStatement;
 import com._1c.g5.v8.dt.bsl.model.Module;
 import com._1c.g5.v8.dt.bsl.model.ModuleType;
 import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
@@ -97,8 +99,6 @@ public final class BslOutlineEventsSupport
     private static final String I_EVENT_SECTION = "com._1c.g5.v8.dt.bsl.core.IEventSection"; //$NON-NLS-1$
     private static final String I_EXTENSION_ELEMENT = "com._1c.g5.v8.dt.bsl.core.IExtensionElement"; //$NON-NLS-1$
     private static final String HANDLY_ELEMENTS = "org.eclipse.handly.model.Elements"; //$NON-NLS-1$
-    private static final String CREATE_EVENT_HANDLER_ACTION =
-            "com._1c.g5.v8.dt.internal.bsl.ui.outline.action.BslOutlineCreateEventHandlerAction"; //$NON-NLS-1$
     private static final String COMMON_OUTLINE_PAGE =
             "org.eclipse.handly.ui.outline.ICommonOutlinePage"; //$NON-NLS-1$
     private static final String OUTLINE_MESSAGES =
@@ -551,15 +551,7 @@ public final class BslOutlineEventsSupport
             {
                 return false;
             }
-            if (createEventHandlerViaEdtAction(viewer, outlineContext, contextHost, eventElement))
-            {
-                return true;
-            }
-            if (createEventHandlerDirect(editor, eventElement, viewer, contextHost, eventName))
-            {
-                return true;
-            }
-            return false;
+            return createEventHandlerDirect(editor, eventElement, viewer, contextHost, eventName);
         }
         catch (Exception e)
         {
@@ -2806,12 +2798,6 @@ public final class BslOutlineEventsSupport
         return resolveOutlineEventDisplayName(eventElement, null);
     }
 
-    /** Внутренний класс EDT — только classloader бандла {@code bsl.ui}, не mcore/comfort. */
-    private static Class<?> createEventHandlerActionClass() throws ClassNotFoundException
-    {
-        return Class.forName(CREATE_EVENT_HANDLER_ACTION, true, BslHandlerUtil.class.getClassLoader());
-    }
-
     private static final class HandlerProposal
     {
         final String content;
@@ -2822,100 +2808,6 @@ public final class BslOutlineEventsSupport
             this.content = content;
             this.offset = offset;
             this.clearLength = clearLength;
-        }
-    }
-
-    /** Штатная команда EDT «Создать обработчик события» — без лишних директив вроде {@code &НаСервере}. */
-    private static boolean createEventHandlerViaEdtAction(TreeViewer viewer, Object outlineContext,
-            Object contextHost, Object eventElement)
-    {
-        try
-        {
-            Object outlinePage = resolveOutlinePageForEdtHandler(viewer, outlineContext, contextHost);
-            if (outlinePage == null)
-            {
-                return false;
-            }
-            Class<?> actionClass = createEventHandlerActionClass();
-            Class<?> pageIface = Class.forName(COMMON_OUTLINE_PAGE, true, actionClass.getClassLoader());
-            if (!pageIface.isInstance(outlinePage))
-            {
-                return false;
-            }
-            Constructor<?> ctor = actionClass.getConstructor(pageIface);
-            Object action = ctor.newInstance(outlinePage);
-            IStructuredSelection selection = new StructuredSelection(eventElement);
-            if (viewer != null && viewer.getControl() != null && !viewer.getControl().isDisposed())
-                viewer.setSelection(selection, true);
-            Method selectionChanged = actionClass.getMethod("selectionChanged", IStructuredSelection.class); //$NON-NLS-1$
-            selectionChanged.invoke(action, selection);
-            BslXtextEditor editor = IrMethodListHandler.resolveBslEditor(contextHost);
-            int docLenBefore = -1;
-            if (editor != null && editor.getDocument() != null)
-                docLenBefore = editor.getDocument().getLength();
-            boolean actionEnabled = Boolean.TRUE.equals(actionClass.getMethod("isEnabled").invoke(action)); //$NON-NLS-1$
-            if (!actionEnabled)
-            {
-                return false;
-            }
-            actionClass.getMethod("run").invoke(action); //$NON-NLS-1$
-            int docLenAfter = docLenBefore;
-            if (editor != null && editor.getDocument() != null)
-                docLenAfter = editor.getDocument().getLength();
-            boolean docChanged = docLenBefore >= 0 && docLenAfter > docLenBefore;
-            Object hasHandlerAfter = Global.invoke(eventElement, "hasHandler"); //$NON-NLS-1$
-            boolean ok = Boolean.TRUE.equals(hasHandlerAfter) || docChanged;
-            if (ok && !Boolean.TRUE.equals(hasHandlerAfter))
-                Global.invoke(eventElement, "setHandler", Boolean.TRUE); //$NON-NLS-1$
-            if (!ok)
-            {
-                return false;
-            }
-            if (viewer != null && viewer.getControl() != null && !viewer.getControl().isDisposed())
-                viewer.refresh(eventElement);
-            if (contextHost != null && BSL_QUICK_OUTLINE_POPUP.equals(contextHost.getClass().getName()))
-                Global.invoke(contextHost, "close"); //$NON-NLS-1$
-            return true;
-        }
-        catch (InvocationTargetException e)
-        {
-            Throwable cause = e.getCause() != null ? e.getCause() : e;
-            Global.logError(TAG, "create event handler via EDT action", //$NON-NLS-1$
-                    cause instanceof Exception ? (Exception) cause : e);
-            return false;
-        }
-        catch (Exception e)
-        {
-            Global.logError(TAG, "create event handler via EDT action", e); //$NON-NLS-1$
-            return false;
-        }
-    }
-
-    private static Object resolveOutlinePageForEdtHandler(TreeViewer viewer, Object outlineContext, Object contextHost)
-    {
-        if (isCommonOutlinePage(outlineContext))
-            return outlineContext;
-        if (isCommonOutlinePage(contextHost))
-            return contextHost;
-        if (isBslOutlinePage(outlineContext))
-            return outlineContext;
-        if (isBslOutlinePage(contextHost))
-            return contextHost;
-        return createOutlinePageProxy(viewer, contextHost);
-    }
-
-    private static boolean isCommonOutlinePage(Object candidate)
-    {
-        if (candidate == null)
-            return false;
-        try
-        {
-            Class<?> pageIface = Class.forName(COMMON_OUTLINE_PAGE, false, candidate.getClass().getClassLoader());
-            return pageIface.isInstance(candidate);
-        }
-        catch (ClassNotFoundException e)
-        {
-            return false;
         }
     }
 
@@ -3027,17 +2919,20 @@ public final class BslOutlineEventsSupport
             boolean formModule = isFormModule(root, document.getResourceURI());
             if (formModule)
             {
-                ProcedureParameters procedureParameters = new ProcedureParameters(ProcedureDirective.AT_CLIENT);
+                ProcedureParameters procedureParameters;
                 if (isExtension)
+                {
+                    procedureParameters = new ProcedureParameters(ProcedureDirective.AT_CLIENT);
                     procedureParameters.addPrefix(extensionService.getExtensionPrefix(root));
-                procedureParameters.addPrefix(isRussian ? "После" : "After"); //$NON-NLS-1$ //$NON-NLS-2$
-                if (isExtension)
+                    procedureParameters.addPrefix(isRussian ? "После" : "After"); //$NON-NLS-1$ //$NON-NLS-2$
                     procedureParameters.addSuffix(procedureParameters.getSuffix(isRussian));
+                }
+                else
+                    procedureParameters = new ProcedureParameters(ProcedureDirective.AT_CLIENT, ""); //$NON-NLS-1$
                 String content = invokeCreateInsertContentLikeEdt(document, eventsLookup, mcoreEvent, paramSet,
                         procedureParameters, insertOffset, isRussian);
-                content = BslHandlerBlankLineHook.ensureSeparatingBlankLineBeforeHandler(
-                        document, insertOffset, content);
-                return new HandlerProposal(content, insertOffset, 0);
+                return finishHandlerProposal(document, root, regionsProvider, insertOffset, content, eventName,
+                        true, mcoreEvent);
             }
             ProcedureParameters procedureParameters;
             if (isExtension)
@@ -3053,23 +2948,87 @@ public final class BslOutlineEventsSupport
             }
             String content = invokeCreateInsertContentLikeEdt(document, eventsLookup, mcoreEvent, paramSet,
                     procedureParameters, insertOffset, isRussian);
-            content = stripInvalidEventDirectivePlaceholder(content);
-            if (regionsProvider == null)
-            {
-                content = BslHandlerBlankLineHook.ensureSeparatingBlankLineBeforeHandler(
-                        document, insertOffset, content);
-                return new HandlerProposal(content, insertOffset, 0);
-            }
-            BslModuleEventData eventData = new BslModuleEventData(root);
+            return finishHandlerProposal(document, root, regionsProvider, insertOffset, content, eventName, false,
+                    mcoreEvent);
+        });
+    }
+
+    /**
+     * Область — штатная {@code getEventHandlerTextInsertInfo}. Если её позиция раньше конца
+     * переменных модуля, сдвигаем только смещение на конец последнего {@code Перем}
+     * (директива компиляции над ним остаётся в разделе переменных).
+     */
+    private static HandlerProposal finishHandlerProposal(IXtextDocument document, Module root,
+            BslModuleRegionsInfoServiceProvider regionsProvider, int insertOffset, String content,
+            String eventName, boolean formModule, com._1c.g5.v8.dt.mcore.Event mcoreEvent)
+    {
+        content = stripInvalidEventDirectivePlaceholder(content);
+        int variablesEnd = moduleVariablesEndOffset(root);
+        int applyOffset = insertOffset;
+        int clearLength = 0;
+        if (regionsProvider != null)
+        {
+            // Как в мастере «Добавить обработчик события»: владелец — событие, тип MAIN.
+            BslModuleEventData eventData = new BslModuleEventData(mcoreEvent, EventItemType.MAIN, false);
             IBslModuleTextInsertInfo textInsertInfo = regionsProvider.getEventHandlerTextInsertInfo(document,
                     insertOffset, eventData);
             content = regionsProvider.wrap(textInsertInfo, content);
             content = stripInvalidEventDirectivePlaceholder(content);
-            int applyOffset = textInsertInfo.getPosition();
-            content = BslHandlerBlankLineHook.ensureSeparatingBlankLineBeforeHandler(
-                    document, applyOffset, content);
-            return new HandlerProposal(content, applyOffset, textInsertInfo.getClearLength());
-        });
+            applyOffset = textInsertInfo.getPosition();
+            clearLength = textInsertInfo.getClearLength();
+        }
+        if (variablesEnd > 0 && applyOffset < variablesEnd)
+        {
+            applyOffset = variablesEnd;
+            clearLength = 0;
+        }
+        content = BslHandlerBlankLineHook.ensureSeparatingBlankLineBeforeHandler(document, applyOffset, content);
+        Global.tempLog("event-handler-insert", //$NON-NLS-1$
+                "event=" + eventName //$NON-NLS-1$
+                        + " form=" + formModule //$NON-NLS-1$
+                        + " lookupOffset=" + insertOffset //$NON-NLS-1$
+                        + " variablesEnd=" + variablesEnd //$NON-NLS-1$
+                        + " applyOffset=" + applyOffset //$NON-NLS-1$
+                        + " clear=" + clearLength //$NON-NLS-1$
+                        + " regions=" + (regionsProvider != null)); //$NON-NLS-1$
+        return new HandlerProposal(content, applyOffset, clearLength);
+    }
+
+    /** Конец последнего объявления переменной модуля. 0 — переменных нет или модуль не разобран. */
+    static int moduleVariablesEndOffset(IXtextDocument document)
+    {
+        if (document == null)
+            return 0;
+        try
+        {
+            Integer end = document.readOnly(resource ->
+            {
+                if (resource == null || resource.getParseResult() == null
+                        || !(resource.getParseResult().getRootASTElement() instanceof Module root))
+                    return Integer.valueOf(0);
+                return Integer.valueOf(moduleVariablesEndOffset(root));
+            });
+            return end != null ? end.intValue() : 0;
+        }
+        catch (Exception e)
+        {
+            return 0;
+        }
+    }
+
+    /** Конец последнего объявления переменной модуля, включая хвостовые пробелы узла. 0 — переменных нет. */
+    private static int moduleVariablesEndOffset(Module root)
+    {
+        if (root == null)
+            return 0;
+        List<DeclareStatement> declares = root.allDeclareStatements();
+        if (declares == null || declares.isEmpty())
+            return 0;
+        DeclareStatement last = declares.get(declares.size() - 1);
+        if (last == null)
+            return 0;
+        ICompositeNode node = NodeModelUtils.findActualNodeFor(last);
+        return node != null ? node.getTotalEndOffset() : 0;
     }
 
     /** Убрать некорректную директиву-заглушку {@code &<Событие>} из вставляемого текста. */

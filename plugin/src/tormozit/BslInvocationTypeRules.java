@@ -1069,7 +1069,9 @@ public class BslInvocationTypeRules
 
         /**
          * {@code ВычислитьСкопироватьКолонки}: таблица значений с колонками получателя; имена колонок —
-         * второй параметр у {@code Скопировать/Выгрузить}, первый у остальных. Колонки нет — ИР ловит исключение.
+         * второй параметр у {@code Скопировать/Выгрузить}, первый у остальных. Нет колонки в известном
+         * составе — как ИР, исключение (тип не подменяется). Состава нет в типе (комментарий, поле
+         * структуры, параметр) — имя из параметра становится колонкой результата.
          */
         List<TypeItem> copyColumns()
         {
@@ -1079,13 +1081,58 @@ public class BslInvocationTypeRules
             String names = namesExpression == null ? "" : stringValue(namesExpression); //$NON-NLS-1$
             if (names == null)
                 return null;
-            List<TypeItem> rows = receiverRows();
-            List<Property> all = allRowProperties(rows);
-            if (all.isEmpty())
+            List<Property> all = concreteColumns(allRowProperties(receiverRows()));
+            if (all.isEmpty() && names.isBlank())
                 return null;
-            List<Property> columns = selectColumns(all, names);
+            List<Property> columns = names.isBlank() ? all : columnsByNames(all, names);
             Type table = columns != null ? valueTableType(columns) : null;
             return table == null ? null : List.of(table);
+        }
+
+        /**
+         * Имена из параметра. Колонки нет в известном составе: если в типе колонок нет вообще
+         * и таблица не собрана конструктором, имя принимается. Иначе — как отсутствующая колонка.
+         */
+        private List<Property> columnsByNames(List<Property> all, String names)
+        {
+            List<Property> selected = new ArrayList<>();
+            boolean missing = false;
+            for (String part : names.split(",")) //$NON-NLS-1$
+            {
+                String columnName = part.trim();
+                if (columnName.isEmpty() || !IDENTIFIER.matcher(columnName).matches())
+                    return null;
+                Property column = byName(all, columnName);
+                if (column == null)
+                {
+                    missing = true;
+                    Type arbitrary = platformType("Arbitrary"); //$NON-NLS-1$
+                    List<TypeItem> types = new ArrayList<>();
+                    if (arbitrary != null)
+                        types.add(arbitrary);
+                    selected.add(newProperty(columnName, types, true));
+                }
+                else
+                    selected.add(column);
+            }
+            if (!missing)
+                return selected;
+            Expression source = access instanceof DynamicFeatureAccess dynamic ? dynamic.getSource() : null;
+            // Известные колонки или пустой конструктор: чужое имя не выдумываем.
+            if (!all.isEmpty() || BslLiteralValues.rootedInValueTableConstructor(source))
+                return null;
+            Global.tempLog("copy-columns", "synthesize " + names); //$NON-NLS-1$ //$NON-NLS-2$
+            return selected;
+        }
+
+        /** Шаблон «ИмяКолонки» не входит в известный состав. */
+        private static List<Property> concreteColumns(List<Property> properties)
+        {
+            List<Property> result = new ArrayList<>();
+            for (Property property : properties)
+                if (property != null && !property.isDependsOnMetadata())
+                    result.add(property);
+            return result;
         }
 
         /** Список допустимых колонок целиком известен для конкретного набора записей. */
