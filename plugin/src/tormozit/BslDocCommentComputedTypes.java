@@ -3592,6 +3592,30 @@ public final class BslDocCommentComputedTypes
         }
     }
 
+    /** Даёт штатному исключению типов границу последней ветки «ИначеЕсли» без «Иначе» (#1195). */
+    public static List<Integer> lastElseIfTypeRange(IfStatement statement, List<Integer> positions,
+        List<?> predicates)
+    {
+        var elseIfParts = statement.getElsIfParts();
+        if (predicates.isEmpty() || elseIfParts.isEmpty() || !statement.getElseStatements().isEmpty()
+            || positions.size() != elseIfParts.size() + 1
+            || elseIfParts.get(elseIfParts.size() - 1).getStatements().isEmpty())
+            return positions;
+
+        INode node = NodeModelUtils.findActualNodeFor(statement);
+        int lastStart = positions.get(positions.size() - 1);
+        int end = node == null ? lastStart : node.getTotalEndOffset() - 1;
+        Global.tempLog("bsl-1195-type-branches", "positions=" + positions + ", end=" + end //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            + ", predicates=" + predicates.size()); //$NON-NLS-1$
+        if (end <= lastStart + 1)
+            return positions;
+
+        // Только для skipTypesByPredicates: следующий элемент даёт конец диапазона (offset - 1).
+        List<Integer> positionsWithEnd = new ArrayList<>(positions);
+        positionsWithEnd.add(end);
+        return positionsWithEnd;
+    }
+
     /** Сохраняет штатный расчёт выходного параметра для платформенного метода структуры. */
     public static boolean ignoreStructurePropertyOutput(boolean ignore,
         com._1c.g5.v8.dt.mcore.Method method, List<Expression> args, Environments environments,
@@ -3807,6 +3831,24 @@ public final class BslDocCommentComputedTypes
                                 touched.set(true);
                             }
                             super.visitMethodInsn(opcode, owner, method, desc, isInterface);
+                        }
+                    };
+                if (mv != null && "skipTypesByPredicates".equals(name) //$NON-NLS-1$
+                    && "(Lcom/_1c/g5/v8/dt/bsl/model/IfStatement;Ljava/util/List;Ljava/util/List;Lcom/_1c/g5/v8/dt/mcore/Environmental;)V".equals(descriptor)) //$NON-NLS-1$
+                    return new MethodVisitor(Opcodes.ASM9, mv)
+                    {
+                        @Override
+                        public void visitCode()
+                        {
+                            super.visitCode();
+                            visitVarInsn(Opcodes.ALOAD, 1);
+                            visitVarInsn(Opcodes.ALOAD, 2);
+                            visitVarInsn(Opcodes.ALOAD, 3);
+                            visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL, "lastElseIfTypeRange", //$NON-NLS-1$
+                                "(Lcom/_1c/g5/v8/dt/bsl/model/IfStatement;Ljava/util/List;Ljava/util/List;)Ljava/util/List;", //$NON-NLS-1$
+                                false);
+                            visitVarInsn(Opcodes.ASTORE, 2);
+                            touched.set(true);
                         }
                     };
                 if (mv != null && "computeVariableStateInTreeStatement".equals(name)
