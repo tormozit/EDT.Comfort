@@ -66,6 +66,7 @@ import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 
+import com._1c.g5.v8.bm.integration.IBmModel;
 import com._1c.g5.v8.dt.bm.index.emf.IBmEmfIndexManager;
 import com._1c.g5.v8.dt.bm.index.emf.IBmEmfIndexProvider;
 import com._1c.g5.v8.dt.bsl.model.IfPreprocessorStatement;
@@ -1623,7 +1624,8 @@ public class Activator extends AbstractUIPlugin
                     XtextResource resource = cached.resource().get();
                     // Берём ключ из ресурса: слабый ключ живёт как минимум столько же, сколько модель.
                     if (resource != null && eldest.getKey().equals(resource.getURI()))
-                        EVICTED_MODELS.put(resource.getURI(), new CachedModel(cached.stamp(), new WeakReference<>(resource)));
+                        EVICTED_MODELS.put(resource.getURI(),
+                            new CachedModel(cached.stamp(), cached.projectModel(), new WeakReference<>(resource)));
                     return true;
                 }
             });
@@ -1632,11 +1634,23 @@ public class Activator extends AbstractUIPlugin
         private static final ThreadLocal<Boolean> PREPARING = new ThreadLocal<>();
         private static long modelsRevision;
 
-        private record Model(long stamp, long revision, XtextResource resource) {}
+        private record Model(long stamp, long revision, IBmModel projectModel, XtextResource resource) {}
 
-        private record CachedModel(long stamp, Reference<XtextResource> resource) {}
+        // Штамп файла переживает закрытие проекта, ссылки связанного AST принадлежат конкретной модели БМ.
+        private record CachedModel(long stamp, WeakReference<IBmModel> projectModel, Reference<XtextResource> resource) {}
 
-        private record ProjectLoad(long stamp, long revision, PreparedBslModule prepared) {}
+        private record ProjectLoad(long stamp, long revision, IBmModel projectModel, PreparedBslModule prepared) {}
+
+        private static IBmModel activeProjectModel(org.eclipse.core.resources.IFile file)
+        {
+            var manager = Global.getOsgiService(IBmModelManager.class);
+            var project = file.getProject();
+            var namespace = manager == null ? null : manager.getBmNamespace(project);
+            if (namespace == null || !namespace.isActive())
+                return null;
+            var model = manager.getModel(project);
+            return model != null && !model.isDisposed() ? model : null;
+        }
 
         private static PreparedBslModule prepareForProject(URI uri, org.eclipse.core.resources.IFile file,
             Runnable checkCanceled)
@@ -1644,6 +1658,9 @@ public class Activator extends AbstractUIPlugin
             for (;;)
             {
                 checkCanceled.run();
+                IBmModel projectModel = activeProjectModel(file);
+                if (projectModel == null)
+                    return new PreparedBslModule(null, "inactive-project"); //$NON-NLS-1$
                 var attempt = new CompletableFuture<ProjectLoad>();
                 var current = PROJECT_LOADS.putIfAbsent(uri, attempt);
                 if (current == null)
@@ -1654,7 +1671,9 @@ public class Activator extends AbstractUIPlugin
                         long stamp = file.getModificationStamp();
                         long revision = modelsRevision();
                         var prepared = prepareBslModule(uri, file, true);
-                        loaded = new ProjectLoad(stamp, revision, prepared);
+                        if (activeProjectModel(file) != projectModel)
+                            continue;
+                        loaded = new ProjectLoad(stamp, revision, projectModel, prepared);
                         return prepared;
                     }
                     finally
@@ -1668,7 +1687,7 @@ public class Activator extends AbstractUIPlugin
                 // Ожидающий не захватывает блокировку кэша и отменяет только собственное ожидание.
                 ProjectLoad loaded = awaitProjectLoad(current, checkCanceled);
                 if (loaded == null || loaded.stamp() != file.getModificationStamp()
-                    || loaded.revision() != modelsRevision())
+                    || loaded.revision() != modelsRevision() || loaded.projectModel() != activeProjectModel(file))
                     continue;
                 var prepared = loaded.prepared();
                 XtextResource resource = prepared.resource();
@@ -1732,14 +1751,17 @@ public class Activator extends AbstractUIPlugin
             }
         }
 
-        private static boolean rememberModel(URI uri, Model model)
+        private static boolean rememberModel(URI uri, org.eclipse.core.resources.IFile file, Model model)
         {
+            if (model.projectModel() != activeProjectModel(file))
+                return false;
             synchronized (MODELS)
             {
                 if (model.revision() != modelsRevision)
                     return false;
                 EVICTED_MODELS.remove(uri);
-                MODELS.put(uri, new CachedModel(model.stamp(), new java.lang.ref.SoftReference<>(model.resource())));
+                MODELS.put(uri, new CachedModel(model.stamp(), new WeakReference<>(model.projectModel()),
+                    new java.lang.ref.SoftReference<>(model.resource())));
                 return true;
             }
         }
@@ -1757,11 +1779,14 @@ public class Activator extends AbstractUIPlugin
         private static XtextResource cachedResource(URI uri, org.eclipse.core.resources.IFile file, Resource nativeResource)
         {
             CachedModel cached = MODELS.get(uri);
-            XtextResource resource = cached == null ? null : cached.resource().get();
-            if (resource == null || cached.stamp() != file.getModificationStamp() || !ready(resource))
+            if (cached == null)
+                return null;
+            XtextResource resource = cached.resource().get();
+            IBmModel projectModel = cached.projectModel().get();
+            if (resource == null || projectModel == null || activeProjectModel(file) != projectModel
+                || cached.stamp() != file.getModificationStamp() || !ready(resource))
             {
-                if (cached != null)
-                    MODELS.remove(uri, cached);
+                MODELS.remove(uri, cached);
                 return null;
             }
             return sameSource(nativeResource, resource) ? resource : null;
@@ -1780,7 +1805,9 @@ public class Activator extends AbstractUIPlugin
             if (cached == null)
                 return null;
             XtextResource resource = cached.resource().get();
-            if (resource == null || cached.stamp() != file.getModificationStamp()
+            IBmModel projectModel = cached.projectModel().get();
+            if (resource == null || projectModel == null || activeProjectModel(file) != projectModel
+                || cached.stamp() != file.getModificationStamp()
                 || !uri.equals(resource.getURI()) || !ready(resource))
             {
                 synchronized (MODELS)
@@ -1790,7 +1817,7 @@ public class Activator extends AbstractUIPlugin
                 return null;
             }
             return sameSource(nativeResource, resource)
-                && rememberModel(uri, new Model(cached.stamp(), revision, resource)) ? resource : null;
+                && rememberModel(uri, file, new Model(cached.stamp(), revision, projectModel, resource)) ? resource : null;
         }
 
         static void start()
@@ -2392,6 +2419,9 @@ public class Activator extends AbstractUIPlugin
         private static Model load(URI uri, org.eclipse.core.resources.IFile file)
         {
             URI resourceUri = uri.trimFragment();
+            IBmModel projectModel = activeProjectModel(file);
+            if (projectModel == null)
+                return null;
             long stamp = file.getModificationStamp();
             long revision = modelsRevision();
             var services = IResourceServiceProvider.Registry.INSTANCE.getResourceServiceProvider(resourceUri);
@@ -2405,11 +2435,11 @@ public class Activator extends AbstractUIPlugin
                 // Готовая модель с живым индексом — тот же путь, что ForeignModuleModel.
                 // Не создаём модель из снимка текста открытого редактора (#877).
                 XtextResource resource = BslOccurrenceContextResolver.loadLinkedResource(resourceUri, set);
-                if (!ready(resource) || stamp != file.getModificationStamp())
+                if (!ready(resource) || stamp != file.getModificationStamp() || activeProjectModel(file) != projectModel)
                     return null;
                 publishReturnTypes(resource);
-                Model model = new Model(stamp, revision, resource);
-                return rememberModel(resourceUri, model) ? model : null;
+                Model model = new Model(stamp, revision, projectModel, resource);
+                return rememberModel(resourceUri, file, model) ? model : null;
             }
             finally
             {
@@ -2453,17 +2483,20 @@ public class Activator extends AbstractUIPlugin
                             if (file != null && !monitor.isCanceled()
                                 && BslDocCommentComputedTypes.isExtendedTypesEnabled(source))
                             {
+                                IBmModel projectModel = activeProjectModel(file);
+                                if (projectModel == null)
+                                    return;
                                 long revision = modelsRevision();
                                 var prepared = ForeignModuleModel.read(resourceUri, file, document, resource -> {
-                                    if (!ready(resource))
+                                    if (!ready(resource) || activeProjectModel(file) != projectModel)
                                         return null;
                                     XtextResource linked = (XtextResource)resource;
                                     publishReturnTypes(linked);
-                                    return new Model(file.getModificationStamp(), revision, linked);
+                                    return new Model(file.getModificationStamp(), revision, projectModel, linked);
                                 });
                                 Model model = prepared.value();
                                 if (model != null && BslDocCommentComputedTypes.isExtendedTypesEnabled(source)
-                                    && (!"editor".equals(prepared.source()) || rememberModel(resourceUri, model)))
+                                    && (!"editor".equals(prepared.source()) || rememberModel(resourceUri, file, model)))
                                 {
                                     // Обновление типов потребителя выполняется отдельно от подсказки,
                                     // без запуска автопроверок и ожидания в потоке её показа.

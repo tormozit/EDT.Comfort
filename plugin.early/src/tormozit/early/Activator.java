@@ -76,7 +76,6 @@ public final class Activator
         BslVariableScopeWeaving.install(context);
         FormModuleDiagnostics.install(context);
         GlobalExportUriWeaving.install(context);
-        GlobalExportDiagnostics.install(context);
         context.registerService(WeavingHook.class, new GlobalPropertyScopeCacheWeaving(), null);
         UnpersistableReferenceDiagnostics.install(context);
         IncrementalEditorValidationWeaving.install(context);
@@ -2237,105 +2236,6 @@ public final class Activator
                                     sites[0]++;
                                 }
                                 super.visitMethodInsn(opcode, owner, called, desc, isInterface);
-                            }
-                        };
-                    }
-                }, 0);
-                if (sites[0] == 1)
-                    woven.setBytes(writer.toByteArray());
-                else
-                    WeavingFailures.unmatched(woven, getClass());
-            }
-            catch (RuntimeException | LinkageError error)
-            {
-                WeavingFailures.failed(woven, getClass(), error);
-            }
-        }
-    }
-
-    private static final class GlobalExportDiagnostics implements WeavingHook
-    {
-        // Временная трассировка индекса и связывания для #1185.
-        private static final String PREFIX = "tormozit.globalExport.";
-        private static final String EXPORTER = "com._1c.g5.v8.dt.bsl.resource.BslResourceDescriptionStrategy";
-        private static final String INDEX = "org.eclipse.xtext.builder.clustering.CurrentDescriptions";
-        private static final String RESOURCE = "com._1c.g5.v8.dt.bsl.resource.BslResource";
-        private static final Set<String> TARGETS = Set.of(EXPORTER, INDEX, RESOURCE);
-
-        static void install(BundleContext context)
-        {
-            BiConsumer<Object, Object> noop = (first, second) -> { };
-            for (String phase : List.of("export", "register", "lookup"))
-                System.getProperties().putIfAbsent(PREFIX + phase, noop);
-            context.registerService(WeavingHook.class, new GlobalExportDiagnostics(), null);
-        }
-
-        @Override public void weave(WovenClass woven)
-        {
-            String target = woven.getClassName();
-            if (woven.getState() != WovenClass.TRANSFORMING || !TARGETS.contains(target))
-                return;
-            try
-            {
-                var reader = new ClassReader(woven.getBytes());
-                var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
-                int[] sites = {0};
-                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
-                {
-                    @Override public MethodVisitor visitMethod(int access, String name, String descriptor,
-                        String signature, String[] exceptions)
-                    {
-                        var delegate = super.visitMethod(access, name, descriptor, signature, exceptions);
-                        boolean export = EXPORTER.equals(target) && "createModuleDescription".equals(name)
-                            && descriptor.equals("(Lcom/_1c/g5/v8/dt/bsl/model/Module;Lorg/eclipse/xtext/util/IAcceptor;)V");
-                        boolean register = INDEX.equals(target) && "register".equals(name)
-                            && descriptor.equals("(Lorg/eclipse/xtext/resource/IResourceDescription$Delta;)V");
-                        boolean lookup = RESOURCE.equals(target) && "getEObject".equals(name)
-                            && descriptor.equals("(Ljava/lang/String;Lorg/eclipse/xtext/util/Triple;)Lorg/eclipse/emf/ecore/EObject;");
-                        if (!export && !register && !lookup)
-                            return delegate;
-                        return new MethodVisitor(Opcodes.ASM9, delegate)
-                        {
-                            @Override public void visitMethodInsn(int opcode, String owner, String called,
-                                String desc, boolean isInterface)
-                            {
-                                if (export && opcode == Opcodes.INVOKEINTERFACE && "org/eclipse/xtext/util/IAcceptor".equals(owner)
-                                    && "accept".equals(called) && "(Ljava/lang/Object;)V".equals(desc))
-                                    observeStackValue("export");
-                                super.visitMethodInsn(opcode, owner, called, desc, isInterface);
-                                if (lookup && opcode == Opcodes.INVOKEINTERFACE
-                                    && "org/eclipse/xtext/linking/ILinkingService".equals(owner) && "getLinkedObjects".equals(called)
-                                    && desc.equals("(Lorg/eclipse/emf/ecore/EObject;Lorg/eclipse/emf/ecore/EReference;"
-                                        + "Lorg/eclipse/xtext/nodemodel/INode;)Ljava/util/List;"))
-                                    observeStackValue("lookup");
-                            }
-
-                            @Override public void visitInsn(int opcode)
-                            {
-                                if (register && opcode == Opcodes.RETURN)
-                                {
-                                    EarlyWeaving.emitGetProperty(mv, PREFIX + "register", "java/util/function/BiConsumer");
-                                    mv.visitVarInsn(Opcodes.ALOAD, 0);
-                                    mv.visitVarInsn(Opcodes.ALOAD, 1);
-                                    observe();
-                                }
-                                super.visitInsn(opcode);
-                            }
-
-                            private void observeStackValue(String phase)
-                            {
-                                mv.visitInsn(Opcodes.DUP);
-                                EarlyWeaving.emitGetProperty(mv, PREFIX + phase, "java/util/function/BiConsumer");
-                                mv.visitInsn(Opcodes.SWAP);
-                                mv.visitVarInsn(Opcodes.ALOAD, "export".equals(phase) ? 1 : 2);
-                                observe();
-                            }
-
-                            private void observe()
-                            {
-                                mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer", "accept",
-                                    "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
-                                sites[0]++;
                             }
                         };
                     }
