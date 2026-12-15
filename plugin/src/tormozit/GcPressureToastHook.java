@@ -41,7 +41,7 @@ public final class GcPressureToastHook implements IStartup
 {
     private static final long POLL_MS = 1000;
     /** Окно входа — оно же «за последние N секунд» в тексте тоста. */
-    private static final long ENTER_WINDOW_MS = 10_000;
+    private static final long ENTER_WINDOW_MS = 20_000;
     private static final double ENTER_GC_SHARE = 0.5;
     private static final double ENTER_HEAP_SHARE = 0.85;
     private static final long EXIT_WINDOW_MS = 60_000;

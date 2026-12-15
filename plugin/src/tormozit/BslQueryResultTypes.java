@@ -381,6 +381,18 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         return result;
     }
 
+    /** Снимает шаблон «ИмяКолонки» с копии строки или коллекции колонок. Платформенный тип не меняет. */
+    public static void stripColumnNameTemplate(Type type)
+    {
+        if (type == null || type.eIsProxy() || type.getContextDef() == null || type.eResource() != null)
+            return;
+        type.getContextDef().getProperties()
+            .removeIf(property -> property != null && "ColumnName".equals(property.getName())); //$NON-NLS-1$
+        if (type.getContextDef() instanceof ContextDefWithRefItem ref)
+            ref.getRefProperties()
+                .removeIf(property -> property != null && "ColumnName".equals(property.getName())); //$NON-NLS-1$
+    }
+
     /**
      * Синтезированная коллекция {@code Колонки}/{@code Columns}: у выгрузки — колонки таблицы,
      * у результата запроса — колонки {@code QueryResultColumnsCollection}. {@code null}, если их нет.
@@ -3027,10 +3039,12 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             IDependentQuerySchemaProvider provider = Global.getOsgiService(IDependentQuerySchemaProvider.class);
             if (provider == null)
                 return Map.of();
-            DefaultStringLiteralTextProvider textProvider = new DefaultStringLiteralTextProvider(literal);
+            String text = queryText(literal);
+            if (text == null)
+                return Map.of();
             QuerySchema schema = provider.getQuerySchema(literal,
                 com._1c.g5.v8.dt.bsl.model.BslPackage.Literals.STRING_LITERAL__LINES,
-                (object, feature) -> textProvider.getText(), cancellation);
+                (object, feature) -> text, cancellation);
             if (schema == null)
                 return Map.of();
             Map<String, String> names = new java.util.LinkedHashMap<>();
@@ -3200,6 +3214,8 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             // но тип значения там — колонка таблицы, а не значение ячейки.
             Type columns = (Type) ValueTableDynamicContextDefProvider.getColumnCollectionType(table)
                 .allTypes().get(0);
+            stripColumnNameTemplate(row);
+            stripColumnNameTemplate(columns);
             Type columnType = platformType("ValueTableColumn"); //$NON-NLS-1$
             for (var property : row.getContextDef().getProperties())
                 if (property instanceof DerivedProperty derived
@@ -3285,8 +3301,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             }
             if (added == 0)
                 return null;
-            if (collection.getContextDef() instanceof ContextDefWithRefItem ref)
-                ref.getRefProperties().removeIf(property -> "ColumnName".equals(property.getName())); //$NON-NLS-1$
+            stripColumnNameTemplate(collection);
             byKind.put(shape.kind, collection);
             return collection;
         }
@@ -3307,6 +3322,8 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             fillFields(row, result);
             Type columns = (Type) ValueTreeDynamicContextDefProvider.getColumnCollectionType(tree)
                 .allTypes().get(0);
+            stripColumnNameTemplate(row);
+            stripColumnNameTemplate(columns);
             Type columnType = platformType("ValueTreeColumn"); //$NON-NLS-1$
             for (var property : row.getContextDef().getProperties())
                 if (property instanceof DerivedProperty derived
@@ -3382,6 +3399,13 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         }
     }
 
+    /** Текст литерала запроса. Пустой не отдаём в схему: EDT пишет предупреждение на каждый такой ресурс. */
+    private static String queryText(StringLiteral literal)
+    {
+        String text = new DefaultStringLiteralTextProvider(literal).getText();
+        return text == null || text.isBlank() ? null : text;
+    }
+
     /**
      * Схема запроса литерала штатным сервисом хаба (одна на литерал). EDT держит схему на литерале, пока не
      * изменится сам литерал: после правки метаданных её ссылки ведут на прежние поля — тогда схема перечитывается.
@@ -3391,10 +3415,12 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         IDependentQuerySchemaProvider provider = Global.getOsgiService(IDependentQuerySchemaProvider.class);
         if (provider == null)
             throw new IllegalStateException("IDependentQuerySchemaProvider unavailable"); //$NON-NLS-1$
-        DefaultStringLiteralTextProvider textProvider = new DefaultStringLiteralTextProvider(literal);
+        String text = queryText(literal);
+        if (text == null)
+            return null;
         QuerySchema schema = provider.getQuerySchema(literal,
             com._1c.g5.v8.dt.bsl.model.BslPackage.Literals.STRING_LITERAL__LINES,
-            (object, feature) -> textProvider.getText(), cancellation);
+            (object, feature) -> text, cancellation);
         long generation = METADATA_GENERATION.get();
         SchemaGeneration stamp = schema == null ? null
             : (SchemaGeneration)EcoreUtil.getExistingAdapter(schema, SchemaGeneration.class);
@@ -3403,7 +3429,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             provider.unload(schema);
             schema = provider.getQuerySchema(literal,
                 com._1c.g5.v8.dt.bsl.model.BslPackage.Literals.STRING_LITERAL__LINES,
-                (object, feature) -> textProvider.getText(), cancellation);
+                (object, feature) -> text, cancellation);
             stamp = null;
         }
         if (schema != null && stamp == null)

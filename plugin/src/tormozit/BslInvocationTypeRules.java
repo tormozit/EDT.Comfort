@@ -1121,7 +1121,6 @@ public class BslInvocationTypeRules
             // Известные колонки или пустой конструктор: чужое имя не выдумываем.
             if (!all.isEmpty() || BslLiteralValues.rootedInValueTableConstructor(source))
                 return null;
-            Global.tempLog("copy-columns", "synthesize " + names); //$NON-NLS-1$ //$NON-NLS-2$
             return selected;
         }
 
@@ -2047,6 +2046,8 @@ public class BslInvocationTypeRules
                     columnCollection.getContextDef().getProperties().add(columnProperty);
                 }
             }
+            BslQueryResultTypes.stripColumnNameTemplate(row);
+            BslQueryResultTypes.stripColumnNameTemplate(columnCollection);
             return table;
         }
 

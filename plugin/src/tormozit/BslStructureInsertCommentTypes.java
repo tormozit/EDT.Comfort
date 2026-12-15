@@ -6436,6 +6436,16 @@ public final class BslStructureInsertCommentTypes
             }
         }
 
+        /** ПолучитьМакет / ПолучитьОбщийМакет: конкретный макет не склеивается с сигнатурой метода. */
+        private static boolean templateCall(Invocation call)
+        {
+            if (call.getMethodAccess() == null || call.getMethodAccess().getName() == null)
+                return false;
+            String name = call.getMethodAccess().getName();
+            return "ПолучитьМакет".equalsIgnoreCase(name) || "GetTemplate".equalsIgnoreCase(name) //$NON-NLS-1$ //$NON-NLS-2$
+                || "ПолучитьОбщийМакет".equalsIgnoreCase(name) || "GetCommonTemplate".equalsIgnoreCase(name); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+
         private List<TypeItem> invocation(Invocation call, Environments environments, List<TypeItem> provided)
         {
             // Иначе сигнатура Выгрузить (таблица и дерево) сливается с типом из плана,
@@ -6466,6 +6476,10 @@ public final class BslStructureInsertCommentTypes
             List<TypeItem> nativeResult = nativeTypes(call, environments, provided);
             // Берём допустимые колонки из вычислителя выгрузки, сохраняя полноту найденного списка.
             if (nativeResult.stream().anyMatch(BslInvocationTypeRules::hasCompleteUnloadColumns))
+                return nativeResult;
+            // Сигнатура ПолучитьМакет — «ТабличныйДокумент | ТекстовыйДокумент».
+            // Вычислитель уже оставил тип конкретного макета; слияние вернуло бы пару.
+            if (templateCall(call) && nativeResult.size() == 1)
                 return nativeResult;
             List<TypeItem> computed = owners.isEmpty() ? null
                 : BslInvocationTypeRules.interactiveCollectionAdd(call, owners, inferred, nativeResult);

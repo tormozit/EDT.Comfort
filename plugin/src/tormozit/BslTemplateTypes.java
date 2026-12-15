@@ -26,10 +26,17 @@ import org.osgi.framework.FrameworkUtil;
 import org.osgi.framework.hooks.weaving.WeavingHook;
 import org.osgi.framework.hooks.weaving.WovenClass;
 
-import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
+import com._1c.g5.v8.dt.bsl.model.Expression;
+import com._1c.g5.v8.dt.bsl.model.FeatureEntry;
+import com._1c.g5.v8.dt.bsl.model.Invocation;
+import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.common.IStaticExpressionValueComputer;
+import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
 import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
+import com._1c.g5.v8.dt.core.platform.IConfigurationAware;
+import com._1c.g5.v8.dt.core.platform.IDependentProject;
+import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
 import com._1c.g5.v8.dt.bsl.typesystem.IInvocationTypesComputerParametersDependent;
 import com._1c.g5.v8.dt.bsl.typesystem.IInvocationTypesComputerExtension;
 import com._1c.g5.v8.dt.dcs.model.core.Presentation;
@@ -38,15 +45,21 @@ import com._1c.g5.v8.dt.dcs.model.schema.DataCompositionSchemaParameter;
 import com._1c.g5.v8.dt.dcs.model.schema.DataCompositionSchemaDataSetQuery;
 import com._1c.g5.v8.dt.dcs.model.schema.DataSet;
 import com._1c.g5.v8.dt.dcs.model.settings.SettingsVariant;
-import com._1c.g5.v8.dt.mcore.DerivedProperty;
 import com._1c.g5.v8.dt.mcore.ContextDefWithRefItem;
+import com._1c.g5.v8.dt.mcore.DerivedProperty;
 import com._1c.g5.v8.dt.mcore.McoreFactory;
+import com._1c.g5.v8.dt.mcore.McorePackage;
 import com._1c.g5.v8.dt.mcore.Property;
 import com._1c.g5.v8.dt.mcore.Type;
 import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.util.Environments;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
+import com._1c.g5.v8.dt.md.resource.MdTypeUtil;
 import com._1c.g5.v8.dt.metadata.mdclass.BasicTemplate;
+import com._1c.g5.v8.dt.metadata.mdclass.Configuration;
+import com._1c.g5.v8.dt.metadata.mdclass.MdObject;
+import com._1c.g5.v8.dt.metadata.mdclass.TemplateType;
+import com._1c.g5.v8.dt.platform.IEObjectProvider;
 import com._1c.g5.v8.dt.moxel.SpreadsheetDocument;
 import com._1c.g5.v8.dt.moxel.Cell;
 import com._1c.g5.v8.dt.moxel.Drawing;
@@ -67,6 +80,8 @@ import com._1c.g5.v8.dt.moxel.sheet.TableSelection;
  * получение именованной области. GetTemplateInvocationTypesComputer из
  * com._1c.g5.v8.dt.bsl 28.0.1.v202605050943 уже разрешил макет, включая проект-родитель.
  * Обогащаем результат только этой успешной ветки, не повторяя поиск по имени.
+ * Сигнатура {@code ПолучитьМакет} — «ТабличныйДокумент | ТекстовыйДокумент». Если аргумент
+ * (литерал или объект метаданных) указывает на конкретный макет, в ответе остаётся только его тип.
  */
 public final class BslTemplateTypes
     implements IInvocationTypesComputerExtension, IInvocationTypesComputerParametersDependent
@@ -76,6 +91,8 @@ public final class BslTemplateTypes
     private static final String TARGET =
         "com._1c.g5.v8.dt.bsl.typesystem.GetTemplateInvocationTypesComputer"; //$NON-NLS-1$
     private static final String CALLBACK = "tormozit.template.contentTypes"; //$NON-NLS-1$
+    private static final String NARROW_CALLBACK = "tormozit.template.narrowTypes"; //$NON-NLS-1$
+    private static final ThreadLocal<Boolean> NARROWING = new ThreadLocal<>();
     private static final AtomicBoolean INSTALLED = new AtomicBoolean();
     private static final AtomicBoolean WEAVING_INSTALLED = new AtomicBoolean();
     private static final ThreadLocal<Set<Invocation>> AREA_VISITING =
@@ -183,6 +200,7 @@ public final class BslTemplateTypes
         if (!WEAVING_INSTALLED.compareAndSet(false, true))
             return;
         System.getProperties().put(CALLBACK, (Function<Object[], Object>) BslTemplateTypes::afterTypes);
+        System.getProperties().put(NARROW_CALLBACK, (Function<Object[], Object>) BslTemplateTypes::narrowTypes);
         var bundle = FrameworkUtil.getBundle(BslTemplateTypes.class);
         var context = bundle == null ? null : bundle.getBundleContext();
         if (context == null)
@@ -199,9 +217,271 @@ public final class BslTemplateTypes
         if (!INSTALLED.compareAndSet(false, true))
             return;
         System.getProperties().put(CALLBACK, (Function<Object[], Object>) BslTemplateTypes::afterTypes);
+        System.getProperties().put(NARROW_CALLBACK, (Function<Object[], Object>) BslTemplateTypes::narrowTypes);
         boolean registered = BslDocCommentDescriptionFix.registerExtraTransformer(new TemplateTransformer(), TARGET);
         if (!registered)
             INSTALLED.set(false);
+    }
+
+    /**
+     * Ответ {@code getTypes}: один тип макета вместо сигнатуры и полного набора.
+     * {@code args}: {список типов, вызов}. Уже единственный тип не пересобирается.
+     */
+    private static Object narrowTypes(Object[] args)
+    {
+        if (!(args[0] instanceof List<?> original) || !(args[1] instanceof Invocation invocation)
+            || original.size() < 2 || NARROWING.get() != null)
+            return args[0];
+        NARROWING.set(Boolean.TRUE);
+        try
+        {
+            BasicTemplate template = templateOf(invocation);
+            String typeName = template == null ? null : templateTypeName(template.getTemplateType());
+            TypeItem type = typeName == null ? null : platformType(typeName, invocation);
+            if (type == null)
+                return original;
+            List<TypeItem> types = new ArrayList<>();
+            types.add(type);
+            Object enriched = afterTypes(new Object[] {types, invocation, template});
+            return enriched instanceof List<?> list ? list : types;
+        }
+        catch (java.util.concurrent.CancellationException | org.eclipse.core.runtime.OperationCanceledException canceled)
+        {
+            throw canceled;
+        }
+        catch (RuntimeException | LinkageError ignored)
+        {
+            return original;
+        }
+        finally
+        {
+            NARROWING.remove();
+        }
+    }
+
+    /** Макет аргумента: сам объект метаданных либо имя литерала у получателя вызова. */
+    private static BasicTemplate templateOf(Invocation invocation)
+    {
+        if (invocation.getMethodAccess() == null || invocation.getParams().size() != 1)
+            return null;
+        Expression argument = invocation.getParams().get(0);
+        BasicTemplate linked = linkedTemplate(argument);
+        if (linked != null)
+            return linked;
+        String name = argumentName(argument);
+        if (name == null || name.isBlank())
+            return null;
+        return commonCall(invocation) ? commonTemplate(invocation, name) : objectTemplate(invocation, name);
+    }
+
+    private static BasicTemplate linkedTemplate(Expression argument)
+    {
+        if (!(argument instanceof DynamicFeatureAccess access))
+            return null;
+        List<FeatureEntry> entries = access.getFeatureEntries();
+        if (entries.isEmpty())
+        {
+            var services = services(argument);
+            DynamicFeatureAccessComputer computer = services == null ? null
+                : services.get(DynamicFeatureAccessComputer.class);
+            if (computer != null)
+                entries = DynamicFeatureAccessComputer.resolveDynamicFeatureAccess(access, computer);
+        }
+        if (entries == null)
+            return null;
+        for (FeatureEntry entry : entries)
+        {
+            EObject feature = entry == null ? null : entry.getFeature();
+            if (!(feature instanceof DerivedProperty property) || property.getSource() == null)
+                continue;
+            EObject source = property.getSource().eIsProxy()
+                ? EcoreUtil.resolve(property.getSource(), argument) : property.getSource();
+            if (source instanceof BasicTemplate template && !template.eIsProxy())
+                return template;
+        }
+        return null;
+    }
+
+    /** Текст литерала или имя объекта в конце цепочки {@code Метаданные…}. */
+    private static String argumentName(Expression argument)
+    {
+        var services = services(argument);
+        IStaticExpressionValueComputer values = services == null ? null
+            : services.get(IStaticExpressionValueComputer.class);
+        var literal = values == null ? null : values.getStringContent(argument);
+        if (literal != null && literal.getText() != null && !literal.getText().isBlank())
+            return shortName(literal.getText());
+        List<String> chain = chain(argument);
+        if (chain.size() >= 2 && ("Метаданные".equalsIgnoreCase(chain.get(0)) //$NON-NLS-1$
+            || "Metadata".equalsIgnoreCase(chain.get(0)))) //$NON-NLS-1$
+            return chain.get(chain.size() - 1);
+        return null;
+    }
+
+    private static String shortName(String name)
+    {
+        String text = name.trim();
+        int dot = text.lastIndexOf('.');
+        return dot < 0 ? text : text.substring(dot + 1);
+    }
+
+    private static List<String> chain(Expression argument)
+    {
+        List<String> names = new ArrayList<>();
+        EObject current = argument;
+        while (current instanceof DynamicFeatureAccess access)
+        {
+            if (access.getName() == null || access.getName().isEmpty())
+                return List.of();
+            names.add(0, access.getName());
+            current = access.getSource();
+        }
+        if (!(current instanceof StaticFeatureAccess root) || root.getName() == null || root.getName().isEmpty())
+            return List.of();
+        names.add(0, root.getName());
+        return names;
+    }
+
+    private static boolean commonCall(Invocation invocation)
+    {
+        String name = invocation.getMethodAccess().getName();
+        return "ПолучитьОбщийМакет".equalsIgnoreCase(name) || "GetCommonTemplate".equalsIgnoreCase(name); //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
+    private static BasicTemplate commonTemplate(EObject context, String name)
+    {
+        for (Configuration configuration : configurations(context))
+        {
+            BasicTemplate found = namedTemplate(configuration.getCommonTemplates(), name);
+            if (found != null)
+                return found;
+        }
+        return null;
+    }
+
+    private static BasicTemplate objectTemplate(Invocation invocation, String name)
+    {
+        MdObject owner = receiverObject(invocation);
+        var feature = owner == null ? null : owner.eClass().getEStructuralFeature("templates"); //$NON-NLS-1$
+        if (feature == null || !(owner.eGet(feature) instanceof List<?> templates))
+            return null;
+        return namedTemplate(templates, name);
+    }
+
+    private static BasicTemplate namedTemplate(List<?> templates, String name)
+    {
+        for (Object candidate : templates)
+            if (candidate instanceof BasicTemplate template && name.equalsIgnoreCase(template.getName()))
+                return template;
+        return null;
+    }
+
+    private static MdObject receiverObject(Invocation invocation)
+    {
+        if (!(invocation.getMethodAccess() instanceof DynamicFeatureAccess access) || access.getSource() == null)
+            return null;
+        var services = services(invocation);
+        TypesComputer computer = services == null ? null : services.get(TypesComputer.class);
+        if (computer == null)
+            return null;
+        for (TypeItem item : computer.computeTypes(access.getSource(), Environments.ALL))
+        {
+            TypeItem resolved = item != null && item.eIsProxy() ? (TypeItem)EcoreUtil.resolve(item, invocation) : item;
+            if (resolved == null || resolved.eIsProxy())
+                continue;
+            MdObject producer = MdTypeUtil.getTypeProducer(resolved);
+            if (producer != null)
+                return producer;
+            MdObject byName = objectByTypeName(invocation, McoreUtil.getTypeName(resolved));
+            if (byName != null)
+                return byName;
+        }
+        return null;
+    }
+
+    private static MdObject objectByTypeName(EObject context, String typeName)
+    {
+        if (typeName == null)
+            return null;
+        int dot = typeName.indexOf('.');
+        if (dot <= 0)
+            return null;
+        String prefix = typeName.substring(0, dot);
+        if (prefix.endsWith("Manager")) //$NON-NLS-1$
+            prefix = prefix.substring(0, prefix.length() - "Manager".length()); //$NON-NLS-1$
+        String folder = MdTypeMapping.anyToFolder(prefix);
+        if (folder == null)
+            return null;
+        String name = typeName.substring(dot + 1);
+        int next = name.indexOf('.');
+        if (next > 0)
+            name = name.substring(0, next);
+        for (Configuration configuration : configurations(context))
+        {
+            var feature = configuration.eClass()
+                .getEStructuralFeature(Character.toLowerCase(folder.charAt(0)) + folder.substring(1));
+            if (feature == null || !(configuration.eGet(feature) instanceof List<?> objects))
+                continue;
+            for (Object object : objects)
+                if (object instanceof MdObject md && name.equalsIgnoreCase(md.getName()))
+                    return md;
+        }
+        return null;
+    }
+
+    private static List<Configuration> configurations(EObject context)
+    {
+        List<Configuration> result = new ArrayList<>();
+        if (context.eResource() == null)
+            return result;
+        var manager = (IV8ProjectManager)Global.getServiceByClass(IV8ProjectManager.class);
+        var project = manager == null ? null : manager.getProject(context.eResource().getURI());
+        if (project instanceof IConfigurationAware aware && aware.getConfiguration() != null)
+            result.add(aware.getConfiguration());
+        if (project instanceof IDependentProject dependent
+            && dependent.getParent() instanceof IConfigurationAware parent && parent.getConfiguration() != null
+            && (result.isEmpty() || result.get(0) != parent.getConfiguration()))
+            result.add(parent.getConfiguration());
+        return result;
+    }
+
+    private static String templateTypeName(TemplateType type)
+    {
+        if (type == null)
+            return null;
+        return switch (type)
+        {
+            case SPREADSHEET_DOCUMENT -> "SpreadsheetDocument"; //$NON-NLS-1$
+            case TEXT_DOCUMENT -> "TextDocument"; //$NON-NLS-1$
+            case BINARY_DATA -> "BinaryData"; //$NON-NLS-1$
+            case ACTIVE_DOCUMENT -> "ActiveDocumentShell"; //$NON-NLS-1$
+            case HTML_DOCUMENT -> "HTMLDocumentShell"; //$NON-NLS-1$
+            case GEOGRAPHICAL_SCHEMA -> "GeographicalSchema"; //$NON-NLS-1$
+            case GRAPHICAL_SCHEMA -> "GraphicalSchema"; //$NON-NLS-1$
+            case DATA_COMPOSITION_SCHEMA -> "DataCompositionSchema"; //$NON-NLS-1$
+            case DATA_COMPOSITION_APPEARANCE_TEMPLATE -> "DataCompositionAppearanceTemplate"; //$NON-NLS-1$
+            case ADD_IN -> "BinaryData"; //$NON-NLS-1$
+            default -> null;
+        };
+    }
+
+    private static TypeItem platformType(String typeName, EObject context)
+    {
+        var services = services(context);
+        var versions = services == null ? null
+            : services.get(com._1c.g5.v8.dt.platform.version.IRuntimeVersionSupport.class);
+        if (versions == null)
+            return null;
+        var version = versions.getRuntimeVersionOrDefault(context, com._1c.g5.v8.dt.platform.version.Version.LATEST);
+        IEObjectProvider provider = IEObjectProvider.Registry.INSTANCE.get(McorePackage.Literals.TYPE_ITEM, version);
+        EObject proxy = provider == null ? null : provider.getProxy(typeName);
+        return proxy instanceof TypeItem item ? item : null;
+    }
+
+    private static IResourceServiceProvider services(EObject object)
+    {
+        return object.eResource() == null ? null
+            : IResourceServiceProvider.Registry.INSTANCE.getResourceServiceProvider(object.eResource().getURI());
     }
 
     /** {штатные типы, вызов, найденный штатным вычислителем макет}. */
@@ -664,6 +944,9 @@ public final class BslTemplateTypes
                     String[] exceptions)
                 {
                     MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                    if ("getTypes".equals(name) && descriptor.equals( //$NON-NLS-1$
+                        "(Lcom/_1c/g5/v8/dt/bsl/model/Invocation;)Ljava/util/List;")) //$NON-NLS-1$
+                        return narrowVisitor(mv, touched);
                     if (!"computeTypes".equals(name) || !descriptor.equals( //$NON-NLS-1$
                         "(Lcom/_1c/g5/v8/dt/bsl/model/Invocation;Ljava/lang/String;)Ljava/util/List;")) //$NON-NLS-1$
                         return mv;
@@ -723,6 +1006,44 @@ public final class BslTemplateTypes
                 }
             }, 0);
             return touched.get() ? writer.toByteArray() : null;
+        }
+
+        /** Перед каждым {@code return} из {@code getTypes} оставляет один тип макета. */
+        private static MethodVisitor narrowVisitor(MethodVisitor next, AtomicBoolean touched)
+        {
+            return new MethodVisitor(Opcodes.ASM9, next)
+            {
+                @Override
+                public void visitInsn(int opcode)
+                {
+                    if (opcode == Opcodes.ARETURN)
+                    {
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "getProperties", //$NON-NLS-1$ //$NON-NLS-2$
+                            "()Ljava/util/Properties;", false); //$NON-NLS-1$
+                        super.visitLdcInsn(NARROW_CALLBACK);
+                        super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/Properties", "get", //$NON-NLS-1$ //$NON-NLS-2$
+                            "(Ljava/lang/Object;)Ljava/lang/Object;", false); //$NON-NLS-1$
+                        super.visitTypeInsn(Opcodes.CHECKCAST, "java/util/function/Function"); //$NON-NLS-1$
+                        super.visitInsn(Opcodes.SWAP);
+                        super.visitInsn(Opcodes.ICONST_2);
+                        super.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object"); //$NON-NLS-1$
+                        super.visitInsn(Opcodes.DUP_X1);
+                        super.visitInsn(Opcodes.SWAP);
+                        super.visitInsn(Opcodes.ICONST_0);
+                        super.visitInsn(Opcodes.SWAP);
+                        super.visitInsn(Opcodes.AASTORE);
+                        super.visitInsn(Opcodes.DUP);
+                        super.visitInsn(Opcodes.ICONST_1);
+                        super.visitVarInsn(Opcodes.ALOAD, 1);
+                        super.visitInsn(Opcodes.AASTORE);
+                        super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Function", "apply", //$NON-NLS-1$ //$NON-NLS-2$
+                            "(Ljava/lang/Object;)Ljava/lang/Object;", true); //$NON-NLS-1$
+                        super.visitTypeInsn(Opcodes.CHECKCAST, "java/util/List"); //$NON-NLS-1$
+                        touched.set(true);
+                    }
+                    super.visitInsn(opcode);
+                }
+            };
         }
     }
 

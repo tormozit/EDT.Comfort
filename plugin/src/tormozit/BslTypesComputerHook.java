@@ -11,11 +11,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
-import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.objectweb.asm.ClassReader;
@@ -47,7 +45,7 @@ final class BslTypesComputerHook
 {
     private static final String TARGET = "com._1c.g5.v8.dt.bsl.resource.TypesComputer"; //$NON-NLS-1$
     private static final String CALLBACK = "tormozit.expression.plusTypes"; //$NON-NLS-1$
-    /** Только журнал. Результат {@code _compute(Method)} не подменяется. */
+    /** Схлопывает таблицы одного свойства. Список, возвращённый {@code _compute(Method)}, не подменяется. */
     private static final String EXPORT_CALLBACK = "tormozit.export.methodTypes"; //$NON-NLS-1$
     private static final String DESCRIPTOR =
         "(Lcom/_1c/g5/v8/dt/bsl/model/BinaryExpression;Lcom/_1c/g5/v8/dt/mcore/util/Environments;)Ljava/util/List;"; //$NON-NLS-1$
@@ -55,8 +53,6 @@ final class BslTypesComputerHook
         "(Lcom/_1c/g5/v8/dt/mcore/Method;Lcom/_1c/g5/v8/dt/mcore/util/Environments;)Ljava/util/List;"; //$NON-NLS-1$
     private static final AtomicBoolean installed = new AtomicBoolean();
     private static final ThreadLocal<Boolean> EXPORT_REENTRY = new ThreadLocal<>();
-    /** Повтор той же строки по тому же методу не пишется: иначе буфер растёт на каждом вызове. */
-    private static final Set<String> LOGGED_EXPORTS = ConcurrentHashMap.newKeySet();
 
     private BslTypesComputerHook() {}
 
@@ -66,7 +62,7 @@ final class BslTypesComputerHook
             return;
         BslInvocationTypeRules.installTabularUnload();
         System.getProperties().put(CALLBACK, (Function<Object[], Object>) BslTypesComputerHook::afterBinaryTypes);
-        System.getProperties().put(EXPORT_CALLBACK, (Function<Object[], Object>) BslTypesComputerHook::logExportTables);
+        System.getProperties().put(EXPORT_CALLBACK, (Function<Object[], Object>) BslTypesComputerHook::mergeExportTables);
         if (Boolean.TRUE.equals(System.getProperties().get("tormozit.typeComputation.early"))) //$NON-NLS-1$
         {
             return;
@@ -80,7 +76,7 @@ final class BslTypesComputerHook
      * Состав таблиц значений в возврате экспортного метода. Несколько таблиц одного свойства
      * схлопываются в одну: колонки складываются.
      */
-    private static Object logExportTables(Object[] args)
+    private static Object mergeExportTables(Object[] args)
     {
         if (!(args[0] instanceof List<?> indexed) || !(args[1] instanceof BslContextDefMethod exported)
             || Boolean.TRUE.equals(EXPORT_REENTRY.get()))
@@ -88,27 +84,11 @@ final class BslTypesComputerHook
         EXPORT_REENTRY.set(Boolean.TRUE);
         try
         {
-            String merged = mergeSiblingValueTables(indexed, exported);
-            if (merged != null && LOGGED_EXPORTS.add((exported.getSourceUri() == null ? "" : exported.getSourceUri()) //$NON-NLS-1$
-                + "|merge|" + merged)) //$NON-NLS-1$
-                Global.tempLog("export-columns", exported.getName() + " merge " + merged); //$NON-NLS-1$ //$NON-NLS-2$
-            String columns = tableColumns(indexed, exported);
-            if (columns != null)
-            {
-                int tables = 1;
-                for (int index = 0; index < columns.length() - 2; index++)
-                    if (columns.charAt(index) == ' ' && columns.charAt(index + 1) == '|' && columns.charAt(index + 2) == ' ')
-                        tables++;
-                String line = exported.getName() + " n=" + tables + " [" + columns + "]"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                URI source = exported.getSourceUri();
-                if (LOGGED_EXPORTS.add((source == null ? "" : source.toString()) + "|" + line)) //$NON-NLS-1$ //$NON-NLS-2$
-                    Global.tempLog("export-columns", line); //$NON-NLS-1$
-            }
+            mergeSiblingValueTables(indexed, exported);
             return args[0];
         }
-        catch (RuntimeException error)
+        catch (RuntimeException ignored)
         {
-            Global.tempLog("export-columns", exported.getName() + " " + error); //$NON-NLS-1$ //$NON-NLS-2$
             return args[0];
         }
         finally
@@ -119,16 +99,14 @@ final class BslTypesComputerHook
 
     /**
      * Таблицы значений одного свойства (и одноимённые свойства альтернативных структур) становятся одной.
-     * {@code null} — схлопывать было нечего. Живую модель с ресурсом не меняет.
+     * Живую модель с ресурсом не меняет.
      */
-    private static String mergeSiblingValueTables(Iterable<?> types, EObject context)
+    private static void mergeSiblingValueTables(Iterable<?> types, EObject context)
     {
-        StringBuilder merged = new StringBuilder();
-        mergeLevel(types, context, Collections.newSetFromMap(new IdentityHashMap<>()), merged, 0);
-        return merged.length() == 0 ? null : merged.toString();
+        mergeLevel(types, context, Collections.newSetFromMap(new IdentityHashMap<>()), 0);
     }
 
-    private static void mergeLevel(Iterable<?> types, EObject context, Set<EObject> seen, StringBuilder merged, int depth)
+    private static void mergeLevel(Iterable<?> types, EObject context, Set<EObject> seen, int depth)
     {
         if (types == null || depth > 5)
             return;
@@ -141,7 +119,7 @@ final class BslTypesComputerHook
             if (type.eResource() != null)
             {
                 for (Property property : type.getContextDef().getProperties())
-                    mergeLevel(property.getTypes(), context, seen, merged, depth + 1);
+                    mergeLevel(property.getTypes(), context, seen, depth + 1);
                 continue;
             }
             owned.add(type);
@@ -176,15 +154,12 @@ final class BslTypesComputerHook
                     placed = true;
                     replaceValueTables(property, target, context);
                 }
-                if (merged.length() > 0)
-                    merged.append(" | "); //$NON-NLS-1$
-                merged.append(properties.get(0).getName()).append('=').append(rowPropertyNames(combined));
             }
             for (Property property : properties)
             {
                 Iterable<?> nested = combined != null && valueTableCount(property, context) > 0
                     ? List.of(combined) : property.getTypes();
-                mergeLevel(nested, context, seen, merged, depth + 1);
+                mergeLevel(nested, context, seen, depth + 1);
             }
         }
     }
@@ -241,6 +216,8 @@ final class BslTypesComputerHook
                     columns.getContextDef().getProperties().add(columnMember(added, columns));
             }
         }
+        BslQueryResultTypes.stripColumnNameTemplate(row);
+        BslQueryResultTypes.stripColumnNameTemplate(columns);
         return copy;
     }
 
@@ -380,52 +357,6 @@ final class BslTypesComputerHook
                 resolved = next;
         }
         return resolved instanceof Type type && !type.eIsProxy() ? type : null;
-    }
-
-    /** {@code null} — в типах нет таблицы значений. Имена — свойства строки, таблицы разделены {@code |}. */
-    private static String tableColumns(Iterable<?> types, EObject context)
-    {
-        StringBuilder names = new StringBuilder();
-        boolean[] present = { false };
-        Set<EObject> seen = Collections.newSetFromMap(new IdentityHashMap<>());
-        collectTableColumns(types, context, names, present, seen, 0);
-        return present[0] ? names.toString() : null;
-    }
-
-    private static void collectTableColumns(Iterable<?> types, EObject context, StringBuilder names,
-        boolean[] present, Set<EObject> seen, int depth)
-    {
-        if (types == null || depth > 5)
-            return;
-        for (Object item : types)
-        {
-            if (!(item instanceof TypeItem typeItem))
-                continue;
-            EObject resolved = typeItem;
-            if (typeItem.eIsProxy() && context != null && context.eResource() != null)
-            {
-                EObject next = EcoreUtil.resolve(typeItem, context);
-                if (next != null)
-                    resolved = next;
-            }
-            if (!(resolved instanceof Type type) || type.eIsProxy() || !seen.add(type))
-                continue;
-            String typeName = McoreUtil.getTypeName(type);
-            if ("ValueTable".equals(typeName) || "ValueTree".equals(typeName)) //$NON-NLS-1$ //$NON-NLS-2$
-            {
-                present[0] = true;
-                if (names.length() > 0)
-                    names.append(" | "); //$NON-NLS-1$
-                names.append(rowPropertyNames(type));
-                continue;
-            }
-            if (type.getContextDef() != null)
-                for (Property property : type.getContextDef().getProperties())
-                    collectTableColumns(property.getTypes(), context, names, present, seen, depth + 1);
-            if (type.getCollectionElementTypes() != null)
-                collectTableColumns(type.getCollectionElementTypes().allTypes(), context, names, present, seen,
-                    depth + 1);
-        }
     }
 
     private static String rowPropertyNames(Type table)

@@ -272,6 +272,7 @@ public final class ComfortCheckRecompute
         if (!quiet)
             MassiveChecksExemptionHook.openManualWindow(project);
         int[] marked = { 0 };
+        long unpreparedSince = System.currentTimeMillis();
         boolean scheduled = manager.updateDerivedData(new IDerivedDataUpdate()
         {
             @Override
@@ -329,6 +330,7 @@ public final class ComfortCheckRecompute
                         toastWithAction("Запустить проверки", "Завершен пересчет проверок " + label //$NON-NLS-1$
                             + " за " + LongOperationNotifyHook.formatDuration(endMs - startMs) //$NON-NLS-1$
                             + ". В проекте ошибок: " + counts[0] + ", предупреждений: " + counts[1] //$NON-NLS-1$ //$NON-NLS-2$
+                            + DynamicFeatureAccessComputerHook.unpreparedCommonModuleSummary(unpreparedSince)
                             + CheckDurations.top(durationsBefore, project, endMs - startMs),
                             () -> ProblemViewMarkers.showChecked(project, List.of(), Set.of()),
                             "Показать результаты"); //$NON-NLS-1$
@@ -534,6 +536,7 @@ public final class ComfortCheckRecompute
         toastWithAction("Запустить проверки", "Завершен пересчет " + checkCount(checkIds) + " проверок проекта " //$NON-NLS-1$ //$NON-NLS-2$
             + project.getName() + " за " + LongOperationNotifyHook.formatDuration(endMs - startMs) //$NON-NLS-1$
             + ". Ошибок: " + counts[0] + ", Предупреждений: " + counts[1] //$NON-NLS-1$ //$NON-NLS-2$
+            + DynamicFeatureAccessComputerHook.unpreparedCommonModuleSummary(startMs)
             + CheckDurations.top(durationsBefore, project, endMs - startMs),
             () -> ProblemViewMarkers.showChecked(project, List.of(), Set.of()), "Показать результаты"); //$NON-NLS-1$
         return true;
@@ -846,8 +849,9 @@ public final class ComfortCheckRecompute
             return;
         }
         Map<Object, Long> durationsBefore = CheckDurations.snapshot();
+        long sinceMs = System.currentTimeMillis();
         manager.applyForcedUpdates();
-        notifyWhenComplete(manager, project, objectsLabel, sources, targets, durationsBefore);
+        notifyWhenComplete(manager, project, objectsLabel, sources, targets, durationsBefore, sinceMs);
     }
 
     /**
@@ -913,7 +917,7 @@ public final class ComfortCheckRecompute
      * пользователь не видит, когда можно смотреть на обновлённый результат в панели.
      */
     private static void notifyWhenComplete(IDerivedDataManager manager, IProject project, String objectsLabel,
-        Collection<? extends EObject> objects, List<IBmObject> targets, Map<Object, Long> durationsBefore)
+        Collection<? extends EObject> objects, List<IBmObject> targets, Map<Object, Long> durationsBefore, long sinceMs)
     {
         long startMs = System.currentTimeMillis();
         Job waitJob = Job.create("Комфорт: перепроверка конфигурации", monitor -> //$NON-NLS-1$
@@ -931,6 +935,7 @@ public final class ComfortCheckRecompute
                         + " с вложенными за " + LongOperationNotifyHook.formatDuration(durationMs) //$NON-NLS-1$
                         + ". Ошибок: " + counts[0] //$NON-NLS-1$
                         + ", Предупреждений: " + counts[1] //$NON-NLS-1$
+                        + DynamicFeatureAccessComputerHook.unpreparedCommonModuleSummary(sinceMs)
                         + CheckDurations.top(durationsBefore, project, durationMs),
                         () -> ProblemViewMarkers.showChecked(project, objects, topIds), "Показать результаты"); //$NON-NLS-1$
                 }

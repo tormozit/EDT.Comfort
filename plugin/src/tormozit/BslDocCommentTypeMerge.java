@@ -37,6 +37,7 @@ import org.osgi.framework.FrameworkUtil;
 import org.osgi.framework.hooks.weaving.WeavingHook;
 import org.osgi.framework.hooks.weaving.WovenClass;
 
+import com._1c.g5.v8.dt.bsl.model.BslDerivedPropertySource;
 import com._1c.g5.v8.dt.bsl.model.BslFactory;
 import com._1c.g5.v8.dt.bsl.documentation.comment.BslDocumentationComment;
 import com._1c.g5.v8.dt.bsl.documentation.comment.TextPart;
@@ -67,8 +68,9 @@ import com._1c.g5.wiring.ServiceAccess;
  * {@code ИмяПараметр - Тип1, Тип2 - комментарий} и
  * {@code Возвращаемое значение: Тип1, Тип2 - комментарий}.
  * EDT пропускает лишние {@code LinkPart} в {@code sourceDescription} и не сливает
- * контексты. Собираем имена с этой строки и объединяем {@code ContextDef}
- * в один {@link ExtendedType}. Соседние строки и поля не трогаем.
+ * контексты. Если на строке перечислены поля, собираем их {@code ContextDef}
+ * в один {@link ExtendedType}. Строка без полей остаётся набором типов.
+ * Соседние строки не трогаем.
  */
 public final class BslDocCommentTypeMerge
 {
@@ -86,7 +88,7 @@ public final class BslDocCommentTypeMerge
     private static final String TEXT_PART =
         "com._1c.g5.v8.dt.bsl.documentation.comment.TextPart"; //$NON-NLS-1$
     private static final String AFTER_COMPUTE_DESC =
-        "(Ljava/util/Collection;Z)Ljava/util/Collection;"; //$NON-NLS-1$
+        "(Ljava/util/Collection;)Ljava/util/Collection;"; //$NON-NLS-1$
     private static final String SELF_INTERNAL = "tormozit/BslDocCommentTypeMerge"; //$NON-NLS-1$
 
     private static final AtomicBoolean installed = new AtomicBoolean();
@@ -112,11 +114,7 @@ public final class BslDocCommentTypeMerge
             (java.util.function.Function<Object[], Object>) args -> {
                 Collection<?> adjusted = afterComputeFormAttributeTypes((Collection<?>)args[0], args[1],
                     (EObject)args[2]);
-                // computeTypes получает TypeSection; computeParameterTypes — нет. Для параметров функции
-                // оставляем альтернативные типы отдельными TypeItem, иначе проверки пересечения типов
-                // сравнивают ожидаемый тип со склеенным именем "Тип1, Тип2".
-                boolean mergeContexts = args[1] instanceof TypeSection;
-                return afterComputeTypes(adjusted, mergeContexts);
+                return afterComputeTypes(adjusted);
             });
         System.getProperties().put("tormozit.formData.docDependency", //$NON-NLS-1$
             (java.util.function.Function<Object[], Object>) args -> {
@@ -191,15 +189,11 @@ public final class BslDocCommentTypeMerge
     }
 
     /**
-     * Выход EDT {@code computeTypes(TypeSection, …)} — одна строка типов.
-     * При двух и более контекстных типах — один {@link ExtendedType}.
+     * Выход разбора одной строки типов — и для параметра, и для возвращаемого значения.
+     * Несколько типов с перечисленными полями становятся одним {@link ExtendedType}.
+     * Строка без полей остаётся набором отдельных типов.
      */
     public static Collection<?> afterComputeTypes(Collection<?> types)
-    {
-        return afterComputeTypes(types, true);
-    }
-
-    public static Collection<?> afterComputeTypes(Collection<?> types, boolean mergeContexts)
     {
         try
         {
@@ -208,7 +202,7 @@ public final class BslDocCommentTypeMerge
             List<TypeItem> rest = new ArrayList<>();
             collectContextAndRest(expanded, contexts, rest);
             Collection<?> result;
-            if (!mergeContexts || contexts.size() < 2)
+            if (contexts.size() < 2)
                 result = expanded == null ? types : expanded;
             else
             {
@@ -997,7 +991,7 @@ public final class BslDocCommentTypeMerge
             if (!(raw instanceof TypeItem item))
                 continue;
             TypeItem resolved = resolveItem(item);
-            if (resolved instanceof Type type && type.getContextDef() != null)
+            if (resolved instanceof Type type && mergesContexts(type))
             {
                 // У данных формы одно имя, но разные реквизиты порождающих объектов.
                 // Объединяем все такие контексты, сохраняя свойства каждой альтернативы.
@@ -1012,6 +1006,44 @@ public final class BslDocCommentTypeMerge
             }
         }
         contexts.addAll(byName.values());
+    }
+
+    /**
+     * Объединять есть что: в комментарии перечислены поля этого типа.
+     * Голый список «ТаблицаЗначений, ДеревоЗначений» полей не содержит — это альтернативы.
+     * Форма и её расширение объединяются и без полей в комментарии: свойства берёт контекст формы.
+     */
+    private static boolean mergesContexts(Type type)
+    {
+        if (type.getContextDef() == null)
+            return false;
+        if (hasDocumentedProperty(type))
+            return true;
+        return formName(McoreUtil.getTypeName(type)) || formName(McoreUtil.getTypeNameRu(type));
+    }
+
+    private static boolean hasDocumentedProperty(Type type)
+    {
+        ContextDef def = type.getContextDef();
+        var properties = def.allProperties() != null ? def.allProperties() : def.getProperties();
+        if (properties == null)
+            return false;
+        for (Property property : properties)
+            if (property instanceof DerivedProperty derived && derived.getSource() instanceof BslDerivedPropertySource)
+                return true;
+        return false;
+    }
+
+    private static boolean formName(String name)
+    {
+        if (name == null)
+            return false;
+        return "ClientApplicationForm".equalsIgnoreCase(name) //$NON-NLS-1$
+            || "ManagedForm".equalsIgnoreCase(name) //$NON-NLS-1$
+            || "ФормаКлиентскогоПриложения".equalsIgnoreCase(name) //$NON-NLS-1$
+            || "УправляемаяФорма".equalsIgnoreCase(name) //$NON-NLS-1$
+            || name.startsWith("ManagedFormExtensionFor") //$NON-NLS-1$
+            || name.startsWith("РасширениеУправляемойФормыДля"); //$NON-NLS-1$
     }
 
     private static TypeItem resolveItem(TypeItem item)
@@ -1415,7 +1447,6 @@ public final class BslDocCommentTypeMerge
                                     "(Ljava/util/Collection;Ljava/lang/Object;Lorg/eclipse/emf/ecore/EObject;)Ljava/util/Collection;", //$NON-NLS-1$
                                     false);
                             }
-                            visitInsn("computeTypes".equals(name) ? Opcodes.ICONST_1 : Opcodes.ICONST_0); //$NON-NLS-1$
                             visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL,
                                 "afterComputeTypes", AFTER_COMPUTE_DESC, false); //$NON-NLS-1$
                             touched.set(true);
@@ -1450,9 +1481,8 @@ public final class BslDocCommentTypeMerge
     {
         if (name == null || descriptor == null || !descriptor.endsWith(")Ljava/util/Collection;")) //$NON-NLS-1$
             return false;
-        // computeTypes — одна TypeSection. computeParameterTypes — все секции
-        // одного параметра (EDT режет «Тип1, Тип2» на две секции без запятой).
-        // computeReturnTypes не трогаем: он склеивает соседние строки возврата.
+        // computeTypes — одна TypeSection возврата. computeParameterTypes — секции параметра.
+        // Оба идут в один afterComputeTypes. computeReturnTypes не трогаем: он склеивает соседние строки.
         return "computeTypes".equals(name) //$NON-NLS-1$
             || "computeParameterTypes".equals(name); //$NON-NLS-1$
     }

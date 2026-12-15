@@ -8654,7 +8654,7 @@ public final class Activator
         private static final String BINARY = "tormozit.expression.plusTypes"; //$NON-NLS-1$
         private static final String ATTRIBUTE_ACCESS = "tormozit.formAttribute.accessTypes"; //$NON-NLS-1$
         private static final String INDEX_ACCESS = "tormozit.indexAccess.types"; //$NON-NLS-1$
-        /** Журнал состава таблиц в возврате экспортного метода. Расчёт не меняет. */
+        /** Состав таблиц в возврате экспортного метода. Список типов не подменяется. */
         private static final String EXPORTED = "tormozit.export.methodTypes"; //$NON-NLS-1$
         private final BundleContext context;
 

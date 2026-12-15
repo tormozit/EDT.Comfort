@@ -15,10 +15,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 
+import org.eclipse.core.resources.IProject;
+import org.eclipse.core.resources.ResourcesPlugin;
+import org.eclipse.core.runtime.IStatus;
+import org.eclipse.core.runtime.Platform;
+import org.eclipse.core.runtime.Status;
 import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.resource.Resource;
+import org.eclipse.emf.ecore.resource.ResourceSet;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.swt.widgets.Display;
 import org.eclipse.ui.IStartup;
@@ -48,7 +54,12 @@ import org.osgi.framework.FrameworkUtil;
 import org.osgi.framework.hooks.weaving.WeavingHook;
 import org.osgi.framework.hooks.weaving.WovenClass;
 
+import com._1c.g5.v8.dt.bsl.model.BslContextDef;
+import com._1c.g5.v8.dt.bsl.model.BslIndexPackage;
 import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
+import com._1c.g5.v8.dt.bsl.model.Module;
+import com._1c.g5.v8.dt.bsl.model.ModuleContextDefIndex;
+import com._1c.g5.v8.dt.bsl.validation.IBslDeepAnalisysService;
 import com._1c.g5.v8.dt.bsl.model.FeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.FeatureEntry;
 import com._1c.g5.v8.dt.bsl.model.IndexAccess;
@@ -58,7 +69,12 @@ import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
 import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
 import com._1c.g5.v8.dt.bsl.typesystem.NamingCollectionServiceProvider;
+import com._1c.g5.v8.dt.core.platform.IBmModelManager;
+import com._1c.g5.v8.dt.core.platform.IConfigurationAware;
+import com._1c.g5.v8.dt.core.platform.IV8Project;
+import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
 import com._1c.g5.v8.dt.mcore.ContextDef;
+import com._1c.g5.v8.dt.mcore.RefContextDelegatingContextDef;
 import com._1c.g5.v8.dt.mcore.McorePackage;
 import com._1c.g5.v8.dt.platform.IEObjectProvider;
 import com._1c.g5.v8.dt.platform.doc.PlatformDocPage;
@@ -76,7 +92,10 @@ import com._1c.g5.v8.dt.mcore.TypeSet;
 import com._1c.g5.v8.dt.mcore.util.Environments;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
 import com._1c.g5.v8.dt.metadata.mdclass.ChartOfCharacteristicTypes;
+import com._1c.g5.v8.dt.metadata.mdclass.CommonModule;
+import com._1c.g5.v8.dt.metadata.mdclass.Configuration;
 import com._1c.g5.v8.dt.metadata.mdclass.DefinedType;
+import com.e1c.g5.dt.core.api.naming.INamingService;
 
 /**
  * Доработки {@code DynamicFeatureAccessComputer} — вычислителя членов выражения «через точку».
@@ -166,7 +185,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         System.getProperties().put("tormozit.dynamicFeatureAccess.partTypes", //$NON-NLS-1$
             (Function<Object[], Object>) DynamicFeatureAccessComputerHook::partTypes);
         System.getProperties().put("tormozit.dynamicFeatureAccess.lastObject", //$NON-NLS-1$
-            (Function<Object[], Object>) args -> BslStructureInsertCommentTypes.widenResolvedColumn(args));
+            (Function<Object[], Object>) args -> dropClosedCollectionSynthetic(
+                BslStructureInsertCommentTypes.widenResolvedColumn(args), args));
         System.getProperties().put("tormozit.bslValidator.checkLastMember",
             (Function<Object[], Object>) DynamicFeatureAccessComputerHook::checkLastMember);
         System.getProperties().put("tormozit.bslValidator.unknownMemberDescription", //$NON-NLS-1$
@@ -297,11 +317,17 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         boolean enabled = value instanceof Boolean flag ? flag : Integer.valueOf(1).equals(value);
         try
         {
-            if (enabled && args[0] instanceof DynamicFeatureAccess feature
+            if (args[0] instanceof DynamicFeatureAccess feature
                 && args[1] instanceof Environments environments)
             {
+                EObject source = feature.getSource();
+                if (source instanceof DynamicFeatureAccess columns
+                    && ("Колонки".equalsIgnoreCase(columns.getName()) || "Columns".equalsIgnoreCase(columns.getName()))
+                    && closedColumnCollection(feature))
+                    return Boolean.TRUE;
                 TypesComputer types = typesComputer(feature);
-                if (types != null && staticallyChecked(feature, environments, types))
+                if (enabled && types != null && staticallyChecked(feature, environments, types)
+                    && staticCoversFeature(feature, environments, types))
                     return Boolean.FALSE;
             }
         }
@@ -310,6 +336,167 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             // Остаётся штатное поведение проверки.
         }
         return Boolean.valueOf(enabled);
+    }
+
+    private static final ThreadLocal<Boolean> COVER_BUSY = new ThreadLocal<>();
+
+    /**
+     * Статическая проверка идёт от корня, пока тип может иметь свои члены, и останавливается на вызове:
+     * член сразу после него ({@code ПолучитьМакет().Параметры}, {@code Выгрузить().Колонки}) она не смотрит.
+     * Таблица значений и её коллекция колонок тоже остаются динамической проверке.
+     */
+    private static boolean staticCoversFeature(DynamicFeatureAccess feature, Environments environments,
+        TypesComputer computer)
+    {
+        EObject source = feature.getSource();
+        if (source == null || Boolean.TRUE.equals(COVER_BUSY.get()))
+            return true;
+        if (source instanceof Invocation)
+            return false;
+        COVER_BUSY.set(Boolean.TRUE);
+        try
+        {
+            java.util.List<TypeItem> types = computer.computeTypes(source, environments);
+            if (types == null || types.isEmpty() || canHaveUserMethodOrProperty(types))
+                return true;
+            for (TypeItem item : types)
+            {
+                String name = McoreUtil.getTypeName(item);
+                if (name != null && (name.startsWith("ValueTable") || name.startsWith("ValueTree"))) //$NON-NLS-1$ //$NON-NLS-2$
+                    return false;
+            }
+            return true;
+        }
+        catch (RuntimeException exception)
+        {
+            return true;
+        }
+        finally
+        {
+            COVER_BUSY.remove();
+        }
+    }
+
+    /** Имя с точкой или тип-менеджер: у него EDT ищет члены пользователя. */
+    private static boolean canHaveUserMethodOrProperty(java.util.List<TypeItem> types)
+    {
+        for (TypeItem type : types)
+        {
+            if (type instanceof TypeSet)
+                return true;
+            String name = McoreUtil.getTypeName(type);
+            if (name != null && (name.indexOf('.') >= 0
+                || METADATA_MANAGERS_LOWER.contains(name.toLowerCase(java.util.Locale.ROOT))))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * Именованная коллекция колонок принимает любое имя, даже когда шаблон «ИмяКолонки» уже снят.
+     * У закрытого состава это синтетическое свойство убирается, и неизвестное имя становится ошибкой.
+     */
+    private static Object dropClosedCollectionSynthetic(Object entries, Object[] args)
+    {
+        if (!(entries instanceof java.util.List<?> found) || found.isEmpty()
+            || args == null || args.length < 2 || !(args[1] instanceof DynamicFeatureAccess access)
+            || Boolean.TRUE.equals(COVER_BUSY.get()))
+            return entries;
+        boolean synthetic = false;
+        for (Object item : found)
+        {
+            if (item instanceof FeatureEntry entry && entry.getFeature() instanceof DerivedProperty property
+                && property.eContainer() == null)
+            {
+                synthetic = true;
+                break;
+            }
+        }
+        if (!synthetic || !closedColumnCollection(access))
+            return entries;
+        java.util.List<Object> kept = new java.util.ArrayList<>();
+        for (Object item : found)
+        {
+            if (item instanceof FeatureEntry entry && entry.getFeature() instanceof DerivedProperty property
+                && property.eContainer() == null)
+                continue;
+            kept.add(item);
+        }
+        return kept;
+    }
+
+    /** Коллекция колонок с полным составом: неизвестное имя — ошибка. Шаблон «ИмяКолонки» не решает. */
+    private static boolean closedColumnCollection(DynamicFeatureAccess access)
+    {
+        TypesComputer computer = typesComputer(access);
+        EObject source = access.getSource();
+        if (computer == null || !(source instanceof com._1c.g5.v8.dt.bsl.model.Expression expression))
+            return false;
+        COVER_BUSY.set(Boolean.TRUE);
+        try
+        {
+            boolean collection = false;
+            for (TypeItem item : computer.computeTypes(source, Environments.ALL))
+            {
+                String name = McoreUtil.getTypeName(item);
+                if ("ValueTableColumnCollection".equals(name) || "ValueTreeColumnCollection".equals(name)) //$NON-NLS-1$ //$NON-NLS-2$
+                    collection = true;
+            }
+            return collection && BslLiteralValues.columnSetComplete(expression);
+        }
+        catch (RuntimeException exception)
+        {
+            return false;
+        }
+        finally
+        {
+            COVER_BUSY.remove();
+        }
+    }
+
+    /** «ИмяКолонки» не член списка: ни у строки, ни у коллекции колонок. */
+    private static Object withoutColumnName(Object result)
+    {
+        if (!(result instanceof java.util.Collection<?> triples))
+            return result;
+        java.util.List<Object> output = new java.util.ArrayList<>();
+        boolean changed = false;
+        for (Object raw : triples)
+        {
+            if (!(raw instanceof org.eclipse.xtext.util.Triple<?, ?, ?> triple)
+                || !(triple.getThird() instanceof Type owner)
+                || !(triple.getSecond() instanceof java.util.Collection<?> existing))
+            {
+                output.add(raw);
+                continue;
+            }
+            String typeName = McoreUtil.getTypeName(owner);
+            if (!"ValueTableRow".equals(typeName) && !"ValueTreeRow".equals(typeName) //$NON-NLS-1$ //$NON-NLS-2$
+                && !"ValueTableColumnCollection".equals(typeName) && !"ValueTreeColumnCollection".equals(typeName)) //$NON-NLS-1$ //$NON-NLS-2$
+            {
+                output.add(raw);
+                continue;
+            }
+            java.util.List<Object> kept = new java.util.ArrayList<>();
+            boolean stripped = false;
+            for (Object item : existing)
+            {
+                if (item instanceof Property property && "ColumnName".equals(property.getName())) //$NON-NLS-1$
+                {
+                    stripped = true;
+                    continue;
+                }
+                kept.add(item);
+            }
+            if (!stripped)
+            {
+                output.add(raw);
+                continue;
+            }
+            changed = true;
+            output.add(org.eclipse.xtext.util.Tuples.create(triple.getFirst(), kept, owner));
+        }
+        return changed ? output : result;
     }
 
     /**
@@ -709,6 +896,9 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             if (types.stream().anyMatch(candidate -> candidate instanceof TypeItem type
                 && isExternalObjectType(McoreUtil.getTypeName(type))))
                 return null;
+            // Пустой индекс экспортных методов — ещё не «метода нет». Вердикт после подготовки модуля.
+            if (UnreadyCommonModule.hold(access, types))
+                return null;
 
             return formatUnknownMemberMessage(access, message, types);
         }
@@ -805,6 +995,18 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         return "MetadataObjectCollection".equals(name) || "MetadataObjectPropertyValueCollection".equals(name);
     }
 
+    /**
+     * Результат {@code ПолучитьМакет}. Неразрешённый прокси платформы не имеет контекста,
+     * и без этого список свойств считается неполным: опечатка свойства пропускается, опечатка метода — нет.
+     */
+    private static boolean fixedTemplateDocument(String name)
+    {
+        return "SpreadsheetDocument".equals(name) || "TextDocument".equals(name) || "BinaryData".equals(name) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            || "ActiveDocumentShell".equals(name) || "HTMLDocumentShell".equals(name) //$NON-NLS-1$ //$NON-NLS-2$
+            || "GeographicalSchema".equals(name) || "GraphicalSchema".equals(name) //$NON-NLS-1$ //$NON-NLS-2$
+            || "DataCompositionSchema".equals(name) || "DataCompositionAppearanceTemplate".equals(name); //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
     /** Общий признак неполноты свойств для обращения через точку и строковый индекс. */
     static boolean hasIncompletePropertyComposition(Type type, EObject context)
     {
@@ -812,7 +1014,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         boolean incomplete;
         if (name == null)
             incomplete = true;
-        else if (isClosedCollection(type) || BslLiteralValues.isStyleCollectionType(name) || "PictureLib".equals(name)) //$NON-NLS-1$
+        else if (isClosedCollection(type) || BslLiteralValues.isStyleCollectionType(name) || "PictureLib".equals(name) //$NON-NLS-1$
+            || fixedTemplateDocument(name))
             incomplete = false;
         else if (AbstractTypeMembers.ABSTRACT_TYPE.equals(name))
             incomplete = !AbstractTypeMembers.verified;
@@ -1068,6 +1271,9 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 && unknownTypes.contains("Undefined"); //$NON-NLS-1$
             if (undefined)
                 return name;
+            if (!flaggedIsMethodCall(access, parts, index) && columnCarrier(typeNames)
+                && columnParentClosed(parts, index))
+                return name + ".comfort-columns-closed"; //$NON-NLS-1$
             // Член найден, но EDT считает его неизвестным: isUnknownDFAPart принимает любое DerivedProperty без
             // source за заглушку имени, которую поиск создаёт для неизвестного элемента коллекции. Такое же свойство
             // без source объявляет и контекст формы (ПодчиненныеЭлементы группы). Объявленное в ContextDef — не
@@ -1146,6 +1352,34 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             return flagged instanceof com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess dynamic
                 && dynamic.eContainer() instanceof com._1c.g5.v8.dt.bsl.model.Invocation invocation
                 && invocation.getMethodAccess() == dynamic;
+        }
+
+        private static final ThreadLocal<com._1c.g5.v8.dt.bsl.model.Expression> CLOSED_PARENT = new ThreadLocal<>();
+
+        private static final ThreadLocal<Boolean> CLOSED_PARENT_RESULT = new ThreadLocal<>();
+
+        /** В наборе типов родителя есть строка или коллекция колонок таблицы значений. */
+        private static boolean columnCarrier(Object typeNames)
+        {
+            if (!(typeNames instanceof java.util.Collection<?> names))
+                return false;
+            return names.contains("ValueTableColumnCollection") || names.contains("ValueTreeColumnCollection") //$NON-NLS-1$ //$NON-NLS-2$
+                || names.contains("ValueTableRow") || names.contains("ValueTreeRow"); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+
+        /** Родитель члена — таблица с полным составом колонок. Тогда открытый тип его не прячет. */
+        private static boolean columnParentClosed(Object parts, Object index)
+        {
+            if (!(parts instanceof java.util.List<?> list) || !(index instanceof Integer position)
+                || position < 0 || position >= list.size()
+                || !(list.get(position) instanceof com._1c.g5.v8.dt.bsl.model.Expression parent))
+                return false;
+            if (parent == CLOSED_PARENT.get())
+                return Boolean.TRUE.equals(CLOSED_PARENT_RESULT.get());
+            boolean closed = BslLiteralValues.columnSetComplete(parent);
+            CLOSED_PARENT.set(parent);
+            CLOSED_PARENT_RESULT.set(closed);
+            return closed;
         }
 
         /**
@@ -1330,10 +1564,10 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         /** Свойства строки таблицы дописываются в список членов её коллекции колонок. */
         static Object rowColumnsOnCollection(Object result)
         {
+            result = withoutColumnName(result);
             if (!(result instanceof java.util.Collection<?> triples))
                 return result;
             java.util.List<Object> output = new java.util.ArrayList<>();
-            java.util.List<String> added = new java.util.ArrayList<>();
             boolean changed = false;
             for (Object raw : triples)
             {
@@ -1396,7 +1630,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                         if (template != null && template.getTypeContainer() != null)
                             member.setTypeContainer(EcoreUtil.copy(template.getTypeContainer()));
                         properties.add(member);
-                        added.add(property.getName());
                         grew = true;
                     }
                 }
@@ -1408,8 +1641,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 changed = true;
                 output.add(org.eclipse.xtext.util.Tuples.create(triple.getFirst(), properties, owner));
             }
-            if (changed)
-                Global.tempLog("column-members", String.join(",", added)); //$NON-NLS-1$ //$NON-NLS-2$
             return changed ? output : result;
         }
 
@@ -2162,5 +2393,409 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         mv.visitFieldInsn(Opcodes.GETFIELD, TARGET_INTERNAL, field, descriptor);
         mv.visitInsn(Opcodes.AASTORE);
     }
-}
 
+    /**
+     * Строка для уведомления в конце прогона: сколько общих модулей за время прогона
+     * были ещё не подготовлены. Пусто, если таких не было.
+     */
+    static String unpreparedCommonModuleSummary(long sinceMs)
+    {
+        return UnreadyCommonModule.summarySince(sinceMs);
+    }
+
+        /**
+         * Общий модуль, чей индекс экспортных методов ещё пуст. Проверка в этот момент
+         * считает закрытый набор членов пустым и пишет «метод не обнаружен» на каждый вызов.
+         * Ждать индекс в потоке проверки нельзя: она держит транзакцию чтения, а индекс пишется отдельно.
+         * Замечание не записывается. Ожидание — опрос с паузой до 30 с, не дольше 3 минут.
+         * Таймаут пишется в системный журнал с уровнем «ошибка», затем проверка завершается как есть.
+         */
+    private static final class UnreadyCommonModule
+    {
+        private static final String LOG = "module-context-wait"; //$NON-NLS-1$
+        private static final long LIMIT_MS = 3 * 60 * 1000L;
+        private static final int MAX_HOLDS = 2;
+        private static final Map<IProject, Pending> PENDING = new ConcurrentHashMap<>();
+        private static final Map<URI, Integer> ATTEMPTS = new ConcurrentHashMap<>();
+        private static final Set<String> REPORTED = ConcurrentHashMap.newKeySet();
+        /** Имя общего модуля → момент, когда проверка застала его неподготовленным. */
+        private static final Map<String, Long> SEEN = new ConcurrentHashMap<>();
+
+        private UnreadyCommonModule()
+        {
+        }
+
+        /** true — замечание писать нельзя, повторный прогон уже поставлен или будет поставлен. */
+        private static boolean hold(FeatureAccess access, java.util.List<?> types)
+        {
+            try
+            {
+            java.util.List<String> moduleNames = unpreparedModuleNames(types);
+            if (moduleNames.isEmpty())
+                return false;
+            Resource resource = access.eResource();
+            URI uri = resource == null ? null : resource.getURI();
+            if (uri != null && ATTEMPTS.getOrDefault(uri, 0) >= MAX_HOLDS)
+            {
+                Global.tempLog(LOG, "give up modules=" + moduleNames + " caller=" + uri); //$NON-NLS-1$ //$NON-NLS-2$
+                return false;
+            }
+            IProject project = projectOf(uri);
+            if (project == null || uri == null)
+            {
+                Global.tempLog(LOG, "hold without recheck modules=" + moduleNames + " uri=" + uri); //$NON-NLS-1$ //$NON-NLS-2$
+                return true;
+            }
+            Pending pending = null;
+            boolean added = false;
+            for (int attempt = 0; attempt < 4 && pending == null; attempt++)
+            {
+                Pending current = PENDING.computeIfAbsent(project, key -> new Pending());
+                boolean closed;
+                synchronized (current)
+                {
+                    closed = current.closed;
+                    if (!closed)
+                    {
+                        added = current.callers.add(uri);
+                        current.targets.addAll(moduleNames);
+                        if (current.started == 0)
+                            current.started = System.currentTimeMillis();
+                        pending = current;
+                    }
+                }
+                if (closed)
+                    PENDING.replace(project, current, new Pending());
+            }
+            if (pending == null)
+            {
+                Global.tempLog(LOG, "hold dropped modules=" + moduleNames + " caller=" + uri); //$NON-NLS-1$ //$NON-NLS-2$
+                return true;
+            }
+            if (added)
+                Global.tempLog(LOG, "hold modules=" + moduleNames + " caller=" + uri); //$NON-NLS-1$ //$NON-NLS-2$
+            ensureJob(project);
+            return true;
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                Global.tempLog(LOG, "hold failed " + failure); //$NON-NLS-1$
+                return false;
+            }
+        }
+
+        private static java.util.List<String> unpreparedModuleNames(java.util.List<?> types)
+        {
+            java.util.List<String> names = new ArrayList<>();
+            for (Object candidate : types)
+            {
+                if (!(candidate instanceof Type type) || type.eIsProxy())
+                    continue;
+                String name = McoreUtil.getTypeName(type);
+                if (name == null || !name.regionMatches(true, 0, "CommonModule.", 0, "CommonModule.".length())) //$NON-NLS-1$ //$NON-NLS-2$
+                    continue;
+                String reason = unpreparedReason(type);
+                if (reason == null)
+                    continue;
+                String moduleName = name.substring("CommonModule.".length()); //$NON-NLS-1$
+                SEEN.put(moduleName, Long.valueOf(System.currentTimeMillis()));
+                if (REPORTED.add(moduleName))
+                    Global.tempLog(LOG, "unprepared module=" + moduleName + " reason=" + reason); //$NON-NLS-1$ //$NON-NLS-2$
+                names.add(moduleName);
+            }
+            return names;
+        }
+
+        /** null — контекст уже можно читать; иначе почему индекс ещё не готов. */
+        private static String unpreparedReason(Type type)
+        {
+            ContextDef context = type.getContextDef();
+            if (context == null || context.eIsProxy())
+                return "no context"; //$NON-NLS-1$
+            if (context instanceof RefContextDelegatingContextDef delegating)
+            {
+                String empty = null;
+                boolean any = false;
+                for (ContextDef ref : delegating.getRefContextDefs())
+                {
+                    any = true;
+                    String reason = defReason(ref);
+                    if (reason == null)
+                        return null;
+                    empty = reason;
+                }
+                return any ? empty : "no ref context"; //$NON-NLS-1$
+            }
+            return defReason(context);
+        }
+
+        private static String defReason(ContextDef context)
+        {
+            if (context == null || context.eIsProxy())
+                return "context proxy"; //$NON-NLS-1$
+            if (context.eContainer() instanceof ModuleContextDefIndex index)
+                return indexReason(index);
+            if (context.getMethods().isEmpty() && context.getProperties().isEmpty())
+                return "context empty"; //$NON-NLS-1$
+            return null;
+        }
+
+        /** null, если в индексе уже есть члены или у загруженного модуля нет экспортных методов. */
+        private static String indexReason(ModuleContextDefIndex index)
+        {
+            if (index.eIsProxy())
+                return "index proxy"; //$NON-NLS-1$
+            if (!index.getMethods().isEmpty() || !index.getProperties().isEmpty())
+                return null;
+            if (!(index.getContextDef() instanceof BslContextDef bsl) || bsl.getModuleUri() == null)
+                return "export index empty"; //$NON-NLS-1$
+            ResourceSet set = index.eResource() == null ? null : index.eResource().getResourceSet();
+            Resource loaded = set == null ? null : set.getResource(bsl.getModuleUri(), false);
+            if (!(loaded instanceof XtextResource xtext) || xtext.getContents().isEmpty()
+                || !(xtext.getContents().get(0) instanceof Module module))
+                return "module not loaded"; //$NON-NLS-1$
+            for (var method : module.allMethods())
+            {
+                if (method.isExport())
+                    return "export index empty"; //$NON-NLS-1$
+            }
+            return null;
+        }
+
+        private static IProject projectOf(URI uri)
+        {
+            if (uri == null || !uri.isPlatformResource() || uri.segmentCount() < 1)
+                return null;
+            return ResourcesPlugin.getWorkspace().getRoot().getProject(uri.segment(1));
+        }
+
+        private static void ensureJob(IProject project)
+        {
+            Pending pending = PENDING.get(project);
+            if (pending == null)
+                return;
+            synchronized (pending)
+            {
+                if (pending.closed || pending.job != null)
+                    return;
+                pending.job = newJob(project);
+                pending.job.schedule(2_000L);
+            }
+        }
+
+        private static void reschedule(IProject project, int delaySeconds)
+        {
+            Pending pending = PENDING.get(project);
+            if (pending == null)
+                return;
+            synchronized (pending)
+            {
+                if (pending.closed)
+                    return;
+                pending.job = newJob(project);
+                pending.job.schedule(delaySeconds * 1000L);
+            }
+        }
+
+        private static Job newJob(IProject project)
+        {
+            Job job = Job.create("Комфорт: контекст общего модуля", monitor -> { //$NON-NLS-1$
+                tick(project);
+                return Status.OK_STATUS;
+            });
+            job.setSystem(true);
+            return job;
+        }
+
+        private static void tick(IProject project)
+        {
+            Pending pending = PENDING.get(project);
+            if (pending == null)
+                return;
+            Set<String> targets;
+            Set<URI> callers;
+            long started;
+            int polls;
+            synchronized (pending)
+            {
+                targets = Set.copyOf(pending.targets);
+                callers = Set.copyOf(pending.callers);
+                started = pending.started;
+                polls = pending.polls;
+            }
+            boolean ready = true;
+            for (String name : targets)
+            {
+                if (stillUnprepared(project, name))
+                {
+                    ready = false;
+                    break;
+                }
+            }
+            boolean expired = System.currentTimeMillis() - started > LIMIT_MS;
+            Global.tempLog(LOG, "tick ready=" + ready + " expired=" + expired //$NON-NLS-1$ //$NON-NLS-2$
+                + " polls=" + polls + " modules=" + targets + " callers=" + callers.size()); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            if (!ready && !expired)
+            {
+                synchronized (pending)
+                {
+                    pending.polls = polls + 1;
+                }
+                reschedule(project, Math.min(30, 2 + polls * 3));
+                return;
+            }
+            boolean grown;
+            synchronized (pending)
+            {
+                grown = pending.closed || pending.targets.size() != targets.size()
+                    || pending.callers.size() != callers.size();
+                if (!grown)
+                {
+                    pending.closed = true;
+                    callers = Set.copyOf(pending.callers);
+                    PENDING.remove(project, pending);
+                }
+            }
+            if (grown)
+            {
+                if (pending.closed)
+                    return;
+                Global.tempLog(LOG, "tick deferred: set grew modules=" + pending.targets.size() //$NON-NLS-1$
+                    + " callers=" + pending.callers.size()); //$NON-NLS-1$
+                reschedule(project, 2);
+                return;
+            }
+            if (!ready)
+                logTimeout(targets);
+            for (URI caller : callers)
+            {
+                if (ready)
+                    ATTEMPTS.remove(caller);
+                else
+                    ATTEMPTS.merge(caller, 1, Integer::sum);
+            }
+            try
+            {
+                IBslDeepAnalisysService service = Global.getOsgiService(IBslDeepAnalisysService.class);
+                if (service == null)
+                {
+                    Global.tempLog(LOG, "recheck skipped: no deep analysis service"); //$NON-NLS-1$
+                    return;
+                }
+                service.scheduleDeepAnalisys(project, callers);
+                Global.tempLog(LOG, "recheck scheduled callers=" + callers.size() + " ready=" + ready); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                Global.tempLog(LOG, "recheck failed " + failure); //$NON-NLS-1$
+            }
+        }
+
+        /** Пусто, если с {@code sinceMs} ни один общий модуль не застали неподготовленным. */
+        private static String summarySince(long sinceMs)
+        {
+            int count = 0;
+            for (Long seen : SEEN.values())
+            {
+                if (seen.longValue() >= sinceMs)
+                    count++;
+            }
+            return count == 0 ? "" : "\nНе подготовлено общих модулей: " + count; //$NON-NLS-1$ //$NON-NLS-2$
+        }
+
+        /** Таймаут трёх минут: модуль так и не подготовлен. В системный журнал — уровень «ошибка». */
+        private static void logTimeout(Set<String> modules)
+        {
+            String message = "Таймаут подготовки общего модуля (3 мин): " + String.join(", ", modules); //$NON-NLS-1$ //$NON-NLS-2$
+            Global.tempLog(LOG, "timeout " + message); //$NON-NLS-1$
+            try
+            {
+                Bundle bundle = FrameworkUtil.getBundle(DynamicFeatureAccessComputerHook.class);
+                if (bundle == null)
+                    return;
+                Platform.getLog(bundle).log(new Status(IStatus.ERROR, bundle.getSymbolicName(), message));
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                Global.tempLog(LOG, "platform log failed " + failure); //$NON-NLS-1$
+            }
+        }
+
+        /** Вне транзакции проверки: здесь загрузка модуля не упирается в её блокировку чтения. */
+        private static boolean stillUnprepared(IProject project, String moduleName)
+        {
+            try
+            {
+                var projects = (IV8ProjectManager)Global.getServiceByClass(IV8ProjectManager.class);
+                IV8Project v8 = projects == null ? null : projects.getProject(project);
+                Configuration configuration = v8 instanceof IConfigurationAware aware ? aware.getConfiguration() : null;
+                if (configuration == null)
+                    return true;
+                CommonModule common = null;
+                for (CommonModule candidate : configuration.getCommonModules())
+                {
+                    if (moduleName.equalsIgnoreCase(candidate.getName()))
+                    {
+                        common = candidate;
+                        break;
+                    }
+                }
+                if (common == null)
+                    return false;
+                Module module = common.getModule();
+                if (module == null || module.eIsProxy())
+                    return true;
+                boolean exports = false;
+                for (var method : module.allMethods())
+                {
+                    if (method.isExport())
+                    {
+                        exports = true;
+                        break;
+                    }
+                }
+                if (!exports)
+                    return false;
+                return indexEmpty(project, module);
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                Global.tempLog(LOG, "probe fail module=" + moduleName + " " + failure); //$NON-NLS-1$ //$NON-NLS-2$
+                return true;
+            }
+        }
+
+        private static boolean indexEmpty(IProject project, Module module)
+        {
+            Resource resource = module.eResource();
+            URI uri = resource == null ? null : resource.getURI();
+            if (uri == null)
+                return true;
+            INamingService naming = Global.getOsgiService(INamingService.class);
+            IBmModelManager models = Global.getOsgiService(IBmModelManager.class);
+            if (naming == null || models == null)
+                return true;
+            String fqn = naming.getDependentObjectFqnAsString(uri, BslIndexPackage.Literals.MODULE_CONTEXT_DEF_INDEX);
+            if (fqn == null || fqn.isEmpty())
+                return true;
+            Boolean empty = models.executeReadOnlyTask(project, transaction ->
+            {
+                Object found = transaction.getTopObjectByFqn(fqn);
+                if (!(found instanceof ModuleContextDefIndex index))
+                    return Boolean.TRUE;
+                return index.getMethods().isEmpty() && index.getProperties().isEmpty();
+            });
+            return empty == null || empty.booleanValue();
+        }
+
+        private static final class Pending
+        {
+            private final Set<URI> callers = ConcurrentHashMap.newKeySet();
+            private final Set<String> targets = ConcurrentHashMap.newKeySet();
+            private long started;
+            private int polls;
+            private Job job;
+            private boolean closed;
+        }
+    }
+}
