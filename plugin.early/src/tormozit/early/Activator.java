@@ -8654,6 +8654,8 @@ public final class Activator
         private static final String BINARY = "tormozit.expression.plusTypes"; //$NON-NLS-1$
         private static final String ATTRIBUTE_ACCESS = "tormozit.formAttribute.accessTypes"; //$NON-NLS-1$
         private static final String INDEX_ACCESS = "tormozit.indexAccess.types"; //$NON-NLS-1$
+        /** Журнал состава таблиц в возврате экспортного метода. Расчёт не меняет. */
+        private static final String EXPORTED = "tormozit.export.methodTypes"; //$NON-NLS-1$
         private final BundleContext context;
 
         private TypeComputationWeaving(BundleContext context)
@@ -8667,6 +8669,7 @@ public final class Activator
             System.getProperties().putIfAbsent(BINARY, (Function<Object[], Object>) args -> args[0]);
             System.getProperties().putIfAbsent(ATTRIBUTE_ACCESS, (Function<Object[], Object>) args -> args[0]);
             System.getProperties().putIfAbsent(INDEX_ACCESS, (Function<Object[], Object>) args -> args[0]);
+            System.getProperties().putIfAbsent(EXPORTED, (Function<Object[], Object>) args -> args[0]);
             System.getProperties().putIfAbsent(TABULAR_UNLOAD, (Function<Object[], Object>) args -> args[0]);
             context.registerService(WeavingHook.class, new TypeComputationWeaving(context), null);
             System.getProperties().put(STATUS, Boolean.TRUE);
@@ -8740,6 +8743,7 @@ public final class Activator
             AtomicBoolean binary = new AtomicBoolean();
             AtomicBoolean attributeAccess = new AtomicBoolean();
             AtomicBoolean indexAccess = new AtomicBoolean();
+            AtomicBoolean exported = new AtomicBoolean();
             AtomicBoolean tabularUnload = new AtomicBoolean();
             reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
             {
@@ -8784,6 +8788,12 @@ public final class Activator
                     {
                         callback = INDEX_ACCESS;
                         indexAccess.set(true);
+                    }
+                    else if (COMPUTER.equals(className) && "_compute".equals(name) //$NON-NLS-1$
+                        && "(Lcom/_1c/g5/v8/dt/mcore/Method;Lcom/_1c/g5/v8/dt/mcore/util/Environments;)Ljava/util/List;".equals(descriptor)) //$NON-NLS-1$
+                    {
+                        callback = EXPORTED;
+                        exported.set(true);
                     }
                     else
                         return mv;
@@ -8845,7 +8855,8 @@ public final class Activator
                 }
             }, 0);
             return tabularUnload.get() || property.get()
-                && (!COMPUTER.equals(className) || binary.get() && attributeAccess.get() && indexAccess.get())
+                && (!COMPUTER.equals(className) || binary.get() && attributeAccess.get() && indexAccess.get()
+                    && exported.get())
                 ? writer.toByteArray() : null;
         }
     }

@@ -4522,6 +4522,21 @@ public final class BslStructureInsertCommentTypes
         return null;
     }
 
+    /** Все методы модуля: вложения переменной модуля читаются независимо от директивы. */
+    private static List<Method> moduleMethods(Variable variable)
+    {
+        Module module = EcoreUtil2.getContainerOfType(variable, Module.class);
+        if (module == null)
+            return List.of();
+        List<Method> methods = new ArrayList<>();
+        for (Method candidate : module.allMethods())
+        {
+            BslNodeLookup.checkCanceled();
+            methods.add(candidate);
+        }
+        return methods;
+    }
+
     private static final BslSourceModelCache MODULE_ASSIGNMENTS = new BslSourceModelCache();
     private static final ThreadLocal<Set<EObject>> MODULE_MEMBER_VISITING =
         ThreadLocal.withInitial(() -> java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()));
@@ -6211,11 +6226,20 @@ public final class BslStructureInsertCommentTypes
                 if (moduleVariable)
                 {
                     List<TypeItem> nativeBasis = variableNative(variable, offset, environments, provided);
-                    if (provided != null)
+                    if (provided != null || assignment == null)
                         nativeBasis = moduleVariableAssignmentTypes(nativeBasis, variable, offset, environments);
-                    // У переменной модуля расчёт EDT может читать состояние вне текущего метода.
-                    // Вставки связываем с присваиванием коллекции только внутри этого метода.
-                    if (assignment == null || !plan.changes.containsKey(variable))
+                    // Присваивание в этом методе задаёт тип само. Без него переменная модуля
+                    // несёт вложения из других методов, без отбора по директиве.
+                    if (assignment == null)
+                    {
+                        if (nativeBasis.stream().anyMatch(type -> "Array".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
+                            nativeBasis = ArrayElementTypes.infer(nativeBasis, variable, offset, environments);
+                        nativeBasis = CollectionValueTypes.infer(nativeBasis, variable, offset, environments);
+                        List<TypeItem> result = List.copyOf(nativeBasis);
+                        variables.put(key, result);
+                        return result;
+                    }
+                    if (!plan.changes.containsKey(variable))
                         return nativeBasis;
                     List<TypeItem> assigned = expression(assignment.value, environments, null).stream()
                         .filter(CollectionValueTypes::supports).toList();
@@ -6574,7 +6598,8 @@ public final class BslStructureInsertCommentTypes
             try
             {
                 // Состояние возврата уже записано системой типов: боковой комментарий
-                // единственного «Возврат» или знак % в секции «Возвращаемое значение».
+                // единственного «Возврат», секция «Возвращаемое значение» при опции
+                // замещения или знак % в этой секции.
                 // Повторный обход выражения дописывал тип вызываемого метода поверх.
                 List<TypeItem> nativeResult = nativeTypes(function, environments, null);
                 if (BslDocCommentComputedTypes.returnCommentReplaces(function) && !nativeResult.isEmpty())
@@ -6973,32 +6998,47 @@ public final class BslStructureInsertCommentTypes
                         continue;
                     }
                     boolean map = "Map".equals(name); //$NON-NLS-1$
-                    int from = plan.assignments.getOrDefault(variable, List.of()).stream()
-                        .filter(position -> position <= offset).mapToInt(Integer::intValue).max().orElse(0);
+                    // В читающем методе нет присваивания — коллекцию заполняют другие методы.
+                    boolean crossMethods = moduleVariable && plan.assignments.getOrDefault(variable, List.of()).stream()
+                        .noneMatch(position -> position <= offset);
+                    List<Method> contributors = crossMethods
+                        ? moduleMethods(variable) : List.of(method);
                     List<TypeItem> keys = new ArrayList<>();
                     List<TypeItem> values = new ArrayList<>();
-                    int count = 0;
-                    for (Addition addition : plan.additions.getOrDefault(variable, List.of()))
+                    for (Method contributor : contributors)
                     {
-                        if (addition.start < from || addition.end > offset || addition.keyed != map
-                            || !addition.environments.containsAny(environments))
-                            continue;
-                        if (++count > 2)
-                            break;
-                        if (map && addition.key != null)
-                            for (TypeItem key : computer.computeTypes(addition.key, environments))
-                                ArrayElementTypes.addElement(keys, key);
-                        if (addition.value != null)
+                        BslNodeLookup.checkCanceled();
+                        Plan source = contributor == method ? plan : Plan.of(contributor);
+                        boolean sameMethod = contributor == method;
+                        int window = sameMethod ? offset : Integer.MAX_VALUE;
+                        int from = source.assignments.getOrDefault(variable, List.of()).stream()
+                            .filter(position -> position <= window).mapToInt(Integer::intValue).max().orElse(0);
+                        int count = 0;
+                        for (Addition addition : source.additions.getOrDefault(variable, List.of()))
                         {
-                            InteractiveTypes interactive = INTERACTIVE_TYPES.get();
-                            boolean expanded = interactive != null && interactive.nativeRead == 0;
-                            // Значение вставки — зависимость типа коллекции. Оно может быть
-                            // вне выражения, для которого открыт список членов.
-                            List<TypeItem> addedTypes = expanded
-                                ? interactive.expression(addition.value, environments, null)
-                                : computer.computeTypes(addition.value, environments);
-                            for (TypeItem value : addedTypes)
-                                ArrayElementTypes.addElement(values, value);
+                            // Чужой метод не отсекаем по директиве: вложение переносится как есть.
+                            if (addition.start < from || addition.end > window || addition.keyed != map
+                                || sameMethod && !addition.environments.containsAny(environments))
+                                continue;
+                            if (++count > 2)
+                                break;
+                            Environments written = sameMethod || addition.environments == null
+                                ? environments : addition.environments;
+                            if (map && addition.key != null)
+                                for (TypeItem key : computer.computeTypes(addition.key, written))
+                                    ArrayElementTypes.addElement(keys, key);
+                            if (addition.value != null)
+                            {
+                                InteractiveTypes interactive = INTERACTIVE_TYPES.get();
+                                boolean expanded = interactive != null && interactive.nativeRead == 0;
+                                // Значение вставки — зависимость типа коллекции. Оно может быть
+                                // вне выражения, для которого открыт список членов.
+                                List<TypeItem> addedTypes = expanded
+                                    ? interactive.expression(addition.value, written, null)
+                                    : computer.computeTypes(addition.value, written);
+                                for (TypeItem value : addedTypes)
+                                    ArrayElementTypes.addElement(values, value);
+                            }
                         }
                     }
                     result.add(keys.isEmpty() && values.isEmpty() ? item
@@ -7364,33 +7404,48 @@ public final class BslStructureInsertCommentTypes
                 return types;
             try
             {
-                Method method = EcoreUtil2.getContainerOfType(variable, Method.class);
-                if (method == null && variable.eResource() != null && !variable.eResource().getContents().isEmpty()
-                    && variable.eResource().getContents().get(0) instanceof Module module)
-                    for (Method candidate : module.allMethods())
-                    {
-                        ICompositeNode node = NodeModelUtils.findActualNodeFor(candidate);
-                        if (node != null && offset >= node.getOffset() && offset <= node.getEndOffset())
-                        {
-                            method = candidate;
-                            break;
-                        }
-                    }
-                if (method == null || !(variable.eResource() instanceof XtextResource resource))
+                Method owner = EcoreUtil2.getContainerOfType(variable, Method.class);
+                boolean moduleVariable = owner == null;
+                Method method = moduleVariable ? moduleVariableMethodAt(variable, offset) : owner;
+                if (!(variable.eResource() instanceof XtextResource resource))
                     return types;
-                Plan plan = Plan.of(method);
-                List<Addition> additions = plan.additions.getOrDefault(variable, List.of());
-                if (additions.isEmpty())
+                if (method == null && !moduleVariable)
                     return types;
+                // В читающем методе нет присваивания — массив заполняют другие методы.
+                boolean crossMethods = moduleVariable && (method == null
+                    || Plan.of(method).assignments.getOrDefault(variable, List.of()).stream()
+                        .noneMatch(position -> position <= offset));
+                List<Method> contributors = crossMethods
+                    ? moduleMethods(variable)
+                    : List.of(method);
                 var services = resource.getResourceServiceProvider();
                 TypesComputer computer = services.get(TypesComputer.class);
                 InteractiveTypes interactive = INTERACTIVE_TYPES.get();
                 boolean expanded = interactive != null && interactive.nativeRead == 0;
                 // Аргумент вставки — зависимость типа массива, даже если он вне получателя перед точкой.
-                List<TypeItem> elements = collect(types, additions, plan.assignments.getOrDefault(variable, List.of()),
-                    offset, environments, (expression, envs) -> expanded
-                        ? interactive.expression(expression, envs, null) : computer.computeTypes(expression, envs));
-                if (elements.isEmpty())
+                var readValue = (java.util.function.BiFunction<Expression, Environments, List<TypeItem>>)(expression, envs) ->
+                    expanded ? interactive.expression(expression, envs, null) : computer.computeTypes(expression, envs);
+                List<TypeItem> elements = new ArrayList<>();
+                for (TypeItem item : types)
+                    if (item instanceof Type type && "Array".equals(McoreUtil.getTypeName(type)) //$NON-NLS-1$
+                        && type.getCollectionElementTypes() != null)
+                        for (TypeItem element : type.getCollectionElementTypes().allTypes())
+                            if (!"Arbitrary".equals(McoreUtil.getTypeName(element))) //$NON-NLS-1$
+                                addElement(elements, element);
+                boolean anyAddition = false;
+                for (Method contributor : contributors)
+                {
+                    BslNodeLookup.checkCanceled();
+                    Plan plan = Plan.of(contributor);
+                    List<Addition> additions = plan.additions.getOrDefault(variable, List.of());
+                    if (additions.isEmpty())
+                        continue;
+                    anyAddition = true;
+                    appendCollected(elements, additions, plan.assignments.getOrDefault(variable, List.of()),
+                        contributor == method ? offset : Integer.MAX_VALUE, contributor == method, environments,
+                        readValue);
+                }
+                if (!anyAddition || elements.isEmpty())
                     return types;
                 var versions = services.get(com._1c.g5.v8.dt.platform.version.IRuntimeVersionSupport.class);
                 var version = versions.getRuntimeVersionOrDefault(variable, com._1c.g5.v8.dt.platform.version.Version.LATEST);
@@ -7420,33 +7475,29 @@ public final class BslStructureInsertCommentTypes
             }
         }
 
-        private static List<TypeItem> collect(List<TypeItem> original, List<Addition> additions,
-            List<Integer> assignments, int offset, Environments environments,
+        private static void appendCollected(List<TypeItem> elements, List<Addition> additions,
+            List<Integer> assignments, int window, boolean sameMethod, Environments environments,
             java.util.function.BiFunction<Expression, Environments, List<TypeItem>> computer)
         {
             int from = 0;
             for (int assignment : assignments)
-                if (assignment <= offset)
+                if (assignment <= window)
                     from = Math.max(from, assignment);
-            List<TypeItem> elements = new ArrayList<>();
-            for (TypeItem item : original)
-                if (item instanceof Type type && "Array".equals(McoreUtil.getTypeName(type)) //$NON-NLS-1$
-                    && type.getCollectionElementTypes() != null)
-                    for (TypeItem element : type.getCollectionElementTypes().allTypes())
-                        if (!"Arbitrary".equals(McoreUtil.getTypeName(element))) //$NON-NLS-1$
-                            addElement(elements, element);
             int count = 0;
             for (Addition addition : additions)
             {
-                if (addition.start < from || addition.end > offset || !addition.environments.containsAny(environments))
+                // Чужой метод не отсекаем по директиве: вложение переносится как есть.
+                if (addition.start < from || addition.end > window
+                    || sameMethod && !addition.environments.containsAny(environments))
                     continue;
                 if (++count > 2)
                     break;
-                List<TypeItem> inferred = computer.apply(addition.value, environments);
+                Environments written = sameMethod || addition.environments == null
+                    ? environments : addition.environments;
+                List<TypeItem> inferred = computer.apply(addition.value, written);
                 for (TypeItem element : inferred)
                     addElement(elements, element);
             }
-            return elements;
         }
 
         private static void addElement(List<TypeItem> elements, TypeItem item)

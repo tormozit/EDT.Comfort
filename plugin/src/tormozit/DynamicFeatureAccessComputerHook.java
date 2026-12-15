@@ -1327,6 +1327,92 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             return merge(result, self, false);
         }
 
+        /** Свойства строки таблицы дописываются в список членов её коллекции колонок. */
+        static Object rowColumnsOnCollection(Object result)
+        {
+            if (!(result instanceof java.util.Collection<?> triples))
+                return result;
+            java.util.List<Object> output = new java.util.ArrayList<>();
+            java.util.List<String> added = new java.util.ArrayList<>();
+            boolean changed = false;
+            for (Object raw : triples)
+            {
+                if (!(raw instanceof Triple<?, ?, ?> triple) || !(triple.getThird() instanceof Type owner)
+                    || !(triple.getSecond() instanceof java.util.Collection<?> existing))
+                {
+                    output.add(raw);
+                    continue;
+                }
+                String typeName = McoreUtil.getTypeName(owner);
+                if (!"ValueTableColumnCollection".equals(typeName) && !"ValueTreeColumnCollection".equals(typeName)) //$NON-NLS-1$ //$NON-NLS-2$
+                {
+                    output.add(raw);
+                    continue;
+                }
+                Type table = org.eclipse.xtext.EcoreUtil2.getContainerOfType(owner, Type.class);
+                String tableName = table == null ? null : McoreUtil.getTypeName(table);
+                if (!"ValueTable".equals(tableName) && !"ValueTree".equals(tableName)) //$NON-NLS-1$ //$NON-NLS-2$
+                {
+                    output.add(raw);
+                    continue;
+                }
+                com._1c.g5.v8.dt.mcore.TypeContainer rows = "ValueTree".equals(tableName) //$NON-NLS-1$
+                    ? com._1c.g5.v8.dt.bsl.typesystem.ValueTreeDynamicContextDefProvider
+                        .getValueTreeCollectionElementType(table)
+                    : table.getCollectionElementTypes();
+                if (rows == null)
+                {
+                    output.add(raw);
+                    continue;
+                }
+                java.util.List<Property> properties = new java.util.ArrayList<>();
+                java.util.Set<String> present = new java.util.HashSet<>();
+                Property template = null;
+                for (Object item : existing)
+                    if (item instanceof Property property)
+                    {
+                        properties.add(property);
+                        if (template == null && property.getTypeContainer() != null)
+                            template = property;
+                        if (property.getName() != null)
+                            present.add(property.getName().toLowerCase(java.util.Locale.ROOT));
+                    }
+                boolean grew = false;
+                for (TypeItem rowItem : rows.allTypes())
+                {
+                    EObject resolved = rowItem != null && rowItem.eIsProxy() ? EcoreUtil.resolve(rowItem, table) : rowItem;
+                    if (!(resolved instanceof Type row) || row.eIsProxy() || row.getContextDef() == null)
+                        continue;
+                    for (Property property : row.getContextDef().getProperties())
+                    {
+                        if (property.getName() == null || "ColumnName".equals(property.getName()) //$NON-NLS-1$
+                            || !present.add(property.getName().toLowerCase(java.util.Locale.ROOT)))
+                            continue;
+                        com._1c.g5.v8.dt.mcore.DerivedProperty member = com._1c.g5.v8.dt.mcore.McoreFactory.eINSTANCE
+                            .createDerivedProperty();
+                        member.setName(property.getName());
+                        member.setNameRu(property.getNameRu() == null ? property.getName() : property.getNameRu());
+                        member.setReadable(true);
+                        if (template != null && template.getTypeContainer() != null)
+                            member.setTypeContainer(EcoreUtil.copy(template.getTypeContainer()));
+                        properties.add(member);
+                        added.add(property.getName());
+                        grew = true;
+                    }
+                }
+                if (!grew)
+                {
+                    output.add(raw);
+                    continue;
+                }
+                changed = true;
+                output.add(org.eclipse.xtext.util.Tuples.create(triple.getFirst(), properties, owner));
+            }
+            if (changed)
+                Global.tempLog("column-members", String.join(",", added)); //$NON-NLS-1$ //$NON-NLS-2$
+            return changed ? output : result;
+        }
+
         /**
          * Результат {@code getAllMethodAndProperties}: тройки {@code {методы, свойства, тип}}. Члены абстрактного
          * типа, объявленные в типах-наследниках, переносятся в тройки этих наследников — подпись «~ Владелец» в
@@ -1336,6 +1422,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         @SuppressWarnings("unchecked")
         static Object byOwner(Object result)
         {
+            result = rowColumnsOnCollection(result);
             if (!(result instanceof java.util.Collection<?> triples))
                 return result;
             try

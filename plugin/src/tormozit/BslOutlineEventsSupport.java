@@ -1,5 +1,6 @@
 package tormozit;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
@@ -11,6 +12,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
+import org.eclipse.jface.action.Action;
+import org.eclipse.jface.action.ActionContributionItem;
+import org.eclipse.jface.action.IContributionItem;
+import org.eclipse.jface.action.IMenuManager;
+import org.eclipse.jface.action.MenuManager;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.handly.model.ISourceElementInfo;
 import org.eclipse.core.resources.IProject;
@@ -37,6 +43,7 @@ import org.eclipse.swt.widgets.Control;
 import org.eclipse.swt.widgets.Display;
 import org.eclipse.swt.widgets.Event;
 import org.eclipse.swt.widgets.Listener;
+import org.eclipse.swt.widgets.Menu;
 import org.eclipse.swt.widgets.Tree;
 import org.eclipse.swt.graphics.Image;
 import org.eclipse.ui.IPartListener2;
@@ -84,6 +91,9 @@ public final class BslOutlineEventsSupport
 {
     private static final String TAG = "BslOutlineEvents"; //$NON-NLS-1$
     private static final String CREATE_HANDLER_KEY = "tormozit.bslOutlineCreateHandler"; //$NON-NLS-1$
+    private static final String CREATE_MENU_KEY = "tormozit.bslOutlineCreateMenu"; //$NON-NLS-1$
+    private static final String CREATE_ACTION_ID = "tormozit.comfort.createEventHandler"; //$NON-NLS-1$
+    private static final String STOCK_CREATE_ACTION = "BslOutlineCreateEventHandlerAction"; //$NON-NLS-1$
     private static final String KEY_FILTER_KEY = "tormozit.bslOutlineKeyFilter"; //$NON-NLS-1$
     private static final String BSL_QUICK_OUTLINE_POPUP =
             "com._1c.g5.v8.dt.bsl.ui.outline.BslQuickOutlinePopup"; //$NON-NLS-1$
@@ -208,8 +218,191 @@ public final class BslOutlineEventsSupport
             return false;
         TreeViewer viewer = (TreeViewer) viewerObj;
         installEventHandlerActivation(viewer, outlinePage, null);
+        installCreateHandlerMenuOverride(viewer, outlinePage);
         installOutlinePageSubscriptionTreeLabels(viewer, outlinePage);
         return true;
+    }
+
+    /**
+     * Пункт схемы «Создать обработчик события» — штатный {@code BslOutlineCreateEventHandlerAction}.
+     * Двойной клик его не вызывает, поэтому подмена только {@code createEventHandler} до меню не доходит.
+     */
+    private static void installCreateHandlerMenuOverride(TreeViewer viewer, Object outlinePage)
+    {
+        Tree tree = viewer.getTree();
+        if (tree == null || tree.isDisposed() || Boolean.TRUE.equals(tree.getData(CREATE_MENU_KEY)))
+            return;
+        tree.setData(CREATE_MENU_KEY, Boolean.TRUE);
+        tree.addListener(SWT.MenuDetect, event -> replaceCreateHandlerInMenu(viewer, outlinePage));
+        replaceCreateHandlerInMenu(viewer, outlinePage);
+    }
+
+    private static void replaceCreateHandlerInMenu(TreeViewer viewer, Object outlinePage)
+    {
+        Tree tree = viewer.getTree();
+        if (tree == null || tree.isDisposed())
+            return;
+        Menu menu = tree.getMenu();
+        if (menu == null || menu.isDisposed())
+            return;
+        Object data = menu.getData(MenuManager.MANAGER_KEY);
+        if (!(data instanceof MenuManager manager))
+            return;
+        if (!Boolean.TRUE.equals(menu.getData(CREATE_MENU_KEY)))
+        {
+            menu.setData(CREATE_MENU_KEY, Boolean.TRUE);
+            manager.addMenuListener(mgr -> swapCreateEventHandlerAction(mgr, viewer, outlinePage));
+        }
+        BslXtextEditor editor = IrMethodListHandler.resolveBslEditor(outlinePage);
+        if (editor != null && editor.getDocument() instanceof IXtextDocument document)
+            ensureSharedInsertPosition(document);
+    }
+
+    private static void swapCreateEventHandlerAction(IMenuManager manager, TreeViewer viewer, Object outlinePage)
+    {
+        for (IContributionItem item : manager.getItems())
+        {
+            if (item instanceof IMenuManager sub)
+            {
+                swapCreateEventHandlerAction(sub, viewer, outlinePage);
+                continue;
+            }
+            if (!(item instanceof ActionContributionItem contribution))
+                continue;
+            Action stock = contribution.getAction() instanceof Action action ? action : null;
+            if (stock == null || !stock.getClass().getName().contains(STOCK_CREATE_ACTION))
+                continue;
+            boolean enabled = stock.isEnabled();
+            String text = stock.getText();
+            manager.remove(contribution);
+            if (manager.find(CREATE_ACTION_ID) != null)
+                continue;
+            Action ours = new Action(text)
+            {
+                @Override
+                public void run()
+                {
+                    Object element = viewer.getStructuredSelection().getFirstElement();
+                    String eventName = resolveOutlineEventName(element);
+                    BslXtextEditor editor = IrMethodListHandler.resolveBslEditor(outlinePage);
+                    try
+                    {
+                        createEventHandlerDirect(editor, element, viewer, outlinePage, eventName);
+                    }
+                    catch (Exception e)
+                    {
+                        Global.logError(TAG, "create event handler", e); //$NON-NLS-1$
+                    }
+                }
+            };
+            ours.setId(CREATE_ACTION_ID);
+            ours.setEnabled(enabled);
+            manager.add(ours);
+        }
+    }
+
+    /**
+     * Оба мастера берут смещение из одной службы областей. Если оно раньше конца {@code Перем},
+     * подменяем ответ службы — и «Создать обработчик события», и «Добавить обработчик события».
+     */
+    static void ensureSharedInsertPosition(IXtextDocument document)
+    {
+        if (document == null)
+            return;
+        try
+        {
+            IResourceServiceProvider rsp = IResourceServiceProvider.Registry.INSTANCE
+                    .getResourceServiceProvider(document.getResourceURI());
+            if (rsp == null)
+                return;
+            Object provider = rsp.get(BslModuleRegionsInfoServiceProvider.class);
+            if (provider == null)
+            {
+                Global.tempLog("event-handler-insert", "regions provider null"); //$NON-NLS-1$ //$NON-NLS-2$
+                return;
+            }
+            Field field = null;
+            for (Class<?> type = provider.getClass(); type != null && field == null; type = type.getSuperclass())
+            {
+                try
+                {
+                    field = type.getDeclaredField("moduleTextInsertInfoService"); //$NON-NLS-1$
+                }
+                catch (NoSuchFieldException ignored)
+                {
+                }
+            }
+            if (field == null)
+                return;
+            field.setAccessible(true);
+            Object service = field.get(provider);
+            if (service == null)
+            {
+                Global.tempLog("event-handler-insert", "regions service null"); //$NON-NLS-1$ //$NON-NLS-2$
+                return;
+            }
+            if (Proxy.isProxyClass(service.getClass())
+                    && Proxy.getInvocationHandler(service) instanceof InsertPositionHandler)
+                return;
+            ClassLoader loader = service.getClass().getClassLoader();
+            Class<?> iface = Class.forName("com._1c.g5.v8.dt.bsl.common.IBslModuleTextInsertInfoService", true, //$NON-NLS-1$
+                    loader);
+            field.set(provider, Proxy.newProxyInstance(loader, new Class<?>[] { iface },
+                    new InsertPositionHandler(service)));
+            Global.tempLog("event-handler-insert", "wrapped regions service"); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+        catch (Throwable t)
+        {
+            Global.tempLog("event-handler-insert", "wrap failed " + t); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+    }
+
+    private static final class InsertPositionHandler implements InvocationHandler
+    {
+        private final Object delegate;
+
+        private InsertPositionHandler(Object delegate)
+        {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public Object invoke(Object proxy, Method method, Object[] args) throws Throwable
+        {
+            Object result = method.invoke(delegate, args);
+            if (!"getEventHandlerTextInsertInfo".equals(method.getName()) || result == null || args == null //$NON-NLS-1$
+                    || args.length < 2 || !(args[0] instanceof IXtextDocument document))
+                return result;
+            int position = ((Number) result.getClass().getMethod("getPosition").invoke(result)).intValue(); //$NON-NLS-1$
+            int clear = ((Number) result.getClass().getMethod("getClearLength").invoke(result)).intValue(); //$NON-NLS-1$
+            // Не readOnly: служба областей зовётся уже изнутри readOnly документа.
+            int variablesEnd = variablesEndFromText(document.get());
+            int apply = position;
+            int applyClear = clear;
+            if (variablesEnd > 0 && position < variablesEnd)
+            {
+                apply = variablesEnd;
+                applyClear = 0;
+            }
+            Global.tempLog("event-handler-insert", //$NON-NLS-1$
+                    "service offset=" + args[1] + " pos=" + position + " clear=" + clear //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                            + " variablesEnd=" + variablesEnd + " apply=" + apply); //$NON-NLS-1$ //$NON-NLS-2$
+            if (apply == position && applyClear == clear)
+                return result;
+            int finalApply = apply;
+            int finalClear = applyClear;
+            Class<?> infoIface = Class.forName("com._1c.g5.v8.dt.bsl.common.IBslModuleTextInsertInfo", true, //$NON-NLS-1$
+                    result.getClass().getClassLoader());
+            return Proxy.newProxyInstance(result.getClass().getClassLoader(), new Class<?>[] { infoIface },
+                    (infoProxy, infoMethod, infoArgs) ->
+                    {
+                        if ("getPosition".equals(infoMethod.getName())) //$NON-NLS-1$
+                            return Integer.valueOf(finalApply);
+                        if ("getClearLength".equals(infoMethod.getName())) //$NON-NLS-1$
+                            return Integer.valueOf(finalClear);
+                        return infoMethod.invoke(result, infoArgs);
+                    });
+        }
     }
 
     /** Индекс подписок полной схемы — на {@code Tree}, обновляется при смене модуля. */
@@ -2848,10 +3041,8 @@ public final class BslOutlineEventsSupport
         IV8ProjectManager v8projectManager = rsp.get(IV8ProjectManager.class);
         IV8Project project = v8projectManager != null ? v8projectManager.getProject(uri) : null;
         boolean isRussian = project != null && BslUtil.isRussian(project);
-        int docLength = document.getLength();
+        ensureSharedInsertPosition(document);
         int caretHint = resolveCaretOffset(BslHandlerUtil.getTextViewer(editor));
-        if (caretHint <= 0)
-            caretHint = docLength;
         int insertOffset = eventsLookup.getPositionOfInsertionEvent(document, caretHint);
         HandlerProposal proposal = buildHandlerProposal(document, contextDefService, extensionService, isRussian,
                 eventsLookup, insertOffset, regionsProvider, eventName);
@@ -2992,6 +3183,37 @@ public final class BslOutlineEventsSupport
                         + " clear=" + clearLength //$NON-NLS-1$
                         + " regions=" + (regionsProvider != null)); //$NON-NLS-1$
         return new HandlerProposal(content, applyOffset, clearLength);
+    }
+
+    /** Конец последнего {@code Перем} до первой процедуры. Без разбора AST: вызов идёт из {@code readOnly}. */
+    private static int variablesEndFromText(String text)
+    {
+        if (text == null || text.isEmpty())
+            return 0;
+        int end = 0;
+        int lineStart = 0;
+        for (int i = 0; i <= text.length(); i++)
+        {
+            boolean boundary = i == text.length() || text.charAt(i) == '\n' || text.charAt(i) == '\r';
+            if (!boundary)
+                continue;
+            String line = text.substring(lineStart, i).trim();
+            if (line.startsWith("Процедура") || line.startsWith("Функция") //$NON-NLS-1$ //$NON-NLS-2$
+                    || line.startsWith("Procedure") || line.startsWith("Function")) //$NON-NLS-1$ //$NON-NLS-2$
+                return end;
+            int next = i;
+            if (next < text.length() && text.charAt(next) == '\r')
+                next++;
+            if (next < text.length() && text.charAt(next) == '\n')
+                next++;
+            if (line.startsWith("Перем") || line.startsWith("Var")) //$NON-NLS-1$ //$NON-NLS-2$
+                end = next;
+            if (next == i)
+                break;
+            i = next - 1;
+            lineStart = next;
+        }
+        return end;
     }
 
     /** Конец последнего объявления переменной модуля. 0 — переменных нет или модуль не разобран. */

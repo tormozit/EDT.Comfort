@@ -167,6 +167,8 @@ public final class BslHandlerBlankLineHook implements IStartup
         @Override
         public void preExecute(String commandId, ExecutionEvent event)
         {
+            if (COMMAND_MODULE_EVENTS.equals(commandId))
+                BslOutlineEventsSupport.ensureSharedInsertPosition(activeDocument());
         }
 
         @Override
@@ -178,8 +180,6 @@ public final class BslHandlerBlankLineHook implements IStartup
             {
                 try
                 {
-                    if (COMMAND_MODULE_EVENTS.equals(commandId))
-                        relocateProceduresBeforeVariables();
                     fix();
                 }
                 catch (Throwable t)
@@ -203,123 +203,6 @@ public final class BslHandlerBlankLineHook implements IStartup
         {
             return trimmed.startsWith("Процедура") || trimmed.startsWith("Функция") //$NON-NLS-1$ //$NON-NLS-2$
                 || trimmed.startsWith("Procedure") || trimmed.startsWith("Function"); //$NON-NLS-1$ //$NON-NLS-2$
-        }
-
-        /**
-         * Мастер «Добавить обработчик события» вставляет по позиции штатной области.
-         * Если она раньше конца {@code Перем}, переносим тот же фрагмент на конец переменных —
-         * туда же, куда схема модуля ставит обработчик сразу.
-         */
-        private static void relocateProceduresBeforeVariables() throws BadLocationException
-        {
-            IXtextDocument document = activeDocument();
-            if (document == null)
-                return;
-            BslXtextEditor editor = activeEditor();
-            var viewer = editor != null ? editor.getInternalSourceViewer() : null;
-            for (int guard = 0; guard < 4; guard++)
-            {
-                int variablesEnd = BslOutlineEventsSupport.moduleVariablesEndOffset(document);
-                if (variablesEnd <= 0)
-                    return;
-                int start = firstHandlerStartBefore(document, variablesEnd);
-                if (start < 0)
-                    return;
-                int end = handlerBlockEnd(document, start);
-                if (end <= start)
-                    return;
-                String text = document.get(start, end - start);
-                Point sel = viewer != null ? viewer.getSelectedRange() : null;
-                int rel = sel != null ? sel.x - start : -1;
-                int relLen = sel != null ? sel.y : 0;
-                document.replace(start, end - start, ""); //$NON-NLS-1$
-                int insertAt = BslOutlineEventsSupport.moduleVariablesEndOffset(document);
-                String content = ensureSeparatingBlankLineBeforeHandler(document, insertAt, text);
-                int prefix = content.length() - text.length();
-                document.replace(insertAt, 0, content);
-                if (viewer != null && rel >= 0 && rel <= text.length())
-                {
-                    int caret = insertAt + prefix + rel;
-                    viewer.setSelectedRange(caret, relLen);
-                    viewer.revealRange(caret, relLen);
-                }
-                Global.tempLog("event-handler-insert", //$NON-NLS-1$
-                        "relocate from=" + start + " to=" + insertAt + " len=" + text.length()); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            }
-        }
-
-        private static int firstHandlerStartBefore(IXtextDocument document, int variablesEnd) throws BadLocationException
-        {
-            int lines = document.getNumberOfLines();
-            for (int line = 0; line < lines; line++)
-            {
-                int offset = document.getLineOffset(line);
-                if (offset >= variablesEnd)
-                    return -1;
-                if (!isMethodHeader(lineText(document, line).trim()))
-                    continue;
-                int startLine = line;
-                while (startLine > 0 && lineText(document, startLine - 1).trim().startsWith("&")) //$NON-NLS-1$
-                    startLine--;
-                int probe = startLine - 1;
-                while (probe >= 0 && lineText(document, probe).trim().isEmpty())
-                    probe--;
-                if (probe >= 0 && isRegionOpen(lineText(document, probe).trim()))
-                    startLine = probe;
-                return document.getLineOffset(startLine);
-            }
-            return -1;
-        }
-
-        /** Конец процедуры вместе с {@code #КонецОбласти}, если блок начался с {@code #Область}. */
-        private static int handlerBlockEnd(IXtextDocument document, int start) throws BadLocationException
-        {
-            int startLine = document.getLineOfOffset(start);
-            boolean region = isRegionOpen(lineText(document, startLine).trim());
-            int lines = document.getNumberOfLines();
-            int endLine = -1;
-            if (region)
-            {
-                for (int line = startLine + 1; line < lines; line++)
-                {
-                    if (isRegionClose(lineText(document, line).trim()))
-                    {
-                        endLine = line;
-                        break;
-                    }
-                }
-            }
-            if (endLine < 0)
-            {
-                for (int line = startLine; line < lines; line++)
-                {
-                    String trimmed = lineText(document, line).trim();
-                    if (trimmed.startsWith("КонецПроцедуры") || trimmed.startsWith("КонецФункции") //$NON-NLS-1$ //$NON-NLS-2$
-                            || trimmed.startsWith("EndProcedure") || trimmed.startsWith("EndFunction")) //$NON-NLS-1$ //$NON-NLS-2$
-                    {
-                        endLine = line;
-                        break;
-                    }
-                }
-            }
-            if (endLine < 0)
-                return start;
-            return document.getLineOffset(endLine) + document.getLineLength(endLine);
-        }
-
-        private static String lineText(IXtextDocument document, int line) throws BadLocationException
-        {
-            return document.get(document.getLineOffset(line), document.getLineLength(line));
-        }
-
-        private static boolean isRegionOpen(String trimmed)
-        {
-            return trimmed.startsWith("#Область") || trimmed.startsWith("#Region"); //$NON-NLS-1$ //$NON-NLS-2$
-        }
-
-        private static boolean isRegionClose(String trimmed)
-        {
-            return trimmed.startsWith("#КонецОбласти") || trimmed.startsWith("#EndRegion"); //$NON-NLS-1$ //$NON-NLS-2$
         }
 
         private static BslXtextEditor activeEditor()

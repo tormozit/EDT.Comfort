@@ -2884,6 +2884,9 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if (expression == null || expression instanceof OperatorStyleCreator
                 || rootedInValueTableConstructor(expression))
                 return false;
+            // Полная выгрузка запроса: колонки в типе вызова могут отсутствовать, план их уже знает.
+            if (Boolean.TRUE.equals(BslQueryResultTypes.queryColumnsComplete(expression)))
+                return false;
             List<TypeItem> types = typesOf(expression);
             if (!isTableType(types))
                 return false;
@@ -4075,10 +4078,14 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 if (fromQuery)
                     queryColumns.forEach(this::add);
                 // В ИР первое место передачи решает: пусто — Неопределено, и поиск идёт дальше.
+                // Полнота ключей отбора — та же, что у литерала колонки этой таблицы.
                 if (isTableType(ownerTypes))
                 {
-                    boolean unknown = hasUnknownMemberAdd(scopeOf(object), withoutSpaces(text(owner)), true, 0, 0);
-                    incompleteColumns |= unknown;
+                    ColumnComposition composition = columnComposition(ownerTypes, owner);
+                    boolean closed = composition.complete()
+                        && !Boolean.FALSE.equals(BslQueryResultTypes.queryColumnsComplete(columnListOwner(owner)))
+                        && !hasUnknownMemberAdd(scopeOf(object), withoutSpaces(text(owner)), true, 0, 0);
+                    incompleteColumns |= !closed;
                 }
                 full = values.size() > before && !incompleteColumns;
                 return values.size() > before;
@@ -4418,12 +4425,59 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             List<String> names = columns(types);
             Expression owner = columnListOwner(source);
             boolean unknown = expressionHasUnknownMembers(owner, true, 0, 0);
+            // План запроса сам задаёт полноту. Пустой тип «Выгрузить()» и шаблон «ИмяКолонки» его не отменяют.
+            Boolean queryComplete = BslQueryResultTypes.queryColumnsComplete(owner);
             // Нет колонок в типе — состав неизвестен, откуда бы ни взялась таблица.
             // Полный пустой состав есть только у «Новый ТаблицаЗначений» / «Новый ДеревоЗначений».
-            boolean declaredOpen = names.isEmpty() && !rootedInValueTableConstructor(owner);
+            boolean declaredOpen = names.isEmpty() && !rootedInValueTableConstructor(owner)
+                && !Boolean.TRUE.equals(queryComplete);
             if (declaredOpen)
                 Global.tempLog("copy-columns", "open-declared " + text(owner)); //$NON-NLS-1$
-            return new ColumnComposition(names, !unknown && !declaredOpen);
+            boolean openLikeProperty = !Boolean.TRUE.equals(queryComplete) && columnsOpenLikeProperty(types);
+            boolean queryOpen = Boolean.FALSE.equals(queryComplete);
+            Global.tempLog("copy-columns", "composition unknown=" + unknown + " declared=" + declaredOpen //$NON-NLS-1$
+                + " openLike=" + openLikeProperty + " query=" + queryComplete + " names=" + names.size() //$NON-NLS-1$ //$NON-NLS-2$
+                + " " + text(owner)); //$NON-NLS-1$
+            return new ColumnComposition(names, !unknown && !declaredOpen && !openLikeProperty && !queryOpen);
+        }
+
+        /** Неполнота состава, из-за которой неизвестное имя колонки не считается ошибкой. */
+        private boolean columnsOpenLikeProperty(List<TypeItem> types)
+        {
+            for (TypeItem item : types)
+            {
+                Type type = resolve(item);
+                if (type == null)
+                    continue;
+                if (DynamicFeatureAccessComputerHook.hasIncompletePropertyComposition(type, module))
+                    return true;
+                TypeContainer rows = "ValueTree".equals(type.getName()) //$NON-NLS-1$
+                    ? com._1c.g5.v8.dt.bsl.typesystem.ValueTreeDynamicContextDefProvider
+                        .getValueTreeCollectionElementType(type)
+                    : type.getCollectionElementTypes();
+                if (rows == null)
+                    continue;
+                for (TypeItem rowItem : rows.allTypes())
+                {
+                    Type row = resolve(rowItem);
+                    if (DynamicFeatureAccessComputerHook.hasIncompletePropertyComposition(row, module))
+                        return true;
+                }
+                if (!in(type.getName(), "ValueTable", "ValueTree")) //$NON-NLS-1$ //$NON-NLS-2$
+                    continue;
+                TypeContainer columns = "ValueTree".equals(type.getName()) //$NON-NLS-1$
+                    ? com._1c.g5.v8.dt.bsl.typesystem.ValueTreeDynamicContextDefProvider.getColumnCollectionType(type)
+                    : com._1c.g5.v8.dt.bsl.typesystem.ValueTableDynamicContextDefProvider.getColumnCollectionType(type);
+                if (columns == null)
+                    continue;
+                for (TypeItem columnItem : columns.allTypes())
+                {
+                    Type columnType = resolve(columnItem);
+                    if (DynamicFeatureAccessComputerHook.hasIncompletePropertyComposition(columnType, module))
+                        return true;
+                }
+            }
+            return false;
         }
 
         /** Таблица, чьи колонки читает обращение к {@code Строки}, {@code Колонки} или {@code Индексы}. */

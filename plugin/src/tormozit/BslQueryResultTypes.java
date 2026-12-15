@@ -2195,6 +2195,13 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                     // Строка цикла наследует неизвестность колонок коллекции.
                     return loopCollection(variable, expression, visiting);
                 }
+                // Имя без единственной привязки к объявлению: то же присваивание, что у выгрузки.
+                if (expression instanceof StaticFeatureAccess access)
+                {
+                    SimpleStatement assignment = lastAssignmentByName(access);
+                    if (assignment != null && dominates(assignment, expression))
+                        return shape(assignment.getRight(), visiting);
+                }
                 // Временная таблица менеджера: М.Таблицы["Вт"], М.Таблицы.Найти("Вт") (issue 889)
                 if (BslTempTableSessions.isTempTableExpression(expression))
                     return tempTable(expression);

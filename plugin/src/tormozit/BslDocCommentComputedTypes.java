@@ -1252,7 +1252,9 @@ public final class BslDocCommentComputedTypes
      * где при том же флажке {@code processDependState} не вызывается.
      * <p>
      * Знак {@code %} в секции «Возвращаемое значение» делает то же для всех {@code Возврат}
-     * функции: в состоянии остаётся только объявленный тип.
+     * функции: в состоянии остаётся только объявленный тип. Секция без знака делает то же,
+     * когда включена опция «Перезаписывать типы документирующим комментарием» — как
+     * присваивание, где при непустом комментарии {@code processDependState} не вызывается.
      *
      * @return {@code true} — не добавлять тип выражения
      */
@@ -1316,6 +1318,16 @@ public final class BslDocCommentComputedTypes
                     return replace;
                 }
             }
+            if (documentedReturnReplaces(function))
+            {
+                Object stored = Global.getField(state, "expressions"); //$NON-NLS-1$
+                if (stored instanceof Collection<?> expressions)
+                    expressions.clear();
+                Resource resource = function.eResource();
+                if (resource != null)
+                    FunctionReturnTypes.forgetFunctionType(resource.getURI(), function.getName());
+                return true;
+            }
             Collection<?> declared = exclusiveDeclaredReturnTypes(function);
             if (declared == null || declared.isEmpty())
                 return false;
@@ -1337,8 +1349,8 @@ public final class BslDocCommentComputedTypes
     /**
      * Тот же признак замещения, что у {@link #skipReturnDepend}: единственный {@code Возврат}
      * с боковым комментарием и флажок «Перезаписывать типы документирующим комментарием»
-     * (знак {@code ^} при расширенных типах оставляет объединение), либо знак {@code %}
-     * в секции «Возвращаемое значение».
+     * (знак {@code ^} при расширенных типах оставляет объединение), секция «Возвращаемое
+     * значение» при том же флажке, либо знак {@code %}.
      * Интерактивный обход выражений возврата читает его и не дописывает тип выражения
      * поверх уже записанного состояния.
      */
@@ -1393,6 +1405,8 @@ public final class BslDocCommentComputedTypes
                     }
                 }
             }
+            if (documentedReturnReplaces(function))
+                return true;
             Collection<?> declared = exclusiveDeclaredReturnTypes(function);
             return declared != null && !declared.isEmpty();
         }
@@ -1404,6 +1418,48 @@ public final class BslDocCommentComputedTypes
 
     /** Разбор секции «Возвращаемое значение» со знаком %: повторный вход из этого же разбора пропускается. */
     private static final ThreadLocal<Boolean> READING_EXCLUSIVE_RETURN = new ThreadLocal<>();
+
+    /** Уже записанные функции, у которых комментарий заместил тип выражения возврата. */
+    private static final java.util.Set<String> LOGGED_RETURN_REPLACE = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    /**
+     * Секция «Возвращаемое значение» непуста и включена опция «Перезаписывать типы
+     * документирующим комментарием». Тогда тип выражения {@code Возврат} не добавляется —
+     * как у присваивания с боковым комментарием.
+     */
+    private static boolean documentedReturnReplaces(com._1c.g5.v8.dt.bsl.model.Function function)
+    {
+        if (function == null || !isReplaceTypesByDocumentationComment(resolveProject(function)))
+            return false;
+        Collection<?> types = methodReturnCommentTypes(function);
+        if (types == null || types.isEmpty())
+            return false;
+        Resource resource = function.eResource();
+        String key = (resource == null || resource.getURI() == null ? "" : resource.getURI().toString()) //$NON-NLS-1$
+            + "|" + function.getName(); //$NON-NLS-1$
+        if (LOGGED_RETURN_REPLACE.add(key))
+            Global.tempLog("return-replace", function.getName() + " comment replaces return expression"); //$NON-NLS-1$ //$NON-NLS-2$
+        return true;
+    }
+
+    /** Типы секции «Возвращаемое значение» без требования знака {@code %}. */
+    private static Collection<?> methodReturnCommentTypes(com._1c.g5.v8.dt.bsl.model.Function function)
+    {
+        if (function == null || Boolean.TRUE.equals(READING_EXCLUSIVE_RETURN.get())
+            || !(function.eContainer() instanceof Module module))
+            return null;
+        BslDocumentationComment comment;
+        READING_EXCLUSIVE_RETURN.set(Boolean.TRUE);
+        try
+        {
+            comment = BslStructureInsertCommentTypes.parseMethodComment(function, module);
+        }
+        finally
+        {
+            READING_EXCLUSIVE_RETURN.remove();
+        }
+        return comment == null ? null : computedCommentReturnTypes(comment, function, module);
+    }
 
     /**
      * Типы секции «Возвращаемое значение», если в ней знак {@code %}.
@@ -1436,8 +1492,12 @@ public final class BslDocCommentComputedTypes
             comment = new BslDocumentationComment();
             comment.parseOldFormat(List.of("// Возвращаемое значение:", "//  " + typesLine), List.of()); //$NON-NLS-1$ //$NON-NLS-2$
         }
-        if (comment == null)
-            return null;
+        return comment == null ? null : computedCommentReturnTypes(comment, function, module);
+    }
+
+    private static Collection<?> computedCommentReturnTypes(BslDocumentationComment comment,
+        com._1c.g5.v8.dt.bsl.model.Function function, Module module)
+    {
         try
         {
             Resource resource = function.eResource();
