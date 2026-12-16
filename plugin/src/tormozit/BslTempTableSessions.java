@@ -67,6 +67,7 @@ import com._1c.g5.v8.dt.ql.model.DbViewFieldFieldDefFromQuery;
 import com._1c.g5.v8.dt.ql.model.DbViewFromQuery;
 import com._1c.g5.v8.dt.ql.model.DbViewOuterParamTable;
 import com._1c.g5.v8.dt.ql.model.MultiPartCommonExpression;
+import com._1c.g5.v8.dt.ql.model.NestedTableAllFieldsExpression;
 import com._1c.g5.v8.dt.ql.model.NestedTableExpression;
 import com._1c.g5.v8.dt.ql.model.QlFactory;
 import com._1c.g5.v8.dt.ql.model.QlPackage;
@@ -537,8 +538,8 @@ public final class BslTempTableSessions
     }
 
     /**
-     * Убирает проверку существования таблицы при УНИЧТОЖИТЬ и учитывает неизвестные
-     * выходные колонки при сортировке и итогах после ВЫБРАТЬ *.
+     * Убирает ложные ошибки для внешних ВТ в Имя.* и УНИЧТОЖИТЬ, а также для неизвестных
+     * выходных колонок при сортировке и итогах после ВЫБРАТЬ *.
      */
     static List<Issue> filterExternalTableIssues(XtextResource resource, List<Issue> issues)
     {
@@ -551,8 +552,9 @@ public final class BslTempTableSessions
 
     private static boolean suppressExternalTableIssue(XtextResource resource, Issue issue)
     {
+        boolean sourceIssue = IErrorCode.tableNotFound.equals(issue.getCode());
         boolean dropIssue = IErrorCode.tempTableNotFound.equals(issue.getCode());
-        if (!dropIssue && !IErrorCode.fieldNotFound.equals(issue.getCode()))
+        if (!sourceIssue && !dropIssue && !IErrorCode.fieldNotFound.equals(issue.getCode()))
             return false;
         var uri = issue.getUriToProblem();
         if (uri == null || !uri.hasFragment() || !uri.trimFragment().equals(resource.getURI()))
@@ -560,6 +562,12 @@ public final class BslTempTableSessions
         try
         {
             EObject target = resource.getEObject(uri.fragment());
+            if (sourceIssue)
+            {
+                DbViewElement resolvedTable = resolveWildcardTable(resource, target);
+                return resolvedTable instanceof DbViewDescriptionTempTable
+                    && !(resolvedTable instanceof DbViewOuterParamTable);
+            }
             if (dropIssue)
                 return target instanceof QuerySchemaDropTableQuery drop && drop.getTable() != null
                     && drop.getTable().getFullTableName() != null;
@@ -570,6 +578,18 @@ public final class BslTempTableSessions
             // Если модель недоступна, оставляем штатное сообщение EDT.
             return false;
         }
+    }
+
+    /** CommonExpressionChecker ошибочно отвергает DbViewDescriptionTempTable в выражении Имя.* (#1199). */
+    private static DbViewElement resolveWildcardTable(XtextResource resource, EObject target)
+    {
+        if (!(target instanceof SinglePartCommonExpression reference)
+            || !(reference.eContainer() instanceof NestedTableAllFieldsExpression wildcard)
+            || wildcard.getTable() != reference)
+            return null;
+        var computer = resource.getResourceServiceProvider().get(IDynamicDbViewFieldComputer.class);
+        DbViewElement table = computer.computeDbView(reference);
+        return table instanceof DbViewFromQuery from ? computer.computeDbView(from.getMdObject()) : table;
     }
 
     private static String unknownWildcardSource(CommonExpression field)

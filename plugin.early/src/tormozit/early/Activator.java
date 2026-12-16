@@ -73,7 +73,7 @@ public final class Activator
         InlineDebuggerWeaving.install(context);
         BslPoolWeaving.install(context);
         ResourceAdapterWeaving.install(context);
-        BslVariableScopeWeaving.install(context);
+        BslScopeWeaving.install(context);
         EventHandlerInsertWeaving.install(context);
         FormModuleDiagnostics.install(context);
         GlobalExportUriWeaving.install(context);
@@ -121,6 +121,7 @@ public final class Activator
         CheckExecutorEnabledWeaving.install(context);
         EmptyExceptStatementWeaving.install(context);
         NstrEmptyLanguageWeaving.install(context);
+        UnusedLocalVariableWeaving.install(context);
         RollbackTransactionWeaving.install(context);
         context.registerService(WeavingHook.class, new QueryTemporaryTableScopeWeaving(), null);
         QlHubOpenModulesWeaving.install(context);
@@ -378,11 +379,8 @@ public final class Activator
         }
     }
 
-    /**
-     * В ссылках из тела цикла штатный поиск неявных переменных EDT ограничен концом
-     * внешнего цикла. Берём начало текущего оператора, как EDT делает за пределами цикла (#2485).
-     */
-    private static final class BslVariableScopeWeaving implements WeavingHook
+    /** Области видимости переменных в циклах (#2485) и методов форм под {@code #Если} (#2500). */
+    private static final class BslScopeWeaving implements WeavingHook
     {
         private static final String TARGET = "com._1c.g5.v8.dt.bsl.scoping.BslScopeProvider";
         private static final String MODEL = "com/_1c/g5/v8/dt/bsl/model/";
@@ -392,10 +390,20 @@ public final class Activator
         private static final String FIND_METHOD = "getContainerOfType";
         private static final String FIND_DESCRIPTOR =
             "(Lorg/eclipse/emf/ecore/EObject;Ljava/lang/Class;)Lorg/eclipse/emf/ecore/EObject;";
+        private static final String MODULE = "L" + MODEL + "Module;";
+        private static final String SPEC = MODEL + "MethodsScopeSpec";
+        private static final String SCOPE = "Lorg/eclipse/xtext/scoping/IScope;";
+        private static final String PREDICATE = "Lcom/google/common/base/Predicate;";
+        private static final String ENV = "Lcom/_1c/g5/v8/dt/mcore/util/Environments;";
+        private static final String METHOD_SCOPE = "com/_1c/g5/v8/dt/bsl/scoping/ModuleMethodsScope";
+        private static final Handle LAMBDA = new Handle(Opcodes.H_INVOKESTATIC, "java/lang/invoke/LambdaMetafactory",
+            "metafactory", "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;"
+                + "Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)"
+                + "Ljava/lang/invoke/CallSite;", false);
 
         static void install(BundleContext context)
         {
-            context.registerService(WeavingHook.class, new BslVariableScopeWeaving(), null);
+            context.registerService(WeavingHook.class, new BslScopeWeaving(), null);
         }
 
         @Override
@@ -453,6 +461,7 @@ public final class Activator
                     woven.setBytes(writer.toByteArray());
                 else
                     WeavingFailures.unmatched(woven, getClass());
+                weaveMethodScopes(woven);
             }
             catch (Throwable failure)
             {
@@ -460,6 +469,64 @@ public final class Activator
             }
         }
 
+        private void weaveMethodScopes(WovenClass woven)
+        {
+            ClassReader reader = new ClassReader(woven.getBytes());
+            ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+            int[] sites = new int[2];
+            reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+            {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor,
+                    String signature, String[] exceptions)
+                {
+                    MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                    boolean local = "addModuleMethodsScope".equals(name)
+                        && ("(" + SCOPE + "L" + SPEC + ";" + PREDICATE + ")" + SCOPE).equals(descriptor);
+                    boolean extended = "addModuleExtensionMethodsScope".equals(name)
+                        && ("(" + SCOPE + MODULE + "L" + SPEC + ";" + PREDICATE + ")" + SCOPE).equals(descriptor);
+                    if (!(local || extended) || (access & Opcodes.ACC_STATIC) != 0)
+                        return mv;
+                    return new MethodVisitor(Opcodes.ASM9, mv)
+                    {
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String method, String desc,
+                            boolean isInterface)
+                        {
+                            if (opcode == Opcodes.INVOKESPECIAL && METHOD_SCOPE.equals(owner) && "<init>".equals(method)
+                                && ("(" + SCOPE + MODULE + PREDICATE + ")V").equals(desc))
+                            {
+                                addClientMethodFilter(mv, local ? 2 : 3);
+                                sites[local ? 0 : 1]++;
+                            }
+                            super.visitMethodInsn(opcode, owner, method, desc, isInterface);
+                        }
+                    };
+                }
+            }, 0);
+            if (sites[0] == 1 && sites[1] == 1)
+            {
+                woven.getDynamicImports().add("tormozit");
+                woven.setBytes(writer.toByteArray());
+            }
+            else
+                WeavingFailures.unmatched(woven, getClass());
+        }
+
+        private static void addClientMethodFilter(MethodVisitor mv, int specSlot)
+        {
+            // На стеке уже объединённый предикат EDT, включая серверные методы, доступные с клиента.
+            mv.visitVarInsn(Opcodes.ALOAD, specSlot);
+            mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, SPEC, "getEnvironments", "()" + ENV, true);
+            Type test = Type.getMethodType("(Ljava/lang/Object;)Z");
+            mv.visitInvokeDynamicInsn("apply", "(" + ENV + ")" + PREDICATE, LAMBDA, test,
+                new Handle(Opcodes.H_INVOKESTATIC, "tormozit/BslMethodScope", "isVisibleInClientCompilation",
+                    "(" + ENV + "Ljava/lang/Object;)Z", false), test);
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, "com/google/common/base/Predicates", "and",
+                "(" + PREDICATE + PREDICATE + ")" + PREDICATE, false);
+        }
+
+        /** Берём начало текущего оператора для ссылок из тела цикла, включая вложенные циклы. */
         private static void selectStatement(MethodVisitor mv)
         {
             Label original = new Label();
@@ -5200,6 +5267,156 @@ public final class Activator
                 WeavingFailures.failed(woven, getClass(), failure);
                 System.setProperty(CALLBACK + ".status", failure.toString()); //$NON-NLS-1$
             }
+        }
+    }
+
+    /**
+     * Параметр проверки {@code module-unused-local-variable} из {@code com.e1c.v8codestyle.bsl}
+     * 0.7.0.v20260515-0037 и 0.8.0.v20260915-2022 (#1203).
+     */
+    private static final class UnusedLocalVariableWeaving implements WeavingHook
+    {
+        private static final String TARGET = "com/e1c/v8codestyle/bsl/check/ModuleUnusedLocalVariableCheck";
+        private static final String MESSAGE_OWNER = "com/e1c/v8codestyle/bsl/check/Messages";
+        private static final String UNUSED_MESSAGE = "ModuleUnusedLocalVariableCheck_Unused_local_variable__0";
+        private static final String CONFIGURER = "com/e1c/g5/v8/dt/check/components/BasicCheck$CheckConfigurer";
+        private static final String ACCEPTOR = "com/e1c/g5/v8/dt/check/components/BasicCheck$ResultAcceptor";
+        private static final String PARAMETERS = "Lcom/e1c/g5/v8/dt/check/ICheckParameters;";
+        private static final String CHECK = "(Ljava/lang/Object;L" + ACCEPTOR + ";" + PARAMETERS
+            + "Lorg/eclipse/core/runtime/IProgressMonitor;)V";
+        private static final String ADD_ISSUE = "(Ljava/lang/String;Ljava/lang/Object;)V";
+        private static final String REPORT = "(L" + ACCEPTOR + ";Ljava/lang/String;Ljava/lang/Object;" + PARAMETERS + ")V";
+        private static final String BRIDGE = "comfort$reportUnusedLocalVariable";
+        private static final String CALLBACK = "tormozit.unusedLocalVariable.excluded";
+        private static final String PREDICATE = "java/util/function/BiPredicate";
+
+        static void install(BundleContext context)
+        {
+            System.getProperties().putIfAbsent(CALLBACK, (BiPredicate<Object, Object>)(parameters, target) -> false);
+            context.registerService(WeavingHook.class, new UnusedLocalVariableWeaving(), null);
+        }
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            if (woven.getState() != WovenClass.TRANSFORMING || !TARGET.replace('/', '.').equals(woven.getClassName()))
+                return;
+            try
+            {
+                ClassReader reader = new ClassReader(woven.getBytes());
+                ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                int[] parameterRegistrations = { 0 };
+                int[] unusedReports = { 0 };
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String descriptor,
+                        String signature, String[] exceptions)
+                    {
+                        MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        if ("configureCheck".equals(name) && ("(L" + CONFIGURER + ";)V").equals(descriptor))
+                        {
+                            return new MethodVisitor(Opcodes.ASM9, mv)
+                            {
+                                @Override
+                                public void visitInsn(int opcode)
+                                {
+                                    if (opcode == Opcodes.RETURN)
+                                    {
+                                        addParameter(mv);
+                                        parameterRegistrations[0]++;
+                                    }
+                                    super.visitInsn(opcode);
+                                }
+                            };
+                        }
+                        if (!"check".equals(name) || !CHECK.equals(descriptor))
+                            return mv;
+
+                        return new MethodVisitor(Opcodes.ASM9, mv)
+                        {
+                            private boolean unusedMessage;
+
+                            @Override
+                            public void visitFieldInsn(int opcode, String owner, String field, String descriptor)
+                            {
+                                if (opcode == Opcodes.GETSTATIC && MESSAGE_OWNER.equals(owner))
+                                    unusedMessage = UNUSED_MESSAGE.equals(field);
+                                super.visitFieldInsn(opcode, owner, field, descriptor);
+                            }
+
+                            @Override
+                            public void visitMethodInsn(int opcode, String owner, String method,
+                                String descriptor, boolean isInterface)
+                            {
+                                if (unusedMessage && opcode == Opcodes.INVOKEVIRTUAL && ACCEPTOR.equals(owner)
+                                    && "addIssue".equals(method) && ADD_ISSUE.equals(descriptor))
+                                {
+                                    unusedMessage = false;
+                                    unusedReports[0]++;
+                                    mv.visitVarInsn(Opcodes.ALOAD, 3);
+                                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, TARGET, BRIDGE, REPORT, false);
+                                    return;
+                                }
+                                super.visitMethodInsn(opcode, owner, method, descriptor, isInterface);
+                            }
+                        };
+                    }
+                }, 0);
+                if (parameterRegistrations[0] == 1 && unusedReports[0] == 3)
+                {
+                    addReportBridge(writer);
+                    woven.setBytes(writer.toByteArray());
+                }
+                else
+                    WeavingFailures.unmatched(woven, getClass());
+            }
+            catch (Throwable failure)
+            {
+                WeavingFailures.failed(woven, getClass(), failure);
+            }
+        }
+
+        private static void addParameter(MethodVisitor mv)
+        {
+            mv.visitVarInsn(Opcodes.ALOAD, 1);
+            mv.visitLdcInsn("comfortExcludedVariableNamePattern");
+            mv.visitLdcInsn(Type.getType(String.class));
+            mv.visitLdcInsn("");
+            mv.visitLdcInsn("Шаблон имени исключаемых переменных (регулярное выражение)");
+            mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, CONFIGURER, "parameter",
+                "(Ljava/lang/String;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;)"
+                    + "Lcom/e1c/g5/v8/dt/check/components/BasicCheck$CheckParameterBuilder;", false);
+            mv.visitLdcInsn("Шаблон сопоставляется с полным именем без учёта регистра. "
+                + "Например, Пустышка.* исключает имена, начинающиеся с «Пустышка». "
+                + "Пустой или некорректный шаблон оставляет проверку без исключений.");
+            String builder = "com/e1c/g5/v8/dt/check/components/BasicCheck$CheckParameterBuilder";
+            mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, builder, "description", "(Ljava/lang/String;)L" + builder + ";",
+                false);
+            mv.visitInsn(Opcodes.POP);
+        }
+
+        private static void addReportBridge(ClassWriter writer)
+        {
+            MethodVisitor mv = writer.visitMethod(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC,
+                BRIDGE, REPORT, null, null);
+            mv.visitCode();
+            EarlyWeaving.emitGetProperty(mv, CALLBACK, PREDICATE);
+            mv.visitVarInsn(Opcodes.ALOAD, 3);
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, PREDICATE, "test",
+                "(Ljava/lang/Object;Ljava/lang/Object;)Z", true);
+            Label done = new Label();
+            mv.visitJumpInsn(Opcodes.IFNE, done);
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitVarInsn(Opcodes.ALOAD, 1);
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, ACCEPTOR, "addIssue", ADD_ISSUE, false);
+            mv.visitLabel(done);
+            mv.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+            mv.visitInsn(Opcodes.RETURN);
+            mv.visitMaxs(0, 0);
+            mv.visitEnd();
         }
     }
 

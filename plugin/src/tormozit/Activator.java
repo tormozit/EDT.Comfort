@@ -16,9 +16,12 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BiFunction;
+import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.OperationCanceledException;
@@ -97,6 +100,8 @@ import com._1c.g5.v8.dt.mcore.TypeSet;
 import com._1c.g5.v8.dt.md.ui.shared.MdUiSharedImages;
 import com._1c.g5.v8.dt.form.model.AbstractFormAttribute;
 import com.e1c.g5.dt.core.api.platform.BmOperationContext;
+import com.e1c.g5.v8.dt.check.ICheckParameters;
+import com.e1c.g5.v8.dt.check.WrongParameterException;
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.xtext.resource.XtextResource;
@@ -109,6 +114,7 @@ import com._1c.g5.v8.dt.bsl.model.LoopStatement;
 import com._1c.g5.v8.dt.bsl.model.RegionPreprocessorStatement;
 import com._1c.g5.v8.dt.bsl.model.Statement;
 import com._1c.g5.v8.dt.bsl.model.TryExceptStatement;
+import com._1c.g5.v8.dt.bsl.model.Variable;
 import com._1c.g5.v8.dt.bsl.validation.BslSuppressionProvider;
 import com._1c.g5.v8.dt.core.platform.IBmModelManager;
 import com._1c.g5.v8.dt.core.platform.IConfigurationProjectManager;
@@ -171,6 +177,7 @@ public class Activator extends AbstractUIPlugin
         MarkerCreationDates.start();
         EmptyExceptStatementFix.start();
         NstrMainLanguageFix.start();
+        UnusedLocalVariableExclusions.start();
         RollbackTransactionFix.start();
         DocCommentLinks.start();
         UiWaitCheckDeferral.start();
@@ -367,6 +374,7 @@ public class Activator extends AbstractUIPlugin
         MarkerCreationDates.stop();
         EmptyExceptStatementFix.stop();
         NstrMainLanguageFix.stop();
+        UnusedLocalVariableExclusions.stop();
         RollbackTransactionFix.stop();
         DocCommentLinks.stop();
         UiWaitCheckDeferral.stop();
@@ -2576,6 +2584,74 @@ public class Activator extends AbstractUIPlugin
                 if (!leaf.getText().isBlank())
                     return;
             }
+        }
+    }
+
+    /** Параметр проверки {@code module-unused-local-variable} в профиле проверок EDT. */
+    private static final class UnusedLocalVariableExclusions
+    {
+        private static final String CALLBACK = "tormozit.unusedLocalVariable.excluded"; //$NON-NLS-1$
+        private static final String PARAMETER = "comfortExcludedVariableNamePattern"; //$NON-NLS-1$
+        private static final String LOG = "unused-local-variable"; //$NON-NLS-1$
+        private static volatile NamePattern lastPattern = new NamePattern("", null); //$NON-NLS-1$
+
+        static void start()
+        {
+            System.getProperties().put(CALLBACK, (BiPredicate<Object, Object>)UnusedLocalVariableExclusions::matches);
+        }
+
+        static void stop()
+        {
+            System.getProperties().put(CALLBACK, (BiPredicate<Object, Object>)(parameters, target) -> false);
+        }
+
+        private static boolean matches(Object parameters, Object target)
+        {
+            if (!(parameters instanceof ICheckParameters settings) || !(target instanceof Variable variable))
+            {
+                Global.tempLog(LOG, "Unexpected check parameters or target type"); //$NON-NLS-1$
+                return false;
+            }
+            String name = variable.getName();
+            String expression;
+            try
+            {
+                expression = settings.getString(PARAMETER);
+            }
+            catch (WrongParameterException e)
+            {
+                Global.tempLog(LOG, "name=" + name + " parameter unavailable: " + e.getMessage()); //$NON-NLS-1$ //$NON-NLS-2$
+                return false;
+            }
+            NamePattern configured = lastPattern;
+            if (expression != null && !expression.equals(configured.expression()))
+            {
+                configured = new NamePattern(expression, compile(expression));
+                lastPattern = configured;
+            }
+            boolean excluded = expression != null && name != null && configured.pattern() != null
+                && configured.pattern().matcher(name).matches();
+            Global.tempLog(LOG, "name=" + name + " pattern=" + expression + " excluded=" + excluded); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            return excluded;
+        }
+
+        private static Pattern compile(String expression)
+        {
+            if (expression.isBlank())
+                return null;
+            try
+            {
+                return Pattern.compile(expression, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+            }
+            catch (PatternSyntaxException e)
+            {
+                Global.tempLog(LOG, "Invalid pattern: " + e.getMessage()); //$NON-NLS-1$
+                return null;
+            }
+        }
+
+        private record NamePattern(String expression, Pattern pattern)
+        {
         }
     }
 

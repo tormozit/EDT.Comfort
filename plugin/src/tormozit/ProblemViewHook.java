@@ -4000,18 +4000,19 @@ public final class ProblemViewHook implements IStartup
 
     private static void clearComfortScope(IViewPart view, Object filters, ClassLoader loader)
     {
-        setPanelSelectionTracking(view, true);
         String applied = comfortAppliedScope.remove(view);
         comfortAppliedProject.remove(view);
         if (comfortSyntheticSelection.remove(view) == null)
             return;
-        // Если область всё ещё та, что выставили мы (режим выключили нашим флажком) —
-        // вернуть в «Показывать всё», иначе список остался бы сужен нашим
-        // CURRENT_ELEMENT/CURRENT_PROJECT. Если область уже другая (пользователь выбрал
-        // штатное радио) — не трогать его выбор.
-        boolean stillOurs = applied != null
-            && applied.equals(scopeName(Global.invoke(filters, "getScope"))); //$NON-NLS-1$
-        Object all = stillOurs ? scopeConstant(loader, SCOPE_ALL) : null;
+        setPanelSelectionTracking(view, true);
+        // NONE означает переход к штатному отбору. Выбранная область может совпадать
+        // со штатной областью, которую использовал Комфорт, например CURRENT_ELEMENT.
+        // Сброс нужен при отключении улучшений списков, пока выбран режим Комфорта.
+        ProblemViewComfortScope.Mode mode = ProblemViewComfortScope.mode();
+        String currentScope = scopeName(Global.invoke(filters, "getScope")); //$NON-NLS-1$
+        boolean resetScope = mode != ProblemViewComfortScope.Mode.NONE
+            && applied != null && applied.equals(currentScope);
+        Object all = resetScope ? scopeConstant(loader, SCOPE_ALL) : null;
         if (all != null)
         {
             Global.invokeVoid(filters, "setScope", all); //$NON-NLS-1$
@@ -4024,6 +4025,9 @@ public final class ProblemViewHook implements IStartup
             fresh = newProjectScopeSelection(loader, null);
         if (fresh != null)
             Global.setField(view, "scopeSelection", fresh); //$NON-NLS-1$
+        Global.tempLog("problem-view-scope", "clear mode=" + mode + " appliedScope=" + applied //$NON-NLS-1$
+            + " scopeBefore=" + currentScope + " scopeAfter=" + scopeName(Global.invoke(filters, "getScope")) //$NON-NLS-1$
+            + " showAll=" + Global.invoke(filters, "isShowAll") + " restoredSelection=" + (fresh != null)); //$NON-NLS-1$
         Global.invoke(filters, "update"); //$NON-NLS-1$
     }
 

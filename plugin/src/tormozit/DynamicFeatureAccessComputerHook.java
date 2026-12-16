@@ -978,7 +978,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
 
     private static boolean isExternalObjectType(String name)
     {
-        return "ExternalDataProcessor".equals(name) || "ExternalReport".equals(name)
+        return "AddInObject".equals(name) || "ExternalDataProcessor".equals(name) || "ExternalReport".equals(name)
             || "ExternalDataProcessorObject".equals(name) || "ExternalReportObject".equals(name)
             || name != null && (name.startsWith("ExternalDataProcessorObject.") || name.startsWith("ExternalReportObject."));
     }
@@ -1274,6 +1274,17 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             if (!flaggedIsMethodCall(access, parts, index) && columnCarrier(typeNames)
                 && columnParentClosed(parts, index))
                 return name + ".comfort-columns-closed"; //$NON-NLS-1$
+            // Состав методов и свойств внешней компоненты, обработки или отчёта зависит от конкретного объекта.
+            if ("Structure".equals(name) && typeNames instanceof java.util.Collection<?> names) //$NON-NLS-1$
+            {
+                String externalType = names.stream().filter(String.class::isInstance).map(String.class::cast)
+                    .filter(DynamicFeatureAccessComputerHook::isExternalObjectType).findFirst().orElse(null);
+                Global.tempLog("bsl-external-member", "member=" //$NON-NLS-1$ //$NON-NLS-2$
+                    + (access instanceof FeatureAccess feature ? feature.getName() : null)
+                    + " part=" + index + " receiverTypes=" + names + " externalType=" + externalType); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                if (externalType != null)
+                    return externalType;
+            }
             // Член найден, но EDT считает его неизвестным: isUnknownDFAPart принимает любое DerivedProperty без
             // source за заглушку имени, которую поиск создаёт для неизвестного элемента коллекции. Такое же свойство
             // без source объявляет и контекст формы (ПодчиненныеЭлементы группы). Объявленное в ContextDef — не
@@ -1307,12 +1318,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                         && isOpenPropertyType(text, context))
                         return text;
             }
-            // Внешняя обработка/отчёт: экспортные методы и реквизиты — у конкретного объекта, набор типа неполный.
-            // Возвращается имя такого типа из набора — тип пропускается для любого члена, в том числе метода.
-            if ("Structure".equals(name) && typeNames instanceof java.util.Collection<?> external) //$NON-NLS-1$
-                for (Object candidate : external)
-                    if (candidate instanceof String text && isExternalObjectType(text))
-                        return text;
             // Шаблонный анонимный тип («СправочникОбъектИмяСправочника» от Справочники[Имя].СоздатьЭлемент()):
             // только свои члены, реквизиты зависят от имени, известного только при выполнении.
             if ("Structure".equals(name) && typeNames instanceof java.util.Collection<?> generic) //$NON-NLS-1$

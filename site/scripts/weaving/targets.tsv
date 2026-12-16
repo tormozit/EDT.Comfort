@@ -10,7 +10,7 @@ early	org.eclipse.handly.xtext.ui	org.eclipse.handly.xtext.ui.editor.HandlyXtext
 early	org.eclipse.handly.xtext.ui	org.eclipse.handly.xtext.ui.editor.HandlyXtextDocument$PendingChange	tormozit.early.Activator$StockTimingWeaving
 early	org.eclipse.handly.xtext.ui	org.eclipse.handly.xtext.ui.editor.HandlyXtextDocument$DocumentListener	tormozit.early.Activator$StockTimingWeaving
 early	org.eclipse.handly	org.eclipse.handly.snapshot.NonExpiringSnapshot	tormozit.early.Activator$StockTimingWeaving
-early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.scoping.BslScopeProvider	tormozit.early.Activator$BslVariableScopeWeaving
+early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.scoping.BslScopeProvider	tormozit.early.Activator$BslScopeWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.linking.BslLinkingDiagnosticMessageProvider	tormozit.early.Activator$FormModuleDiagnostics
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.scoping.ContextPropertiesScope	tormozit.early.Activator$FormModuleDiagnostics
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.scoping.ContextItemsScope	tormozit.early.Activator$FormModuleDiagnostics
@@ -147,6 +147,7 @@ early	com.e1c.g5.v8.dt.check	com.e1c.g5.v8.dt.internal.check.legacy.LegacyCheckA
 early	com.e1c.g5.v8.dt.form.check	com.e1c.g5.v8.dt.internal.form.check.ql.BaseQlDelegatingCheck	tormozit.early.Activator$MarkerCreationDateWeaving
 early	com.e1c.v8codestyle.bsl	com.e1c.v8codestyle.bsl.check.EmptyExceptStatementCheck	tormozit.early.Activator$EmptyExceptStatementWeaving
 early	com.e1c.v8codestyle.bsl	com.e1c.v8codestyle.bsl.check.NstrStringLiteralFormatCheck	tormozit.early.Activator$NstrEmptyLanguageWeaving
+early	com.e1c.v8codestyle.bsl	com.e1c.v8codestyle.bsl.check.ModuleUnusedLocalVariableCheck	tormozit.early.Activator$UnusedLocalVariableWeaving
 early	com.e1c.v8codestyle.bsl	com.e1c.v8codestyle.bsl.check.RollbackTransactionCheck	tormozit.early.Activator$RollbackTransactionWeaving
 early	org.eclipse.compare	org.eclipse.compare.CompareEditorInput	tormozit.early.Activator$CompareSideOrderWeaving
 early	org.eclipse.compare	org.eclipse.compare.internal.ChangePropertyAction	tormozit.early.Activator$CompareWhitespaceWeaving

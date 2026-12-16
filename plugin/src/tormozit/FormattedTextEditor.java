@@ -36,7 +36,11 @@ import org.eclipse.jface.text.source.SourceViewer;
 import org.eclipse.jface.text.source.SourceViewerConfiguration;
 import org.eclipse.mylyn.internal.wikitext.ui.editor.syntax.FastMarkupPartitioner;
 import org.eclipse.mylyn.wikitext.markdown.MarkdownLanguage;
+import org.eclipse.mylyn.wikitext.parser.Attributes;
+import org.eclipse.mylyn.wikitext.parser.DocumentBuilder.BlockType;
 import org.eclipse.mylyn.wikitext.parser.MarkupParser;
+import org.eclipse.mylyn.wikitext.parser.markup.Block;
+import org.eclipse.mylyn.wikitext.parser.markup.ContentState;
 import org.eclipse.mylyn.wikitext.parser.outline.OutlineItem;
 import org.eclipse.mylyn.wikitext.parser.outline.OutlineParser;
 import org.eclipse.mylyn.wikitext.ui.editor.MarkupSourceViewerConfiguration;
@@ -1652,6 +1656,147 @@ final class FormattedTextEditor
 
     private static final class MarkdownSupport
     {
+        /** WikiText клонирует язык через публичный конструктор, в том числе при разборе заголовков. */
+        public static final class MarkdownWithFencedCode extends MarkdownLanguage
+        {
+            @Override
+            protected void addStandardBlocks(List<Block> blocks, List<Block> paragraphBreakingBlocks)
+            {
+                super.addStandardBlocks(blocks, paragraphBreakingBlocks);
+                blocks.add(0, new FencedCodeBlock());
+            }
+
+            @Override
+            protected Block createParagraphBlock()
+            {
+                return new ParagraphBeforeFencedCode(super.createParagraphBlock());
+            }
+
+            /**
+             * Возвращает начало ограды диспетчеру блоков. Внутренние абзацы списков
+             * WikiText разбирает отдельно, без повторного выбора блока для той же строки.
+             */
+            private static final class ParagraphBeforeFencedCode extends Block
+            {
+                private final Block paragraph;
+
+                ParagraphBeforeFencedCode(Block paragraph)
+                {
+                    this.paragraph = paragraph;
+                }
+
+                @Override
+                public boolean canStart(String line, int offset)
+                {
+                    return paragraph.canStart(line, offset);
+                }
+
+                @Override
+                protected int processLineContent(String line, int offset)
+                {
+                    if (FencedCodeBlock.FENCE_LINE.matcher(line).region(offset, line.length()).matches())
+                    {
+                        paragraph.setClosed(true);
+                        return offset;
+                    }
+                    return paragraph.processLine(line, offset);
+                }
+
+                @Override
+                public boolean isClosed()
+                {
+                    return paragraph.isClosed();
+                }
+
+                @Override
+                public void setClosed(boolean closed)
+                {
+                    paragraph.setClosed(closed);
+                }
+
+                @Override
+                public void setState(ContentState state)
+                {
+                    super.setState(state);
+                    paragraph.setState(state);
+                }
+
+                @Override
+                public void setParser(MarkupParser parser)
+                {
+                    super.setParser(parser);
+                    paragraph.setParser(parser);
+                }
+
+                @Override
+                public Block clone()
+                {
+                    return new ParagraphBeforeFencedCode(paragraph.clone());
+                }
+            }
+
+            private static final class FencedCodeBlock extends Block
+            {
+                private static final Pattern FENCE_LINE = Pattern.compile("( {0,3})(`{3,}+|~{3,}+)(.*)"); //$NON-NLS-1$
+
+                private int indentation;
+                private String fence;
+                private String language;
+                private boolean started;
+                private boolean hasContentLine;
+
+                @Override
+                public boolean canStart(String line, int offset)
+                {
+                    Matcher match = FENCE_LINE.matcher(line).region(offset, line.length());
+                    if (!match.matches())
+                        return false;
+                    indentation = match.group(1).length();
+                    fence = match.group(2);
+                    language = match.group(3).strip().split("\\s+", 2)[0]; //$NON-NLS-1$
+                    return true;
+                }
+
+                @Override
+                protected int processLineContent(String line, int offset)
+                {
+                    if (!started)
+                    {
+                        Attributes attributes = new Attributes();
+                        if (!language.isEmpty())
+                            attributes.setCssClass("language-" + language); //$NON-NLS-1$
+                        builder.beginBlock(BlockType.CODE, attributes);
+                        started = true;
+                        return -1;
+                    }
+
+                    Matcher match = FENCE_LINE.matcher(line).region(offset, line.length());
+                    if (match.matches() && match.group(2).startsWith(fence) && match.group(3).isBlank())
+                    {
+                        setClosed(true);
+                        return -1;
+                    }
+
+                    int start = offset;
+                    while (start < line.length() && start - offset < indentation && line.charAt(start) == ' ')
+                        start++;
+                    if (hasContentLine)
+                        builder.characters("\n"); //$NON-NLS-1$
+                    builder.characters(line.substring(start));
+                    hasContentLine = true;
+                    return -1;
+                }
+
+                @Override
+                public void setClosed(boolean closed)
+                {
+                    if (closed && started && !isClosed())
+                        builder.endBlock();
+                    super.setClosed(closed);
+                }
+            }
+        }
+
         static SourceViewerConfiguration createConfiguration()
         {
             MarkupSourceViewerConfiguration configuration = new MarkupSourceViewerConfiguration(EditorsUI.getPreferenceStore())
@@ -1663,7 +1808,7 @@ final class FormattedTextEditor
                     return null;
                 }
             };
-            configuration.setMarkupLanguage(new MarkdownLanguage());
+            configuration.setMarkupLanguage(new MarkdownWithFencedCode());
             return configuration;
         }
 
@@ -1671,7 +1816,7 @@ final class FormattedTextEditor
         static IDocumentPartitioner installPartitioner(IDocument document)
         {
             FastMarkupPartitioner partitioner = new FastMarkupPartitioner();
-            partitioner.setMarkupLanguage(new MarkdownLanguage());
+            partitioner.setMarkupLanguage(new MarkdownWithFencedCode());
             IDocumentPartitioner previous = document.getDocumentPartitioner();
             if (previous != null)
                 previous.disconnect();
@@ -1682,13 +1827,13 @@ final class FormattedTextEditor
 
         static String toHtml(String text)
         {
-            return new MarkupParser(new MarkdownLanguage()).parseToHtml(text);
+            return new MarkupParser(new MarkdownWithFencedCode()).parseToHtml(text);
         }
 
         /** Id заголовка раздела, в котором стоит каретка; {@code null} — каретка до первого заголовка. */
         static String headingIdAt(String text, int offset)
         {
-            OutlineItem root = new OutlineParser(new MarkdownLanguage()).parse(text);
+            OutlineItem root = new OutlineParser(new MarkdownWithFencedCode()).parse(text);
             OutlineItem item = root != null ? root.findNearestMatchingOffset(offset) : null;
             return item != null && item != root ? item.getId() : null;
         }
