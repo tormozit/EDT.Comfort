@@ -18,6 +18,7 @@ import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -69,8 +70,10 @@ import com._1c.g5.v8.dt.bsl.model.BslContextDefProperty;
 import com._1c.g5.v8.dt.bsl.model.BslDerivedPropertySource;
 import com._1c.g5.v8.dt.bsl.model.BinaryExpression;
 import com._1c.g5.v8.dt.bsl.model.BinaryOperation;
+import com._1c.g5.v8.dt.bsl.model.BreakStatement;
 import com._1c.g5.v8.dt.bsl.model.BslPackage;
 import com._1c.g5.v8.dt.bsl.model.Conditional;
+import com._1c.g5.v8.dt.bsl.model.ContinueStatement;
 import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.Expression;
 import com._1c.g5.v8.dt.bsl.model.FeatureAccess;
@@ -79,6 +82,7 @@ import com._1c.g5.v8.dt.bsl.model.ForEachStatement;
 import com._1c.g5.v8.dt.bsl.model.ForStatement;
 import com._1c.g5.v8.dt.bsl.model.FormalParam;
 import com._1c.g5.v8.dt.bsl.model.FunctionStyleCreator;
+import com._1c.g5.v8.dt.bsl.model.GotoStatement;
 import com._1c.g5.v8.dt.bsl.model.IfStatement;
 import com._1c.g5.v8.dt.bsl.model.IndexAccess;
 import com._1c.g5.v8.dt.bsl.model.Invocation;
@@ -87,8 +91,10 @@ import com._1c.g5.v8.dt.bsl.model.Module;
 import com._1c.g5.v8.dt.bsl.model.OperatorStyleCreator;
 import com._1c.g5.v8.dt.bsl.model.Pragma;
 import com._1c.g5.v8.dt.bsl.model.PropertyType;
+import com._1c.g5.v8.dt.bsl.model.RaiseStatement;
 import com._1c.g5.v8.dt.bsl.model.ReturnStatement;
 import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
+import com._1c.g5.v8.dt.bsl.model.Statement;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.StringLiteral;
 import com._1c.g5.v8.dt.bsl.model.Variable;
@@ -855,6 +861,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         private final Map<EObject, List<EObject>> contents = new IdentityHashMap<>();
         /** Подмножества узлов по видам: повторные поиски не перебирают нерелевантные узлы AST. */
         private final Map<EObject, Map<List<Class<?>>, List<EObject>>> selectedContents = new IdentityHashMap<>();
+        private final Map<EObject, Analysis.LiteralAssignments> literalAssignments = new IdentityHashMap<>();
         /** Исходный метод по набору ресурсов, в котором разрешался, и полному URI. */
         private final Map<Object, Map<URI, EObject>> sourceMethods = new IdentityHashMap<>();
         private final boolean projectValidation;
@@ -3737,8 +3744,232 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if (!full && parent.isEmpty())
             {
                 branch("expression"); //$NON-NLS-1$
-                textValuesOfExpression(methodOf(literal), leftText, "", true, offsetOf(literal)); //$NON-NLS-1$
+                Method method = methodOf(literal);
+                if (isSimpleName(left))
+                    literalValuesOfVariable(method, literal, container, leftText);
+                else
+                    textValuesOfExpression(method, leftText, "", true, offsetOf(literal)); //$NON-NLS-1$
             }
+        }
+
+        private enum LiteralReach
+        {
+            NONE, POSSIBLE, CERTAIN
+        }
+
+        private record LiteralBlock(EObject owner, EStructuralFeature feature)
+        {
+            IfStatement conditional()
+            {
+                if (owner instanceof IfStatement statement && feature == BslPackage.Literals.IF_STATEMENT__ELSE_STATEMENTS)
+                    return statement;
+                if (owner instanceof Conditional && owner.eContainer() instanceof IfStatement statement)
+                    return statement;
+                return null;
+            }
+        }
+
+        private record LiteralSource(String name, EObject node, List<LiteralBlock> blocks, boolean conditional) {}
+
+        private record LiteralCopy(SimpleStatement statement, String from, String to) {}
+
+        private record LiteralAssignments(Map<String, List<SimpleStatement>> writes, List<LiteralCopy> copies,
+            List<EObject> jumps) {}
+
+        private static List<LiteralBlock> literalBlocks(EObject node, EObject scope)
+        {
+            List<LiteralBlock> blocks = new ArrayList<>();
+            for (EObject child = node; child != null && child != scope; child = child.eContainer())
+            {
+                EStructuralFeature feature = child.eContainingFeature();
+                if (child instanceof Statement && feature != null && feature.isMany())
+                    blocks.add(new LiteralBlock(child.eContainer(), feature));
+            }
+            Collections.reverse(blocks);
+            return blocks;
+        }
+
+        private static boolean conflictingLiteralBlocks(List<LiteralBlock> first, List<LiteralBlock> second)
+        {
+            for (LiteralBlock block : first)
+            {
+                IfStatement conditional = block.conditional();
+                if (conditional != null && second.stream().anyMatch(other -> other.conditional() == conditional
+                    && !block.equals(other)))
+                    return true;
+            }
+            return false;
+        }
+
+        private LiteralReach literalReach(EObject scope, LiteralSource source, EObject use,
+            List<SimpleStatement> writes, List<EObject> jumps)
+        {
+            int after = endOf(source.node());
+            int before = offsetOf(use);
+            if (after < 0 || before < after || methodOf(source.node()) != methodOf(use))
+                return LiteralReach.NONE;
+            List<LiteralBlock> useBlocks = literalBlocks(use, scope);
+            if (conflictingLiteralBlocks(source.blocks(), useBlocks))
+                return LiteralReach.NONE;
+            Conditional equality = source.node() instanceof BinaryExpression comparison
+                && comparison.getOperation() == BinaryOperation.EQ && comparison.eContainer() instanceof Conditional arm
+                && arm.getPredicate() == comparison && arm.eContainer() instanceof IfStatement ? arm : null;
+            if (equality != null && useBlocks.stream().anyMatch(block -> block.conditional() == equality.eContainer()
+                && block.owner() != equality))
+                return LiteralReach.NONE;
+            boolean equalityHolds = equality != null && useBlocks.stream().anyMatch(block -> block.owner() == equality);
+            // Если чтение выполняется внутри ветви, присваивание до «Если» уже выполнилось.
+            boolean entersIf = (source.node() instanceof SimpleStatement || equalityHolds)
+                && literalBlockPrefix(source.blocks(), useBlocks)
+                && useBlocks.stream().skip(source.blocks().size()).allMatch(block -> block.conditional() != null);
+            // После выхода из ветви «Если» путь с этим значением продолжается в родительском списке.
+            boolean leavesIf = equality == null && literalBlockPrefix(useBlocks, source.blocks())
+                && source.blocks().stream().skip(useBlocks.size()).allMatch(block -> block.conditional() != null);
+            boolean conditional = source.conditional() || !(entersIf || leavesIf);
+            for (SimpleStatement write : writes)
+            {
+                checkCanceled();
+                if (write == source.node() || offsetOf(write) < after || endOf(write) > before)
+                    continue;
+                List<LiteralBlock> blocks = literalBlocks(write, scope);
+                if (conflictingLiteralBlocks(blocks, source.blocks()) || conflictingLiteralBlocks(blocks, useBlocks))
+                    continue;
+                if (literalBlockPrefix(blocks, useBlocks) || literalBlockPrefix(blocks, source.blocks()))
+                    return LiteralReach.NONE;
+                conditional = true;
+            }
+            if (!conditional)
+                for (EObject jump : jumps)
+                {
+                    if (offsetOf(jump) < after || endOf(jump) > before)
+                        continue;
+                    List<LiteralBlock> blocks = literalBlocks(jump, scope);
+                    if (!conflictingLiteralBlocks(blocks, source.blocks()) && !conflictingLiteralBlocks(blocks, useBlocks))
+                        return LiteralReach.POSSIBLE;
+                }
+            return conditional ? LiteralReach.POSSIBLE : LiteralReach.CERTAIN;
+        }
+
+        private static boolean literalBlockPrefix(List<LiteralBlock> prefix, List<LiteralBlock> blocks)
+        {
+            return !prefix.isEmpty() && prefix.size() <= blocks.size()
+                && prefix.equals(blocks.subList(0, prefix.size()));
+        }
+
+        private LiteralAssignments literalAssignments(EObject scope, Method method)
+        {
+            Map<String, List<SimpleStatement>> writes = new HashMap<>();
+            List<LiteralCopy> copies = new ArrayList<>();
+            List<EObject> jumps = new ArrayList<>();
+            for (EObject jump : contents(scope, ReturnStatement.class, RaiseStatement.class, GotoStatement.class,
+                BreakStatement.class, ContinueStatement.class))
+                if (methodOf(jump) == method)
+                    jumps.add(jump);
+            for (EObject object : contents(scope, SimpleStatement.class))
+            {
+                checkCanceled();
+                if (!(object instanceof SimpleStatement statement) || methodOf(statement) != method
+                    || !isSimpleName(statement.getLeft()))
+                    continue;
+                String name = text(statement.getLeft());
+                writes.computeIfAbsent(lower(name), key -> new ArrayList<>()).add(statement);
+                if (!RETURN_VARIABLE.equalsIgnoreCase(name) && isSimpleName(statement.getRight()))
+                    copies.add(new LiteralCopy(statement, lower(text(statement.getRight())), name));
+            }
+            copies.sort(java.util.Comparator.comparingInt(copy -> offsetOf(copy.statement())));
+            return new LiteralAssignments(writes, copies, jumps);
+        }
+
+        private void literalValuesOfVariable(Method method, StringLiteral literal, EObject origin, String name)
+        {
+            EObject scope = method != null ? method : module;
+            if (scope == null)
+                return;
+            LiteralAssignments assignments = pass.literalAssignments.computeIfAbsent(scope,
+                key -> literalAssignments(key, method));
+            int after = endOf(origin);
+            List<LiteralSource> sources = new ArrayList<>();
+            Map<String, List<LiteralSource>> byName = new HashMap<>();
+            LiteralSource first = new LiteralSource(name, origin, literalBlocks(origin, scope), false);
+            sources.add(first);
+            byName.put(lower(name), new ArrayList<>(List.of(first)));
+            for (LiteralCopy copy : assignments.copies())
+            {
+                checkCanceled();
+                SimpleStatement assignment = copy.statement();
+                if (offsetOf(assignment) < after)
+                    continue;
+                LiteralReach reach = LiteralReach.NONE;
+                List<SimpleStatement> overwrites = assignments.writes().getOrDefault(copy.from(), List.of());
+                for (LiteralSource source : byName.getOrDefault(copy.from(), List.of()))
+                {
+                    LiteralReach candidate = loggedLiteralReach(scope, literal, source, assignment, overwrites,
+                        assignments.jumps());
+                    if (candidate == LiteralReach.CERTAIN)
+                    {
+                        reach = candidate;
+                        break;
+                    }
+                    if (candidate == LiteralReach.POSSIBLE)
+                        reach = candidate;
+                }
+                if (reach != LiteralReach.NONE)
+                {
+                    LiteralSource source = new LiteralSource(copy.to(), assignment, literalBlocks(assignment, scope),
+                        reach == LiteralReach.POSSIBLE);
+                    sources.add(source);
+                    byName.computeIfAbsent(lower(copy.to()), key -> new ArrayList<>()).add(source);
+                }
+            }
+            calls.put(lower(method != null ? method.getName() : ""), 1); //$NON-NLS-1$
+            var savedStockContext = stockContext;
+            Map<EObject, Map<EObject, LiteralReach>> reachesBySource = new IdentityHashMap<>();
+            try
+            {
+                roles:
+                for (LiteralReach required : List.of(LiteralReach.CERTAIN, LiteralReach.POSSIBLE))
+                {
+                    for (LiteralSource source : sources)
+                    {
+                        List<SimpleStatement> overwrites = assignments.writes().getOrDefault(lower(source.name()), List.of());
+                        Map<EObject, LiteralReach> reaches = reachesBySource.computeIfAbsent(source.node(),
+                            key -> new IdentityHashMap<>());
+                        Predicate<EObject> role = use -> reaches.computeIfAbsent(use,
+                            node -> loggedLiteralReach(scope, literal, source, node, overwrites, assignments.jumps()))
+                            == required;
+                        expressionRoles(scope, source.name(), role);
+                        if (!full && calls.size() <= MAX_CALLS)
+                            for (EObject object : contents(scope, Invocation.class, OperatorStyleCreator.class))
+                            {
+                                expressionCall(scope, object, source.name(), "", role); //$NON-NLS-1$
+                                if (full || calls.size() > MAX_CALLS)
+                                    break;
+                            }
+                        if (full)
+                        {
+                            full = required == LiteralReach.CERTAIN;
+                            break roles;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                stockContext = savedStockContext;
+            }
+            if (!full && manual)
+                comparedLiterals(scope, name, true);
+        }
+
+        private LiteralReach loggedLiteralReach(EObject scope, StringLiteral literal, LiteralSource source, EObject use,
+            List<SimpleStatement> writes, List<EObject> jumps)
+        {
+            LiteralReach reach = literalReach(scope, source, use, writes, jumps);
+            Global.tempLog("literal-variable-flow", "module=" + resource.getURI() + " literal=" + offsetOf(literal) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " variable=" + source.name() + " source=" + offsetOf(source.node()) + " use=" + offsetOf(use) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " sourceKind=" + source.node().eClass().getName() //$NON-NLS-1$
+                + " role=" + use.eClass().getName() + " reach=" + reach); //$NON-NLS-1$ //$NON-NLS-2$
+            return reach;
         }
 
         // ---- ВозможныеТекстовыеЗначенияПараметраИзДругогоМетода ----
@@ -3795,12 +4026,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             int to = structureType.isEmpty() ? Integer.MAX_VALUE : reassignmentAfter(scope, name, from);
             if (structureType.isEmpty())
             {
-                if (!full)
-                    objectPropertyNames(scope, name);
-                if (!full)
-                    fillPropertyValuesNames(scope, name);
-                if (!full)
-                    dynamicCallNames(scope, name);
+                expressionRoles(scope, name, role -> true);
                 if (!full && manual)
                     comparedLiterals(scope, name, collectAssignments);
                 if (full)
@@ -3919,30 +4145,10 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                         substituteAt = endOf(statement);
                         continue;
                     }
-                    List<Expression> args = object instanceof Invocation || object instanceof OperatorStyleCreator
-                        ? argumentsOf(object) : List.of();
-                    if (args.isEmpty() || at < start || at > to)
+                    if (at < start || at > to || !(object instanceof Invocation || object instanceof OperatorStyleCreator))
                         continue;
-                    int argument = -1;
-                    for (int i = 0; i < args.size(); i++)
-                        if (matches(args.get(i), current))
-                        {
-                            argument = i;
-                            break;
-                        }
-                    if (argument < 0)
-                        continue;
-                    String callee = object instanceof Invocation invocation && invocation.getMethodAccess() != null
-                        ? text(invocation.getMethodAccess()) : text(object);
-                    String calleeName = object instanceof Invocation invocation && invocation.getMethodAccess() != null
-                        ? lower(invocation.getMethodAccess().getName()) : ""; //$NON-NLS-1$
-                    if (SKIPPED_CALLS.contains(calleeName) || calls.containsKey(lower(callee)))
-                        continue;
-                    calls.put(lower(callee), 1);
-                    call(object, args, argument, structureType);
-                    if (full)
-                        full = isFullParameterRole(scope, object);
-                    if (full || calls.size() > MAX_CALLS)
+                    if (expressionCall(scope, object, current, structureType, role -> true)
+                        && (full || calls.size() > MAX_CALLS))
                         break;
                 }
                 if (full || substitute == null || RETURN_VARIABLE.equalsIgnoreCase(substitute)
@@ -3951,6 +4157,41 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 current = substitute;
                 start = substituteAt;
             }
+        }
+
+        private void expressionRoles(EObject scope, String name, Predicate<EObject> role)
+        {
+            if (!full)
+                objectPropertyNames(scope, name, role);
+            if (!full)
+                fillPropertyValuesNames(scope, name, role);
+            if (!full)
+                dynamicCallNames(scope, name, role);
+        }
+
+        private boolean expressionCall(EObject scope, EObject object, String name, String structureType,
+            Predicate<EObject> role)
+        {
+            List<Expression> args = argumentsOf(object);
+            int argument = -1;
+            for (int i = 0; i < args.size(); i++)
+                if (matches(args.get(i), name))
+                {
+                    argument = i;
+                    break;
+                }
+            if (argument < 0 || !role.test(object))
+                return false;
+            FeatureAccess access = object instanceof Invocation invocation ? invocation.getMethodAccess() : null;
+            String callee = text(access != null ? access : object);
+            String calleeName = access != null ? lower(access.getName()) : ""; //$NON-NLS-1$
+            if (SKIPPED_CALLS.contains(calleeName) || calls.containsKey(lower(callee)))
+                return false;
+            calls.put(lower(callee), 1);
+            call(object, args, argument, structureType);
+            if (full)
+                full = isFullParameterRole(scope, object);
+            return true;
         }
 
         private static record ConditionalBranch(EObject owner, EStructuralFeature feature)
@@ -4013,7 +4254,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         }
 
         /** {@code Объект[Имя]}, {@code Объект.Свойство(Имя)}: свойства объекта. */
-        void objectPropertyNames(EObject scope, String name)
+        void objectPropertyNames(EObject scope, String name, Predicate<EObject> role)
         {
             for (EObject object : contents(scope, IndexAccess.class, Invocation.class))
             {
@@ -4025,7 +4266,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     && invocation.getMethodAccess() instanceof DynamicFeatureAccess access
                     && in(access.getName(), "Свойство", "Property")) //$NON-NLS-1$ //$NON-NLS-2$
                     owner = access.getSource();
-                if (owner == null)
+                if (owner == null || !role.test(object))
                     continue;
                 List<TypeItem> ownerTypes = typesOf(owner);
                 // Проверка существования допускает отсутствующий ключ, в том числе через обёртку.
@@ -4118,12 +4359,13 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         }
 
         /** {@code ЗаполнитьЗначенияСвойств(А, Б, Имя)}: свойства приёмника или источника. */
-        void fillPropertyValuesNames(EObject scope, String name)
+        void fillPropertyValuesNames(EObject scope, String name, Predicate<EObject> role)
         {
             for (EObject object : contents(scope, Invocation.class))
             {
                 if (!(object instanceof Invocation invocation) || !isFillPropertyValues(invocation)
-                    || invocation.getParams().size() < 3 || !matches(invocation.getParams().get(2), name))
+                    || invocation.getParams().size() < 3 || !matches(invocation.getParams().get(2), name)
+                    || !role.test(object))
                     continue;
                 fillPropertyValuesNames(invocation.getParams());
                 if (full)
@@ -4165,7 +4407,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         }
 
         /** {@code Выполнить("Объект." + Имя + "(…")}: методы объекта. */
-        void dynamicCallNames(EObject scope, String name)
+        void dynamicCallNames(EObject scope, String name, Predicate<EObject> role)
         {
             for (EObject object : contents(scope, BinaryExpression.class))
             {
@@ -4175,7 +4417,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     || outer.getOperation() != BinaryOperation.PLUS || !literalText(outer.getRight()).startsWith("(")) //$NON-NLS-1$
                     continue;
                 Matcher matcher = DYNAMIC_CALL_PREFIX.matcher(literalText(prefix));
-                if (!matcher.matches())
+                if (!matcher.matches() || !role.test(object))
                     continue;
                 Module target = commonModule(matcher.group(1));
                 full = isFullParameterRole(scope, object);
