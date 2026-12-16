@@ -95,8 +95,10 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 + "Строковое значение можно присваивать и передавать параметрам типа Число: платформа преобразует его автоматически. "
                 + "Значение Неопределено можно присваивать и передавать параметрам любого типа. "
                 + "Значение типа-расширения (например, РасширениеТаблицыФормыДляДинамическогоСписка) "
-                + "совместимо с его базовым типом (ТаблицаФормы), значение типа-наследника "
-                + "(ОбъектМетаданныхСправочник) — с типом-предком (ОбъектМетаданных). "
+                + "совместимо с его базовым типом (ТаблицаФормы). "
+                + "Базовый тип без известного вида элемента совместим с любым расширением своего семейства. "
+                + "Разные расширения одного семейства между собой не совместимы. "
+                + "Значение типа-наследника (ОбъектМетаданныхСправочник) совместимо с типом-предком (ОбъектМетаданных). "
                 + "Шаблонный тип (СправочникОбъектИмяСправочника) совместим со своим общим типом "
                 + "(СправочникОбъект) в обоих направлениях; аналогично для других видов метаданных. "
                 + "Значение ЭтотОбъект (ЭтаФорма) в модуле формы — тип-расширение этой формы "
@@ -515,7 +517,8 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             }
             if (hasType(actual, "Arbitrary")) //$NON-NLS-1$
                 return;
-            String message = mismatchMessage(typesLine(resolvedExpected, value), typesLine(actual, value), envs);
+            String message = mismatchMessage(typesLine(withKnownExtensions(resolvedExpected), value),
+                typesLine(withKnownExtensions(actual), value), envs);
             issue(message, value, null, WRONG_TYPE, envs, false);
         }
 
@@ -625,11 +628,14 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
         private static boolean compatibleTypes(List<TypeItem> expected, List<TypeItem> actual, EObject context,
             Map<TypeItem, Set<TypeItem>> comparing)
         {
+            expected = withKnownExtensions(expected);
+            actual = withKnownExtensions(actual);
             for (TypeItem target : expected)
                 for (TypeItem value : actual)
                     if (PlatformTemplateTypes.isTemplateOf(value, target, context)
                         || PlatformTemplateTypes.isTemplateOf(target, value, context)
-                        || FormItemTypes.isExtensionOfBase(value, target) || descends(value, target, context))
+                        || FormItemTypes.isExtensionOfBase(value, target)
+                        || baseWithoutExtension(target, value, actual) || descends(value, target, context))
                         return true;
             boolean dateConversion = hasType(expected, "Date") //$NON-NLS-1$
                 && (hasType(actual, "Number") || hasType(actual, "Boolean")) //$NON-NLS-1$ //$NON-NLS-2$
@@ -668,6 +674,36 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                         return true;
                 }
             return false;
+        }
+
+        /** Базовый тип с единственным видом в refContextDefs сравнивается как этот вид. */
+        private static List<TypeItem> withKnownExtensions(List<TypeItem> types)
+        {
+            List<TypeItem> result = null;
+            for (int i = 0; i < types.size(); i++)
+            {
+                TypeItem known = FormItemTypes.soleExtension(types.get(i));
+                if (known == null)
+                    continue;
+                if (result == null)
+                    result = new ArrayList<>(types);
+                result.set(i, known);
+            }
+            return result == null ? types : result;
+        }
+
+        /**
+         * Ожидаемое расширение принимает фактический базовый тип только пока вид элемента не известен.
+         * {@code ПолеФормы} с видом поля ввода не подходит туда, где ждут расширение поля диаграммы.
+         */
+        private static boolean baseWithoutExtension(TypeItem expected, TypeItem actual, List<TypeItem> actualTypes)
+        {
+            if (!FormItemTypes.isExtensionOfBase(expected, actual))
+                return false;
+            for (TypeItem item : actualTypes)
+                if (FormItemTypes.isExtensionOfBase(item, actual))
+                    return false;
+            return true;
         }
 
         /** Наследник по цепочке getParentType: ОбъектМетаданныхСправочник передаётся туда, где ждут ОбъектМетаданных. */

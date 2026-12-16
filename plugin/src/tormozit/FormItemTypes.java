@@ -204,6 +204,23 @@ public final class FormItemTypes
         return isPresentationExtensionOf(name, baseName) || at > 0 && name.substring(0, at).equals(baseName);
     }
 
+    /**
+     * Единственный вид элемента, который EDT держит в {@code refContextDefs} копии базового типа.
+     * Подсказка показывает его вместо {@code ПолеФормы}. Несколько расширений или их отсутствие —
+     * вид не установлен, возвращается {@code null}.
+     */
+    public static TypeItem soleExtension(TypeItem item)
+    {
+        String base = item != null ? McoreUtil.getTypeName(item) : null;
+        if (base == null || !FAMILIES.containsKey(base))
+            return null;
+        TypeItem shown = displayType(item);
+        if (shown == null || shown == item)
+            return null;
+        String name = McoreUtil.getTypeName(shown);
+        return isPresentationExtensionOf(name, base) ? shown : null;
+    }
+
     /** Функция вплетения: {@code {типы, ресурс}} → те же или дополненные типы. */
     static Object expand(Object[] args)
     {

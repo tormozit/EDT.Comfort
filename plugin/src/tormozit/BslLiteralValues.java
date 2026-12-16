@@ -128,6 +128,7 @@ import com._1c.g5.v8.dt.mcore.Type;
 import com._1c.g5.v8.dt.mcore.TypeContainer;
 import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.TypeSet;
+import com._1c.g5.v8.dt.mcore.util.Environment;
 import com._1c.g5.v8.dt.mcore.util.Environments;
 import com._1c.g5.v8.dt.metadata.mdclass.BasicForm;
 import com._1c.g5.v8.dt.metadata.mdclass.BasicDbObject;
@@ -190,6 +191,12 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         "открытьформумодально", "openform", "getform", "openformmodal"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
     private static final Set<String> HANDLER_PARAMETERS = Set.of("имяметода", "имяпроцедуры", "имяфункции", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         "имяобработчика", "действие"); //$NON-NLS-1$ //$NON-NLS-2$
+    /**
+     * Значок имени метода в списке литерала. Штатный провайдер {@code УстановитьДействие}
+     * ставит его сам; пустой провайдер получает значок литерала, и строки одного списка расходятся.
+     */
+    private static final IBslStringLiteralProposalImageProvider METHOD_IMAGE = () -> BslSharedImages
+        .getImage("com._1c.g5.v8.dt.bsl.ui/ovr16/procedure_co.png"); //$NON-NLS-1$
     /** Параметры {@code ОформлениеКомпоновкиДанных.УстановитьЗначениеПараметра}. */
     private static final List<String> APPEARANCE_PARAMETERS = List.of("ВертикальноеПоложение", "Видимость", //$NON-NLS-1$ //$NON-NLS-2$
         "ВыделятьОтрицательные", "ГоризонтальноеПоложение", "Доступность", "МаксимальнаяШирина", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
@@ -1235,7 +1242,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             EObject info = analysis.describe(name);
             if (info != null)
                 request.infos.put(replacement, info);
-            proposals.add(Tuples.create(replacement, name, IBslStringLiteralProposalImageProvider.NULL_IMAGE_PROVIDER));
+            proposals.add(Tuples.create(replacement, name,
+                info instanceof Method ? METHOD_IMAGE : IBslStringLiteralProposalImageProvider.NULL_IMAGE_PROVIDER));
         }
         return proposals;
     }
@@ -3476,6 +3484,11 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             branch("handlers"); //$NON-NLS-1$
             boolean exportOnly = "ОписаниеОповещения".equalsIgnoreCase(call.context); //$NON-NLS-1$
             boolean idle = endsWithIgnoreCase(call.method, "Ожидания"); //$NON-NLS-1$
+            // УстановитьДействие элемента формы доступно на сервере, а обработчик события
+            // (кроме *НаСервере) — клиентская процедура модуля формы (#1217).
+            boolean formAction = in(call.method, "УстановитьДействие", "SetAction") //$NON-NLS-1$ //$NON-NLS-2$
+                && in(call.parameter, "Действие", "Action"); //$NON-NLS-1$ //$NON-NLS-2$
+            boolean clientAction = formAction && !serverFormAction(call);
             List<Module> targets = new ArrayList<>();
             if (handlerModule != null)
                 targets.add(handlerModule);
@@ -3512,6 +3525,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                         continue;
                     if (idle && (!method.getFormalParams().isEmpty() || isServerOnly(method)))
                         continue;
+                    if (clientAction && !clientHandler(method))
+                        continue;
                     Environments environments = method.environments();
                     available.merge(lower(method.getName()), environments, Environments::add);
                     addMethod(method);
@@ -3519,15 +3534,57 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             }
             // Одно имя может иметь несколько объявлений в разных ветках препроцессора.
             // Их совокупная доступность должна покрывать все контексты места вызова.
-            for (var entry : available.entrySet())
-                if (!entry.getValue().containsAll(required))
-                {
-                    values.remove(entry.getKey());
-                    valueMethods.remove(entry.getKey());
-                }
-            completeHandlerNames = found && !required.isEmpty();
+            // Для клиентского обработчика действия место вызова — сервер, этот отбор не применяется.
+            if (!clientAction)
+                for (var entry : available.entrySet())
+                    if (!entry.getValue().containsAll(required))
+                    {
+                        values.remove(entry.getKey());
+                        valueMethods.remove(entry.getKey());
+                    }
+            completeHandlerNames = found && (clientAction || !required.isEmpty());
             if (!found)
                 full = false;
+        }
+
+        /**
+         * Событие первого аргумента {@code УстановитьДействие} — серверное
+         * ({@code OnCreateAtServer} и прочие имена на {@code AtServer}).
+         * Имя не разобрано — событие элемента формы, обработчик клиентский.
+         */
+        boolean serverFormAction(Call call)
+        {
+            String name = call.args.isEmpty() ? "" : literalText(call.args.get(0)); //$NON-NLS-1$
+            if (name.isEmpty())
+                return false;
+            boolean found = false;
+            for (TypeItem item : call.sourceTypes)
+            {
+                Type type = resolve(item);
+                if (type == null)
+                    continue;
+                for (Event event : type.allEvents())
+                {
+                    if (event.getName() == null)
+                        continue;
+                    if (!name.equalsIgnoreCase(event.getName()) && !name.equalsIgnoreCase(event.getNameRu()))
+                        continue;
+                    found = true;
+                    if (!event.getName().endsWith("AtServer")) //$NON-NLS-1$
+                        return false;
+                }
+            }
+            return found;
+        }
+
+        /** Процедура, которую платформа может вызвать на клиенте: {@code &НаКлиенте} или клиентский контекст. */
+        boolean clientHandler(Method method)
+        {
+            if (com._1c.g5.v8.dt.bsl.util.BslUtil.hasMethodClientDirective(method))
+                return true;
+            Environments environments = method.environments();
+            return environments != null && (environments.containsAny(Environments.MNG_CLIENTS)
+                || environments.contains(Environment.CLIENT));
         }
 
         // ---- Метод модуля ----
