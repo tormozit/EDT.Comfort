@@ -16,6 +16,7 @@ import org.eclipse.emf.ecore.EStructuralFeature;
 import org.eclipse.emf.ecore.EcoreFactory;
 import org.eclipse.emf.ecore.InternalEObject;
 import org.eclipse.emf.ecore.resource.Resource;
+import org.eclipse.emf.ecore.resource.ResourceSet;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.xtext.EcoreUtil2;
 import org.eclipse.xtext.resource.XtextResource;
@@ -64,6 +65,7 @@ import tormozit.BslLiteralValues;
 import tormozit.BslMethodParameterTypes;
 import tormozit.BslDocCommentTypeMerge;
 import tormozit.ComfortCheckIds;
+import tormozit.Global;
 import tormozit.FormItemTypes;
 import tormozit.PlatformTemplateTypes;
 import tormozit.TypeDescriptionPresentationHook;
@@ -77,6 +79,8 @@ import tormozit.TypeDescriptionPresentationHook;
 public final class BslValueTypeCheck extends BasicCheck<Object>
 {
     private static final String WRONG_TYPE = "wrong-type-expression"; //$NON-NLS-1$
+    /** Временный лог: какой модуль и какое разрешение экспортного метода держат проверку. */
+    private static final String VALUE_TYPE_LOG = "value-type-check"; //$NON-NLS-1$
 
     @Override
     public String getCheckId()
@@ -119,13 +123,21 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
         if (OpenModulesOnly.skip(module, parameters))
             return;
         boolean queryScopeOwner = BslQueryResultTypes.beginOpenModuleCalculation(module);
+        long started = System.nanoTime();
+        String moduleUri = String.valueOf(resource.getURI());
+        String thread = Thread.currentThread().getName();
+        Global.tempLog(VALUE_TYPE_LOG, "begin module=" + moduleUri + " thread=" + thread); //$NON-NLS-1$ //$NON-NLS-2$
+        Session session = new Session(resource, acceptor);
         try
         {
-            Session session = new Session(resource, acceptor);
             session.check(module, monitor);
         }
         finally
         {
+            Global.tempLog(VALUE_TYPE_LOG, "end ms=" + (System.nanoTime() - started) / 1_000_000L //$NON-NLS-1$
+                + " resolves=" + session.resolveLoads + " cacheHits=" + session.resolveCacheHits //$NON-NLS-1$ //$NON-NLS-2$
+                + " resolveMs=" + session.resolveNanos / 1_000_000L //$NON-NLS-1$
+                + " module=" + moduleUri + " thread=" + thread); //$NON-NLS-1$ //$NON-NLS-2$
             BslQueryResultTypes.endOpenModuleCalculation(queryScopeOwner);
         }
     }
@@ -147,6 +159,9 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             new IdentityHashMap<>();
         /** Исходные BSL-методы экспортных методов модулей по URI: разрешение грузит модуль вызываемого метода. */
         private final Map<URI, com._1c.g5.v8.dt.bsl.model.Method> sourceMethods = new HashMap<>();
+        private int resolveCacheHits;
+        private int resolveLoads;
+        private long resolveNanos;
 
         Session(XtextResource resource, ResultAcceptor acceptor)
         {
@@ -291,10 +306,20 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             if (uri.isRelative() && contextResource != null)
                 uri = uri.resolve(contextResource.getURI());
             if (sourceMethods.containsKey(uri))
+            {
+                resolveCacheHits++;
                 return sourceMethods.get(uri);
+            }
             com._1c.g5.v8.dt.bsl.model.Method method = null;
             EObject proxy = EcoreFactory.eINSTANCE.createEObject();
             ((InternalEObject)proxy).eSetProxyURI(uri);
+            ResourceSet set = contextResource == null ? null : contextResource.getResourceSet();
+            boolean loaded = set != null && set.getResource(uri, false) != null;
+            String thread = Thread.currentThread().getName();
+            Global.tempLog(VALUE_TYPE_LOG, "resolve begin uri=" + uri + " loaded=" + loaded //$NON-NLS-1$ //$NON-NLS-2$
+                + " from=" + (contextResource == null ? "" : contextResource.getURI()) //$NON-NLS-1$ //$NON-NLS-2$
+                + " thread=" + thread); //$NON-NLS-1$
+            long started = System.nanoTime();
             try
             {
                 if (EcoreUtil.resolve(proxy, context) instanceof com._1c.g5.v8.dt.bsl.model.Method resolved
@@ -304,6 +329,15 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             catch (RuntimeException error)
             {
                 // Контекст модели недоступен: вызов остаётся непроверенным, как и раньше.
+                Global.tempLog(VALUE_TYPE_LOG, "resolve failed uri=" + uri + " " + error); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+            finally
+            {
+                long nanos = System.nanoTime() - started;
+                resolveLoads++;
+                resolveNanos += nanos;
+                Global.tempLog(VALUE_TYPE_LOG, "resolve end ms=" + nanos / 1_000_000L //$NON-NLS-1$
+                    + " uri=" + uri + " resolved=" + (method != null) + " thread=" + thread); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             }
             sourceMethods.put(uri, method);
             return method;

@@ -37,6 +37,7 @@ import org.eclipse.core.resources.IFile;
 import org.eclipse.core.commands.AbstractHandler;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.IStatus;
+import org.eclipse.core.runtime.OperationCanceledException;
 import org.eclipse.core.runtime.Status;
 import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.jface.action.Action;
@@ -92,6 +93,7 @@ import org.eclipse.swt.dnd.DropTargetEvent;
 import org.eclipse.swt.dnd.TextTransfer;
 import org.eclipse.swt.dnd.Transfer;
 import org.eclipse.swt.dnd.TransferData;
+import org.eclipse.swt.custom.CCombo;
 import org.eclipse.swt.custom.CTabFolder;
 import org.eclipse.swt.custom.ScrolledComposite;
 import org.eclipse.swt.custom.CTabItem;
@@ -211,6 +213,7 @@ import com._1c.g5.v8.dt.form.model.Decoration;
 import com._1c.g5.v8.dt.form.model.EventHandler;
 import com._1c.g5.v8.dt.form.model.EventHandlerContainer;
 import com._1c.g5.v8.dt.form.model.DynamicListExtInfo;
+import com._1c.g5.v8.dt.form.model.ExtendedTooltip;
 import com._1c.g5.v8.dt.form.model.Form;
 import com._1c.g5.v8.dt.form.model.FormAttribute;
 import com._1c.g5.v8.dt.form.model.FormChildrenGroup;
@@ -283,6 +286,7 @@ import org.eclipse.xtext.ui.editor.XtextEditor;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import org.eclipse.xtext.util.concurrent.IUnitOfWork;
 import org.eclipse.emf.ecore.EEnumLiteral;
+import org.eclipse.emf.ecore.EReference;
 import org.eclipse.emf.ecore.EStructuralFeature;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.emf.common.util.EMap;
@@ -9368,6 +9372,8 @@ public class FormEditorHook implements IStartup
         /** Ниже этого поле фильтра не сужается — иначе в нём не видно и одного символа. */
         private static final int MIN_FILTER_WIDTH = 60;
 
+        private static final int MAX_FILTER_WIDTH = 170;
+
         private static final int WIDTH_NAME_START = 200;
 
         /** Ширина колонки «Заголовок» по умолчанию: в неё умещается короткая фраза. */
@@ -9861,17 +9867,12 @@ public class FormEditorHook implements IStartup
         }
 
         // -------------------------------------------------------------------
-        // Фильтр по подстроке
+        // Фильтры по подстроке и типу элемента
         // -------------------------------------------------------------------
 
         /**
-         * Поле фильтра — в одной полосе с тулбаром дерева элементов.
-         *
-         * <p>Штатно тулбар и композит дерева — соседи в теле вкладки (GridLayout в одну колонку),
-         * поэтому полоса собирается так: новый композит на две колонки встаёт на место тулбара,
-         * сам тулбар переносится в него, рядом — поле фильтра. Ширина поля compact
-         * ({@link FilterInputBox#MAX_WIDTH}), история запросов переживает закрытие редактора
-         * ({@link FilterInputBox.Scope#FORM_ITEMS}).
+         * Поля фильтров в одной полосе с тулбаром дерева элементов. Историю поиска хранит
+         * {@link FilterInputBox.Scope#FORM_ITEMS}.
          */
         private static void installFilter(FormEditorPage page, TreeViewer viewer, Tree tree)
         {
@@ -9883,24 +9884,40 @@ public class FormEditorHook implements IStartup
             Composite bar = new Composite(body, SWT.NONE);
             GridDataFactory.fillDefaults().grab(true, false).applyTo(bar);
             toolBar.setParent(bar);
+            ItemsFilter itemsFilter = new ItemsFilter(page);
             FilterInputBox[] filter = new FilterInputBox[1];
             filter[0] = FilterInputBox.forFormItems(bar,
-                () -> applyFilter(page, viewer, tree, filter[0].getText()));
+                () -> itemsFilter.apply(viewer, tree, new SmartMatcher(filter[0].getText()), itemsFilter.type));
             // Стрелки, PgUp/PgDn и Enter из поля фильтра ведут по дереву, не выводя ввод из поля.
             FilterInputBoxListNavigation.installTreeNavigation(filter[0].widget(), tree);
-            bar.setLayout(new FilterBarLayout(toolBar, filter[0].widget()));
+            CCombo typeSelector = new CCombo(bar, SWT.BORDER | SWT.FLAT | SWT.READ_ONLY);
+            typeSelector.add("Все типы"); //$NON-NLS-1$
+            for (ItemKind kind : ItemKind.values())
+                typeSelector.add(kind.label);
+            typeSelector.select(0);
+            typeSelector.setToolTipText(TooltipText.wrap(typeSelector,
+                "Отбор по типу элемента. Числа показывают количество элементов каждого типа во всей форме." //$NON-NLS-1$
+                    + Global.pluginSignForTooltip()));
+            typeSelector.addListener(SWT.Selection, event -> {
+                int index = typeSelector.getSelectionIndex();
+                ItemKind type = index > 0 ? ItemKind.values()[index - 1] : null;
+                itemsFilter.apply(viewer, tree, itemsFilter.matcher, type);
+            });
+            viewer.addFilter(itemsFilter);
+            new ItemTypeCounts(page, typeSelector).install();
+            bar.setLayout(new FilterBarLayout(toolBar, filter[0].widget(), typeSelector));
             bar.moveAbove(treeHost);
             body.layout(true, true);
         }
 
         /**
-         * Раскладка полосы «тулбар + поле фильтра».
+         * Раскладка полосы «тулбар + поиск + тип элемента».
          *
          * <p>Своя, а не {@link org.eclipse.swt.layout.GridLayout}, из-за минимальной ширины:
          * компактному полю задаётся фиксированная подсказка ширины, а колонка GridLayout с такой
          * подсказкой не сужается никогда — панель переставала уменьшаться раньше, чем поле хоть
-         * немного сужалось. Здесь предпочтительная ширина полосы — «тулбар + минимум поля», а само
-         * поле занимает остаток, но не шире {@link FilterInputBox#MAX_WIDTH}.
+         * немного сужалось. Здесь поле поиска занимает остаток между тулбаром и выбором типа,
+         * но не шире {@link #MAX_FILTER_WIDTH}.
          */
         private static final class FilterBarLayout
             extends Layout
@@ -9911,10 +9928,25 @@ public class FormEditorHook implements IStartup
 
             private final Control filter;
 
-            FilterBarLayout(ToolBar toolBar, Control filter)
+            private final CCombo typeSelector;
+
+            private final int typeWidth;
+
+            FilterBarLayout(ToolBar toolBar, Control filter, CCombo typeSelector)
             {
                 this.toolBar = toolBar;
                 this.filter = filter;
+                this.typeSelector = typeSelector;
+                GC gc = new GC(typeSelector);
+                try
+                {
+                    // Счётчики появляются позже, оставляем под них место до первого расчёта.
+                    typeWidth = typeSelector.computeSize(SWT.DEFAULT, SWT.DEFAULT).x + gc.textExtent(" (0000)").x; //$NON-NLS-1$
+                }
+                finally
+                {
+                    gc.dispose();
+                }
             }
 
             @Override
@@ -9922,8 +9954,9 @@ public class FormEditorHook implements IStartup
             {
                 Point tool = toolBar.computeSize(SWT.DEFAULT, SWT.DEFAULT, flush);
                 Point field = filter.computeSize(SWT.DEFAULT, SWT.DEFAULT, flush);
-                int width = tool.x + SPACING + MIN_FILTER_WIDTH;
-                int height = Math.max(tool.y, field.y);
+                Point type = typeSelector.computeSize(typeWidth, SWT.DEFAULT, flush);
+                int width = tool.x + MIN_FILTER_WIDTH + typeWidth + 2 * SPACING;
+                int height = Math.max(tool.y, Math.max(field.y, type.y));
                 return new Point(widthHint == SWT.DEFAULT ? width : widthHint,
                     heightHint == SWT.DEFAULT ? height : heightHint);
             }
@@ -9934,14 +9967,18 @@ public class FormEditorHook implements IStartup
                 Rectangle area = composite.getClientArea();
                 Point tool = toolBar.computeSize(SWT.DEFAULT, SWT.DEFAULT, flush);
                 Point field = filter.computeSize(SWT.DEFAULT, SWT.DEFAULT, flush);
+                Point type = typeSelector.computeSize(typeWidth, SWT.DEFAULT, flush);
                 int toolWidth = Math.min(tool.x, area.width);
                 toolBar.setBounds(area.x, area.y + Math.max(0, (area.height - tool.y) / 2),
                     toolWidth, tool.y);
                 int left = area.x + toolWidth + SPACING;
-                int available = area.x + area.width - left;
-                int width = Math.max(0, Math.min(FilterInputBox.MAX_WIDTH, available));
+                int available = Math.max(0, area.x + area.width - left - SPACING);
+                int selectorWidth = Math.min(typeWidth, available);
+                int width = Math.min(MAX_FILTER_WIDTH, available - selectorWidth);
                 filter.setBounds(left, area.y + Math.max(0, (area.height - field.y) / 2), width,
                     field.y);
+                typeSelector.setBounds(left + width + SPACING,
+                    area.y + Math.max(0, (area.height - type.y) / 2), selectorWidth, type.y);
             }
         }
 
@@ -9960,37 +9997,6 @@ public class FormEditorHook implements IStartup
         {
             return tree != null && !tree.isDisposed()
                 && tree.getData(KEY_MATCHER) instanceof SmartMatcher matcher ? matcher : null;
-        }
-
-        private static void applyFilter(FormEditorPage page, TreeViewer viewer, Tree tree, String pattern)
-        {
-            if (tree.isDisposed() || viewer.getControl().isDisposed())
-                return;
-            SmartMatcher matcher = new SmartMatcher(pattern != null ? pattern : ""); //$NON-NLS-1$
-            InheritedTitles.filterChanged(page);
-            tree.setData(KEY_MATCHER, matcher);
-            for (ViewerFilter existing : viewer.getFilters())
-            {
-                if (existing instanceof ItemsFilter)
-                    viewer.removeFilter(existing);
-            }
-            if (!matcher.isEmpty)
-                viewer.addFilter(new ItemsFilter(page, matcher));
-            viewer.refresh();
-            // Дерево разворачивается и при отборе, и при его сбросе: свёрнутое дерево после
-            // сброса прятало бы строку, которую пользователь только что нашёл фильтром.
-            viewer.expandAll();
-            if (!matcher.isEmpty)
-            {
-                // После отбора текущая строка могла уйти из списка — иначе стрелки из поля
-                // фильтра вели бы по невидимому выделению.
-                FilterInputBoxListNavigation.selectFirstRowIfSelectionLost(tree);
-            }
-            else
-            {
-                // После сброса отбора выделенная строка может оказаться вне видимой области.
-                tree.showSelection();
-            }
         }
 
         /** Дополнение уже показанного результата после фоновой загрузки заголовков. */
@@ -10027,25 +10033,58 @@ public class FormEditorHook implements IStartup
         {
             private final FormEditorPage page;
 
-            private final SmartMatcher matcher;
+            private SmartMatcher matcher = new SmartMatcher(""); //$NON-NLS-1$
 
-            ItemsFilter(FormEditorPage page, SmartMatcher matcher)
+            private ItemKind type;
+
+            private IStructuredSelection hiddenSelection;
+
+            private IStructuredSelection fallbackSelection;
+
+            ItemsFilter(FormEditorPage page)
             {
                 this.page = page;
+            }
+
+            void apply(TreeViewer viewer, Tree tree, SmartMatcher matcher, ItemKind type)
+            {
+                if (tree.isDisposed())
+                    return;
+                IStructuredSelection selection = viewer.getStructuredSelection();
+                if (hiddenSelection != null && selection.equals(fallbackSelection))
+                    selection = hiddenSelection;
+                boolean textChanged = !this.matcher.fullPattern.equals(matcher.fullPattern);
                 this.matcher = matcher;
+                this.type = type;
+                if (textChanged)
+                    InheritedTitles.filterChanged(page);
+                tree.setData(KEY_MATCHER, matcher);
+                viewer.refresh();
+                viewer.expandAll();
+
+                List<?> visible = selection.toList().stream()
+                    .filter(element -> select(viewer, viewer.getInput(), element)).toList();
+                if (!visible.isEmpty())
+                    viewer.setSelection(new StructuredSelection(visible), true);
+                if (!matcher.isEmpty || type != null)
+                    FilterInputBoxListNavigation.selectFirstRowIfSelectionLost(tree);
+                tree.showSelection();
+                hiddenSelection = visible.size() < selection.size() ? selection : null;
+                fallbackSelection = hiddenSelection != null ? viewer.getStructuredSelection() : null;
             }
 
             @Override
             public boolean select(Viewer viewer, Object parentElement, Object element)
             {
-                return matches(viewer, element, 0);
+                return matcher.isEmpty && type == null || matches(viewer, element, 0);
             }
 
             private boolean matches(Viewer viewer, Object element, int depth)
             {
                 if (element == null || depth > 32)
                     return false;
-                if (matcher.matches(searchText(page, element)))
+                if ((type == null || type.matches(domainItem(element)))
+                    && (matcher.isEmpty || matcher.matches(searchText(page, element))))
                     return true;
                 if (!(viewer instanceof TreeViewer treeViewer)
                     || !(treeViewer.getContentProvider() instanceof ITreeContentProvider content))
@@ -10056,6 +10095,149 @@ public class FormEditorHook implements IStartup
                         return true;
                 }
                 return false;
+            }
+        }
+
+        private enum ItemKind
+        {
+            DECORATION("Декорация", Decoration.class), //$NON-NLS-1$
+            GROUP("Группа", FormGroup.class), //$NON-NLS-1$
+            BUTTON("Кнопка", Button.class), //$NON-NLS-1$
+            FIELD("Поле", FormField.class), //$NON-NLS-1$
+            TABLE("Таблица", Table.class); //$NON-NLS-1$
+
+            private final String label;
+
+            private final Class<? extends FormItem> modelType;
+
+            ItemKind(String label, Class<? extends FormItem> modelType)
+            {
+                this.label = label;
+                this.modelType = modelType;
+            }
+
+            boolean matches(FormItem item)
+            {
+                // В дереве EDT расширенная подсказка имеет собственный тип TOOLTIP.
+                return modelType.isInstance(item) && (this != GROUP || !isServiceItem(item))
+                    && (this != DECORATION || !(item instanceof ExtendedTooltip));
+            }
+        }
+
+        private static final class ItemTypeCounts
+        {
+            private final FormEditorPage page;
+
+            private final CCombo selector;
+
+            private final Display display;
+
+            private Job job;
+
+            ItemTypeCounts(FormEditorPage page, CCombo selector)
+            {
+                this.page = page;
+                this.selector = selector;
+                display = selector.getDisplay();
+            }
+
+            void install()
+            {
+                IBmModel model = page.getBmModel();
+                IBmAsyncEventListener listener = event -> {
+                    if (event.getChangeEvents() != null
+                        && event.getChangeEvents().values().stream().anyMatch(change -> change.getFeatures().stream()
+                            .anyMatch(feature -> feature instanceof EReference reference
+                                && reference.isContainment()
+                                && FormPackage.Literals.FORM_ITEM.isSuperTypeOf(reference.getEReferenceType()))))
+                        display.asyncExec(() -> schedule(model));
+                };
+                if (model != null)
+                    model.addAsyncEventListener(listener, BmEventFilter.changeFilter());
+                selector.addDisposeListener(event -> {
+                    if (model != null)
+                        model.removeAsyncEventListener(listener);
+                    if (job != null)
+                        job.cancel();
+                });
+                schedule(model);
+            }
+
+            private void schedule(IBmModel model)
+            {
+                if (selector.isDisposed())
+                    return;
+                if (job != null)
+                    job.cancel();
+                Form form = page.getModel();
+                if (form == null || model == null)
+                    return;
+                job = new Job("Комфорт: количество элементов формы по типам") //$NON-NLS-1$
+                {
+                    @Override
+                    protected IStatus run(IProgressMonitor monitor)
+                    {
+                        try
+                        {
+                            int[] counts = model.executeReadonlyTask(
+                                new AbstractBmTask<int[]>("comfort.formItemTypeCounts") //$NON-NLS-1$
+                                {
+                                    @Override
+                                    public int[] execute(IBmTransaction transaction, IProgressMonitor progress)
+                                    {
+                                        return count(transaction.toTransactionObject(form), monitor);
+                                    }
+                                });
+                            if (counts != null && !monitor.isCanceled())
+                                display.asyncExec(() -> {
+                                    if (!selector.isDisposed() && job == this && !monitor.isCanceled())
+                                        show(counts);
+                                });
+                            return Status.OK_STATUS;
+                        }
+                        catch (OperationCanceledException e)
+                        {
+                            return Status.CANCEL_STATUS;
+                        }
+                    }
+                };
+                job.setSystem(true);
+                job.setPriority(Job.DECORATE);
+                job.schedule(150);
+            }
+
+            private static int[] count(EObject form, IProgressMonitor monitor)
+            {
+                ItemKind[] kinds = ItemKind.values();
+                int[] counts = new int[kinds.length];
+                if (form == null)
+                    return null;
+                var contents = form.eAllContents();
+                while (contents.hasNext())
+                {
+                    if (monitor.isCanceled())
+                        throw new OperationCanceledException();
+                    if (contents.next() instanceof FormItem item)
+                    {
+                        for (ItemKind kind : kinds)
+                            if (kind.matches(item))
+                                counts[kind.ordinal()]++;
+                    }
+                    else
+                        contents.prune();
+                }
+                return counts;
+            }
+
+            private void show(int[] counts)
+            {
+                int selected = Math.max(0, selector.getSelectionIndex());
+                String[] labels = selector.getItems();
+                for (ItemKind kind : ItemKind.values())
+                    labels[kind.ordinal() + 1] = kind.label + " (" + counts[kind.ordinal()] + ")"; //$NON-NLS-1$ //$NON-NLS-2$
+                // setItem меняет строку списка, но оставляет прежний текст в закрытом поле.
+                selector.setItems(labels);
+                selector.select(selected);
             }
         }
 

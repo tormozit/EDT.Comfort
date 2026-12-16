@@ -7776,6 +7776,8 @@ public final class BslStructureInsertCommentTypes
     private static final class ComfortTreeTypeSystem
         extends BslTreeTypeSystem
     {
+        /** Временный лог: какой модуль держит установку типов и сколько из этого ушло на схемы запросов. */
+        private static final String TYPE_INSTALL_LOG = "type-install"; //$NON-NLS-1$
         @Override
         public void installTypeSystem(Module module, CancelIndicator cancelIndicator)
         {
@@ -8394,6 +8396,13 @@ public final class BslStructureInsertCommentTypes
                 if (!affected.contains(resource.getReparseMethod()))
                     affected.add(resource.getReparseMethod());
             }
+            String moduleUri = module.eResource() == null ? "" : String.valueOf(module.eResource().getURI()); //$NON-NLS-1$
+            String thread = Thread.currentThread().getName();
+            boolean partial = affected != null;
+            long started = System.nanoTime();
+            BslQueryResultTypes.beginSchemaAccounting();
+            Global.tempLog(TYPE_INSTALL_LOG, "begin module=" + moduleUri + " partial=" + partial //$NON-NLS-1$ //$NON-NLS-2$
+                + " thread=" + thread); //$NON-NLS-1$
             try
             {
                 stockInstall(module, cancelIndicator);
@@ -8420,6 +8429,11 @@ public final class BslStructureInsertCommentTypes
             }
             finally
             {
+                long[] schemas = BslQueryResultTypes.endSchemaAccounting();
+                Global.tempLog(TYPE_INSTALL_LOG, "end ms=" + (System.nanoTime() - started) / 1_000_000L //$NON-NLS-1$
+                    + " stockMs=" + (nativeFinished == 0L ? -1L : (nativeFinished - started) / 1_000_000L) //$NON-NLS-1$
+                    + " schemas=" + schemas[0] + " schemaMs=" + schemas[1] / 1_000_000L //$NON-NLS-1$ //$NON-NLS-2$
+                    + " partial=" + partial + " module=" + moduleUri + " thread=" + thread); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             }
         }
 

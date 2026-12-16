@@ -23,13 +23,11 @@ import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.OperationCanceledException;
 import org.eclipse.core.runtime.Path;
-import org.eclipse.core.runtime.ProgressMonitorWrapper;
 import org.eclipse.core.runtime.SubMonitor;
 import org.eclipse.emf.common.util.TreeIterator;
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.EStructuralFeature;
-import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.jface.dialogs.Dialog;
 import org.eclipse.jface.dialogs.DialogSettings;
 import org.eclipse.jface.dialogs.IDialogSettings;
@@ -88,7 +86,6 @@ import org.eclipse.ui.handlers.IHandlerService;
 import org.eclipse.ui.ide.ResourceUtil;
 import org.eclipse.xtext.nodemodel.ICompositeNode;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
-import org.eclipse.xtext.resource.IReferenceDescription;
 import org.eclipse.xtext.resource.IResourceServiceProvider;
 import org.eclipse.xtext.resource.XtextResource;
 import org.eclipse.xtext.ui.editor.XtextEditor;
@@ -112,7 +109,6 @@ import com._1c.g5.v8.dt.bsl.model.ModuleType;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.Variable;
 import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
-import com._1c.g5.v8.dt.bsl.ui.editor.findref.ReferenceFinderParticipantServiceProvider;
 import com._1c.g5.v8.dt.core.platform.IBmModelManager;
 import com._1c.g5.v8.dt.core.platform.IV8Project;
 import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
@@ -149,8 +145,7 @@ import com._1c.g5.v8.dt.metadata.mdclass.CommonModule;
  * показывается в штатном окне «Рефакторинг».
  *
  * <p>Ссылки из свойств объектов метаданных («Имя метода» регламентного задания, «Обработчик»
- * подписки на событие) ищут штатные участники команды «Найти ссылки»
- * ({@link ReferenceFinderParticipantServiceProvider}); свойство переписывается на новый общий
+ * подписки на событие) читаются из модели конфигурации и переписываются на новый общий
  * модуль. Упоминания в строковых литералах не меняются: полнотекстовый проход не запускается.
  */
 public class MoveMethodToModuleHandler extends AbstractHandler
@@ -362,8 +357,6 @@ public class MoveMethodToModuleHandler extends AbstractHandler
         Map<Integer, Integer> exportEdits = new TreeMap<>();
         /** Начало метода (директива компиляции или ключевое слово). */
         int nodeStart;
-        /** Метод как цель поиска ссылок из свойств объектов метаданных. */
-        URI methodUri;
         /** Занятые в методе имена (параметры и переменные), в нижнем регистре. */
         Set<String> localNames = new HashSet<>();
         /** Имя добавляемого первого параметра-контекста; {@code null} — параметр не нужен. */
@@ -645,7 +638,6 @@ public class MoveMethodToModuleHandler extends AbstractHandler
             source.name = text.substring(header.nameOffset, header.nameOffset + header.nameLength);
             source.text = text;
             source.header = header;
-            source.methodUri = EcoreUtil.getURI(method);
             source.nodeStart = nodeStart;
             source.nodeEnd = nodeEnd;
             source.environments = method.environments();
@@ -1330,6 +1322,17 @@ public class MoveMethodToModuleHandler extends AbstractHandler
     private static final String COMMON_MODULE_FILE = "Module.bsl";
     private static final String MANAGER_MODULE_FILE = "ManagerModule.bsl";
 
+    /** Имя общего модуля по файлу {@code CommonModules/<Имя>/Module.bsl}; иначе {@code null}. */
+    private static String commonModuleName(IFile file)
+    {
+        if (file == null || !COMMON_MODULE_FILE.equals(file.getName())
+            || !(file.getParent() instanceof IFolder moduleFolder)
+            || !(moduleFolder.getParent() instanceof IFolder typeFolder)
+            || !COMMON_MODULES_FOLDER.equals(typeFolder.getName()))
+            return null;
+        return moduleFolder.getName();
+    }
+
     /** Общий модуль или модуль менеджера по файлу; иной модуль или несуществующий файл — {@code null}. */
     private static TargetModule describeModule(IFile file, boolean russian, Map<String, CommonModule> commonModules)
     {
@@ -1550,84 +1553,73 @@ public class MoveMethodToModuleHandler extends AbstractHandler
         }
 
         /**
-         * Ссылки на метод из свойств объектов метаданных — участниками штатной «Найти ссылки»
-         * (регламентные задания, подписки на события; формы уже учтены вопросом перед выбором
-         * модуля). Источник ссылки участника — {@code bm://<проект>/<FQN>#/}, как в
-         * {@code BslReferenceSearchTableHook.applyParticipantMatch}.
+         * «Имя метода» регламентных заданий и «Обработчик» подписок. Штатные участники «Найти
+         * ссылки» не вызываются: они резолвят метод в своём resource set, и
+         * {@code BslFragmentProvider.getEObject} берёт элемент 0 пустого списка методов
+         * ({@code ArrayIndexOutOfBoundsException}) — для модуля формы проверка обрывалась
+         * предупреждением. Эти свойства ссылаются только на метод общего модуля
+         * ({@code CommonModule.ИмяМодуля.ИмяМетода}); прочие модули не обходятся.
          */
         private void collectPropertyReferences(IProgressMonitor monitor, RefactoringStatus status)
         {
-            List<IReferenceDescription> references = new ArrayList<>();
-            String topic = "move-method-metadata";
-            String context = "source=" + source.uri + ", method=" + source.name
-                + ", methodUri=" + source.methodUri + ", target=" + target.file.getFullPath();
-            Global.tempLog(topic, "begin " + context);
+            String moduleName = commonModuleName(source.file);
+            if (moduleName == null)
+                return;
+            if (monitor.isCanceled())
+                throw new OperationCanceledException();
             try
             {
-                IProgressMonitor loggedMonitor = new ProgressMonitorWrapper(monitor)
+                IV8Project v8project = Global.getServiceByClass(IV8ProjectManager.class) instanceof IV8ProjectManager manager
+                    ? manager.getProject(source.file.getProject()) : null;
+                if (!(Global.invoke(v8project, "getConfiguration") instanceof Configuration configuration))
                 {
-                    @Override
-                    public void subTask(String name)
+                    status.addWarning("Не удалось найти ссылки на метод из свойств объектов метаданных.");
+                    return;
+                }
+                if (configuration.getScheduledJobs() != null)
+                {
+                    for (ScheduledJob job : configuration.getScheduledJobs())
                     {
-                        Global.tempLog(topic, "subTask=" + name + ", " + context);
-                        super.subTask(name);
+                        if (job == null)
+                            continue;
+                        addHandlerProperty(job, MdClassPackage.Literals.SCHEDULED_JOB__METHOD_NAME,
+                            "Регламентное задание «" + job.getName() + "», свойство «Имя метода»",
+                            job.getMethodName(), moduleName, status);
                     }
-                };
-                source.services.get(ReferenceFinderParticipantServiceProvider.class)
-                    .findAllReferences(List.of(source.methodUri), references::add, loggedMonitor);
-                Global.tempLog(topic, "end " + context + ", references=" + references.size());
-            }
-            catch (OperationCanceledException e)
-            {
-                Global.tempLog(topic, "cancelled " + context + ", references=" + references.size());
-                throw e;
+                }
+                if (configuration.getEventSubscriptions() != null)
+                {
+                    for (EventSubscription subscription : configuration.getEventSubscriptions())
+                    {
+                        if (subscription == null)
+                            continue;
+                        addHandlerProperty(subscription, MdClassPackage.Literals.EVENT_SUBSCRIPTION__HANDLER,
+                            "Подписка на событие «" + subscription.getName() + "», свойство «Обработчик»",
+                            subscription.getHandler(), moduleName, status);
+                    }
+                }
             }
             catch (RuntimeException | LinkageError e)
             {
-                Global.tempLogException(topic, "failed " + context + ", references=" + references.size(), e);
                 status.addWarning("Не удалось найти ссылки на метод из свойств объектов метаданных: " + e);
+            }
+        }
+
+        /** Свойство «CommonModule.ИмяМодуля.ИмяМетода», если оно ссылается на переносимый метод. */
+        private void addHandlerProperty(EObject object, EStructuralFeature feature, String title, String value,
+            String moduleName, RefactoringStatus status)
+        {
+            String[] parts = value != null ? value.split("\\.", -1) : new String[0];
+            if (parts.length != 3 || !"CommonModule".equalsIgnoreCase(parts[0])
+                || !moduleName.equalsIgnoreCase(parts[1]) || !parts[2].equalsIgnoreCase(source.name))
+                return;
+            if (target.prefix.contains("."))
+            {
+                status.addWarning(title + " не изменено: обработчиком может быть только метод общего модуля.");
                 return;
             }
-            IV8Project v8project = Global.getServiceByClass(IV8ProjectManager.class) instanceof IV8ProjectManager manager
-                ? manager.getProject(source.file.getProject()) : null;
-            Set<EObject> seen = new HashSet<>();
-            for (IReferenceDescription reference : references)
-            {
-                URI sourceUri = reference.getSourceEObjectUri();
-                if (v8project == null || sourceUri == null || !"bm".equals(sourceUri.scheme())
-                    || sourceUri.segmentCount() == 0)
-                    continue;
-                EObject object = GoToDefinition.resolveEObjectByQualifiedName(sourceUri.segment(0), v8project);
-                EStructuralFeature feature;
-                String title;
-                String value;
-                if (object instanceof ScheduledJob job)
-                {
-                    feature = MdClassPackage.Literals.SCHEDULED_JOB__METHOD_NAME;
-                    title = "Регламентное задание «" + job.getName() + "», свойство «Имя метода»";
-                    value = job.getMethodName();
-                }
-                else if (object instanceof EventSubscription subscription)
-                {
-                    feature = MdClassPackage.Literals.EVENT_SUBSCRIPTION__HANDLER;
-                    title = "Подписка на событие «" + subscription.getName() + "», свойство «Обработчик»";
-                    value = subscription.getHandler();
-                }
-                else
-                    continue;
-                if (!seen.add(object))
-                    continue;
-                // значение свойства — «CommonModule.<ИмяМодуля>.<ИмяМетода>»
-                String[] parts = value != null ? value.split("\\.", -1) : new String[0];
-                if (target.prefix.contains(".") || parts.length != 3 || !parts[2].equalsIgnoreCase(source.name))
-                {
-                    status.addWarning(title + " не изменено: " + (target.prefix.contains(".")
-                        ? "обработчиком может быть только метод общего модуля." : "значение «" + value + "» не разобрано."));
-                    continue;
-                }
-                propertyChanges.add(new PropertyChange(object, feature, parts[0] + "." + target.prefix + "." + parts[2],
-                    title));
-            }
+            propertyChanges.add(new PropertyChange(object, feature, parts[0] + "." + target.prefix + "." + parts[2],
+                title));
         }
 
         /** Вставка метода в целевой модуль: после последнего метода, а без методов — в конец текста. */

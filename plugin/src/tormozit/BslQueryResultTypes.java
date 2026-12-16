@@ -149,6 +149,25 @@ import com.e1c.g5.v8.dt.check.settings.ICheckRepository;
  */
 public final class BslQueryResultTypes implements IInvocationTypesComputerExtension
 {
+    /** Временный лог схемы запроса: какой литерал держит установку типов. */
+    private static final String QUERY_SCHEMA_LOG = "query-schema"; //$NON-NLS-1$
+    /** На время {@code installTypeSystem}: число схем и их суммарные наносекунды в этом потоке. */
+    private static final ThreadLocal<long[]> SCHEMA_DURING_INSTALL = new ThreadLocal<>();
+
+    /** Учёт схем запроса текущего потока на время одной установки типов. */
+    static void beginSchemaAccounting()
+    {
+        SCHEMA_DURING_INSTALL.set(new long[2]);
+    }
+
+    /** Снимает учёт и возвращает {число схем, наносекунды}. Вне учёта — нули. */
+    static long[] endSchemaAccounting()
+    {
+        long[] stats = SCHEMA_DURING_INSTALL.get();
+        SCHEMA_DURING_INSTALL.remove();
+        return stats == null ? new long[2] : stats;
+    }
+
     private static final Set<String> RESULT_METHODS = Set.of(
         "execute", "выполнить", "executebatch", "выполнитьпакет", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
         "select", "выбрать", "unload", "выгрузить", "get", "получить", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$ //$NON-NLS-5$ //$NON-NLS-6$
@@ -3418,23 +3437,49 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         String text = queryText(literal);
         if (text == null)
             return null;
-        QuerySchema schema = provider.getQuerySchema(literal,
-            com._1c.g5.v8.dt.bsl.model.BslPackage.Literals.STRING_LITERAL__LINES,
-            (object, feature) -> text, cancellation);
-        long generation = METADATA_GENERATION.get();
-        SchemaGeneration stamp = schema == null ? null
-            : (SchemaGeneration)EcoreUtil.getExistingAdapter(schema, SchemaGeneration.class);
-        if (stamp != null && stamp.generation != generation)
+        String resourceUri = literal.eResource() == null ? "" : String.valueOf(literal.eResource().getURI()); //$NON-NLS-1$
+        com._1c.g5.v8.dt.mcore.Method owner = EcoreUtil2.getContainerOfType(literal, com._1c.g5.v8.dt.mcore.Method.class);
+        String method = owner == null || owner.getName() == null ? "" : owner.getName(); //$NON-NLS-1$
+        String thread = Thread.currentThread().getName();
+        String preview = text.length() <= 80 ? text : text.substring(0, 80);
+        preview = preview.replace('\r', ' ').replace('\n', ' ');
+        Global.tempLog(QUERY_SCHEMA_LOG, "begin resource=" + resourceUri + " method=" + method //$NON-NLS-1$ //$NON-NLS-2$
+            + " chars=" + text.length() + " text=" + preview + " thread=" + thread); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        long started = System.nanoTime();
+        boolean reloaded = false;
+        try
         {
-            provider.unload(schema);
-            schema = provider.getQuerySchema(literal,
+            QuerySchema schema = provider.getQuerySchema(literal,
                 com._1c.g5.v8.dt.bsl.model.BslPackage.Literals.STRING_LITERAL__LINES,
                 (object, feature) -> text, cancellation);
-            stamp = null;
+            long generation = METADATA_GENERATION.get();
+            SchemaGeneration stamp = schema == null ? null
+                : (SchemaGeneration)EcoreUtil.getExistingAdapter(schema, SchemaGeneration.class);
+            if (stamp != null && stamp.generation != generation)
+            {
+                reloaded = true;
+                provider.unload(schema);
+                schema = provider.getQuerySchema(literal,
+                    com._1c.g5.v8.dt.bsl.model.BslPackage.Literals.STRING_LITERAL__LINES,
+                    (object, feature) -> text, cancellation);
+                stamp = null;
+            }
+            if (schema != null && stamp == null)
+                schema.eAdapters().add(new SchemaGeneration(generation));
+            return schema;
         }
-        if (schema != null && stamp == null)
-            schema.eAdapters().add(new SchemaGeneration(generation));
-        return schema;
+        finally
+        {
+            long nanos = System.nanoTime() - started;
+            long[] accounting = SCHEMA_DURING_INSTALL.get();
+            if (accounting != null)
+            {
+                accounting[0]++;
+                accounting[1] += nanos;
+            }
+            Global.tempLog(QUERY_SCHEMA_LOG, "end ms=" + nanos / 1_000_000L + " reloaded=" + reloaded //$NON-NLS-1$ //$NON-NLS-2$
+                + " resource=" + resourceUri + " chars=" + text.length() + " thread=" + thread); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        }
     }
 
     /**

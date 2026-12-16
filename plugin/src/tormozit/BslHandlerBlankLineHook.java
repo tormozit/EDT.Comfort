@@ -1,9 +1,13 @@
 package tormozit;
 
+import java.util.function.BiFunction;
+import java.util.function.Function;
+
 import org.eclipse.core.commands.ExecutionEvent;
 import org.eclipse.core.commands.ExecutionException;
 import org.eclipse.core.commands.IExecutionListener;
 import org.eclipse.core.commands.NotHandledException;
+import org.eclipse.emf.common.util.URI;
 import org.eclipse.jface.text.BadLocationException;
 import org.eclipse.swt.graphics.Point;
 import org.eclipse.ui.IEditorPart;
@@ -13,6 +17,8 @@ import org.eclipse.ui.PlatformUI;
 import org.eclipse.ui.commands.ICommandService;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 
+import com._1c.g5.v8.dt.bsl.common.IBslModuleTextInsertInfo;
+import com._1c.g5.v8.dt.bsl.model.Module;
 import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
 
 /**
@@ -22,9 +28,8 @@ import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
  * события» открывают команды формы {@code gotoEventHandler} / {@code gotoCommandEventHandler}
  * (переход к обработчику события элемента или команды формы): они вставляют текст обычным
  * {@code IXtextDocument.replace} и затем выделяют в нём заготовку {@code //TODO}.
- * Подмена {@code BslModuleRegionsInfoServiceProvider.wrap} не работает: к моменту регистрации
- * {@code WeavingHook} класс уже загружен. Поэтому после выполнения команды находим новый обработчик
- * по выделенной заготовке и дописываем пустую строку отдельной правкой.
+ * После выполнения команды находим новый обработчик по выделенной заготовке
+ * и дописываем пустую строку отдельной правкой.
  *
  * <p>Для обработчика из схемы модуля разделитель добавляет
  * {@link #ensureSeparatingBlankLineBeforeHandler} напрямую (см. {@code BslOutlineEventsSupport}).
@@ -36,13 +41,62 @@ public final class BslHandlerBlankLineHook implements IStartup
     @Override
     public void earlyStartup()
     {
+        System.getProperties().put("tormozit.eventHandler.originalInsertInfo", //$NON-NLS-1$
+            (Function<Object, Object>) BslHandlerBlankLineHook::originalInsertInfo);
+        System.getProperties().put("tormozit.eventHandler.adjustInsertInfo", //$NON-NLS-1$
+            (BiFunction<Object, Object, Object>) BslHandlerBlankLineHook::adjustInsertInfo);
         PlatformUI.getWorkbench().getDisplay().asyncExec(() ->
         {
             ICommandService commandService = PlatformUI.getWorkbench().getService(ICommandService.class);
             if (commandService != null)
                 commandService.addExecutionListener(new GotoEventHandlerCommandListener());
-            BslOutlineEventsSupport.installStartupInsertHook();
         });
+    }
+
+    private static Object adjustInsertInfo(Object result, Object target)
+    {
+        if (!(result instanceof IBslModuleTextInsertInfo original) || !(target instanceof IXtextDocument document))
+            return result;
+        try
+        {
+            int position = original.getPosition();
+            Integer end = ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
+                resource != null && resource.getParseResult() != null
+                    && resource.getParseResult().getRootASTElement() instanceof Module root
+                        ? BslOutlineEventsSupport.moduleVariablesEndOffset(root, document, position) : null);
+            return end != null && end > position ? new AdjustedInsertInfo(original, end) : original;
+        }
+        catch (RuntimeException | LinkageError ignored)
+        {
+            return original;
+        }
+    }
+
+    private static Object originalInsertInfo(Object info)
+    {
+        return info instanceof AdjustedInsertInfo adjusted ? adjusted.original() : info;
+    }
+
+    private record AdjustedInsertInfo(IBslModuleTextInsertInfo original, int position)
+        implements IBslModuleTextInsertInfo
+    {
+        @Override
+        public int getPosition()
+        {
+            return position;
+        }
+
+        @Override
+        public int getClearLength()
+        {
+            return 0;
+        }
+
+        @Override
+        public URI getResourceURI()
+        {
+            return original.getResourceURI();
+        }
     }
 
     /**
@@ -168,10 +222,6 @@ public final class BslHandlerBlankLineHook implements IStartup
         @Override
         public void preExecute(String commandId, ExecutionEvent event)
         {
-            if (!isTarget(commandId))
-                return;
-            // До открытия окна: «Создать обработчик события» и «Добавить обработчик события».
-            BslOutlineEventsSupport.wrapCommandHandlerProvider(commandId);
         }
 
         @Override

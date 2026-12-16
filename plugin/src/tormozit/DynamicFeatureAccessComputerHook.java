@@ -2532,7 +2532,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         private static String defReason(ContextDef context)
         {
             if (context == null || context.eIsProxy())
-                return "context proxy"; //$NON-NLS-1$
+                return context == null ? "no ref context" : "context proxy uri=" + EcoreUtil.getURI(context); //$NON-NLS-1$ //$NON-NLS-2$
             if (context.eContainer() instanceof ModuleContextDefIndex index)
                 return indexReason(index);
             if (context.getMethods().isEmpty() && context.getProperties().isEmpty())
@@ -2724,13 +2724,17 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         /** Вне транзакции проверки: здесь загрузка модуля не упирается в её блокировку чтения. */
         private static boolean stillUnprepared(IProject project, String moduleName)
         {
+            String probe = "probe project=" + project.getName() + " module=" + moduleName; //$NON-NLS-1$ //$NON-NLS-2$
             try
             {
                 var projects = (IV8ProjectManager)Global.getServiceByClass(IV8ProjectManager.class);
                 IV8Project v8 = projects == null ? null : projects.getProject(project);
                 Configuration configuration = v8 instanceof IConfigurationAware aware ? aware.getConfiguration() : null;
                 if (configuration == null)
+                {
+                    Global.tempLog(LOG, probe + " configuration unavailable"); //$NON-NLS-1$
                     return true;
+                }
                 CommonModule common = null;
                 for (CommonModule candidate : configuration.getCommonModules())
                 {
@@ -2741,10 +2745,20 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                     }
                 }
                 if (common == null)
+                {
+                    Global.tempLog(LOG, probe + " metadata not found"); //$NON-NLS-1$
                     return false;
+                }
                 Module module = common.getModule();
                 if (module == null || module.eIsProxy())
+                {
+                    Global.tempLog(LOG, probe + " module unavailable uri=" //$NON-NLS-1$
+                        + (module == null ? null : EcoreUtil.getURI(module)));
                     return true;
+                }
+                Resource resource = module.eResource();
+                URI uri = resource == null ? null : resource.getURI();
+                var parse = resource instanceof XtextResource xtext ? xtext.getParseResult() : null;
                 boolean exports = false;
                 for (var method : module.allMethods())
                 {
@@ -2754,37 +2768,56 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                         break;
                     }
                 }
+                Global.tempLog(LOG, probe + " uri=" + uri + " parsed=" + (parse != null) //$NON-NLS-1$ //$NON-NLS-2$
+                    + " syntaxErrors=" + (parse == null ? "unknown" : parse.hasSyntaxErrors()) //$NON-NLS-1$ //$NON-NLS-2$
+                    + " hasExports=" + exports); //$NON-NLS-1$
                 if (!exports)
                     return false;
-                return indexEmpty(project, module);
+                return indexEmpty(project, uri);
             }
             catch (RuntimeException | LinkageError failure)
             {
-                Global.tempLog(LOG, "probe fail module=" + moduleName + " " + failure); //$NON-NLS-1$ //$NON-NLS-2$
+                Global.tempLogException(LOG, probe + " failed", failure); //$NON-NLS-1$
                 return true;
             }
         }
 
-        private static boolean indexEmpty(IProject project, Module module)
+        private static boolean indexEmpty(IProject project, URI uri)
         {
-            Resource resource = module.eResource();
-            URI uri = resource == null ? null : resource.getURI();
             if (uri == null)
                 return true;
             INamingService naming = Global.getOsgiService(INamingService.class);
             IBmModelManager models = Global.getOsgiService(IBmModelManager.class);
             if (naming == null || models == null)
+            {
+                Global.tempLog(LOG, "index probe uri=" + uri + " naming=" + (naming != null) //$NON-NLS-1$ //$NON-NLS-2$
+                    + " models=" + (models != null)); //$NON-NLS-1$
                 return true;
+            }
             String fqn = naming.getDependentObjectFqnAsString(uri, BslIndexPackage.Literals.MODULE_CONTEXT_DEF_INDEX);
             if (fqn == null || fqn.isEmpty())
+            {
+                Global.tempLog(LOG, "index probe uri=" + uri + " fqn missing"); //$NON-NLS-1$ //$NON-NLS-2$
                 return true;
+            }
+            String probe = "index probe project=" + project.getName() + " uri=" + uri + " fqn=" + fqn; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             Boolean empty = models.executeReadOnlyTask(project, transaction ->
             {
                 Object found = transaction.getTopObjectByFqn(fqn);
                 if (!(found instanceof ModuleContextDefIndex index))
+                {
+                    Global.tempLog(LOG, probe + " index=" + (found == null ? null : found.getClass().getName())); //$NON-NLS-1$
                     return Boolean.TRUE;
-                return index.getMethods().isEmpty() && index.getProperties().isEmpty();
+                }
+                BslContextDef context = index.getContextDef();
+                boolean membersEmpty = index.getMethods().isEmpty() && index.getProperties().isEmpty();
+                Global.tempLog(LOG, probe + " indexProxy=" + index.eIsProxy() + " context=" //$NON-NLS-1$ //$NON-NLS-2$
+                    + (context == null ? "missing" : context.eIsProxy() ? EcoreUtil.getURI(context) : "present") //$NON-NLS-1$ //$NON-NLS-2$
+                    + " membersEmpty=" + membersEmpty); //$NON-NLS-1$
+                return membersEmpty;
             });
+            if (empty == null)
+                Global.tempLog(LOG, probe + " no read transaction result"); //$NON-NLS-1$
             return empty == null || empty.booleanValue();
         }
 
