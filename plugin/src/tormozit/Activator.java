@@ -2592,7 +2592,6 @@ public class Activator extends AbstractUIPlugin
     {
         private static final String CALLBACK = "tormozit.unusedLocalVariable.excluded"; //$NON-NLS-1$
         private static final String PARAMETER = "comfortExcludedVariableNamePattern"; //$NON-NLS-1$
-        private static final String LOG = "unused-local-variable"; //$NON-NLS-1$
         private static volatile NamePattern lastPattern = new NamePattern("", null); //$NON-NLS-1$
 
         static void start()
@@ -2608,10 +2607,7 @@ public class Activator extends AbstractUIPlugin
         private static boolean matches(Object parameters, Object target)
         {
             if (!(parameters instanceof ICheckParameters settings) || !(target instanceof Variable variable))
-            {
-                Global.tempLog(LOG, "Unexpected check parameters or target type"); //$NON-NLS-1$
                 return false;
-            }
             String name = variable.getName();
             String expression;
             try
@@ -2620,7 +2616,6 @@ public class Activator extends AbstractUIPlugin
             }
             catch (WrongParameterException e)
             {
-                Global.tempLog(LOG, "name=" + name + " parameter unavailable: " + e.getMessage()); //$NON-NLS-1$ //$NON-NLS-2$
                 return false;
             }
             NamePattern configured = lastPattern;
@@ -2629,10 +2624,8 @@ public class Activator extends AbstractUIPlugin
                 configured = new NamePattern(expression, compile(expression));
                 lastPattern = configured;
             }
-            boolean excluded = expression != null && name != null && configured.pattern() != null
+            return expression != null && name != null && configured.pattern() != null
                 && configured.pattern().matcher(name).matches();
-            Global.tempLog(LOG, "name=" + name + " pattern=" + expression + " excluded=" + excluded); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            return excluded;
         }
 
         private static Pattern compile(String expression)
@@ -2645,7 +2638,6 @@ public class Activator extends AbstractUIPlugin
             }
             catch (PatternSyntaxException e)
             {
-                Global.tempLog(LOG, "Invalid pattern: " + e.getMessage()); //$NON-NLS-1$
                 return null;
             }
         }

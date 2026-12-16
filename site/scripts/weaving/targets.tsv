@@ -38,6 +38,7 @@ early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.typesystem.UnloadRecordSetInvoca
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.typesystem.util.TypeSystemUtil	tormozit.early.Activator$ArrayElementTypesWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.util.BslUtil	tormozit.early.Activator$StructureKeyWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.validation.BslCancelableDiagnostician	tormozit.early.Activator$IncrementalEditorValidationWeaving
+early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.validation.BslJavaValidator	tormozit.early.Activator$DeprecatedMethodWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.validation.BslJavaValidator	tormozit.early.Activator$PreprocessorPartRangeWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.validation.BslJavaValidator	tormozit.early.Activator$UnknownMemberMessageWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.validation.BslJavaValidator	tormozit.early.Activator$UnknownMemberWeaving

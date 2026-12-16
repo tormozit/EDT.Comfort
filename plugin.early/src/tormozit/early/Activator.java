@@ -106,6 +106,7 @@ public final class Activator
         UnknownMemberWeaving.install(context);
         UnknownMemberMessageWeaving.install(context);
         PreprocessorPartRangeWeaving.install(context);
+        DeprecatedMethodWeaving.install(context);
         CheckRecomputeNotifications.install(context);
         EarlyWeaving.install(context);
         FindNextWeaving.install(context);
@@ -8089,6 +8090,110 @@ public final class Activator
                 "(Ljava/lang/Object;)Ljava/lang/Object;", true); //$NON-NLS-1$
             visitor.visitTypeInsn(Opcodes.CHECKCAST, "java/lang/Boolean"); //$NON-NLS-1$
             visitor.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Boolean", "booleanValue", "()Z", false); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+    }
+
+    /** Исключение из bsl-legacy-check-deprecated-method для тела устаревшего метода (#1211). */
+    private static final class DeprecatedMethodWeaving implements WeavingHook
+    {
+        private static final String TARGET = "com._1c.g5.v8.dt.bsl.validation.BslJavaValidator"; //$NON-NLS-1$
+        private static final String CHECK_DESC = "(Lcom/_1c/g5/v8/dt/bsl/model/StaticFeatureAccess;)V"; //$NON-NLS-1$
+        private static final String WARNING_DESC = "(Ljava/lang/String;Lorg/eclipse/emf/ecore/EObject;" //$NON-NLS-1$
+            + "Lorg/eclipse/emf/ecore/EStructuralFeature;ILcom/_1c/g5/v8/dt/mcore/util/Environments;Ljava/lang/String;)V"; //$NON-NLS-1$
+        private static final String METHOD = "com/_1c/g5/v8/dt/bsl/model/Method"; //$NON-NLS-1$
+        private static final String BRIDGE = "comfort$warnDeprecatedMethod"; //$NON-NLS-1$
+
+        static void install(BundleContext context)
+        {
+            context.registerService(WeavingHook.class, new DeprecatedMethodWeaving(), null);
+        }
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            if (woven.getState() != WovenClass.TRANSFORMING || !TARGET.equals(woven.getClassName()))
+                return;
+            try
+            {
+                ClassReader reader = new ClassReader(woven.getBytes());
+                ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                String validator = reader.getClassName();
+                int[] patched = new int[1];
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String descriptor,
+                        String signature, String[] exceptions)
+                    {
+                        MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        if (!"checkDeprecatedMethod".equals(name) || !CHECK_DESC.equals(descriptor)) //$NON-NLS-1$
+                            return mv;
+
+                        return new MethodVisitor(Opcodes.ASM9, mv)
+                        {
+                            @Override
+                            public void visitMethodInsn(int opcode, String owner, String name, String descriptor,
+                                boolean isInterface)
+                            {
+                                if (opcode == Opcodes.INVOKEVIRTUAL && validator.equals(owner)
+                                    && "warnings".equals(name) && WARNING_DESC.equals(descriptor)) //$NON-NLS-1$
+                                {
+                                    patched[0]++;
+                                    super.visitMethodInsn(Opcodes.INVOKESPECIAL, validator, BRIDGE, descriptor, false);
+                                }
+                                else
+                                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                            }
+                        };
+                    }
+                }, 0);
+                if (patched[0] == 1)
+                {
+                    addWarningBridge(writer, validator);
+                    woven.setBytes(writer.toByteArray());
+                }
+                else
+                    WeavingFailures.unmatched(woven, DeprecatedMethodWeaving.class);
+            }
+            catch (RuntimeException | LinkageError error)
+            {
+                WeavingFailures.failed(woven, DeprecatedMethodWeaving.class, error);
+            }
+        }
+
+        /** Ищет вызывающий метод только перед выдачей уже рассчитанного замечания. */
+        private static void addWarningBridge(ClassWriter writer, String validator)
+        {
+            MethodVisitor mv = writer.visitMethod(Opcodes.ACC_PRIVATE | Opcodes.ACC_SYNTHETIC, BRIDGE,
+                WARNING_DESC, null, null);
+            Label stockWarning = new Label();
+            mv.visitCode();
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitLdcInsn(Type.getObjectType(METHOD));
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, "org/eclipse/xtext/EcoreUtil2", "getContainerOfType", //$NON-NLS-1$ //$NON-NLS-2$
+                "(Lorg/eclipse/emf/ecore/EObject;Ljava/lang/Class;)Lorg/eclipse/emf/ecore/EObject;", false); //$NON-NLS-1$
+            mv.visitTypeInsn(Opcodes.CHECKCAST, METHOD);
+            mv.visitVarInsn(Opcodes.ASTORE, 7);
+            mv.visitVarInsn(Opcodes.ALOAD, 7);
+            mv.visitJumpInsn(Opcodes.IFNULL, stockWarning);
+            mv.visitVarInsn(Opcodes.ALOAD, 7);
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, "com/_1c/g5/v8/dt/bsl/documentation/comment/BslCommentUtils", //$NON-NLS-1$
+                "isDeprecated", "(L" + METHOD + ";)Z", false); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            mv.visitJumpInsn(Opcodes.IFEQ, stockWarning);
+            mv.visitInsn(Opcodes.RETURN);
+            mv.visitLabel(stockWarning);
+            mv.visitFrame(Opcodes.F_APPEND, 1, new Object[] { METHOD }, 0, null);
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitVarInsn(Opcodes.ALOAD, 1);
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitVarInsn(Opcodes.ALOAD, 3);
+            mv.visitVarInsn(Opcodes.ILOAD, 4);
+            mv.visitVarInsn(Opcodes.ALOAD, 5);
+            mv.visitVarInsn(Opcodes.ALOAD, 6);
+            mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, validator, "warnings", WARNING_DESC, false); //$NON-NLS-1$
+            mv.visitInsn(Opcodes.RETURN);
+            mv.visitMaxs(0, 0);
+            mv.visitEnd();
         }
     }
 

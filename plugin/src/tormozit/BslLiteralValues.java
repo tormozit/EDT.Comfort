@@ -4984,6 +4984,13 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                                 && !visited.contains(called))
                                 pending.add(called);
                         }
+                        Expression key = formParameterKeyOf(invocation);
+                        if (key != null)
+                        {
+                            String name = literalText(key);
+                            add(name);
+                            rememberFormParameterTarget(formName, name, key);
+                        }
                     }
                     // ЗаполнитьЗначенияСвойств(Объект, Параметры): параметрами могут быть все свойства первого аргумента.
                     if (object instanceof Invocation fill && isFillPropertyValues(fill) && fill.getParams().size() >= 2
@@ -5005,17 +5012,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                             fillTypes = typesOf(receiver);
                         addAll(properties(fillTypes));
                     }
-                    if (object instanceof Invocation invocation
-                        && invocation.getMethodAccess() instanceof DynamicFeatureAccess access
-                        && in(access.getName(), "Свойство", "Property") && isFormParameters(access.getSource()) //$NON-NLS-1$ //$NON-NLS-2$
-                        && !invocation.getParams().isEmpty())
-                    {
-                        Expression key = invocation.getParams().get(0);
-                        String name = literalText(key);
-                        add(name);
-                        rememberFormParameterTarget(formName, name, key);
-                    }
-                    else if (object instanceof DynamicFeatureAccess access && isFormParameters(access.getSource())
+                    if (object instanceof DynamicFeatureAccess access && isFormParameters(access.getSource())
                         && !(access.eContainer() instanceof Invocation invocation && invocation.getMethodAccess() == access))
                     {
                         add(access.getName());
@@ -5023,6 +5020,20 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     }
                 }
             }
+        }
+
+        private Expression formParameterKeyOf(Invocation invocation)
+        {
+            if (!(invocation.getMethodAccess() instanceof DynamicFeatureAccess access))
+                return null;
+            List<Expression> args = invocation.getParams();
+            String method = access.getName();
+            if (!args.isEmpty() && in(method, "Свойство", "Property") && isFormParameters(access.getSource())) //$NON-NLS-1$ //$NON-NLS-2$
+                return args.get(0);
+            if (args.size() >= 2 && method != null && startsWithIgnoreCase(method, "СвойствоСтруктуры") //$NON-NLS-1$
+                && isFormParameters(args.get(0)))
+                return args.get(1);
+            return null;
         }
 
         private void rememberFormParameterTarget(String formName, String name, EObject target)

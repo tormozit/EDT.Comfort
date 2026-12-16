@@ -63,6 +63,8 @@ import com._1c.g5.v8.dt.bsl.model.Expression;
 import com._1c.g5.v8.dt.bsl.model.FeatureEntry;
 import com._1c.g5.v8.dt.bsl.model.Conditional;
 import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
+import com._1c.g5.v8.dt.bsl.model.EmptyStatement;
+import com._1c.g5.v8.dt.bsl.model.GotoStatement;
 import com._1c.g5.v8.dt.bsl.model.IfStatement;
 import com._1c.g5.v8.dt.bsl.model.IfPreprocessor;
 import com._1c.g5.v8.dt.bsl.model.Invocation;
@@ -76,6 +78,7 @@ import com._1c.g5.v8.dt.bsl.model.PreprocessorIfConditional;
 import com._1c.g5.v8.dt.bsl.model.PreprocessorItemStatements;
 import com._1c.g5.v8.dt.bsl.model.PreprocessorLiteralExpression;
 import com._1c.g5.v8.dt.bsl.model.PreprocessorLiteralExpressionType;
+import com._1c.g5.v8.dt.bsl.model.ReturnStatement;
 import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
 import com._1c.g5.v8.dt.bsl.model.Statement;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
@@ -3652,6 +3655,90 @@ public final class BslDocCommentComputedTypes
         }
     }
 
+    /** После раннего возврата ложны все альтернативы условия «Или» (#1219). */
+    public static void narrowAfterNegativeTypeReturn(IfStatement statement, Object creator)
+    {
+        Conditional branch = statement.getIfPart();
+        if (branch == null || !statement.getElsIfParts().isEmpty() || !statement.getElseStatements().isEmpty()
+            || !(branch.getPredicate() instanceof BinaryExpression condition)
+            || condition.getOperation() != BinaryOperation.NE && condition.getOperation() != BinaryOperation.OR)
+            return;
+
+        List<Statement> statements = branch.getStatements();
+        int last = statements.size() - 1;
+        // Точка с запятой после «Возврат» представлена отдельным EmptyStatement.
+        while (last >= 0 && statements.get(last) instanceof EmptyStatement)
+            last--;
+        if (last < 0 || !(statements.get(last) instanceof ReturnStatement))
+            return;
+
+        List<BinaryExpression> comparisons = new ArrayList<>();
+        collectNegativeTypeAlternatives(condition, comparisons);
+        if (comparisons.isEmpty()
+            || !org.eclipse.xtext.EcoreUtil2.getAllContentsOfType(branch, GotoStatement.class).isEmpty())
+            return;
+        // Другая альтернатива может изменить переменную, проверенную левее.
+        if (condition.getOperation() == BinaryOperation.OR && !SavedTypeOf.pureTypeCalls(condition))
+            return;
+        java.util.Set<List<?>> narrowed = new java.util.HashSet<>();
+        for (BinaryExpression comparison : comparisons)
+            narrowAfterTypeAlternative(statement, creator, comparison, narrowed);
+    }
+
+    private static void collectNegativeTypeAlternatives(Expression expression, List<BinaryExpression> comparisons)
+    {
+        if (!(expression instanceof BinaryExpression binary))
+            return;
+        if (binary.getOperation() == BinaryOperation.NE)
+            comparisons.add(binary);
+        else if (binary.getOperation() == BinaryOperation.OR)
+        {
+            collectNegativeTypeAlternatives(binary.getLeft(), comparisons);
+            collectNegativeTypeAlternatives(binary.getRight(), comparisons);
+        }
+    }
+
+    private static void narrowAfterTypeAlternative(IfStatement statement, Object creator, BinaryExpression comparison,
+        java.util.Set<List<?>> narrowed)
+    {
+        try
+        {
+            Object found = Global.invoke(creator, "createPredicatesInformation", List.of(comparison)); //$NON-NLS-1$
+            if (!(found instanceof List<?> predicates) || predicates.size() != 1)
+                return;
+
+            Object predicate = predicates.get(0);
+            if (!(Global.invoke(predicate, "getTypeName") instanceof String name) //$NON-NLS-1$
+                || !(Global.getField(creator, "typeScope") instanceof IScope scope)) //$NON-NLS-1$
+                return;
+            var description = scope.getSingleElement(QualifiedName.create(name.split("\\."))); //$NON-NLS-1$
+            if (description == null || !(description.getEObjectOrProxy() instanceof TypeItem type))
+                return;
+
+            INode node = NodeModelUtils.findActualNodeFor(statement);
+            Environmental environment = org.eclipse.xtext.EcoreUtil2.getContainerOfType(statement, Environmental.class);
+            if (node == null || environment == null)
+                return;
+            // Штатное слияние записано в getTotalEndOffset() - 1. Новое состояние начинается после него.
+            int offset = node.getTotalEndOffset();
+            if (!(Global.invoke(predicate, "getFeatureAccess") instanceof StaticFeatureAccess feature)) //$NON-NLS-1$
+                return;
+            Object targets = Global.invoke(CreatorTreeState.class, "getVariableByFeature", feature, //$NON-NLS-1$
+                environment.environments());
+            if (!(targets instanceof List<?> variables) || variables.isEmpty() || !narrowed.add(variables))
+                return;
+            Global.invokeVoid(creator, "createTypeStateByPredicate", environment, predicate, //$NON-NLS-1$
+                List.of(type), offset, offset);
+        }
+        catch (org.eclipse.core.runtime.OperationCanceledException canceled)
+        {
+            throw canceled;
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+        }
+    }
+
     /** Даёт штатному исключению типов границу последней ветки «ИначеЕсли» без «Иначе» (#1195). */
     public static List<Integer> lastElseIfTypeRange(IfStatement statement, List<Integer> positions,
         List<?> predicates)
@@ -3891,6 +3978,24 @@ public final class BslDocCommentComputedTypes
                                 touched.set(true);
                             }
                             super.visitMethodInsn(opcode, owner, method, desc, isInterface);
+                        }
+                    };
+                if (mv != null && "doInternalProcess".equals(name) //$NON-NLS-1$
+                    && "(Lcom/_1c/g5/v8/dt/bsl/model/IfStatement;Lcom/e1c/g5/dt/core/api/platform/BmOperationContext;)V".equals(descriptor)) //$NON-NLS-1$
+                    return new MethodVisitor(Opcodes.ASM9, mv)
+                    {
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String method, String desc,
+                            boolean isInterface)
+                        {
+                            super.visitMethodInsn(opcode, owner, method, desc, isInterface);
+                            if (!creator.equals(owner) || !"computeVariableStateInTreeStatement".equals(method)) //$NON-NLS-1$
+                                return;
+                            visitVarInsn(Opcodes.ALOAD, 1);
+                            visitVarInsn(Opcodes.ALOAD, 0);
+                            visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL, "narrowAfterNegativeTypeReturn", //$NON-NLS-1$
+                                "(Lcom/_1c/g5/v8/dt/bsl/model/IfStatement;Ljava/lang/Object;)V", false); //$NON-NLS-1$
+                            touched.set(true);
                         }
                     };
                 if (mv != null && "skipTypesByPredicates".equals(name) //$NON-NLS-1$
