@@ -3439,8 +3439,9 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
 
     /**
      * EDT представляет Источник.* как DbViewNestedTableFromQuery (issue 989).
-     * Раскрываем его в колонки результата, только если слева источник, а не поле-табличная часть.
-     * Исходную схему и её связи не меняем; место перехода остаётся у выражения со звёздочкой.
+     * Раскрываем его в колонки результата, когда слева источник запроса, а не поле-табличная часть.
+     * Табличная часть как источник FROM — тоже источник: её dbview имеет тип {@code DbViewFieldTableDef},
+     * и EDT оставляет {@code actualFields} пустым (issue 1215). Исходную схему не меняем.
      */
     static List<DbViewFieldDef> resultFields(DbViewFieldDef selected, XtextResource resource)
     {
@@ -3455,11 +3456,81 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 || !(expression.getExpression() instanceof NestedTableAllFieldsExpression star))
                 continue;
             EObject table = computer.computeDbView(star.getTable());
+            List<DbViewFieldDef> actual = nested.getActualFields().stream()
+                .filter(field -> !(field instanceof DbViewVirtualFieldDef)).toList();
+            if (table instanceof DbViewDef && !(table instanceof DbViewFieldDef) && !actual.isEmpty())
+                return actual;
+            List<DbViewFieldDef> tabular = tabularSectionSourceFields(star, table, computer);
+            if (tabular != null)
+                return tabular;
             if (table instanceof DbViewDef && !(table instanceof DbViewFieldDef))
-                return nested.getActualFields().stream()
-                    .filter(field -> !(field instanceof DbViewVirtualFieldDef)).toList();
+                return actual;
         }
         return List.of(selected);
+    }
+
+    /**
+     * Поля табличной части, выбранной как источник ({@code ИЗ Справочник.Справочник1.Товары КАК Т} / {@code Т.*}).
+     * {@code null} — это не такой источник: поле {@code Справочник.ТабличнаяЧасть.*} остаётся вложенным результатом.
+     */
+    private static List<DbViewFieldDef> tabularSectionSourceFields(NestedTableAllFieldsExpression star, EObject table,
+        IDynamicDbViewFieldComputer computer)
+    {
+        if (!(star.getTable() instanceof SinglePartCommonExpression single))
+            return null;
+        Table metadata = starMetadata(table, computer);
+        if (!(metadata instanceof DbViewFieldTableDef) || metadata.eIsProxy())
+            return null;
+        if (!namesQuerySource(single.getContent(), star))
+            return null;
+        List<DbViewFieldDef> fields = metadata.getFields().stream()
+            .filter(field -> field != null && !(field instanceof DbViewVirtualFieldDef)).toList();
+        return fields.isEmpty() ? null : fields;
+    }
+
+    /** Таблица метаданных у звёздочки: сама табличная часть либо таблица внутри dbview источника. */
+    private static Table starMetadata(EObject table, IDynamicDbViewFieldComputer computer)
+    {
+        if (table instanceof DbViewFieldTableDef fieldTable)
+            return fieldTable;
+        if (!(table instanceof DbViewFromQuery from) || from.getMdObject() == null)
+            return null;
+        EObject computed = computer.computeDbView(from.getMdObject());
+        if (computed instanceof DbViewFieldTableDef fieldTable)
+            return fieldTable;
+        return from.getOriginalDbView() instanceof DbViewFieldTableDef original ? original : null;
+    }
+
+    /** Имя слева от {@code .*} совпадает с псевдонимом или именем источника FROM, включая соединения. */
+    private static boolean namesQuerySource(String name, EObject context)
+    {
+        if (name == null || name.isBlank())
+            return false;
+        QuerySchemaOperator operator = EcoreUtil2.getContainerOfType(context, QuerySchemaOperator.class);
+        if (operator == null)
+            return false;
+        for (QuerySchemaSource source : operator.getSources())
+            if (sourceNamed(source, name))
+                return true;
+        return false;
+    }
+
+    private static boolean sourceNamed(QuerySchemaSource source, String name)
+    {
+        if (source == null)
+            return false;
+        if (source.getSource() instanceof QuerySchemaTable queryTable && queryTable.getTable() != null)
+        {
+            AbstractQuerySchemaTable target = queryTable.getTable();
+            String sourceName = queryTable.getAlias() == null || queryTable.getAlias().isBlank()
+                ? target.getTableName() : queryTable.getAlias();
+            if (name.equalsIgnoreCase(sourceName))
+                return true;
+        }
+        for (AbstractQuerySchemaQuerySourceJoin join : source.getJoins())
+            if (join instanceof QuerySchemaQuerySourceJoin sourceJoin && sourceNamed(sourceJoin.getSource(), name))
+                return true;
+        return false;
     }
 
     /** Версия структуры данных: типы полей запросов действительны в пределах одной версии. */

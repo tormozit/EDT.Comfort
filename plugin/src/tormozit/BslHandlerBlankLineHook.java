@@ -41,6 +41,7 @@ public final class BslHandlerBlankLineHook implements IStartup
             ICommandService commandService = PlatformUI.getWorkbench().getService(ICommandService.class);
             if (commandService != null)
                 commandService.addExecutionListener(new GotoEventHandlerCommandListener());
+            BslOutlineEventsSupport.installStartupInsertHook();
         });
     }
 
@@ -167,8 +168,10 @@ public final class BslHandlerBlankLineHook implements IStartup
         @Override
         public void preExecute(String commandId, ExecutionEvent event)
         {
-            if (COMMAND_MODULE_EVENTS.equals(commandId))
-                BslOutlineEventsSupport.ensureSharedInsertPosition(activeDocument());
+            if (!isTarget(commandId))
+                return;
+            // До открытия окна: «Создать обработчик события» и «Добавить обработчик события».
+            BslOutlineEventsSupport.wrapCommandHandlerProvider(commandId);
         }
 
         @Override

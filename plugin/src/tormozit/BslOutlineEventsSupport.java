@@ -18,6 +18,11 @@ import org.eclipse.jface.action.IContributionItem;
 import org.eclipse.jface.action.IMenuManager;
 import org.eclipse.jface.action.MenuManager;
 import org.eclipse.core.runtime.CoreException;
+import org.eclipse.core.runtime.Platform;
+import org.osgi.framework.Bundle;
+import org.osgi.framework.BundleContext;
+import org.osgi.framework.BundleEvent;
+import org.osgi.framework.FrameworkUtil;
 import org.eclipse.handly.model.ISourceElementInfo;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.emf.common.util.URI;
@@ -39,7 +44,9 @@ import org.eclipse.jface.viewers.StructuredSelection;
 import org.eclipse.jface.viewers.StyledCellLabelProvider;
 import org.eclipse.jface.viewers.TreeViewer;
 import org.eclipse.swt.SWT;
+import org.eclipse.swt.widgets.Button;
 import org.eclipse.swt.widgets.Control;
+import org.eclipse.swt.widgets.Shell;
 import org.eclipse.swt.widgets.Display;
 import org.eclipse.swt.widgets.Event;
 import org.eclipse.swt.widgets.Listener;
@@ -48,10 +55,13 @@ import org.eclipse.swt.widgets.Tree;
 import org.eclipse.swt.graphics.Image;
 import org.eclipse.ui.IPartListener2;
 import org.eclipse.ui.IWorkbench;
+import org.eclipse.ui.IWorkbenchPage;
 import org.eclipse.ui.IWorkbenchPart;
 import org.eclipse.ui.IWorkbenchPartReference;
 import org.eclipse.ui.IWorkbenchWindow;
 import org.eclipse.ui.PlatformUI;
+import org.eclipse.ui.commands.ICommandService;
+import org.eclipse.core.commands.Command;
 import org.eclipse.xtext.nodemodel.ICompositeNode;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.resource.IResourceServiceProvider;
@@ -181,15 +191,13 @@ public final class BslOutlineEventsSupport
 
     private static void scheduleOutlinePagePatch(IWorkbenchPartReference ref, int attempt)
     {
-        if (ref == null || !isEnabled())
+        if (ref == null)
             return;
         Display display = Display.getDefault();
         if (display == null || display.isDisposed())
             return;
         int delay = attempt == 0 ? 0 : 80;
         display.timerExec(delay, () -> {
-            if (!isEnabled())
-                return;
             IWorkbenchPart part = ref.getPart(false);
             if (part == null)
             {
@@ -205,8 +213,6 @@ public final class BslOutlineEventsSupport
     /** @return {@code true}, если патч применён */
     static boolean tryPatchOutlinePage(IWorkbenchPart part)
     {
-        if (!isEnabled())
-            return false;
         if (part == null || !CONTENT_OUTLINE_PART.equals(part.getClass().getName()))
             return false;
         Object outerPage = Global.invoke(part, "getCurrentPage"); //$NON-NLS-1$
@@ -217,9 +223,13 @@ public final class BslOutlineEventsSupport
         if (!(viewerObj instanceof TreeViewer))
             return false;
         TreeViewer viewer = (TreeViewer) viewerObj;
-        installEventHandlerActivation(viewer, outlinePage, null);
+        // Пункт «Создать обработчик события» нужен и при выключенной замене фильтров списка.
         installCreateHandlerMenuOverride(viewer, outlinePage);
-        installOutlinePageSubscriptionTreeLabels(viewer, outlinePage);
+        if (isEnabled())
+        {
+            installEventHandlerActivation(viewer, outlinePage, null);
+            installOutlinePageSubscriptionTreeLabels(viewer, outlinePage);
+        }
         return true;
     }
 
@@ -298,13 +308,371 @@ public final class BslOutlineEventsSupport
             ours.setId(CREATE_ACTION_ID);
             ours.setEnabled(enabled);
             manager.add(ours);
+            Global.tempLog("event-handler-insert", "menu action replaced"); //$NON-NLS-1$ //$NON-NLS-2$
         }
     }
 
     /**
      * Оба мастера берут смещение из одной службы областей. Если оно раньше конца {@code Перем},
      * подменяем ответ службы — и «Создать обработчик события», и «Добавить обработчик события».
+     * Экземпляр берётся из инжектора BSL: {@code rsp.get} на локальной EDT отдавал объект
+     * с пустым полем, и обёртка не вставала на тот экземпляр, которым пользуется штатное действие.
      */
+    private static final String BSL_UI_BUNDLE = "com._1c.g5.v8.dt.bsl.ui"; //$NON-NLS-1$
+    /** Аргумент {@code BslActivator.getInjector(String)} в EDT 2026.1. */
+    private static final String BSL_LANGUAGE_ID = "com._1c.g5.v8.dt.bsl.Bsl"; //$NON-NLS-1$
+    private static volatile boolean insertPositionWrapped;
+    private static volatile String lastWrapReason;
+
+    static void installStartupInsertHook()
+    {
+        // bsl.ui — lazy: getDefault() пуст, пока не открыт модуль. Таймер на старте
+        // workbench (прошлый прогон, 10 с) заканчивался раньше.
+        BundleContext context = FrameworkUtil.getBundle(BslOutlineEventsSupport.class).getBundleContext();
+        if (context != null)
+        {
+            context.addBundleListener(event ->
+            {
+                if (event.getType() == BundleEvent.STARTED
+                        && BSL_UI_BUNDLE.equals(event.getBundle().getSymbolicName()))
+                    wrapFromBslInjector();
+            });
+        }
+        wrapFromBslInjector();
+        Display display = Display.getDefault();
+        if (display != null && !display.isDisposed())
+        {
+            display.addFilter(SWT.MenuDetect, event ->
+            {
+                if (!insertPositionWrapped)
+                    wrapFromBslInjector();
+            });
+            // «ОК» в диалоге: Command.getHandler() — оболочка WorkbenchHandlerServiceHandler,
+            // живой обработчик появляется только к этому моменту.
+            display.addFilter(SWT.Selection, BslOutlineEventsSupport::onDialogOk);
+            // «Добавить обработчик события» в initContentAssistPart заменяет поле службы
+            // до open(). Двойной щелчок и Enter не дают SWT.Selection кнопки «ОК».
+            display.addFilter(SWT.Show, BslOutlineEventsSupport::onDialogShow);
+        }
+    }
+
+    private static void onDialogShow(Event event)
+    {
+        if (!(event.widget instanceof Shell shell) || shell.isDisposed())
+            return;
+        String title = shell.getText();
+        if (!isHandlerDialogTitle(title))
+            return;
+        Global.tempLog("event-handler-insert", "ok-show " + title); //$NON-NLS-1$ //$NON-NLS-2$
+        wrapActiveDialogHandlers(title);
+    }
+
+    private static boolean isHandlerDialogTitle(String title)
+    {
+        return title != null && (title.contains("Создать обработчик события") //$NON-NLS-1$
+                || title.contains("Добавить обработчик события")); //$NON-NLS-1$
+    }
+
+    private static final String[] DIALOG_COMMAND_IDS = {
+            "com._1c.g5.v8.dt.form.ui.commands.gotoEventHandler", //$NON-NLS-1$
+            "com._1c.g5.v8.dt.form.ui.commands.gotoCommandEventHandler", //$NON-NLS-1$
+            "com._1c.g5.v8.dt.bsl.ui.BslModuleEvents" //$NON-NLS-1$
+    };
+
+    private static void onDialogOk(Event event)
+    {
+        if (!(event.widget instanceof Button button))
+            return;
+        Shell shell = button.getShell();
+        if (shell == null || shell.isDisposed())
+            return;
+        String title = shell.getText();
+        if (!isHandlerDialogTitle(title))
+            return;
+        String label = button.getText() == null ? "" : button.getText().replace("&", "").trim(); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        if (!"OK".equalsIgnoreCase(label) && !"ОК".equals(label)) //$NON-NLS-1$ //$NON-NLS-2$
+            return;
+        wrapActiveDialogHandlers(title);
+    }
+
+    private static void wrapActiveDialogHandlers(String shellTitle)
+    {
+        try
+        {
+            Bundle contextBundle = Platform.getBundle("org.eclipse.e4.core.contexts"); //$NON-NLS-1$
+            if (contextBundle == null)
+            {
+                Global.tempLog("event-handler-insert", "ok-click bundles null " + shellTitle); //$NON-NLS-1$ //$NON-NLS-2$
+                return;
+            }
+            Class<?> contextType = contextBundle.loadClass("org.eclipse.e4.core.contexts.IEclipseContext"); //$NON-NLS-1$
+            java.util.List<Object> contexts = dialogContexts(contextType);
+            if (contexts.isEmpty())
+            {
+                Global.tempLog("event-handler-insert", "ok-click context null " + shellTitle); //$NON-NLS-1$ //$NON-NLS-2$
+                return;
+            }
+            Method get = contextType.getMethod("get", String.class); //$NON-NLS-1$
+            for (String commandId : DIALOG_COMMAND_IDS)
+            {
+                Object raw = null;
+                for (Object context : contexts)
+                {
+                    // Не lookUpHandler: он берёт active leaf диалога, а обработчик формы лежит в контексте части.
+                    raw = get.invoke(context, "handler::" + commandId); //$NON-NLS-1$
+                    if (raw != null)
+                        break;
+                }
+                Object handler = raw;
+                int wrapped = 0;
+                for (int depth = 0; depth < 6 && handler != null && wrapped == 0; depth++)
+                {
+                    wrapped = wrapProviderFields(handler);
+                    if (wrapped > 0)
+                        break;
+                    Method getter;
+                    try
+                    {
+                        getter = handler.getClass().getMethod("getHandler"); //$NON-NLS-1$
+                    }
+                    catch (NoSuchMethodException e)
+                    {
+                        break;
+                    }
+                    Object next = getter.invoke(handler);
+                    if (next == null || next == handler)
+                        break;
+                    handler = next;
+                }
+                Global.tempLog("event-handler-insert", "ok-click " + shellTitle + " " + commandId //$NON-NLS-1$ //$NON-NLS-2$
+                        + " raw=" + (raw == null ? "null" : raw.getClass().getName()) //$NON-NLS-1$
+                        + " handler=" + (handler == null ? "null" : handler.getClass().getName()) //$NON-NLS-1$
+                        + " wrapped=" + wrapped); //$NON-NLS-1$
+            }
+        }
+        catch (Throwable t)
+        {
+            Global.tempLog("event-handler-insert", "ok-click " + t); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+    }
+
+    /** Контекст части и редактора, не active leaf модального диалога. */
+    private static java.util.List<Object> dialogContexts(Class<?> contextType)
+    {
+        java.util.List<Object> contexts = new java.util.ArrayList<>();
+        IWorkbenchWindow window = PlatformUI.getWorkbench().getActiveWorkbenchWindow();
+        if (window != null)
+        {
+            addPartContext(contexts, window.getPartService().getActivePart(), contextType);
+            IWorkbenchPage page = window.getActivePage();
+            if (page != null)
+                addPartContext(contexts, page.getActiveEditor(), contextType);
+        }
+        Object root = PlatformUI.getWorkbench().getService(contextType);
+        if (root != null)
+        {
+            try
+            {
+                Object leaf = contextType.getMethod("getActiveLeaf").invoke(root); //$NON-NLS-1$
+                if (leaf != null)
+                    contexts.add(leaf);
+            }
+            catch (ReflectiveOperationException ignored)
+            {
+            }
+            contexts.add(root);
+        }
+        return contexts;
+    }
+
+    private static void addPartContext(java.util.List<Object> contexts, IWorkbenchPart part, Class<?> contextType)
+    {
+        if (part == null || part.getSite() == null)
+            return;
+        Object context = part.getSite().getService(contextType);
+        if (context != null)
+            contexts.add(context);
+    }
+
+    /** Повторить подмену, когда бандл BSL уже поднят (открыт модуль, меню, команда). */
+    static void ensureInjectorInsertPosition()
+    {
+        if (!insertPositionWrapped)
+            wrapFromBslInjector();
+    }
+
+    /**
+     * Перед «ОК» обоих окон. Смещение берёт не инжектор, а поле
+     * {@code moduleRegionsInfoServiceProvider} у обработчика команды
+     * («Добавить обработчик события») или у его {@code moduleEventsLookup}
+     * («Создать обработчик события» → {@code createHandlerInForm}).
+     */
+    static void wrapCommandHandlerProvider(String commandId)
+    {
+        try
+        {
+            ICommandService commands = PlatformUI.getWorkbench().getService(ICommandService.class);
+            if (commands == null)
+                return;
+            Command command = commands.getCommand(commandId);
+            Object handler = command == null ? null : command.getHandler();
+            for (int depth = 0; depth < 5 && handler != null; depth++)
+            {
+                int wrapped = wrapProviderFields(handler);
+                Global.tempLog("event-handler-insert", "ok handler " + commandId + " " //$NON-NLS-1$ //$NON-NLS-2$
+                        + handler.getClass().getName() + " wrapped=" + wrapped); //$NON-NLS-1$
+                if (wrapped > 0)
+                    return;
+                Method getter = null;
+                try
+                {
+                    getter = handler.getClass().getMethod("getHandler"); //$NON-NLS-1$
+                }
+                catch (NoSuchMethodException ignored)
+                {
+                }
+                if (getter == null)
+                    break;
+                Object next = getter.invoke(handler);
+                if (next == null || next == handler)
+                    break;
+                handler = next;
+            }
+            Global.tempLog("event-handler-insert", "ok handler no provider " + commandId); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+        catch (Throwable t)
+        {
+            Global.tempLog("event-handler-insert", "ok handler " + commandId + " " + t); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+    }
+
+    private static int wrapProviderFields(Object owner)
+    {
+        int wrapped = 0;
+        Field direct = findDeclaredField(owner.getClass(), "moduleRegionsInfoServiceProvider"); //$NON-NLS-1$
+        if (direct != null)
+        {
+            direct.setAccessible(true);
+            try
+            {
+                if (wrapProvider(direct.get(owner), "ok-dialog")) //$NON-NLS-1$
+                    wrapped++;
+            }
+            catch (IllegalAccessException ignored)
+            {
+            }
+        }
+        for (String lookupName : new String[] { "moduleEventsLookup", "formBslModuleEventsLookup" }) //$NON-NLS-1$ //$NON-NLS-2$
+        {
+            Field lookupField = findDeclaredField(owner.getClass(), lookupName);
+            if (lookupField == null)
+                continue;
+            lookupField.setAccessible(true);
+            Object lookup;
+            try
+            {
+                lookup = lookupField.get(owner);
+            }
+            catch (IllegalAccessException e)
+            {
+                continue;
+            }
+            if (lookup == null)
+                continue;
+            Field providerField = findDeclaredField(lookup.getClass(), "moduleRegionsInfoServiceProvider"); //$NON-NLS-1$
+            if (providerField == null)
+                continue;
+            providerField.setAccessible(true);
+            try
+            {
+                if (wrapProvider(providerField.get(lookup), "ok-lookup")) //$NON-NLS-1$
+                    wrapped++;
+            }
+            catch (IllegalAccessException ignored)
+            {
+            }
+        }
+        return wrapped;
+    }
+
+    private static Field findDeclaredField(Class<?> type, String name)
+    {
+        for (Class<?> current = type; current != null; current = current.getSuperclass())
+        {
+            try
+            {
+                return current.getDeclaredField(name);
+            }
+            catch (NoSuchFieldException ignored)
+            {
+            }
+        }
+        return null;
+    }
+
+    private static boolean wrapFromBslInjector()
+    {
+        if (insertPositionWrapped)
+            return true;
+        Bundle bundle = Platform.getBundle(BSL_UI_BUNDLE);
+        if (bundle == null)
+        {
+            logWrapOnce("bsl.ui bundle null"); //$NON-NLS-1$
+            return false;
+        }
+        if (bundle.getState() != Bundle.ACTIVE)
+        {
+            logWrapOnce("bsl.ui state=" + bundle.getState()); //$NON-NLS-1$
+            return false;
+        }
+        try
+        {
+            Class<?> pluginClass = bundle.loadClass("com._1c.g5.v8.dt.internal.bsl.ui.BslUiPlugin"); //$NON-NLS-1$
+            // В 23.0.1 поле getDefault() никто не заполняет (в stop только обнуляется).
+            // Живой активатор — BslActivator.INSTANCE, его пишет start().
+            Object plugin = pluginClass.getMethod("getInstance").invoke(null); //$NON-NLS-1$
+            if (plugin == null)
+            {
+                logWrapOnce("bsl.ui instance null"); //$NON-NLS-1$
+                return false;
+            }
+            Object injector = plugin.getClass().getMethod("getInjector", String.class) //$NON-NLS-1$
+                    .invoke(plugin, BSL_LANGUAGE_ID);
+            if (injector == null)
+            {
+                logWrapOnce("bsl injector null"); //$NON-NLS-1$
+                return false;
+            }
+            Class<?> providerClass = bundle.loadClass(
+                    "com._1c.g5.v8.dt.bsl.ui.event.BslModuleRegionsInfoServiceProvider"); //$NON-NLS-1$
+            // InjectorImpl пакетный: getMethod с его класса даёт IllegalAccessException.
+            Object provider = callExported(injector, "com.google.inject.Injector", "getInstance", //$NON-NLS-1$ //$NON-NLS-2$
+                    new Class<?>[] { Class.class }, providerClass);
+            return wrapProvider(provider, "injector"); //$NON-NLS-1$
+        }
+        catch (Throwable t)
+        {
+            logWrapOnce("injector wrap " + t); //$NON-NLS-1$
+            return false;
+        }
+    }
+
+    /** Вызов публичного метода по экспортируемому типу, не по пакетному классу реализации. */
+    private static Object callExported(Object target, String typeName, String method, Class<?>[] paramTypes,
+            Object... args) throws Exception
+    {
+        Class<?> type = Class.forName(typeName, true, target.getClass().getClassLoader());
+        return type.getMethod(method, paramTypes).invoke(target, args);
+    }
+
+    private static void logWrapOnce(String reason)
+    {
+        if (reason.equals(lastWrapReason))
+            return;
+        lastWrapReason = reason;
+        Global.tempLog("event-handler-insert", reason); //$NON-NLS-1$
+    }
+
     static void ensureSharedInsertPosition(IXtextDocument document)
     {
         if (document == null)
@@ -315,12 +683,23 @@ public final class BslOutlineEventsSupport
                     .getResourceServiceProvider(document.getResourceURI());
             if (rsp == null)
                 return;
-            Object provider = rsp.get(BslModuleRegionsInfoServiceProvider.class);
-            if (provider == null)
-            {
-                Global.tempLog("event-handler-insert", "regions provider null"); //$NON-NLS-1$ //$NON-NLS-2$
-                return;
-            }
+            wrapProvider(rsp.get(BslModuleRegionsInfoServiceProvider.class), "document"); //$NON-NLS-1$
+        }
+        catch (Throwable t)
+        {
+            Global.tempLog("event-handler-insert", "wrap failed " + t); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+    }
+
+    private static boolean wrapProvider(Object provider, String source)
+    {
+        if (provider == null)
+        {
+            logWrapOnce(source + " regions provider null"); //$NON-NLS-1$
+            return false;
+        }
+        try
+        {
             Field field = null;
             for (Class<?> type = provider.getClass(); type != null && field == null; type = type.getSuperclass())
             {
@@ -333,28 +712,61 @@ public final class BslOutlineEventsSupport
                 }
             }
             if (field == null)
-                return;
+                return false;
             field.setAccessible(true);
             Object service = field.get(provider);
             if (service == null)
+                service = invokeRegionInitialize(provider, field, source);
+            if (service == null)
             {
-                Global.tempLog("event-handler-insert", "regions service null"); //$NON-NLS-1$ //$NON-NLS-2$
-                return;
+                logWrapOnce(source + " regions service null"); //$NON-NLS-1$
+                return false;
             }
             if (Proxy.isProxyClass(service.getClass())
                     && Proxy.getInvocationHandler(service) instanceof InsertPositionHandler)
-                return;
+            {
+                insertPositionWrapped = true;
+                return true;
+            }
             ClassLoader loader = service.getClass().getClassLoader();
             Class<?> iface = Class.forName("com._1c.g5.v8.dt.bsl.common.IBslModuleTextInsertInfoService", true, //$NON-NLS-1$
                     loader);
             field.set(provider, Proxy.newProxyInstance(loader, new Class<?>[] { iface },
                     new InsertPositionHandler(service)));
-            Global.tempLog("event-handler-insert", "wrapped regions service"); //$NON-NLS-1$ //$NON-NLS-2$
+            insertPositionWrapped = true;
+            Global.tempLog("event-handler-insert", //$NON-NLS-1$
+                    source + " wrapped " + service.getClass().getName()); //$NON-NLS-1$
+            return true;
         }
         catch (Throwable t)
         {
-            Global.tempLog("event-handler-insert", "wrap failed " + t); //$NON-NLS-1$ //$NON-NLS-2$
+            Global.tempLog("event-handler-insert", source + " wrap failed " + t); //$NON-NLS-1$ //$NON-NLS-2$
+            return false;
         }
+    }
+
+    /** {@code initialize()} помечен {@code @Inject} и заполняет службу из расширения v8codestyle. */
+    private static Object invokeRegionInitialize(Object provider, Field field, String source) throws Exception
+    {
+        Method initialize = null;
+        for (Class<?> type = provider.getClass(); type != null && initialize == null; type = type.getSuperclass())
+        {
+            try
+            {
+                initialize = type.getDeclaredMethod("initialize"); //$NON-NLS-1$
+            }
+            catch (NoSuchMethodException ignored)
+            {
+            }
+        }
+        if (initialize == null)
+            return null;
+        initialize.setAccessible(true);
+        initialize.invoke(provider);
+        Object service = field.get(provider);
+        Global.tempLog("event-handler-insert", source + " initialize service=" //$NON-NLS-1$ //$NON-NLS-2$
+                + (service == null ? "null" : service.getClass().getName())); //$NON-NLS-1$
+        return service;
     }
 
     private static final class InsertPositionHandler implements InvocationHandler
@@ -369,12 +781,19 @@ public final class BslOutlineEventsSupport
         @Override
         public Object invoke(Object proxy, Method method, Object[] args) throws Throwable
         {
+            boolean insertInfo = "getEventHandlerTextInsertInfo".equals(method.getName()); //$NON-NLS-1$
+            if (insertInfo)
+                Global.tempLog("event-handler-insert", "proxy call arg0=" //$NON-NLS-1$ //$NON-NLS-2$
+                        + (args == null || args.length == 0 || args[0] == null ? "null" : args[0].getClass().getName())); //$NON-NLS-1$
             Object result = method.invoke(delegate, args);
-            if (!"getEventHandlerTextInsertInfo".equals(method.getName()) || result == null || args == null //$NON-NLS-1$
-                    || args.length < 2 || !(args[0] instanceof IXtextDocument document))
+            if (!insertInfo || result == null || args == null || args.length < 2
+                    || !(args[0] instanceof IXtextDocument document))
                 return result;
-            int position = ((Number) result.getClass().getMethod("getPosition").invoke(result)).intValue(); //$NON-NLS-1$
-            int clear = ((Number) result.getClass().getMethod("getClearLength").invoke(result)).intValue(); //$NON-NLS-1$
+            // Штатная заглушка IBslModuleTextInsertInfo$1 пакетная: метод с её класса недоступен.
+            int position = ((Number) callExported(result, "com._1c.g5.v8.dt.bsl.common.IBslModuleTextInsertInfo", //$NON-NLS-1$
+                    "getPosition", new Class<?>[0])).intValue(); //$NON-NLS-1$
+            int clear = ((Number) callExported(result, "com._1c.g5.v8.dt.bsl.common.IBslModuleTextInsertInfo", //$NON-NLS-1$
+                    "getClearLength", new Class<?>[0])).intValue(); //$NON-NLS-1$
             // Не readOnly: служба областей зовётся уже изнутри readOnly документа.
             int variablesEnd = variablesEndFromText(document.get());
             int apply = position;
@@ -3069,15 +3488,19 @@ public final class BslOutlineEventsSupport
     {
         try
         {
-            Class<?> pluginClass = Class.forName("com._1c.g5.v8.dt.internal.bsl.ui.BslUiPlugin"); //$NON-NLS-1$
-            Object plugin = pluginClass.getMethod("getDefault").invoke(null); //$NON-NLS-1$
+            Bundle bundle = Platform.getBundle(BSL_UI_BUNDLE);
+            if (bundle == null)
+                return null;
+            Class<?> pluginClass = bundle.loadClass("com._1c.g5.v8.dt.internal.bsl.ui.BslUiPlugin"); //$NON-NLS-1$
+            Object plugin = pluginClass.getMethod("getInstance").invoke(null); //$NON-NLS-1$
             if (plugin == null)
                 return null;
-            Object injector = plugin.getClass().getMethod("getInjector").invoke(plugin); //$NON-NLS-1$
+            Object injector = plugin.getClass().getMethod("getInjector", String.class) //$NON-NLS-1$
+                    .invoke(plugin, BSL_LANGUAGE_ID);
             if (injector == null)
                 return null;
-            return (IBslModuleEventsLookup) injector.getClass()
-                    .getMethod("getInstance", Class.class).invoke(injector, IBslModuleEventsLookup.class); //$NON-NLS-1$
+            return (IBslModuleEventsLookup) callExported(injector, "com.google.inject.Injector", "getInstance", //$NON-NLS-1$ //$NON-NLS-2$
+                    new Class<?>[] { Class.class }, IBslModuleEventsLookup.class);
         }
         catch (Exception ignored)
         {
