@@ -130,6 +130,7 @@ import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.TypeSet;
 import com._1c.g5.v8.dt.mcore.util.Environment;
 import com._1c.g5.v8.dt.mcore.util.Environments;
+import com._1c.g5.v8.dt.mcore.util.McoreUtil;
 import com._1c.g5.v8.dt.metadata.mdclass.BasicForm;
 import com._1c.g5.v8.dt.metadata.mdclass.BasicDbObject;
 import com._1c.g5.v8.dt.metadata.mdclass.BasicTemplate;
@@ -544,7 +545,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
      */
     public static List<String> unknownLiteralValues(StringLiteral literal, BooleanSupplier canceled)
     {
-        return unknownLiteralValues(literal, canceled, new Pass(), null);
+        return unknownLiteralValues(literal, canceled, new Pass());
     }
 
     /**
@@ -553,7 +554,17 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
      */
     public static List<String> unknownLiteralValues(StringLiteral literal, BooleanSupplier canceled, Pass pass)
     {
-        return unknownLiteralValues(literal, canceled, pass, null);
+        return unknownLiteralParts(literal, canceled, pass).stream().map(UnknownLiteralPart::value).toList();
+    }
+
+    /** Элемент списка и его диапазон в исходном тексте модуля; offset == -1, если диапазон недоступен. */
+    public record UnknownLiteralPart(String value, int offset, int length)
+    {
+    }
+
+    public static List<UnknownLiteralPart> unknownLiteralParts(StringLiteral literal, BooleanSupplier canceled, Pass pass)
+    {
+        return unknownLiteralParts(literal, canceled, pass, null);
     }
 
     /** Члены строк проверяются по тем же рассчитанным типам, что и имена колонок в литералах. */
@@ -699,22 +710,22 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
     }
 
     /** Те же полные списки для общего исправления опечаток; значение — варианты всего элемента списка. */
-    static Map<String, List<String>> literalCorrectionNames(StringLiteral literal)
+    static Map<UnknownLiteralPart, List<String>> literalCorrectionNames(StringLiteral literal)
     {
         if (!TypeUtil.isStringLiteralContentTypesEnabled())
             return Map.of();
-        Map<String, List<String>> corrections = new LinkedHashMap<>();
-        unknownLiteralValues(literal, () -> !TypeUtil.isStringLiteralContentTypesEnabled(), new Pass(), corrections);
+        Map<UnknownLiteralPart, List<String>> corrections = new LinkedHashMap<>();
+        unknownLiteralParts(literal, () -> !TypeUtil.isStringLiteralContentTypesEnabled(), new Pass(), corrections);
         return corrections;
     }
 
-    private static List<String> unknownLiteralValues(StringLiteral literal, BooleanSupplier canceled, Pass pass,
-        Map<String, List<String>> corrections)
+    private static List<UnknownLiteralPart> unknownLiteralParts(StringLiteral literal, BooleanSupplier canceled, Pass pass,
+        Map<UnknownLiteralPart, List<String>> corrections)
     {
         boolean queryScopeOwner = BslQueryResultTypes.beginOpenModuleCalculation(literal);
         try
         {
-            return unknownLiteralValuesInScope(literal, canceled, pass, corrections);
+            return unknownLiteralPartsInScope(literal, canceled, pass, corrections);
         }
         finally
         {
@@ -722,12 +733,16 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         }
     }
 
-    private static List<String> unknownLiteralValuesInScope(StringLiteral literal, BooleanSupplier canceled, Pass pass,
-        Map<String, List<String>> corrections)
+    private static List<UnknownLiteralPart> unknownLiteralPartsInScope(StringLiteral literal, BooleanSupplier canceled,
+        Pass pass, Map<UnknownLiteralPart, List<String>> corrections)
     {
-        if (!(literal.eResource() instanceof XtextResource resource))
+        if (!(literal.eResource() instanceof XtextResource resource) || !isClosedLiteral(literal))
             return List.of();
-        String value = literalText(literal);
+        List<INode> lines = NodeModelUtils.findNodesForFeature(literal, BslPackage.Literals.STRING_LITERAL__LINES);
+        if (lines.isEmpty())
+            return List.of();
+        DefaultStringLiteralTextProvider provider = new DefaultStringLiteralTextProvider(literal);
+        String value = provider.getText();
         // Пустые части не проверяются: без непустой части список допустимых значений не нужен.
         if (value.replace(',', ' ').isBlank())
             return List.of();
@@ -735,16 +750,21 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         // Анализ родителя пути только этого литерала: «Объект.Код, Объект.Наименование» — «Объект.» один раз.
         Map<String, Analysis> byParent = new HashMap<>();
         byParent.put("", analysis); //$NON-NLS-1$
-        List<String> unknown = new ArrayList<>();
+        List<UnknownLiteralPart> unknown = new ArrayList<>();
         if (!analysis.hasCompleteValues())
         {
             pass.unknownLiteralNeedsModules |= !pass.missingValidationModules.isEmpty();
             return unknown;
         }
         String[] parts = value.split(",", -1); //$NON-NLS-1$
+        int partOffset = 0;
+        int literalOffset = lines.get(0).getOffset();
         for (String part : parts)
         {
-            String candidate = part.trim();
+            String original = part.trim();
+            int start = partOffset + part.indexOf(original);
+            partOffset += part.length() + 1;
+            String candidate = original;
             if (analysis.sortDirection)
                 candidate = candidate.split("\\s+", 2)[0]; //$NON-NLS-1$
             if (candidate.isEmpty())
@@ -766,16 +786,24 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 String name = segment.trim();
                 if (!current.values.containsKey(lower(name)))
                 {
-                    unknown.add(part.trim());
+                    var fromSource = provider.getLocation(start);
+                    var toSource = provider.getLocation(start + original.length());
+                    UnknownLiteralPart problem = fromSource != null && toSource != null
+                        && fromSource.getSecond() < toSource.getSecond()
+                        ? new UnknownLiteralPart(original, literalOffset + fromSource.getSecond(),
+                            toSource.getSecond() - fromSource.getSecond())
+                        : new UnknownLiteralPart(original, -1, 0);
+                    Global.tempLog("literal-warning-range", "module=" + resource.getURI() + " literal=" + literalOffset //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                        + " value=" + original + " offset=" + problem.offset() + " length=" + problem.length()); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    unknown.add(problem);
                     if (corrections != null)
                     {
-                        String original = part.trim();
                         int from = segmentOffset + segment.indexOf(name);
                         List<String> legal = new ArrayList<>();
                         for (String allowed : current.values.values())
                             legal.add(original.substring(0, from) + allowed
                                 + original.substring(from + name.length()));
-                        corrections.put(original, legal);
+                        corrections.put(problem, legal);
                     }
                     break;
                 }
@@ -3055,12 +3083,29 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         /** Список колонок берётся из тех же метаданных, из которых строится результат выгрузки. */
         private boolean unloadColumnsArgument(Call call)
         {
+            List<Property> tabularColumns = BslInvocationTypeRules.tabularUnloadColumns(call.sourceTypes, call.target);
+            boolean tabular = tabularColumns != null || hasTabularSection(call.sourceTypes);
+            if (tabular)
+                Global.tempLog("tabular-unload", "literal validation=" + validation + " module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    + " offset=" + offsetOf(call.target) + " receivers=" + typeNames(call.sourceTypes) //$NON-NLS-1$ //$NON-NLS-2$
+                    + " requested=" + literalText(call.args.get(call.index)) //$NON-NLS-1$
+                    + " allowed=" + (tabularColumns == null ? null //$NON-NLS-1$
+                        : tabularColumns.stream().map(BslLiteralValues::dualName).toList()));
+            if (tabularColumns != null)
+            {
+                branch("unloadColumnsArgument"); //$NON-NLS-1$
+                addUnloadColumns(tabularColumns);
+                full = true;
+                return true;
+            }
+            // Даже если EDT предложит колонки одной из частей, такой список нельзя использовать для проверки.
+            incompleteColumns |= tabular;
             CallTarget target = pass.callTargets.get(resource).get(call.target);
             Type owner = EcoreUtil2.getContainerOfType(target.feature(), Type.class);
             List<Property> columns = BslInvocationTypeRules.unloadSourceColumns(owner);
             if (columns == null)
                 return false;
-            if (columns.isEmpty() && hasTabularSection(call.sourceTypes))
+            if (columns.isEmpty() && tabular)
                 return false;
             branch("unloadColumnsArgument"); //$NON-NLS-1$
             addUnloadColumns(columns);
@@ -4000,6 +4045,16 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
          */
         boolean collectIndexOwnerProperties(Expression owner, List<TypeItem> ownerTypes)
         {
+            List<TypeItem> types = new ArrayList<>();
+            for (TypeItem item : ownerTypes)
+                if (item instanceof TypeSet set)
+                    types.addAll(set.types(owner));
+                else
+                    types.add(item);
+            // Известные свойства других типов остаются в списке, но произвольный тип допускает любые имена.
+            boolean arbitraryOwner = types.stream()
+                .anyMatch(item -> item != null && "Arbitrary".equals(McoreUtil.getTypeName(item))); //$NON-NLS-1$
+            incompleteProperties |= arbitraryOwner;
             if (hasType(ownerTypes, "QueryResultSelection")) //$NON-NLS-1$
             {
                 Map<String, List<TypeItem>> columns = BslQueryResultTypes.selectionColumnsOf(owner);
@@ -4009,14 +4064,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     columns.forEach(this::add);
                 else
                     addAll(known);
-                return columns != null;
+                return columns != null && !arbitraryOwner;
             }
-            List<TypeItem> types = new ArrayList<>();
-            for (TypeItem item : ownerTypes)
-                if (item instanceof TypeSet set)
-                    types.addAll(set.types(owner));
-                else
-                    types.add(item);
             types = FormItemTypes.expand(BslTemplateTypes.preferCompleteSpreadsheetParameters(types));
             noteIndexedOwners(types);
             if (owner == null || !(owner.eResource() instanceof XtextResource ownerResource)
@@ -4060,7 +4109,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 || incompleteOwners.isEmpty() && resolvedOwners.size() == types.size() && !names.isEmpty();
             branch("objectProperties"); //$NON-NLS-1$
             addAll(names);
-            return complete;
+            return complete && !arbitraryOwner;
         }
 
         private boolean isCompleteSpreadsheetParameters(List<TypeItem> types)
@@ -5569,12 +5618,15 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
     /** {@code ТекстИзВстроенногоЯзыкаЛкс}: значение строкового литерала; не литерал — пусто. */
     private static String literalText(Expression expression)
     {
-        if (!(expression instanceof StringLiteral literal))
-            return ""; //$NON-NLS-1$
-        String text = text(expression);
-        if (text.length() < 2 || text.charAt(0) != '"' || text.charAt(text.length() - 1) != '"')
+        if (!(expression instanceof StringLiteral literal) || !isClosedLiteral(literal))
             return ""; //$NON-NLS-1$
         return new DefaultStringLiteralTextProvider(literal).getText().trim();
+    }
+
+    private static boolean isClosedLiteral(StringLiteral literal)
+    {
+        String source = text(literal);
+        return source.length() >= 2 && source.charAt(0) == '"' && source.charAt(source.length() - 1) == '"';
     }
 
     private static int offsetOf(EObject object)

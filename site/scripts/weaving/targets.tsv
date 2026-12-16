@@ -55,6 +55,8 @@ early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.bsl.ui.contentassist.BslProposalP
 early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.bsl.ui.contentassist.BslProposalProvider	tormozit.early.Activator$DocCommentLinkWeaving
 early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.bsl.ui.contentassist.BslProposalProvider	tormozit.early.Activator$StringLiteralTypeNamesWeaving
 early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.bsl.ui.contentassist.stringliteral.AbstractStringLiteralProposalProvider	tormozit.early.Activator$StringLiteralTypeNamesWeaving
+early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.bsl.ui.event.BslModuleTextInsertInfoServiceProvider	tormozit.early.Activator$EventHandlerInsertWeaving
+early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.bsl.ui.event.BslModuleRegionsInfoServiceProvider	tormozit.early.Activator$EventHandlerInsertWeaving
 early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.bsl.ui.editor.BslHyperlinkHelper	tormozit.early.Activator$DocCommentLinkWeaving
 early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.bsl.ui.editor.BslXtextDocument	tormozit.early.Activator$EarlyWeaving
 early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.bsl.ui.editor.BslXtextDocument$CustomXtextDocumentLocker	tormozit.early.Activator$EarlyWeaving

@@ -6471,6 +6471,9 @@ public final class BslStructureInsertCommentTypes
             if (inferred.isEmpty() && call.getMethodAccess() instanceof DynamicFeatureAccess access)
             {
                 owners = expression(access.getSource(), environments, null);
+                List<TypeItem> unloaded = BslInvocationTypeRules.interactiveTabularUnload(call, access, owners);
+                if (unloaded != null)
+                    return unloaded;
                 add(inferred, members(owners, access.getName(), call, true, environments));
             }
             List<TypeItem> nativeResult = nativeTypes(call, environments, provided);
@@ -7092,13 +7095,19 @@ public final class BslStructureInsertCommentTypes
                     continue;
                 List<TypeItem> elements = new ArrayList<>();
                 List<TypeItem> otherElements = new ArrayList<>();
-                boolean refinedElements = false;
                 Method method = EcoreUtil2.getContainerOfType(loop, Method.class);
+                Expression source = loop.getCollection();
                 boolean renamedColumns = method != null
-                    && ColumnRenames.hasRenameBefore(method, loop.getCollection(), collectionNode.getOffset());
-                for (TypeItem item : computer.computeTypes(loop.getCollection(), environments))
+                    && ColumnRenames.hasRenameBefore(method, source, collectionNode.getOffset());
+                List<TypeItem> collectionTypes = computer.computeTypes(source, environments);
+                for (TypeItem item : collectionTypes)
                 {
-                    if (!(item instanceof Type collection))
+                    if ("Arbitrary".equals(McoreUtil.getTypeName(item))) //$NON-NLS-1$
+                    {
+                        otherElements.add(item);
+                        continue;
+                    }
+                    if (!(EcoreUtil.resolve(item, source) instanceof Type collection))
                         continue;
                     if (renamedColumns && ColumnRenames.isTable(collection))
                     {
@@ -7106,29 +7115,40 @@ public final class BslStructureInsertCommentTypes
                         if (rows != null && !rows.allTypes().isEmpty())
                         {
                             elements.addAll(rows.allTypes());
-                            refinedElements = true;
+                            continue;
                         }
-                        continue;
                     }
                     if (collection.getCollectionElementTypes() == null)
                         continue;
                     List<TypeItem> refined = isStructure(collection)
-                        ? structureElements(collection, loop.getCollection(), environments, computer::computeTypes)
+                        ? structureElements(collection, source, environments, computer::computeTypes)
                         : List.of();
                     if (!refined.isEmpty())
-                    {
                         elements.addAll(refined);
-                        refinedElements = true;
-                    }
                     else if (supports(collection))
                         elements.addAll(collection.getCollectionElementTypes().allTypes());
                     else
                         otherElements.addAll(collection.getCollectionElementTypes().allTypes());
                 }
-                if (refinedElements)
-                    elements.addAll(otherElements);
+                List<TypeItem> result = types;
                 if (!elements.isEmpty())
-                    return elements;
+                {
+                    elements.addAll(otherElements);
+                    result = elements;
+                }
+                else if (types.stream().noneMatch(type -> "Arbitrary".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
+                {
+                    // У нетипизированного массива тип элемента «Произвольный» даже рядом с парой структуры.
+                    for (TypeItem element : otherElements)
+                        if ("Arbitrary".equals(McoreUtil.getTypeName(element))) //$NON-NLS-1$
+                        {
+                            result = new ArrayList<>(types);
+                            result.add(element);
+                            break;
+                        }
+                }
+                if (result != types)
+                    return result;
             }
             return types;
         }

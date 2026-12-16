@@ -3668,15 +3668,19 @@ public final class BslModuleSpellCheckHook implements IStartup
             if (node == null)
                 return null;
             String source = document.get(node.getOffset(), node.getLength());
-            Map<String, List<String>> legal = BslLiteralValues.literalCorrectionNames(literal);
+            var legal = BslLiteralValues.literalCorrectionNames(literal);
             for (var entry : legal.entrySet())
             {
-                NameMatch match = matchInNames(entry.getValue(), entry.getKey(), false);
+                var part = entry.getKey();
+                if (offset > node.getOffset() && part.offset() >= 0
+                    && (offset < part.offset() || offset >= part.offset() + part.length()))
+                    continue;
+                NameMatch match = matchInNames(entry.getValue(), part.value(), false);
                 if (match == null || match.exact)
                     continue;
-                String typed = entry.getKey().replace("\"", "\"\""); //$NON-NLS-1$ //$NON-NLS-2$
-                int at = source.indexOf(typed);
-                if (at < 0)
+                String typed = part.value().replace("\"", "\"\""); //$NON-NLS-1$ //$NON-NLS-2$
+                int at = part.offset() < 0 ? source.indexOf(typed) : part.offset() - node.getOffset();
+                if (at < 0 || !source.startsWith(typed, at))
                     continue;
                 String replacement = match.name.replace("\"", "\"\""); //$NON-NLS-1$ //$NON-NLS-2$
                 return new CompletionProposal(replacement, node.getOffset() + at, typed.length(),

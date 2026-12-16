@@ -3,13 +3,16 @@ package tormozit.checks;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.emf.common.util.TreeIterator;
 import org.eclipse.emf.ecore.EObject;
+import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.resource.XtextResource;
 
 import com._1c.g5.v8.dt.bsl.model.BslPackage;
 import com._1c.g5.v8.dt.bsl.model.Module;
 import com._1c.g5.v8.dt.bsl.model.StringLiteral;
 import com._1c.g5.v8.dt.bsl.stringliteral.contenttypes.TypeUtil;
+import com.e1c.g5.v8.dt.check.BslDirectLocationIssue;
 import com.e1c.g5.v8.dt.check.CheckComplexity;
+import com.e1c.g5.v8.dt.check.DirectLocation;
 import com.e1c.g5.v8.dt.check.ICheckParameters;
 import com.e1c.g5.v8.dt.check.components.BasicCheck;
 import com.e1c.g5.v8.dt.check.settings.IssueSeverity;
@@ -59,11 +62,13 @@ public final class BslUnknownLiteralCheck extends BasicCheck<Object>
     {
         if (TEMPORARILY_DISABLED_FOR_CPU_COMPARISON || !TypeUtil.isStringLiteralContentTypesEnabled())
             return;
-        if (!(object instanceof Module module) || !(module.eResource() instanceof XtextResource)
+        if (!(object instanceof Module module) || !(module.eResource() instanceof XtextResource resource)
             || monitor.isCanceled())
             return;
         if (OpenModulesOnly.skip(module, parameters))
             return;
+        var parseResult = resource.getParseResult();
+        var root = parseResult != null ? parseResult.getRootNode() : null;
         try (var analysis = BslLiteralValues.validationPass(module,
             () -> monitor.isCanceled() || !TypeUtil.isStringLiteralContentTypesEnabled(), getCheckId()))
         {
@@ -73,11 +78,23 @@ public final class BslUnknownLiteralCheck extends BasicCheck<Object>
                 EObject next = all.next();
                 if (!(next instanceof StringLiteral literal))
                     continue;
-                for (String value : BslLiteralValues.unknownLiteralValues(literal,
-                    () -> monitor.isCanceled() || !TypeUtil.isStringLiteralContentTypesEnabled(), analysis.pass()))
+                var parts = BslLiteralValues.unknownLiteralParts(literal,
+                    () -> monitor.isCanceled() || !TypeUtil.isStringLiteralContentTypesEnabled(), analysis.pass());
+                if (!parts.isEmpty())
                 {
-                    String message = "Литерал «" + value + "» отсутствует в списке допустимых значений";
-                    acceptor.addIssue(message, literal);
+                    var part = parts.get(0);
+                    var names = parts.stream().map(unknown -> "«" + unknown.value() + "»").distinct().toList();
+                    String message = names.size() == 1
+                        ? "Литерал " + names.get(0) + " отсутствует в списке допустимых значений"
+                        : "Литералы " + String.join(", ", names) + " отсутствуют в списке допустимых значений";
+                    if (root == null || part.offset() < 0)
+                        acceptor.addIssue(message, literal);
+                    else
+                    {
+                        int line = NodeModelUtils.getLineAndColumn(root, part.offset()).getLine();
+                        var location = new DirectLocation(part.offset(), part.length(), line, literal);
+                        acceptor.addIssue(new BslDirectLocationIssue(message, location));
+                    }
                 }
                 for (String message : BslLiteralValues.stockOutsideMessages(literal))
                     acceptor.addIssue(message, literal);
