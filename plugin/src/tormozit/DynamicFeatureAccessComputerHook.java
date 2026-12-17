@@ -35,6 +35,7 @@ import org.eclipse.xtext.nodemodel.ILeafNode;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.validation.RangeBasedDiagnostic;
 import org.eclipse.xtext.validation.ValidationMessageAcceptor;
+import org.eclipse.xtext.util.Pair;
 import org.eclipse.xtext.util.Triple;
 import org.eclipse.xtext.util.Tuples;
 import com.e1c.g5.v8.dt.check.BslDirectLocationIssue;
@@ -73,8 +74,22 @@ import com._1c.g5.v8.dt.core.platform.IBmModelManager;
 import com._1c.g5.v8.dt.core.platform.IConfigurationAware;
 import com._1c.g5.v8.dt.core.platform.IV8Project;
 import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
+import com._1c.g5.v8.dt.dcs.model.schema.DataCompositionSchemaDataSetField;
+import com._1c.g5.v8.dt.form.model.DataPathReferredObject;
+import com._1c.g5.v8.dt.form.model.DynamicListExtInfo;
+import com._1c.g5.v8.dt.form.model.DynamicListKeyType;
+import com._1c.g5.v8.dt.form.model.FormAttribute;
+import com._1c.g5.v8.dt.form.model.Table;
+import com._1c.g5.v8.dt.metadata.dbview.DbViewTableDef;
+import com._1c.g5.v8.dt.metadata.mdclass.AccountingRegister;
+import com._1c.g5.v8.dt.metadata.mdclass.AccumulationRegister;
+import com._1c.g5.v8.dt.metadata.mdclass.CalculationRegister;
+import com._1c.g5.v8.dt.metadata.mdclass.InformationRegister;
+import com._1c.g5.v8.dt.metadata.mdtype.BasicRegisterTypes;
+import com._1c.g5.v8.dt.metadata.mdtype.MdRecordKeyType;
 import com._1c.g5.v8.dt.mcore.ContextDef;
 import com._1c.g5.v8.dt.mcore.RefContextDelegatingContextDef;
+import com._1c.g5.v8.dt.mcore.McoreFactory;
 import com._1c.g5.v8.dt.mcore.McorePackage;
 import com._1c.g5.v8.dt.platform.IEObjectProvider;
 import com._1c.g5.v8.dt.platform.doc.PlatformDocPage;
@@ -170,9 +185,12 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         System.getProperties().put("tormozit.platform.environments", //$NON-NLS-1$
             (Function<Object[], Object>) MemberEnvironments::extend);
         System.getProperties().put("tormozit.dynamicFeatureAccess.allMembers", //$NON-NLS-1$
-            (Function<Object[], Object>) args -> AbstractTypeMembers.byOwner(
+            (Function<Object[], Object>) args -> CurrentRowDefinition.members(AbstractTypeMembers.byOwner(
                 SpecialMemberTemplates.withoutMetadataNameTemplate(
-                    SpecialMemberTemplates.withoutGenericFormItems(args[0]))));
+                    SpecialMemberTemplates.withoutGenericFormItems(args[0]))),
+                args.length > 1 ? (Resource)args[1] : null));
+        System.getProperties().put("tormozit.dynamicFeatureAccess.propertyPairs", //$NON-NLS-1$
+            (Function<Object[], Object>) args -> CurrentRowDefinition.propertyPairs(args[0], (Resource)args[1]));
         System.getProperties().put("tormozit.dynamicFeatureAccess.formItemTypes", //$NON-NLS-1$
             (Function<Object[], Object>) args -> AbstractTypeMembers.withNodeOwners(FormItemTypes.expand(args), args[1],
                 null, false));
@@ -1219,7 +1237,207 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         }
     }
 
-    /** Исправление определения свойства, общее для расчёта типов и документации EDT. */
+    /** Тип текущей строки из готового контекста получателя для анализатора и предложений EDT. */
+    private static final class CurrentRowDefinition
+    {
+        private static final String LOG = "form-table-current-row"; //$NON-NLS-1$
+        private static final int PROPERTY_CODE = 7167;
+
+        static Object members(Object result, Resource resource)
+        {
+            if (!(result instanceof Collection<?> members))
+                return result;
+            List<Object> updated = null;
+            int index = 0;
+            for (Object member : members)
+            {
+                if (member instanceof Triple<?, ?, ?> triple
+                    && triple.getSecond() instanceof Collection<?> properties)
+                {
+                    Collection<?> specialized = specialize(properties, triple.getThird(), resource);
+                    if (specialized != properties)
+                    {
+                        if (updated == null)
+                            updated = new ArrayList<>(members);
+                        updated.set(index, Tuples.create(triple.getFirst(), specialized, triple.getThird()));
+                    }
+                }
+                index++;
+            }
+            return updated == null ? result : updated;
+        }
+
+        static Object propertyPairs(Object result, Resource resource)
+        {
+            if (!(result instanceof Collection<?> pairs))
+                return result;
+            List<Object> updated = null;
+            int index = 0;
+            for (Object item : pairs)
+            {
+                if (item instanceof Pair<?, ?> pair && pair.getFirst() instanceof Collection<?> properties)
+                {
+                    Collection<?> specialized = specialize(properties, pair.getSecond(), resource);
+                    if (specialized != properties)
+                    {
+                        if (updated == null)
+                            updated = new ArrayList<>(pairs);
+                        updated.set(index, Tuples.create(specialized, pair.getSecond()));
+                    }
+                }
+                index++;
+            }
+            return updated == null ? result : updated;
+        }
+
+        private static Collection<?> specialize(Collection<?> properties, Object owner, Resource resource)
+        {
+            if (!(owner instanceof Type type) || !"FormTable".equals(type.getName())) //$NON-NLS-1$
+                return properties;
+            for (Object item : properties)
+            {
+                if (!(item instanceof Property property) || property.getCode() != PROPERTY_CODE
+                    || !"CurrentRow".equals(property.getName())) //$NON-NLS-1$
+                    continue;
+                try
+                {
+                    // У копии FormTable контейнер типов принадлежит свойству элемента формы. EDT
+                    // записывает сам элемент в source при построении контекста (как для CurrentData).
+                    EObject container = type.eContainer();
+                    Table table = container != null && container.eContainer() instanceof DerivedProperty itemProperty
+                        && itemProperty.getSource() instanceof Table source ? source : null;
+                    DynamicListExtInfo list = dynamicList(table);
+                    List<TypeItem> types = list == null ? List.of() : keyTypes(list, resource);
+                    if (types.isEmpty())
+                        types = platformType("Number", resource); //$NON-NLS-1$
+                    Global.tempLog(LOG, "receiver=" + (table == null ? "-" : table.getName()) //$NON-NLS-1$ //$NON-NLS-2$
+                        + " owner=" + (container == null ? null : container.eClass().getName()) //$NON-NLS-1$
+                        + " path=" + (table == null ? null : table.getDataPath()) //$NON-NLS-1$
+                        + " key=" + (list == null ? null : list.getKeyType()) //$NON-NLS-1$
+                        + " mainTable=" + (list == null || list.getMainTable() == null //$NON-NLS-1$
+                            ? null : list.getMainTable().getName())
+                        + " types=" + types.stream().map(McoreUtil::getTypeName).toList()); //$NON-NLS-1$
+                    if (types.isEmpty() || property.getTypes().equals(types))
+                        return properties;
+                    DerivedProperty replacement = McoreFactory.eINSTANCE.createDerivedProperty();
+                    replacement.setName(property.getName());
+                    replacement.setNameRu(property.getNameRu());
+                    replacement.setCode(property.getCode());
+                    replacement.setReadable(property.isReadable());
+                    replacement.setWritable(property.isWritable());
+                    replacement.setEnvironments(new Environments(property.environments().toArray()));
+                    replacement.setSource(property instanceof DerivedProperty derived ? derived.getSource() : property);
+                    var typeContainer = McoreFactory.eINSTANCE.createTypeContainerRef();
+                    typeContainer.getTypes().addAll(types);
+                    replacement.setTypeContainer(typeContainer);
+                    List<Object> updated = new ArrayList<>(properties.size());
+                    for (Object existing : properties)
+                        updated.add(existing == property ? replacement : existing);
+                    return updated;
+                }
+                catch (java.util.concurrent.CancellationException | org.eclipse.core.runtime.OperationCanceledException canceled)
+                {
+                    throw canceled;
+                }
+                catch (RuntimeException | LinkageError failure)
+                {
+                    Global.tempLogException(LOG, "Расчёт типа текущей строки", failure); //$NON-NLS-1$
+                    return properties;
+                }
+            }
+            return properties;
+        }
+
+        private static DynamicListExtInfo dynamicList(Table table)
+        {
+            var path = table == null ? null : table.getDataPath();
+            if (path == null || path.getSegments().size() != 1)
+                return null;
+            for (DataPathReferredObject entry : path.getObjects())
+                if (entry.getSegmentIdx() == 0 && !entry.isVirtual() && !entry.isIndex()
+                    && entry.getObject() instanceof FormAttribute attribute
+                    && attribute.getExtInfo() instanceof DynamicListExtInfo list)
+                    return list;
+            return null;
+        }
+
+        private static List<TypeItem> keyTypes(DynamicListExtInfo list, Resource resource)
+        {
+            DynamicListKeyType keyType = list.getKeyType();
+            return switch (keyType == null ? DynamicListKeyType.AUTO : keyType)
+            {
+                case ROW_NUMBER -> List.of();
+                case FIELD_VALUE -> keyFieldTypes(list);
+                case ROW_KEY -> platformType("DynamicListRowKey", resource); //$NON-NLS-1$
+                case AUTO ->
+                {
+                    var mainTable = list.getMainTable();
+                    if (mainTable instanceof DbViewTableDef table && !table.eIsProxy())
+                        yield mainTableKeyTypes(table);
+                    if (mainTable != null || list.getKeyField().isEmpty())
+                        yield List.of();
+                    yield list.getKeyField().size() == 1 ? keyFieldTypes(list)
+                        : platformType("DynamicListRowKey", resource); //$NON-NLS-1$
+                }
+            };
+        }
+
+        private static List<TypeItem> keyFieldTypes(DynamicListExtInfo list)
+        {
+            if (list.getKeyField().size() != 1)
+                return List.of();
+            String name = list.getKeyField().get(0);
+            for (Object item : list.getFields())
+                if (item instanceof DataCompositionSchemaDataSetField field && name.equalsIgnoreCase(field.getDataPath())
+                    && field.getValueType() != null)
+                    return List.copyOf(field.getValueType().getTypes());
+            return List.of();
+        }
+
+        private static List<TypeItem> mainTableKeyTypes(DbViewTableDef table)
+        {
+            var objectDefinition = table.getDbObjectDef();
+            if (objectDefinition != null)
+            {
+                var ref = objectDefinition.getRecordRefField();
+                return ref == null || ref.getType() == null ? List.of() : List.copyOf(ref.getType().getTypes());
+            }
+            EObject metadata = table.getMdObject();
+            if (metadata == null || metadata.eIsProxy())
+                return List.of();
+            BasicRegisterTypes types = null;
+            if (metadata instanceof InformationRegister register)
+                types = register.getProducedTypes();
+            else if (metadata instanceof AccumulationRegister register)
+                types = register.getProducedTypes();
+            else if (metadata instanceof AccountingRegister register)
+                types = register.getProducedTypes();
+            else if (metadata instanceof CalculationRegister register)
+                types = register.getProducedTypes();
+            MdRecordKeyType key = types == null ? null : types.getRecordKeyType();
+            TypeItem type = key == null ? null : key.getType();
+            return type == null ? List.of() : List.of(type);
+        }
+
+        private static List<TypeItem> platformType(String name, Resource resource)
+        {
+            if (resource instanceof XtextResource xtext && xtext.getResourceServiceProvider() != null)
+            {
+                IRuntimeVersionSupport versions = xtext.getResourceServiceProvider().get(IRuntimeVersionSupport.class);
+                if (versions != null)
+                {
+                    Version version = versions.getRuntimeVersionOrDefault(resource, Version.LATEST);
+                    IEObjectProvider provider = IEObjectProvider.Registry.INSTANCE.get(McorePackage.Literals.TYPE_ITEM, version);
+                    if (provider != null && provider.<EObject>getProxy(name) instanceof TypeItem type)
+                        return List.of(type);
+                }
+            }
+            TypeItem type = FormItemTypes.platformType(name);
+            return type == null ? List.of() : List.of(type);
+        }
+    }
+
+    /** Исправление определения свойства структуры, общее для расчёта типов и документации EDT. */
     private static final class StructureKeyDefinition
     {
         static Object complete(Object[] args)

@@ -73,6 +73,7 @@ import com._1c.g5.v8.dt.bsl.model.GotoStatement;
 import com._1c.g5.v8.dt.bsl.model.IfStatement;
 import com._1c.g5.v8.dt.bsl.model.IndexAccess;
 import com._1c.g5.v8.dt.bsl.model.Invocation;
+import com._1c.g5.v8.dt.bsl.model.LoopStatement;
 import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.Module;
 import com._1c.g5.v8.dt.bsl.model.OperatorStyleCreator;
@@ -3510,14 +3511,16 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 && block.owner() != equality))
                 return LiteralReach.NONE;
             boolean equalityHolds = equality != null && useBlocks.stream().anyMatch(block -> block.owner() == equality);
-            // Если чтение выполняется внутри ветви, присваивание до «Если» уже выполнилось.
-            boolean entersIf = (source.node() instanceof SimpleStatement || equalityHolds)
+            // Присваивание перед вложенным блоком уже выполнилось, если управление дошло до чтения.
+            // При входе в цикл также проверяем, что значение сохраняется между итерациями.
+            boolean entersRead = (source.node() instanceof SimpleStatement || equalityHolds)
                 && literalBlockPrefix(source.blocks(), useBlocks)
-                && useBlocks.stream().skip(source.blocks().size()).allMatch(block -> block.conditional() != null);
+                && useBlocks.stream().skip(source.blocks().size()).allMatch(block -> block.conditional() != null
+                    || block.owner() instanceof LoopStatement loop && preservesLiteralValue(loop, source.name(), writes));
             // После выхода из ветви «Если» путь с этим значением продолжается в родительском списке.
             boolean leavesIf = equality == null && literalBlockPrefix(useBlocks, source.blocks())
                 && source.blocks().stream().skip(useBlocks.size()).allMatch(block -> block.conditional() != null);
-            boolean conditional = source.conditional() || !(entersIf || leavesIf);
+            boolean conditional = source.conditional() || !(entersRead || leavesIf);
             for (SimpleStatement write : writes)
             {
                 checkCanceled();
@@ -3540,6 +3543,24 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                         return LiteralReach.POSSIBLE;
                 }
             return conditional ? LiteralReach.POSSIBLE : LiteralReach.CERTAIN;
+        }
+
+        private boolean preservesLiteralValue(LoopStatement loop, String name, List<SimpleStatement> writes)
+        {
+            // Запись после чтения тоже влияет на следующую итерацию.
+            if (writes.stream().anyMatch(write -> EcoreUtil.isAncestor(loop, write)))
+                return false;
+            for (EObject object : contents(loop, StaticFeatureAccess.class))
+            {
+                if (!(object instanceof StaticFeatureAccess access) || !name.equalsIgnoreCase(access.getName()))
+                    continue;
+                EObject owner = access.eContainer();
+                if (owner instanceof ForEachStatement each && each.getVariableAccess() == access
+                    || owner instanceof ForStatement counted && counted.getVariableAccess() == access
+                    || enclosingCall(access) != null)
+                    return false;
+            }
+            return true;
         }
 
         private static boolean literalBlockPrefix(List<LiteralBlock> prefix, List<LiteralBlock> blocks)
@@ -4069,13 +4090,18 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     rememberIndexProperty(property, name);
                 }
             }
+            branch("objectProperties"); //$NON-NLS-1$
+            addAll(names);
+            if (types.stream().anyMatch(BslLiteralValues::isColumnRow))
+            {
+                // У строки полноту задаёт состав колонок, как и для обращения через точку.
+                return !names.isEmpty() && columnRowSetComplete(owner, types);
+            }
             Set<Type> incompleteOwners = DynamicFeatureAccessComputerHook.incompletePropertyOwners(resolvedOwners, owner);
             boolean completeParameters = isCompleteSpreadsheetParameters(types);
             completeSpreadsheetParameters |= completeParameters;
             boolean complete = completeParameters
                 || incompleteOwners.isEmpty() && resolvedOwners.size() == types.size() && !names.isEmpty();
-            branch("objectProperties"); //$NON-NLS-1$
-            addAll(names);
             return complete && !arbitraryOwner;
         }
 

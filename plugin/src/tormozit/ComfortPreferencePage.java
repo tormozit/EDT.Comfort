@@ -12,6 +12,7 @@ import java.util.Locale;
 import java.util.Properties;
 import java.util.function.Supplier;
 
+import org.eclipse.core.commands.State;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.IResource;
 import org.eclipse.core.runtime.IAdaptable;
@@ -56,6 +57,8 @@ import org.eclipse.ui.IWorkbenchPreferencePage;
 import org.eclipse.ui.IWorkbenchPropertyPage;
 import org.eclipse.ui.IWorkbenchWindow;
 import org.eclipse.ui.PlatformUI;
+import org.eclipse.ui.commands.ICommandService;
+import org.eclipse.ui.handlers.RegistryToggleState;
 import org.eclipse.ui.preferences.IWorkbenchPreferenceContainer;
 import org.osgi.framework.Bundle;
 import org.osgi.framework.BundleContext;
@@ -1405,7 +1408,9 @@ public class ComfortPreferencePage
                 .append("**Версия 1C:EDT:** ").append(edt).append("\n") //$NON-NLS-1$ //$NON-NLS-2$
                 .append("**ОС:** ").append(os).append("\n") //$NON-NLS-1$ //$NON-NLS-2$
                 .append("**Масштаб текста ОС:** ").append(textScale).append("\n") //$NON-NLS-1$ //$NON-NLS-2$
-                .append("**Тема:** ").append(theme).append("\n"); //$NON-NLS-1$ //$NON-NLS-2$
+                .append("**Тема:** ").append(theme).append("\n") //$NON-NLS-1$ //$NON-NLS-2$
+                .append("**").append(GitBaselineFilterHook.TOGGLE_TOOLTIP) //$NON-NLS-1$
+                .append(":** ").append(baselineToggleStatus()).append("\n"); //$NON-NLS-1$ //$NON-NLS-2$
 
             String irInfo = irTechnicalInfo();
             Global.log(LOG_TAG, "ИР: " //$NON-NLS-1$
@@ -1455,6 +1460,19 @@ public class ComfortPreferencePage
             if (!content.endsWith("\n")) //$NON-NLS-1$
                 body.append('\n');
             body.append("```\n</details>\n"); //$NON-NLS-1$
+        }
+
+        private static String baselineToggleStatus()
+        {
+            ICommandService commands = PlatformUI.getWorkbench().getService(ICommandService.class);
+            if (commands != null)
+            {
+                State state = commands.getCommand(GitBaselineFilterHook.TOGGLE_COMMAND_ID)
+                    .getState(RegistryToggleState.STATE_ID);
+                if (state != null && state.getValue() instanceof Boolean selected)
+                    return selected ? "скрываются" : "показываются"; //$NON-NLS-1$ //$NON-NLS-2$
+            }
+            return "данные недоступны"; //$NON-NLS-1$
         }
 
         /** Маркетинговая версия из about.mappings и OSGi-версия брендинг-бандла. */

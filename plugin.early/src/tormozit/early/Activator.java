@@ -10349,6 +10349,8 @@ public final class Activator
         private static final String PROP_PROPERTY_TRACE = "tormozit.dynamicFeatureAccess.propertyTrace"; //$NON-NLS-1$
         /** Результат {@code getAllMethodAndProperties}: члены по типам-владельцам для подписи «~ Владелец». */
         private static final String PROP_ALL_MEMBERS = "tormozit.dynamicFeatureAccess.allMembers"; //$NON-NLS-1$
+        private static final String PROP_PROPERTY_PAIRS = "tormozit.dynamicFeatureAccess.propertyPairs"; //$NON-NLS-1$
+        private static final String RESOURCE_ARG = "Lorg/eclipse/emf/ecore/resource/Resource;"; //$NON-NLS-1$
         private static final String ALL_MEMBERS_DESC = "(Ljava/util/List;Lorg/eclipse/emf/ecore/resource/Resource;)" //$NON-NLS-1$
             + "Ljava/util/Collection;"; //$NON-NLS-1$
         /**
@@ -10383,6 +10385,7 @@ public final class Activator
             // Основной бандл позже заменит эти функции; до него результат строго штатный.
             System.getProperties().putIfAbsent(PROP_PROPERTY_TRACE, (Function<Object[], Object>) args -> args[0]);
             System.getProperties().putIfAbsent(PROP_ALL_MEMBERS, (Function<Object[], Object>) args -> args[0]);
+            System.getProperties().putIfAbsent(PROP_PROPERTY_PAIRS, (Function<Object[], Object>) args -> args[0]);
             System.getProperties().putIfAbsent(PROP_FORM_ITEM_TYPES, (Function<Object[], Object>) args -> args[0]);
             context.registerService(WeavingHook.class, new DynamicFeatureWeaving(), null);
         }
@@ -10528,6 +10531,32 @@ public final class Activator
                     String signature, String[] exceptions)
                 {
                     MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                    int propertyResource = switch (name)
+                    {
+                        case "getAllProperties", "getAllPropertiesFromRefContextDef" -> //$NON-NLS-1$ //$NON-NLS-2$
+                            descriptor.equals("(Ljava/util/Collection;" + RESOURCE_ARG + ")Ljava/util/Collection;") ? 2 : -1; //$NON-NLS-1$ //$NON-NLS-2$
+                        case "getAllMockPropertiesFromRefContextDef" -> //$NON-NLS-1$
+                            descriptor.equals("(Ljava/util/Collection;Ljava/lang/String;" //$NON-NLS-1$
+                                + RESOURCE_ARG + ")Ljava/util/Collection;") ? 3 : -1; //$NON-NLS-1$
+                        case "getAllPropertiesWithoutRefContextDef" -> //$NON-NLS-1$
+                            descriptor.equals("(Ljava/util/Collection;Ljava/lang/String;" + RESOURCE_ARG //$NON-NLS-1$
+                                + "Lorg/eclipse/xtext/util/CancelIndicator;)Ljava/util/Collection;") ? 3 : -1; //$NON-NLS-1$
+                        default -> -1;
+                    };
+                    if (mv != null && propertyResource >= 0)
+                        return new MethodVisitor(Opcodes.ASM9, mv)
+                        {
+                            @Override
+                            public void visitInsn(int opcode)
+                            {
+                                if (opcode == Opcodes.ARETURN)
+                                {
+                                    callbackResult(this, PROP_PROPERTY_PAIRS, "java/util/Collection", propertyResource); //$NON-NLS-1$
+                                    touched.set(true);
+                                }
+                                super.visitInsn(opcode);
+                            }
+                        };
                     // BslUtil.getRealObject заново берёт окружение узла при разрешении вызываемого метода.
                     if (mv != null && "getLastObject".equals(name) && descriptor.equals( //$NON-NLS-1$
                         "(Lcom/_1c/g5/v8/dt/bsl/model/DynamicFeatureAccess;Lcom/_1c/g5/v8/dt/mcore/util/Environments;Z)Ljava/util/List;")) //$NON-NLS-1$
@@ -10565,23 +10594,7 @@ public final class Activator
                             {
                                 if (opcode == Opcodes.ARETURN)
                                 {
-                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "getProperties", //$NON-NLS-1$ //$NON-NLS-2$
-                                        "()Ljava/util/Properties;", false); //$NON-NLS-1$
-                                    super.visitLdcInsn(PROP_ALL_MEMBERS);
-                                    super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/Properties", "get", //$NON-NLS-1$ //$NON-NLS-2$
-                                        "(Ljava/lang/Object;)Ljava/lang/Object;", false); //$NON-NLS-1$
-                                    super.visitTypeInsn(Opcodes.CHECKCAST, "java/util/function/Function"); //$NON-NLS-1$
-                                    super.visitInsn(Opcodes.SWAP);
-                                    super.visitInsn(Opcodes.ICONST_1);
-                                    super.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object"); //$NON-NLS-1$
-                                    super.visitInsn(Opcodes.DUP_X1);
-                                    super.visitInsn(Opcodes.SWAP);
-                                    super.visitInsn(Opcodes.ICONST_0);
-                                    super.visitInsn(Opcodes.SWAP);
-                                    super.visitInsn(Opcodes.AASTORE);
-                                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Function", "apply", //$NON-NLS-1$ //$NON-NLS-2$
-                                        "(Ljava/lang/Object;)Ljava/lang/Object;", true); //$NON-NLS-1$
-                                    super.visitTypeInsn(Opcodes.CHECKCAST, "java/util/Collection"); //$NON-NLS-1$
+                                    callbackResult(this, PROP_ALL_MEMBERS, "java/util/Collection", 2); //$NON-NLS-1$
                                     touched.set(true);
                                 }
                                 super.visitInsn(opcode);

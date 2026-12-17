@@ -104,14 +104,14 @@ public class GitBaselineFilterHook
     implements IStartup
 {
     /** Команда кнопки тулбара EDT {@code toolbar:com._1c.g5.v8.dt.ui.toolbar}. */
-    private static final String TOGGLE_COMMAND_ID =
+    static final String TOGGLE_COMMAND_ID =
         "com._1c.g5.v8.dt.ui.command.toggleToShowBaselineMarkers"; //$NON-NLS-1$
 
     /** Штатное имя команды — оно же подсказка кнопки. */
     private static final String TOGGLE_STOCK_TOOLTIP =
         "Скрыть/показать ошибки из базовой ветки git"; //$NON-NLS-1$
 
-    private static final String TOGGLE_TOOLTIP =
+    static final String TOGGLE_TOOLTIP =
         "Скрыть/показать языковые проблемы из базовой ветки git"; //$NON-NLS-1$
 
     /** Поле динамического прокси peaberry со ссылкой на службу ({@code ImportGlue.PROXY_HANDLE}). */
