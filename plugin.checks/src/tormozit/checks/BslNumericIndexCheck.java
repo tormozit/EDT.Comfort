@@ -30,6 +30,7 @@ import com.e1c.g5.v8.dt.check.settings.IssueSeverity;
 import com.e1c.g5.v8.dt.check.settings.IssueType;
 
 import tormozit.BslNumericIndexTypes;
+import tormozit.BslUndefinedOrigin;
 import tormozit.ComfortCheckIds;
 
 /**
@@ -106,7 +107,7 @@ public final class BslNumericIndexCheck extends BasicCheck<Object>
             String name = McoreUtil.getTypeName(type);
             if ("Arbitrary".equals(name) || category.endsWith("Соответствие") || !visited.add(category)) //$NON-NLS-1$
                 continue;
-            if ("Undefined".equals(name) && !BslForEachCollectionCheck.isPlatformOnly(source, new HashSet<>())) //$NON-NLS-1$
+            if ("Undefined".equals(name) && !BslUndefinedOrigin.isKnownValue(source)) //$NON-NLS-1$
                 continue;
             Boolean current = BslNumericIndexTypes.allows(type, access.eResource());
             if (Boolean.TRUE.equals(current))

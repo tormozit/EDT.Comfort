@@ -15,18 +15,14 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.WeakHashMap;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
-import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.eclipse.emf.common.util.URI;
-import org.eclipse.emf.common.notify.impl.AdapterImpl;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.EStructuralFeature;
-import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.emf.ecore.resource.URIConverter;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.jface.text.IDocument;
@@ -50,16 +46,7 @@ import org.eclipse.xtext.ui.editor.hover.IEObjectHover;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import org.eclipse.xtext.util.Triple;
 import org.eclipse.xtext.util.Tuples;
-import org.eclipse.core.resources.IResourceChangeEvent;
-import org.eclipse.core.resources.IResourceChangeListener;
-import org.eclipse.core.resources.IResourceDelta;
-import org.eclipse.core.resources.ResourcesPlugin;
 
-import com._1c.g5.v8.bm.integration.IBmModel;
-import com._1c.g5.v8.bm.core.event.BmEvent;
-import com._1c.g5.v8.bm.integration.event.IBmSyncEventListener;
-import com._1c.g5.v8.dt.core.platform.IBmModelManager;
-import com.e1c.g5.v8.dt.check.settings.ICheckRepository;
 
 import com.google.inject.Provider;
 
@@ -238,75 +225,38 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         }
     }
 
-    /**
-     * Один проход передаётся следующей из двух проверок той же модели. Повтор той же проверки начинает
-     * новый проход; завершившийся второй потребитель освобождает кэш. Разные экземпляры AST не смешиваются.
-     */
-    public static ValidationPass validationPass(Module module, BooleanSupplier canceled, String checkId)
+    /** Область анализа строковых литералов на один проход фоновой проверки. */
+    public static ValidationPass validationPass(Module module, BooleanSupplier canceled)
     {
-        boolean retain = ValidationCache.otherCheckEnabled(module, checkId);
-        if (retain)
-            ValidationCache.watch(module);
-        Resource resource = module.eResource();
+        var holder = module.eResource() instanceof BslResource bsl ? bsl.getContextHolder() : null;
         // BslDeepAnalisysService проверяет в однопоточном режиме с контекстом LanguageCheckDerivedDataComputer.
         // Редактор тоже может добавить LANGUAGE_VALIDATION_CONTEXT, но без этого режима.
-        var holder = resource instanceof BslResource bsl ? bsl.getContextHolder() : null;
         boolean projectValidation = holder != null && BslResource.isSingleThreadMode()
-            && holder.getContext().containsKey("LANGUAGE_VALIDATION_CONTEXT") //$NON-NLS-1$
-            && (ComfortCheckIds.BSL_UNKNOWN_LITERAL.equals(checkId) || ComfortCheckIds.BSL_DYNAMIC_PROPERTY.equals(checkId));
-        ValidationCache cache;
-        if (resource == null)
-            cache = new ValidationCache();
-        else
-        {
-            synchronized (resource)
-            {
-                cache = (ValidationCache)EcoreUtil.getAdapter(resource.eAdapters(), ValidationCache.class);
-                if (cache == null)
-                {
-                    cache = new ValidationCache();
-                    resource.eAdapters().add(cache);
-                }
-            }
-        }
-        SharedValidation shared;
-        String reason;
-        synchronized (cache)
-        {
-            shared = cache.pending;
-            cache.pending = null;
-            reason = shared == null ? "empty" : shared.module != module ? "different-ast"
-                : shared.pass.projectValidation != projectValidation ? "different-validation-context"
-                : shared.used.contains(checkId) ? "same-check" : shared.staleReason();
-            if (reason != null)
-                shared = new SharedValidation(module, retain, projectValidation);
-        }
-        shared.used.add(checkId);
-        shared.canceled = canceled;
-        shared.retain = retain;
-        return new ValidationPass(cache, shared);
+            && holder.getContext().containsKey("LANGUAGE_VALIDATION_CONTEXT"); //$NON-NLS-1$
+        return new ValidationPass(module, canceled, projectValidation);
     }
 
-    /** Общая область анализа только для фоновых проверок; complete вызывается после полного прохода. */
     public static final class ValidationPass implements AutoCloseable
     {
-        private final ValidationCache cache;
-        private final SharedValidation shared;
+        private final Module module;
+        private final BooleanSupplier canceled;
+        private final Pass pass;
         private final BslStructureInsertCommentTypes.InteractiveTypesScope types;
         private final boolean queryScopeOwner;
         private boolean complete;
 
-        private ValidationPass(ValidationCache cache, SharedValidation shared)
+        private ValidationPass(Module module, BooleanSupplier canceled, boolean projectValidation)
         {
-            this.cache = cache;
-            this.shared = shared;
-            queryScopeOwner = BslQueryResultTypes.beginOpenModuleCalculation(shared.module);
-            types = shared.types.open();
+            this.module = module;
+            this.canceled = canceled;
+            pass = new Pass(projectValidation);
+            queryScopeOwner = BslQueryResultTypes.beginOpenModuleCalculation(module);
+            types = new BslStructureInsertCommentTypes.InteractiveTypesSession(canceled, object -> {}).open();
         }
 
         public Pass pass()
         {
-            return shared.pass;
+            return pass;
         }
 
         public void complete()
@@ -324,209 +274,10 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             finally
             {
                 BslQueryResultTypes.endOpenModuleCalculation(queryScopeOwner);
-                boolean canceled = Thread.currentThread().isInterrupted() || shared.canceled.getAsBoolean();
-                shared.canceled = () -> false;
-                String stale = shared.staleReason();
-                boolean retain = shared.retain && complete && !canceled && stale == null && shared.used.size() == 1
-                    && !shared.pass.unknownLiteralNeedsModules;
-                synchronized (cache)
-                {
-                    if (retain)
-                        cache.pending = shared;
-                }
-                if (complete && !canceled && shared.pass.unknownLiteralNeedsModules
-                    && shared.module.eResource() != null)
-                    ForeignModuleModel.prepareForEditorLiteralCheck(shared.module.eResource().getURI(),
-                        shared.pass.missingValidationModules);
-            }
-        }
-    }
-
-    private static final class SharedValidation
-    {
-        final Module module;
-        final long generation = ValidationCache.GENERATION.get();
-        final boolean extendedTypes;
-        final Pass pass;
-        final Set<String> used = new HashSet<>();
-        final Map<Resource, Object> dependencies = new IdentityHashMap<>();
-        BooleanSupplier canceled = () -> false;
-        boolean retain;
-        final BslStructureInsertCommentTypes.InteractiveTypesSession types =
-            new BslStructureInsertCommentTypes.InteractiveTypesSession(() -> canceled.getAsBoolean(), this::observe);
-
-        SharedValidation(Module module, boolean retain, boolean projectValidation)
-        {
-            this.module = module;
-            this.retain = retain;
-            pass = new Pass(projectValidation);
-            extendedTypes = BslDocCommentComputedTypes.isExtendedTypesEnabled(module);
-            pass.observe = this::observe;
-            observe(module);
-        }
-
-        void observe(EObject object)
-        {
-            if (retain && object != null && object.eResource() instanceof XtextResource resource)
-                dependencies.computeIfAbsent(resource, key -> {
-                    if (BslNodeLookup.rootAst(resource) instanceof Module dependency)
-                        ValidationCache.watch(dependency);
-                    return ValidationCache.stamp(resource);
-                });
-        }
-
-        String staleReason()
-        {
-            if (generation != ValidationCache.GENERATION.get())
-                return "model-or-workspace-change";
-            if (module.eResource() == null || extendedTypes != BslDocCommentComputedTypes.isExtendedTypesEnabled(module))
-                return "module-or-settings-change";
-            for (var dependency : dependencies.entrySet())
-                if (dependency.getValue() != ValidationCache.stamp(dependency.getKey()))
-                    return "resource-change:" + dependency.getKey().getURI();
-            return null;
-        }
-    }
-
-    /** Состояние принадлежит ресурсу; глобально хранятся только счётчик изменений и слабые ссылки на BM. */
-    private static final class ValidationCache extends AdapterImpl
-    {
-        private static final AtomicLong GENERATION = new AtomicLong();
-        private static final Map<IBmModel, Boolean> MODELS = new WeakHashMap<>();
-        private static final IBmSyncEventListener MODEL_LISTENER = ValidationCache::modelChanged;
-        private static final IResourceChangeListener WORKSPACE_LISTENER = ValidationCache::workspaceChanged;
-        private static boolean installed;
-        SharedValidation pending;
-
-        @Override
-        public boolean isAdapterForType(Object type)
-        {
-            return type == ValidationCache.class;
-        }
-
-        static Object stamp(Resource resource)
-        {
-            return BslSourceModelCache.stamp(resource);
-        }
-
-        private static boolean metadata(Object object)
-        {
-            if (!(object instanceof EObject node))
-                return false;
-            var model = node.eClass().getEPackage();
-            return model == com._1c.g5.v8.dt.metadata.mdclass.MdClassPackage.eINSTANCE
-                || model == com._1c.g5.v8.dt.metadata.dbview.DbViewPackage.eINSTANCE
-                || model == com._1c.g5.v8.dt.form.model.FormPackage.eINSTANCE;
-        }
-
-        /** BM сообщает и о результатах анализа BSL. Они не меняют исходные данные состава колонок. */
-        private static void modelChanged(BmEvent event)
-        {
-            boolean relevant = false;
-            if (event.getChangeEvents() != null)
-                for (var change : event.getChangeEvents().values())
-                {
-                    EObject object = change.getObject();
-                    relevant |= metadata(object);
-                }
-            var association = event.getAssociationEvent();
-            boolean unknownRemoval = false;
-            if (association != null)
-            {
-                if (association.getAssociated() != null)
-                    for (Object object : association.getAssociated())
-                    {
-                        relevant |= metadata(object);
-                    }
-                if (association.getDeassociated() != null)
-                    for (Object object : association.getDeassociated())
-                    {
-                        relevant |= metadata(object);
-                    }
-                // Удаление без объектов нельзя объявлять служебным: типы удалённых объектов неизвестны.
-                unknownRemoval = (association.getDeassociated() == null || association.getDeassociated().isEmpty())
-                    && (association.getDeassociatedIds() != null && !association.getDeassociatedIds().isEmpty()
-                        || association.getDeassociatedUris() != null && !association.getDeassociatedUris().isEmpty());
-            }
-            if (relevant || unknownRemoval)
-                invalidate();
-        }
-
-        static boolean otherCheckEnabled(Module module, String checkId)
-        {
-            ICheckRepository repository = Global.getOsgiService(ICheckRepository.class);
-            var project = BslStructureInsertCommentTypes.projectOf(module);
-            if (repository == null || project == null)
-                return false;
-            String other = ComfortCheckIds.BSL_DYNAMIC_PROPERTY.equals(checkId)
-                ? ComfortCheckIds.BSL_UNKNOWN_LITERAL : ComfortCheckIds.BSL_DYNAMIC_PROPERTY;
-            if (ComfortCheckIds.BSL_UNKNOWN_LITERAL.equals(other) && !TypeUtil.isStringLiteralContentTypesEnabled())
-                return false;
-            for (var uid : repository.getCheckUidForCheckId(other, project))
-            {
-                var settings = repository.getSettings(uid, project);
-                if (settings != null && settings.isEnabled())
-                    return true;
-            }
-            return false;
-        }
-
-        static synchronized void watch(Module module)
-        {
-            if (!installed)
-            {
-                ResourcesPlugin.getWorkspace().addResourceChangeListener(WORKSPACE_LISTENER,
-                    IResourceChangeEvent.POST_CHANGE | IResourceChangeEvent.PRE_CLOSE | IResourceChangeEvent.PRE_DELETE);
-                installed = true;
-            }
-            IBmModelManager manager = Global.getOsgiService(IBmModelManager.class);
-            var project = BslStructureInsertCommentTypes.projectOf(module);
-            IBmModel model = manager == null || project == null ? null : manager.getModel(project);
-            if (model != null && MODELS.putIfAbsent(model, Boolean.TRUE) == null)
-                model.addSyncEventListener(MODEL_LISTENER);
-        }
-
-        static synchronized void stop()
-        {
-            if (installed)
-                ResourcesPlugin.getWorkspace().removeResourceChangeListener(WORKSPACE_LISTENER);
-            installed = false;
-            for (IBmModel model : MODELS.keySet())
-                if (!model.isDisposed())
-                    model.removeSyncEventListener(MODEL_LISTENER);
-            MODELS.clear();
-            invalidate();
-        }
-
-        private static void invalidate()
-        {
-            GENERATION.incrementAndGet();
-        }
-
-        private static void workspaceChanged(IResourceChangeEvent event)
-        {
-            if (event.getType() != IResourceChangeEvent.POST_CHANGE)
-            {
-                invalidate();
-                return;
-            }
-            if (event.getDelta() == null)
-                return;
-            try
-            {
-                boolean[] changed = {false};
-                event.getDelta().accept(delta -> {
-                    changed[0] |= delta.getKind() != IResourceDelta.CHANGED
-                        || (delta.getFlags() & (IResourceDelta.CONTENT | IResourceDelta.ENCODING
-                            | IResourceDelta.OPEN | IResourceDelta.DESCRIPTION)) != 0;
-                    return !changed[0];
-                });
-                if (changed[0])
-                    invalidate();
-            }
-            catch (org.eclipse.core.runtime.CoreException failure)
-            {
-                invalidate();
+                if (complete && !Thread.currentThread().isInterrupted() && !canceled.getAsBoolean()
+                    && pass.unknownLiteralNeedsModules && module.eResource() != null)
+                    ForeignModuleModel.prepareForEditorLiteralCheck(module.eResource().getURI(),
+                        pass.missingValidationModules);
             }
         }
     }
@@ -586,92 +337,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
     }
 
     /** Члены строк проверяются по тем же рассчитанным типам, что и имена колонок в литералах. */
-    public static List<DynamicFeatureAccess> unknownRowMembers(Module module, BooleanSupplier canceled)
-    {
-        return unknownRowMembers(module, canceled, new Pass());
-    }
-
-    /** Состав колонок и вычислитель типов общие с проверкой строковых литералов. */
-    public static List<DynamicFeatureAccess> unknownRowMembers(Module module, BooleanSupplier canceled, Pass pass)
-    {
-        try (BslStructureInsertCommentTypes.InteractiveTypesScope ignored =
-            BslStructureInsertCommentTypes.interactiveTypes(canceled))
-        {
-            return unknownRowMembersWithComputedTypes(module, canceled, pass);
-        }
-    }
-
-    private static List<DynamicFeatureAccess> unknownRowMembersWithComputedTypes(Module module,
-        BooleanSupplier canceled, Pass pass)
-    {
-        if (!(module.eResource() instanceof XtextResource resource))
-            return List.of();
-        List<DynamicFeatureAccess> problems = new ArrayList<>();
-        for (DynamicFeatureAccess access : EcoreUtil2.getAllContentsOfType(module, DynamicFeatureAccess.class))
-        {
-            if (canceled.getAsBoolean())
-                break;
-            if (access.getName() == null || access.eContainer() instanceof Invocation invocation
-                && invocation.getMethodAccess() == access)
-                continue;
-            Analysis analysis = new Analysis(resource, false, false, "", offsetOf(access), pass);
-            analysis.canceled = canceled;
-            List<TypeItem> types = analysis.typesOf(access.getSource());
-            // Неопределено допустимо для результата Найти; остальные альтернативы могут иметь свои члены.
-            boolean row = false;
-            boolean full = true;
-            for (TypeItem item : types)
-            {
-                Type type = analysis.resolve(item);
-                String name = type == null ? "" : type.getName();
-                if ("ValueTableRow".equals(name))
-                    row = true;
-                else if (!"Undefined".equals(name))
-                    full = false;
-            }
-            if (!row)
-                continue;
-            ColumnComposition columns = analysis.columnComposition(types, access.getSource());
-            full &= !columns.names().isEmpty();
-            full &= columns.complete();
-            Method method = analysis.methodOf(access);
-            // Любое добавление с неизвестным именем в этом методе делает проверку консервативной.
-            if (method != null)
-                for (EObject object : analysis.contents(method, DynamicFeatureAccess.class))
-                    if (object instanceof DynamicFeatureAccess member && in(member.getName(), "Колонки", "Columns"))
-                        full &= !analysis.hasUnknownMemberAdd(method, text(member.getSource()), true, 0, 0);
-            // Проверяем таблицы из результата функции: локального обращения к .Колонки может не быть.
-            if (method != null)
-                for (EObject object : analysis.contents(method, SimpleStatement.class))
-                    if (object instanceof SimpleStatement statement && isSimpleName(statement.getLeft())
-                        && statement.getRight() instanceof Invocation)
-                    {
-                        String variable = text(statement.getLeft());
-                        full &= !analysis.hasUnknownMemberAdd(method, variable, true, 0, 0);
-                    }
-            // Для параметров поднимаемся к аргументам вызовов, включая результаты функций у вызывающего.
-            if (method != null)
-                for (var parameter : method.getFormalParams())
-                {
-                    String variable = nullToEmpty(parameter.getName());
-                    full &= !analysis.hasUnknownMemberAdd(method, variable, true, 0, 0);
-                }
-            boolean found = false;
-            for (TypeItem item : types)
-            {
-                Type type = analysis.resolve(item);
-                if (type != null && type.getContextDef() != null)
-                    for (Property property : type.getContextDef().allProperties())
-                        if (!isPropertyNameTemplate(property) && (access.getName().equalsIgnoreCase(property.getName())
-                            || access.getName().equalsIgnoreCase(property.getNameRu())))
-                            found = true;
-            }
-            if (full && !found)
-                problems.add(access);
-        }
-        return problems;
-    }
-
     /**
      * Полнота колонок выражения: неизвестное {@code Добавить} и план запроса.
      * Шаблон «ИмяКолонки» в расчёте не участвует.
@@ -693,19 +358,33 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             analysis.validation = true;
             Expression owner = analysis.columnListOwner(expression);
             List<TypeItem> types = receiverTypes != null ? receiverTypes : analysis.typesOf(owner);
-            ColumnComposition columns = analysis.columnComposition(types, owner);
-            if (types.stream().anyMatch(BslLiteralValues::isColumnRow))
-                Global.tempLog("row-column-completeness", "module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " offset=" + offsetOf(expression) + " columns=" + columns.names() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " complete=" + columns.complete()); //$NON-NLS-1$
-            return columns.complete();
+            return analysis.columnComposition(types, owner).complete();
         }
         catch (RuntimeException | LinkageError failure)
         {
-            Global.tempLogException("row-column-completeness", "module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                + " offset=" + offsetOf(expression), failure); //$NON-NLS-1$
             return false;
         }
+    }
+
+    /** Состав свойств строк полон, только если все возможные получатели имеют известный набор колонок. */
+    static boolean columnRowSetComplete(Expression expression, List<TypeItem> receiverTypes)
+    {
+        List<TypeItem> rows = new ArrayList<>();
+        boolean hasUndefined = false;
+        for (TypeItem type : receiverTypes)
+        {
+            if (isColumnRow(type))
+                rows.add(type);
+            else if ("Undefined".equals(McoreUtil.getTypeName(type))) //$NON-NLS-1$
+                hasUndefined = true;
+            else
+                return false;
+        }
+        if (rows.isEmpty())
+            return false;
+        if (hasUndefined && !BslUndefinedOrigin.isKnownColumnReceiverValue(expression))
+            return false;
+        return columnSetComplete(expression, rows);
     }
 
     static boolean isColumnRow(TypeItem type)
@@ -918,7 +597,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         private final Set<String> missingCommonModules = new HashSet<>();
         /** Готовые имена штатных типов; только на проход, отдельно для каждого фактического scope. */
         private final Map<XtextResource, StockServices> stockServices = new IdentityHashMap<>();
-        private Consumer<EObject> observe = object -> {};
         /** Готовые свойства колонок; язык и оформление применяет конкретный Analysis. */
         private final Map<Type, List<Property>> columnProperties = new IdentityHashMap<>();
         private final Map<EObject, Map<String, Boolean>> unknownMemberAdds = new IdentityHashMap<>();
@@ -972,7 +650,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         /** Узлы области в порядке {@code eAllContents}; индекс запоминается только построенным целиком. */
         List<EObject> contents(EObject scope, Runnable checkCanceled)
         {
-            observe.accept(scope);
             List<EObject> result = contents.get(scope);
             if (result != null)
                 return result;
@@ -2022,7 +1699,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
 
     static void stopTypeNameCache()
     {
-        ValidationCache.stop();
         BslTypeCatalog.stop();
     }
 
@@ -2566,7 +2242,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 EObject feature = entry != null ? entry.getFeature() : null;
                 if (feature != null && feature.eIsProxy())
                     feature = EcoreUtil.resolve(feature, resource);
-                pass.observe.accept(feature);
                 // Экспортный метод общего модуля приходит методом его контекста — нужен исходный метод модуля
                 // (как ParamHintHtmlModifier.sourceMethod).
                 if (feature instanceof com._1c.g5.v8.dt.bsl.model.BslContextDefMethod exported
@@ -2635,7 +2310,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     ? model.getEObject(sourceUri.fragment()) : null;
                 if (sourceMethod instanceof Method && !sourceMethod.eIsProxy())
                 {
-                    pass.observe.accept(sourceMethod);
                     if (known != null)
                         known.put(sourceUri, sourceMethod);
                     return sourceMethod;
@@ -2653,7 +2327,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             EObject proxy = org.eclipse.emf.ecore.EcoreFactory.eINSTANCE.createEObject();
             ((org.eclipse.emf.ecore.InternalEObject)proxy).eSetProxyURI(exported.getSourceUri());
             EObject sourceMethod = EcoreUtil.resolve(proxy, context);
-            pass.observe.accept(sourceMethod);
             if (known != null)
                 known.put(sourceUri, sourceMethod);
             return sourceMethod;
@@ -2678,7 +2351,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if (common == null)
                 pass.missingCommonModules.add(lower(name));
             Module model = common != null ? cachedModule(common) : null;
-            pass.observe.accept(model);
             if (model == null || model.eIsProxy())
                 return null;
             return pass.moduleMethods.computeIfAbsent(model, module ->
@@ -2801,7 +2473,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if (scope == null || variable.isEmpty() || depth > MAX_UNKNOWN_ADD_DEPTH)
                 return false;
             String key = (columns ? "c:" : "s:") + procedureDepth + ":" + depth + ":" + lower(variable); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            pass.observe.accept(scope);
             Map<String, Boolean> known = pass.unknownMemberAdds.computeIfAbsent(scope, k -> new HashMap<>());
             Boolean cached = known.get(key);
             if (cached != null)
@@ -2973,9 +2644,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             boolean complete = java.util.Arrays.stream(names.split(",", -1)).map(String::trim) //$NON-NLS-1$
                 .allMatch(name -> !name.isEmpty() && known.stream().anyMatch(property ->
                     name.equalsIgnoreCase(property.getName()) || name.equalsIgnoreCase(property.getNameRu())));
-            Global.tempLog("row-column-completeness", "projection module=" + invocation.eResource().getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                + " offset=" + offsetOf(invocation) + " receiver=" + typeNames(sourceTypes) + " requested=" + names //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " columns=" + known.stream().map(BslLiteralValues::dualName).toList() + " complete=" + complete); //$NON-NLS-1$ //$NON-NLS-2$
             return complete;
         }
 
@@ -3146,10 +2814,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         private boolean unloadColumnsArgument(Call call)
         {
             var source = BslInvocationTypeRules.unloadSourceColumns(call.sourceTypes, call.target);
-            Global.tempLog("row-column-completeness", "unload literal module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                + " offset=" + offsetOf(call.target) + " validation=" + validation + " literal=" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + literalText(call.args.get(call.index)) + " receiver=" + typeNames(call.sourceTypes) //$NON-NLS-1$
-                + " complete=" + (source != null && source.complete())); //$NON-NLS-1$
             if (source == null)
                 return false;
             branch("unloadColumnsArgument"); //$NON-NLS-1$
@@ -4686,7 +4350,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         List<TypeItem> typesOf(Expression expression)
         {
             checkCanceled();
-            pass.observe.accept(expression);
             if (expression == null)
                 return List.of();
             if (expression instanceof StaticFeatureAccess access)
@@ -4803,7 +4466,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if (item == null)
                 return null;
             EObject resolved = item.eIsProxy() ? EcoreUtil.resolve(item, resource) : item;
-            pass.observe.accept(resolved);
             return resolved instanceof Type type && !type.eIsProxy() ? type : null;
         }
 

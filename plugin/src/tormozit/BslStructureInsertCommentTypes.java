@@ -7068,12 +7068,8 @@ public final class BslStructureInsertCommentTypes
                 if (renamedColumns)
                 {
                     // TypesComputer из инжектора возвращает штатный состав коллекции до переименований.
-                    List<TypeItem> refined = ColumnRenames.infer(collectionTypes, collectionVariable,
+                    collectionTypes = ColumnRenames.infer(collectionTypes, collectionVariable,
                         collectionOffset, environments);
-                    Global.tempLog("row-column-completeness", "loop rename module=" + method.eResource().getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                        + " offset=" + collectionOffset + " variable=" + collectionVariable.getName() //$NON-NLS-1$ //$NON-NLS-2$
-                        + " applied=" + (refined != collectionTypes)); //$NON-NLS-1$
-                    collectionTypes = refined;
                 }
                 for (TypeItem item : collectionTypes)
                 {

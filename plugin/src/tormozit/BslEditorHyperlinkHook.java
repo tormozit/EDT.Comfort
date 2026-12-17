@@ -1360,9 +1360,8 @@ public final class BslEditorHyperlinkHook implements IStartup
     }
 
     /**
-     * Ссылка на метод общего модуля в литерале «ОбщийМодуль.Метод» (обработчик команды,
-     * описание оповещения и т.п.) — как в обычном вызове: на имени модуля — меню объекта
-     * метаданных, на имени метода — переход к методу.
+     * В комментарии всё имя «ОбщийМодуль.Метод» ведёт к методу.
+     * В литерале имя модуля открывает меню объекта метаданных, имя метода ведёт к методу.
      */
     private static IHyperlink commonModuleMethodLink(BslXtextEditor editor, IWorkbenchPage page, ITextViewer viewer,
         int offset)
@@ -1371,70 +1370,65 @@ public final class BslEditorHyperlinkHook implements IStartup
             return null;
         try
         {
-            int[] found = readModel(document, false, resource ->
-            {
-                if (resource == null || resource.getParseResult() == null)
-                    return null;
-                ILeafNode leaf = literalLeaf(resource, offset);
-                if (leaf == null && offset > 0)
-                    leaf = literalLeaf(resource, offset - 1);
-                if (leaf == null)
-                    return null;
-                String text = leaf.getText();
-                int position = Math.max(0, Math.min(text.length(), offset - leaf.getOffset()));
-                int start = position;
-                while (start > 0 && isTypeNameChar(text.charAt(start - 1)))
-                    start--;
-                int end = position;
-                while (end < text.length() && isTypeNameChar(text.charAt(end)))
-                    end++;
-                int dot = text.indexOf('.', start);
-                int secondDot = dot < 0 ? -1 : text.indexOf('.', dot + 1);
-                // Ровно «Модуль.Метод»: оба имени непустые, вторая точка не допускается.
-                if (dot <= start || dot >= end - 1 || secondDot >= 0 && secondDot < end)
-                    return null;
-                return new int[] { leaf.getOffset() + start, dot - start, end - dot - 1 };
-            });
+            CommonModuleMethodName found = ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
+                BslNodeLookup.read(parsed ->
+                {
+                    if (parsed == null || parsed.getParseResult() == null)
+                        return null;
+                    ILeafNode leaf = literalLeaf(parsed, offset);
+                    if (leaf == null && offset > 0)
+                        leaf = literalLeaf(parsed, offset - 1);
+                    boolean inComment = leaf == null;
+                    if (inComment)
+                    {
+                        leaf = commentLeaf(parsed, offset);
+                        if (leaf == null && offset > 0)
+                            leaf = commentLeaf(parsed, offset - 1);
+                    }
+                    if (leaf == null)
+                        return null;
+                    String text = leaf.getText();
+                    int leafStart = leaf.getOffset();
+                    if (inComment && (leafStart + text.length() > document.getLength()
+                        || !text.equals(document.get(leafStart, text.length()))))
+                        return null;
+                    return commonModuleMethodName(text, leafStart, offset, inComment);
+                }, resource));
             // #region agent log
-            Global.tempLog("literal-common-module", "cm offset=" + offset + " found=" //$NON-NLS-1$ //$NON-NLS-2$
-                + (found == null ? "null" : java.util.Arrays.toString(found))); //$NON-NLS-1$
+            Global.tempLog("literal-common-module", "cm offset=" + offset + " found=" + found); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             // #endregion
             if (found == null)
                 return null;
-            String name = document.get(found[0], found[1] + 1 + found[2]);
-            String moduleName = name.substring(0, found[1]);
-            String methodName = name.substring(found[1] + 1);
+            String name = document.get(found.start(), found.length());
+            String moduleName = name.substring(0, found.moduleLength());
+            String methodName = name.substring(found.moduleLength() + 1);
             IV8ProjectManager manager = (IV8ProjectManager) Global.getServiceByClass(IV8ProjectManager.class);
             IV8Project project = manager == null ? null : manager.getProject(document.getResourceURI());
-            // #region agent log
-            EObject resolvedLog = project == null ? null
+            EObject resolved = project == null ? null
                 : GoToDefinition.resolveEObjectByQualifiedName("ОбщийМодуль." + moduleName, project); //$NON-NLS-1$
+            // #region agent log
             Global.tempLog("literal-common-module", "cm name=" + name + " project=" + project //$NON-NLS-1$ //$NON-NLS-2$
-                + " resolved=" + (resolvedLog == null ? "null" : resolvedLog.eClass().getName())); //$NON-NLS-1$ //$NON-NLS-2$
+                + " resolved=" + (resolved == null ? "null" : resolved.eClass().getName())); //$NON-NLS-1$ //$NON-NLS-2$
             // #endregion
-            if (project == null
-                || !(GoToDefinition.resolveEObjectByQualifiedName("ОбщийМодуль." + moduleName, project) //$NON-NLS-1$
-                    instanceof CommonModule module))
+            if (!(resolved instanceof CommonModule module))
                 return null;
-            if (offset <= found[0] + found[1])
-                return new TypeHyperlink(new Region(found[0], found[1]), moduleName, module, editor, page);
+            if (!found.inComment() && offset <= found.start() + found.moduleLength())
+                return new TypeHyperlink(new Region(found.start(), found.moduleLength()), moduleName, module, editor, page);
             // Метода в модуле нет — ссылки нет (как у обычного вызова).
             IResourceLookup lookup = Global.getOsgiService(IResourceLookup.class);
             IFile file = lookup == null || module.getModule() == null ? null
                 : lookup.getPlatformResource(module.getModule());
             String moduleText = file == null ? null : BslModuleMethodResolver.moduleText(file);
+            int declarationLine = moduleText == null ? -1
+                : GetRef.findMethodDeclarationLine(new org.eclipse.jface.text.Document(moduleText), methodName);
             // #region agent log
             Global.tempLog("literal-common-module", "cm lookup=" + (lookup != null) + " moduleRef=" //$NON-NLS-1$ //$NON-NLS-2$
                 + module.getModule() + " file=" + (file == null ? "null" : file.getFullPath()) //$NON-NLS-1$ //$NON-NLS-2$
-                + " textLength=" + (moduleText == null ? -1 : moduleText.length()) //$NON-NLS-1$
-                + " declLine=" + (moduleText == null ? -2 //$NON-NLS-1$
-                    : GetRef.findMethodDeclarationLine(new org.eclipse.jface.text.Document(moduleText), methodName)));
+                + " textLength=" + (moduleText == null ? -1 : moduleText.length()) + " declLine=" + declarationLine); //$NON-NLS-1$ //$NON-NLS-2$
             // #endregion
-            if (moduleText == null
-                || GetRef.findMethodDeclarationLine(new org.eclipse.jface.text.Document(moduleText), methodName) < 0)
+            if (declarationLine < 0)
                 return null;
-            // Полное имя метода — «Модуль.Метод»: подчёркиваем его целиком, как полное имя метаданного.
-            return new ManagerMethodHyperlink(new Region(found[0], name.length()), name,
+            return new ManagerMethodHyperlink(new Region(found.start(), found.length()), name,
                 project.getProject(), editor, page);
         }
         catch (RuntimeException | LinkageError | org.eclipse.jface.text.BadLocationException e)
@@ -1444,6 +1438,28 @@ public final class BslEditorHyperlinkHook implements IStartup
             // #endregion
             return null;
         }
+    }
+
+    private record CommonModuleMethodName(int start, int length, int moduleLength, boolean inComment) {}
+
+    private static CommonModuleMethodName commonModuleMethodName(String text, int leafStart, int offset,
+        boolean inComment)
+    {
+        int position = Math.max(0, Math.min(text.length(), offset - leafStart));
+        int start = position;
+        while (start > 0 && isTypeNameChar(text.charAt(start - 1)))
+            start--;
+        int end = position;
+        while (end < text.length() && isTypeNameChar(text.charAt(end)))
+            end++;
+        if (inComment && end > start && text.charAt(end - 1) == '.')
+            end--;
+        int dot = text.indexOf('.', start);
+        int secondDot = dot < 0 ? -1 : text.indexOf('.', dot + 1);
+        // Ровно «Модуль.Метод»: оба имени непустые, вторая точка не допускается.
+        if (position > end || dot <= start || dot >= end - 1 || secondDot >= 0 && secondDot < end)
+            return null;
+        return new CommonModuleMethodName(leafStart + start, end - start, dot - start, inComment);
     }
 
     private static final String METADATA_PREFIX = "Метаданные."; //$NON-NLS-1$

@@ -851,8 +851,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 var sourceTypes = types.computeTypes(part.getSource(), environments);
                 boolean closed = !sourceTypes.isEmpty()
                     && (sourceTypes.stream().allMatch(DynamicFeatureAccessComputerHook::isClosedPropertyOwner)
-                        || sourceTypes.stream().allMatch(BslLiteralValues::isColumnRow)
-                            && BslLiteralValues.columnSetComplete(part.getSource(), sourceTypes));
+                        || BslLiteralValues.columnRowSetComplete(part.getSource(), sourceTypes));
                 if (sourceTypes.stream().anyMatch(type -> "FormDataCollectionItem".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
                     Global.tempLog("form-collection-comment", "property lookup context=" + EcoreUtil.getURI(part) //$NON-NLS-1$ //$NON-NLS-2$
                         + " member=" + part.getName() + " receiver=" + describeMemberTypes(sourceTypes) //$NON-NLS-1$ //$NON-NLS-2$
@@ -910,13 +909,16 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 return null;
             if (access instanceof DynamicFeatureAccess property && !isMethodAccess(property))
             {
-                List<TypeItem> rows = new ArrayList<>();
-                for (Object candidate : types)
-                    if (candidate instanceof TypeItem type && BslLiteralValues.isColumnRow(type))
-                        rows.add(type);
-                if (!rows.isEmpty() && !BslLiteralValues.columnSetComplete(property.getSource(), rows))
-                    return null;
-                if (rows.stream().anyMatch(type -> "FormDataCollectionItem".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
+                List<TypeItem> receiverTypes = types.stream().filter(TypeItem.class::isInstance)
+                    .map(TypeItem.class::cast).toList();
+                if (receiverTypes.stream().anyMatch(BslLiteralValues::isColumnRow))
+                {
+                    boolean complete = receiverTypes.size() == types.size()
+                        && BslLiteralValues.columnRowSetComplete(property.getSource(), receiverTypes);
+                    if (!complete)
+                        return null;
+                }
+                if (receiverTypes.stream().anyMatch(type -> "FormDataCollectionItem".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
                     Global.tempLog("form-collection-comment", "property warning context=" + EcoreUtil.getURI(property) //$NON-NLS-1$ //$NON-NLS-2$
                         + " member=" + property.getName()); //$NON-NLS-1$
             }
@@ -1279,24 +1281,23 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
          * таблицы и т. п.) проверяются только для вызова метода: динамические у них ключи, а не методы. Метод
          * ли помечаемый элемент, определяется не по последнему обращению цепочки, а по самому помечаемому — части
          * с номером {@code index - 1}: в {@code Выборка.Поле.Выгрузить()} помечалось бы поле выборки.
-         * Набор типов с {@code Undefined} означает, что часть цепочки в этом прогоне не типизирована: член не
-         * проверяется, остаётся штатный пропуск EDT.
+         * При {@code Undefined} проверяются свойства строки, только если происхождение значения и полный
+         * состав колонок подтверждены.
          */
         static String validatorOpenType(Object typeName, Object access, Object parts, Object index, Object typeNames,
             Object receiverTypes)
         {
             String name = String.valueOf(typeName);
-            // В наборе есть Undefined: часть цепочки в этом прогоне не типизирована (поле выгрузки запроса, пока
-            // нет плана), и метод у остальных типов не доказывает, что член существует, — остаётся штатный
-            // пропуск EDT (#1028).
-            boolean undefined = typeNames instanceof java.util.Collection<?> unknownTypes
+            boolean row = BslLiteralValues.isColumnRowName(name);
+            boolean method = flaggedIsMethodCall(access, parts, index);
+            // Для остальных получателей Undefined по-прежнему может означать недостающую типизацию (#1028).
+            boolean undefined = typeNames instanceof Collection<?> unknownTypes
                 && unknownTypes.contains("Undefined"); //$NON-NLS-1$
-            if (undefined)
+            if (undefined && (!row || method))
                 return name;
-            if (columnCarrier(name) && typeNames instanceof Collection<?> names && names.contains(name)
-                && !flaggedIsMethodCall(access, parts, index))
+            if (columnCarrier(name) && typeNames instanceof Collection<?> names && names.contains(name) && !method)
             {
-                boolean closed = columnParentClosed(parts, index, BslLiteralValues.isColumnRowName(name), receiverTypes);
+                boolean closed = columnParentClosed(parts, index, row, receiverTypes);
                 if ("FormDataCollectionItem".equals(name) && access instanceof FeatureAccess feature) //$NON-NLS-1$
                     Global.tempLog("form-collection-comment", "property validation context=" + EcoreUtil.getURI(feature) //$NON-NLS-1$ //$NON-NLS-2$
                         + " member=" + feature.getName() + " receiver=" + names //$NON-NLS-1$ //$NON-NLS-2$
@@ -1363,7 +1364,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 return name + ".comfort-members-complete";
             if (ABSTRACT_TYPE.equals(name))
                 return verified ? name + ".comfort-members-merged" : name; //$NON-NLS-1$
-            return flaggedIsMethodCall(access, parts, index) ? name + ".comfort-method-checked" : name; //$NON-NLS-1$
+            return method ? name + ".comfort-method-checked" : name; //$NON-NLS-1$
         }
 
         /** Единственный найденный член помечаемой части — свойство без source, объявленное в контексте типа. */
@@ -1405,14 +1406,12 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 || position < 0 || position >= list.size()
                 || !(list.get(position) instanceof com._1c.g5.v8.dt.bsl.model.Expression parent))
                 return false;
-            if (row && receiverTypes instanceof List<?> candidates)
-            {
-                List<TypeItem> types = candidates.stream().filter(TypeItem.class::isInstance).map(TypeItem.class::cast).toList();
-                return !types.isEmpty() && types.size() == candidates.size()
-                    && types.stream().allMatch(BslLiteralValues::isColumnRow)
-                    && BslLiteralValues.columnSetComplete(parent, types);
-            }
-            return BslLiteralValues.columnSetComplete(parent);
+            if (!row)
+                return BslLiteralValues.columnSetComplete(parent);
+            if (!(receiverTypes instanceof List<?> candidates))
+                return false;
+            List<TypeItem> types = candidates.stream().filter(TypeItem.class::isInstance).map(TypeItem.class::cast).toList();
+            return types.size() == candidates.size() && BslLiteralValues.columnRowSetComplete(parent, types);
         }
 
         /**

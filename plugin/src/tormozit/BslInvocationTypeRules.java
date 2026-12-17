@@ -432,7 +432,6 @@ public class BslInvocationTypeRules
             }
             catch (RuntimeException | LinkageError failure)
             {
-                Global.tempLogException("row-column-completeness", "unload offset=" + Call.offsetOf(invocation), failure); //$NON-NLS-1$ //$NON-NLS-2$
                 return args[0];
             }
             finally
@@ -1235,12 +1234,6 @@ public class BslInvocationTypeRules
                 result = selected == null || selected.isEmpty()
                     ? new UnloadColumns(List.of(), false) : new UnloadColumns(selected, true);
             }
-            Global.tempLog("row-column-completeness", "unload module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                + " offset=" + offsetOf(invocation) + " method=" + name + " receiver=" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + receivers.stream().map(Call::typeName).toList() + " requested=" + names //$NON-NLS-1$
-                + " available=" + source.columns().stream().map(Property::getNameRu).toList() //$NON-NLS-1$
-                + " sourceComplete=" + source.complete() + " columns=" + result.columns().stream().map(Property::getNameRu).toList() //$NON-NLS-1$ //$NON-NLS-2$
-                + " complete=" + result.complete()); //$NON-NLS-1$
             return result;
         }
 

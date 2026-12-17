@@ -1818,7 +1818,8 @@ public final class Activator
                         boolean diagnostic = DIAGNOSTICIAN.equals(target) && "doValidateContents".equals(name);
                         boolean issues = JOB.equals(target) && "createIssues".equals(name);
                         boolean executor = EXECUTOR.equals(target) && "runLanguageChecks".equals(name);
-                        boolean publication = VALIDATOR.equals(target) && "notifyListeners".equals(name);
+                        boolean publication = VALIDATOR.equals(target) && "notifyListeners".equals(name)
+                            && "(Lorg/eclipse/emf/ecore/resource/Resource;Ljava/util/List;)V".equals(desc);
                         if (mv == null || !(update || work || diagnostic || issues || executor || publication
                             || resolve || prepareDeep))
                             return mv;

@@ -70,7 +70,7 @@ public final class BslUnknownLiteralCheck extends BasicCheck<Object>
         var parseResult = resource.getParseResult();
         var root = parseResult != null ? parseResult.getRootNode() : null;
         try (var analysis = BslLiteralValues.validationPass(module,
-            () -> monitor.isCanceled() || !TypeUtil.isStringLiteralContentTypesEnabled(), getCheckId()))
+            () -> monitor.isCanceled() || !TypeUtil.isStringLiteralContentTypesEnabled()))
         {
             TreeIterator<EObject> all = tormozit.BslXtextDocumentHook.validationContents(module);
             while (all.hasNext() && !monitor.isCanceled() && TypeUtil.isStringLiteralContentTypesEnabled())

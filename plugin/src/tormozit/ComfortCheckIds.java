@@ -45,9 +45,6 @@ public final class ComfortCheckIds
     /** Неизвестное поле выборки с достоверно рассчитанной схемой запроса. */
     public static final String BSL_QUERY_RESULT_FIELD = "comfort-bsl-query-result-field"; //$NON-NLS-1$
 
-    /** Неизвестное динамическое свойство строки таблицы значений. */
-    public static final String BSL_DYNAMIC_PROPERTY = "comfort-bsl-dynamic-property"; //$NON-NLS-1$
-
     public static final String BSL_UNKNOWN_FORM_MEMBER = "comfort-bsl-unknown-form-member"; //$NON-NLS-1$
 
     /** Коллекции одной формы, для которых проверку можно подавить раздельно. */
