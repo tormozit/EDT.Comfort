@@ -95,6 +95,7 @@ public final class Activator
         TypeComputationWeaving.install(context);
         ColumnExportNameWeaving.install(context);
         ExpressionTypeContributionsWeaving.install(context);
+        StructureExpansionTypeWeaving.install(context);
         VariableTypeStateChildrenWeaving.install(context);
         ArrayElementTypesWeaving.install(context);
         ArrayTypeReferenceWeaving.install(context);
@@ -124,6 +125,7 @@ public final class Activator
         NstrEmptyLanguageWeaving.install(context);
         UnusedLocalVariableWeaving.install(context);
         RollbackTransactionWeaving.install(context);
+        UnknownFormParameterAccessWeaving.install(context);
         context.registerService(WeavingHook.class, new QueryTemporaryTableScopeWeaving(), null);
         QlHubOpenModulesWeaving.install(context);
         QueryLiteralTypeWeaving.install(context);
@@ -5543,6 +5545,115 @@ public final class Activator
     }
 
     /**
+     * {@code unknown-form-parameter-access} из {@code com.e1c.v8codestyle.bsl}
+     * 0.7.0.v20260515-0037, 0.7.0.v20260716-1337 и 0.8.0.v20260915-2022 (#1126).
+     * Перед добавлением замечания проверяет список свойств «Комфорта».
+     */
+    private static final class UnknownFormParameterAccessWeaving implements WeavingHook
+    {
+        private static final String TARGET = "com.e1c.v8codestyle.bsl.check.UnknownFormParameterAccessCheck";
+        private static final String OWNER = TARGET.replace('.', '/');
+        private static final String ACCEPTOR = "com/e1c/g5/v8/dt/check/components/BasicCheck$ResultAcceptor";
+        private static final String CHECK = "(Ljava/lang/Object;L" + ACCEPTOR
+            + ";Lcom/e1c/g5/v8/dt/check/ICheckParameters;Lorg/eclipse/core/runtime/IProgressMonitor;)V";
+        private static final String ISSUE_ARGS =
+            "Ljava/lang/String;Ljava/lang/Object;Lorg/eclipse/emf/ecore/EStructuralFeature;";
+        private static final String ADD_ISSUE = "(" + ISSUE_ARGS + ")V";
+        private static final String REPORT = "(L" + ACCEPTOR + ";" + ISSUE_ARGS + ")V";
+        private static final String BRIDGE = "comfort$reportUnknownFormParameter";
+        private static final String CALLBACK = "tormozit.unknownFormParameterAccess.guard";
+        private static final String PREDICATE = "java/util/function/Predicate";
+
+        static void install(BundleContext context)
+        {
+            context.registerService(WeavingHook.class, new UnknownFormParameterAccessWeaving(), null);
+        }
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            if (woven.getState() != WovenClass.TRANSFORMING || !TARGET.equals(woven.getClassName()))
+                return;
+            try
+            {
+                ClassReader reader = new ClassReader(woven.getBytes());
+                ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                int[] patched = { 0 };
+                boolean[] hasBridge = { false };
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String descriptor,
+                        String signature, String[] exceptions)
+                    {
+                        MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        if (BRIDGE.equals(name) && REPORT.equals(descriptor))
+                            hasBridge[0] = true;
+                        if (!"check".equals(name) || !CHECK.equals(descriptor))
+                            return mv;
+                        return new MethodVisitor(Opcodes.ASM9, mv)
+                        {
+                            @Override
+                            public void visitMethodInsn(int opcode, String owner, String method, String descriptor,
+                                boolean isInterface)
+                            {
+                                if (opcode == Opcodes.INVOKEVIRTUAL && ACCEPTOR.equals(owner)
+                                    && "addIssue".equals(method) && ADD_ISSUE.equals(descriptor))
+                                {
+                                    patched[0]++;
+                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, OWNER, BRIDGE, REPORT, false);
+                                    return;
+                                }
+                                super.visitMethodInsn(opcode, owner, method, descriptor, isInterface);
+                            }
+                        };
+                    }
+                }, 0);
+                if (patched[0] == 1 && !hasBridge[0])
+                {
+                    addReportBridge(writer);
+                    woven.setBytes(writer.toByteArray());
+                }
+                else if (patched[0] != 0 || !hasBridge[0])
+                    WeavingFailures.unmatched(woven, getClass());
+            }
+            catch (Throwable failure)
+            {
+                WeavingFailures.failed(woven, getClass(), failure);
+            }
+        }
+
+        private static void addReportBridge(ClassWriter writer)
+        {
+            MethodVisitor mv = writer.visitMethod(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC,
+                BRIDGE, REPORT, null, null);
+            mv.visitCode();
+            Label missing = new Label();
+            Label report = new Label();
+            EarlyWeaving.emitGetProperty(mv, CALLBACK, PREDICATE);
+            mv.visitInsn(Opcodes.DUP);
+            mv.visitJumpInsn(Opcodes.IFNULL, missing);
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, PREDICATE, "test", "(Ljava/lang/Object;)Z", true);
+            mv.visitJumpInsn(Opcodes.IFNE, report);
+            mv.visitInsn(Opcodes.RETURN);
+            mv.visitLabel(missing);
+            mv.visitFrame(Opcodes.F_SAME1, 0, null, 1, new Object[] { PREDICATE });
+            mv.visitInsn(Opcodes.POP);
+            mv.visitLabel(report);
+            mv.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitVarInsn(Opcodes.ALOAD, 1);
+            mv.visitVarInsn(Opcodes.ALOAD, 2);
+            mv.visitVarInsn(Opcodes.ALOAD, 3);
+            mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, ACCEPTOR, "addIssue", ADD_ISSUE, false);
+            mv.visitInsn(Opcodes.RETURN);
+            mv.visitMaxs(0, 0);
+            mv.visitEnd();
+        }
+    }
+
+    /**
      * debug.ui 9.3.400.v202605050943: у объектного значения тип ещё не выбран.
      * lambda$0 вызывает getSelectedDelegate().createContent без проверки на null (#986).
      */
@@ -8386,6 +8497,107 @@ public final class Activator
             {
                 WeavingFailures.failed(woven, getClass(), error);
                 System.getProperties().put(STATUS, "failed: " + error); //$NON-NLS-1$
+            }
+        }
+    }
+
+    /**
+     * EDT при «Вставить» ищет ранее расширенную структуру среди типов состояния.
+     * Имя нужно проверять у элемента перебора: сравнение с исходным аргументом
+     * позволяет принять расширенное Соответствие за Структуру.
+     */
+    private static final class StructureExpansionTypeWeaving implements WeavingHook
+    {
+        private static final String TARGET = "com._1c.g5.v8.dt.bsl.typesystem.BslTreeTypeSystem";
+        private static final String TYPE = "com/_1c/g5/v8/dt/mcore/Type";
+        private static final String STATE = "com/_1c/g5/v8/dt/bsl/model/typesytem/VariableTreeTypeState";
+        private static final String MODE = "com/_1c/g5/v8/dt/bsl/model/typesytem/TypeSystemMode";
+        private static final String EXPAND = "(L" + STATE + ";L" + TYPE + ";L" + MODE + ";)Z";
+
+        static void install(BundleContext context)
+        {
+            context.registerService(WeavingHook.class, new StructureExpansionTypeWeaving(), null);
+        }
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            if (woven.getState() != WovenClass.TRANSFORMING || !TARGET.equals(woven.getClassName()))
+                return;
+            try
+            {
+                var reader = new ClassReader(woven.getBytes());
+                var writer = new ClassWriter(reader, 0);
+                int[] replaced = {0};
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String descriptor,
+                        String signature, String[] exceptions)
+                    {
+                        MethodVisitor visitor = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        if (!"expandStructureType".equals(name) || !EXPAND.equals(descriptor))
+                            return visitor;
+                        return new MethodVisitor(Opcodes.ASM9, visitor)
+                        {
+                            private int loaded = -1;
+                            private int candidate = -1;
+                            private boolean structureLiteral;
+                            private boolean originalArgument;
+
+                            @Override
+                            public void visitVarInsn(int opcode, int slot)
+                            {
+                                loaded = opcode == Opcodes.ALOAD ? slot : -1;
+                                originalArgument = structureLiteral && loaded == 2;
+                                structureLiteral = false;
+                                super.visitVarInsn(opcode, slot);
+                            }
+
+                            @Override
+                            public void visitTypeInsn(int opcode, String type)
+                            {
+                                if (candidate == -1 && opcode == Opcodes.INSTANCEOF && TYPE.equals(type) && loaded > 3)
+                                    candidate = loaded;
+                                loaded = -1;
+                                originalArgument = false;
+                                super.visitTypeInsn(opcode, type);
+                            }
+
+                            @Override
+                            public void visitLdcInsn(Object value)
+                            {
+                                structureLiteral = "Structure".equals(value);
+                                originalArgument = false;
+                                super.visitLdcInsn(value);
+                            }
+
+                            @Override
+                            public void visitMethodInsn(int opcode, String owner, String method, String desc, boolean itf)
+                            {
+                                if (candidate >= 0 && originalArgument && opcode == Opcodes.INVOKESTATIC
+                                    && "com/_1c/g5/v8/dt/mcore/util/McoreUtil".equals(owner) && "getTypeName".equals(method)
+                                    && "(Lcom/_1c/g5/v8/dt/mcore/TypeItem;)Ljava/lang/String;".equals(desc))
+                                {
+                                    super.visitInsn(Opcodes.POP);
+                                    super.visitVarInsn(Opcodes.ALOAD, candidate);
+                                    replaced[0]++;
+                                }
+                                loaded = -1;
+                                originalArgument = false;
+                                super.visitMethodInsn(opcode, owner, method, desc, itf);
+                            }
+                        };
+                    }
+                }, 0);
+                if (replaced[0] == 1)
+                    woven.setBytes(writer.toByteArray());
+                else
+                    WeavingFailures.unmatched(woven, getClass());
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                WeavingFailures.failed(woven, getClass(), failure);
             }
         }
     }

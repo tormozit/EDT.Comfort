@@ -264,6 +264,7 @@ public final class ProblemViewHook implements IStartup
         private static final String TARGET =
             "com._1c.g5.v8.dt.internal.ui.validation.lazytree.LazyProblemView"; //$NON-NLS-1$
         private static final String CALLBACK = "tormozit.problemView.created"; //$NON-NLS-1$
+        private static final String DEFER_UPDATE_CALLBACK = "tormozit.problemView.deferUpdate"; //$NON-NLS-1$
         private static boolean registered;
 
         static synchronized void install()
@@ -287,6 +288,8 @@ public final class ProblemViewHook implements IStartup
                     }
                 }
             });
+            System.getProperties().put(DEFER_UPDATE_CALLBACK,
+                (java.util.function.BiPredicate<Object, IllegalStateException>) UpdateWaitIndicator::deferModelUpdate);
             context.registerService(WeavingHook.class, new CheckSelectorCreation(), null);
             registered = true;
         }
@@ -319,6 +322,8 @@ public final class ProblemViewHook implements IStartup
                     String signature, String[] exceptions)
                 {
                     MethodVisitor method = super.visitMethod(access, name, descriptor, signature, exceptions);
+                    if ("update".equals(name) && "(Lorg/eclipse/core/runtime/IProgressMonitor;Z)V".equals(descriptor)) //$NON-NLS-1$ //$NON-NLS-2$
+                        return deferUpdateOnInactiveModel(method, reader.getClassName(), touched);
                     if (!"createPartControl".equals(name) //$NON-NLS-1$
                         || !"(Lorg/eclipse/swt/widgets/Composite;)V".equals(descriptor)) //$NON-NLS-1$
                         return method;
@@ -346,8 +351,69 @@ public final class ProblemViewHook implements IStartup
                         }
                     };
                 }
-            }, 0);
+            }, ClassReader.EXPAND_FRAMES);
             return touched[0] ? writer.toByteArray() : null;
+        }
+
+        /** Если отбор ещё нельзя построить, прерываем задачу до изменения дерева и итогов. */
+        private static MethodVisitor deferUpdateOnInactiveModel(MethodVisitor method, String viewClass, boolean[] touched)
+        {
+            return new MethodVisitor(Opcodes.ASM9, method)
+            {
+                private static final String ERROR = "java/lang/IllegalStateException"; //$NON-NLS-1$
+                private org.objectweb.asm.Label deferred;
+
+                @Override
+                public void visitMethodInsn(int opcode, String owner, String name, String descriptor, boolean itf)
+                {
+                    if (deferred != null || !viewClass.equals(owner) || !"buildTreeFilter".equals(name) //$NON-NLS-1$
+                        || !"()Lcom/_1c/g5/v8/dt/validation/marker/MarkerFilter;".equals(descriptor)) //$NON-NLS-1$
+                    {
+                        super.visitMethodInsn(opcode, owner, name, descriptor, itf);
+                        return;
+                    }
+                    var start = new org.objectweb.asm.Label();
+                    var end = new org.objectweb.asm.Label();
+                    deferred = new org.objectweb.asm.Label();
+                    super.visitTryCatchBlock(start, end, deferred, ERROR);
+                    super.visitLabel(start);
+                    super.visitMethodInsn(opcode, owner, name, descriptor, itf);
+                    super.visitLabel(end);
+                    touched[0] = true;
+                }
+
+                @Override
+                public void visitMaxs(int maxStack, int maxLocals)
+                {
+                    if (deferred != null)
+                    {
+                        Object[] locals = { viewClass };
+                        Object[] stack = { ERROR };
+                        var rethrow = new org.objectweb.asm.Label();
+                        super.visitLabel(deferred);
+                        super.visitFrame(Opcodes.F_NEW, locals.length, locals, stack.length, stack);
+                        super.visitInsn(Opcodes.DUP);
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "getProperties", //$NON-NLS-1$ //$NON-NLS-2$
+                            "()Ljava/util/Properties;", false); //$NON-NLS-1$
+                        super.visitLdcInsn(DEFER_UPDATE_CALLBACK);
+                        super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/Properties", "get", //$NON-NLS-1$ //$NON-NLS-2$
+                            "(Ljava/lang/Object;)Ljava/lang/Object;", false); //$NON-NLS-1$
+                        super.visitTypeInsn(Opcodes.CHECKCAST, "java/util/function/BiPredicate"); //$NON-NLS-1$
+                        super.visitInsn(Opcodes.SWAP);
+                        super.visitVarInsn(Opcodes.ALOAD, 0);
+                        super.visitInsn(Opcodes.SWAP);
+                        super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiPredicate", "test", //$NON-NLS-1$ //$NON-NLS-2$
+                            "(Ljava/lang/Object;Ljava/lang/Object;)Z", true); //$NON-NLS-1$
+                        super.visitJumpInsn(Opcodes.IFEQ, rethrow);
+                        super.visitInsn(Opcodes.POP);
+                        super.visitInsn(Opcodes.RETURN);
+                        super.visitLabel(rethrow);
+                        super.visitFrame(Opcodes.F_NEW, locals.length, locals, stack.length, stack);
+                        super.visitInsn(Opcodes.ATHROW);
+                    }
+                    super.visitMaxs(maxStack, maxLocals);
+                }
+            };
         }
     }
 
@@ -5328,6 +5394,8 @@ public final class ProblemViewHook implements IStartup
 
             volatile boolean retriedEmpty;
 
+            boolean retryingInactiveModel;
+
             volatile boolean waitingForIndex;
 
             /** Когда проверки области стали не idle; 0 — ожидания нет. */
@@ -6178,6 +6246,70 @@ public final class ProblemViewHook implements IStartup
         private static final int MODEL_WAIT_MAX_ATTEMPTS = 60;
 
         private static final int MODEL_WAIT_STEP_MS = 1000;
+
+        private static boolean deferModelUpdate(Object part, IllegalStateException error)
+        {
+            String prefix = "External property manager associated with model '"; //$NON-NLS-1$
+            String suffix = "' is not active"; //$NON-NLS-1$
+            String message = error.getMessage();
+            StackTraceElement[] frames = error.getStackTrace();
+            boolean inactive = message != null && message.startsWith(prefix) && message.endsWith(suffix)
+                && message.length() > prefix.length() + suffix.length() && frames.length > 0
+                && "com._1c.g5.v8.dt.internal.md.ExternalPropertyManagerRegistry".equals(frames[0].getClassName()) //$NON-NLS-1$
+                && "getExternalPropertyManager".equals(frames[0].getMethodName()); //$NON-NLS-1$
+            if (!inactive || !(part instanceof IViewPart view))
+                return false;
+            Display display = Display.getDefault();
+            if (display == null || display.isDisposed())
+                return false;
+            String modelId = message.substring(prefix.length(), message.length() - suffix.length());
+            display.asyncExec(() ->
+            {
+                State state = stateOf(view);
+                if (state != null && !state.retryingInactiveModel)
+                {
+                    state.retryingInactiveModel = true;
+                    retryModelUpdate(view, state, display, modelId, 0);
+                }
+            });
+            return true;
+        }
+
+        private static void retryModelUpdate(IViewPart view, State state, Display display, String modelId, int attempt)
+        {
+            if (stateOf(view) != state || view.getSite() == null)
+                return;
+            boolean ready = isExternalPropertyManagerActive(modelId);
+            if (!ready && attempt < MODEL_WAIT_MAX_ATTEMPTS)
+            {
+                display.timerExec(MODEL_WAIT_STEP_MS, () -> retryModelUpdate(view, state, display, modelId, attempt + 1));
+                return;
+            }
+            state.retryingInactiveModel = false;
+            if (!ready)
+                return;
+            Object listener = Global.getField(view, "updateListener"); //$NON-NLS-1$
+            if (listener instanceof DelayedMarkerUpdateListener delayed)
+                delayed.scheduleUpdateJob(true);
+        }
+
+        private static boolean isExternalPropertyManagerActive(String modelId)
+        {
+            IBmModelManager models = Global.getOsgiService(IBmModelManager.class);
+            IExternalPropertyManagerRegistry registry = Global.getOsgiService(IExternalPropertyManagerRegistry.class);
+            if (models == null || registry == null)
+                return false;
+            try
+            {
+                var project = models.getDtProject(modelId);
+                var model = project != null ? models.getModel(project) : null;
+                return model != null && !model.isDisposed() && registry.getExternalPropertyManager(model) != null;
+            }
+            catch (IllegalStateException e)
+            {
+                return false;
+            }
+        }
 
         /**
          * Повтор на старте EDT: пока модель проекта не активна, штатное обновление панели

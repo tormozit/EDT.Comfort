@@ -19,6 +19,7 @@ import java.util.regex.Pattern;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.common.notify.impl.AdapterImpl;
 import org.eclipse.emf.ecore.util.EcoreUtil;
+import org.eclipse.xtext.EcoreUtil2;
 import org.eclipse.xtext.naming.QualifiedName;
 import org.eclipse.xtext.scoping.IScope;
 import org.eclipse.xtext.scoping.IScopeProvider;
@@ -37,6 +38,7 @@ import org.osgi.framework.hooks.weaving.WeavingHook;
 import org.osgi.framework.hooks.weaving.WovenClass;
 
 import com._1c.g5.v8.dt.bsl.model.BslDerivedPropertySource;
+import com._1c.g5.v8.dt.bsl.model.BslContextDefMethod;
 import com._1c.g5.v8.dt.bsl.model.BslFactory;
 import com._1c.g5.v8.dt.bsl.documentation.comment.BslDocumentationComment;
 import com._1c.g5.v8.dt.bsl.documentation.comment.TextPart;
@@ -50,6 +52,7 @@ import com._1c.g5.v8.dt.mcore.McorePackage;
 import com._1c.g5.v8.dt.mcore.Method;
 import com._1c.g5.v8.dt.mcore.Property;
 import com._1c.g5.v8.dt.mcore.Type;
+import com._1c.g5.v8.dt.mcore.TypeContainerDef;
 import com._1c.g5.v8.dt.mcore.TypeContainerRef;
 import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.TypeSet;
@@ -273,6 +276,7 @@ public final class BslDocCommentTypeMerge
                 return types;
             // Единственная точка расчёта типов комментария, где есть объект модуля.
             types = PlatformTemplateTypes.emptySetsToTemplates(types, context);
+            types = FormAttributeTypes.withDocumentedCollectionElements(types, context);
             // Поле без своей TypeSection EDT считает через getTypesFromLinkParts,
             // минуя computeTypes. Поэтому обрабатываем и готовые свойства формы.
             FormAttributeTypes.convertFormProperties(types, context);
@@ -284,6 +288,40 @@ public final class BslDocCommentTypeMerge
         {
             return types;
         }
+    }
+
+    /** ExtendedTypeContainer EDT сохраняет поля коллекции, а тип её элемента восстанавливает из платформы. */
+    static void restoreExportedCollectionElements(Type collection, EObject context)
+    {
+        if (collection.eResource() != null || !FormAttributeTypes.isDocumentedCollection(collection))
+            return;
+        TypeContainerDef elements = FormAttributeTypes.documentedCollectionElements(collection, context, "export"); //$NON-NLS-1$
+        if (elements != null)
+            collection.setCollectionElementTypes(elements);
+    }
+
+    /** Перечисленные в комментарии поля задают состав, когда все они доступны у элемента коллекции. */
+    static boolean hasDocumentedCollectionColumns(Type collection, Type element)
+    {
+        if (!FormAttributeTypes.isDocumentedCollection(collection)
+            || !"FormDataCollectionItem".equals(element.getName()) || element.getContextDef() == null) //$NON-NLS-1$
+            return false;
+        List<Property> documented = FormAttributeTypes.documentedCollectionFields(collection);
+        return !documented.isEmpty() && FormAttributeTypes.missingDocumentedFields(documented, element).isEmpty();
+    }
+
+    static boolean isDocumentedCollectionElement(TypeItem item)
+    {
+        if (!(item instanceof Type element) || element.eIsProxy()
+            || !"FormDataCollectionItem".equals(element.getName())) //$NON-NLS-1$
+            return false;
+        if (element.eContainer() instanceof TypeContainerDef container && container.eContainer() instanceof Type collection)
+            return hasDocumentedCollectionColumns(collection, element);
+        return element.eAdapters().stream().anyMatch(DocumentedCollectionElement.class::isInstance);
+    }
+
+    private static final class DocumentedCollectionElement extends AdapterImpl
+    {
     }
 
     /**
@@ -396,6 +434,94 @@ public final class BslDocCommentTypeMerge
         {
             return formType.equalsIgnoreCase(McoreUtil.getTypeName(type))
                 || formType.equalsIgnoreCase(McoreUtil.getTypeNameRu(type));
+        }
+
+        /** EDT заносит поля из комментария в контекст коллекции. Индекс читает контекст её элемента. */
+        static Collection<?> withDocumentedCollectionElements(Collection<?> types, EObject context)
+        {
+            List<Object> result = null;
+            int index = 0;
+            for (Object item : types)
+            {
+                if (item instanceof Type collection && isDocumentedCollection(collection))
+                {
+                    TypeContainerDef elements = documentedCollectionElements(collection, context, "comment"); //$NON-NLS-1$
+                    if (elements != null)
+                    {
+                        if (result == null)
+                            result = new ArrayList<>(types);
+                        Type copy = EcoreUtil2.cloneWithProxies(collection);
+                        copy.setCollectionElementTypes(elements);
+                        BslFormDataTypes.inheritOrigins(copy, List.of(collection));
+                        result.set(index, copy);
+                    }
+                }
+                index++;
+            }
+            return result == null ? types : result;
+        }
+
+        private static boolean isDocumentedCollection(Type collection)
+        {
+            return collection instanceof ExtendedType && "FormDataCollection".equals(collection.getName()); //$NON-NLS-1$
+        }
+
+        private static List<Property> documentedCollectionFields(Type collection)
+        {
+            return collection.getContextDef() == null ? List.of() : collection.getContextDef().getProperties().stream()
+                .filter(p -> p instanceof DerivedProperty derived && derived.getSource() instanceof BslDerivedPropertySource)
+                .filter(p -> p.getName() != null && !p.getName().isBlank()).toList();
+        }
+
+        private static List<Property> missingDocumentedFields(List<Property> documented, Type element)
+        {
+            var existing = element.getContextDef().allProperties();
+            return documented.stream().filter(field -> existing.stream().noneMatch(property ->
+                !property.isDependsOnMetadata() && (field.getName().equalsIgnoreCase(property.getName())
+                    || field.getName().equalsIgnoreCase(property.getNameRu())))).toList();
+        }
+
+        private static TypeContainerDef documentedCollectionElements(Type collection, EObject context, String phase)
+        {
+            List<Property> documented = documentedCollectionFields(collection);
+            if (documented.isEmpty())
+                return null;
+            var origin = context instanceof BslContextDefMethod method ? method.getSourceUri() : EcoreUtil.getURI(context);
+            String trace = phase + " context=" + origin + " documented=" //$NON-NLS-1$ //$NON-NLS-2$
+                + documented.stream().map(Property::getName).toList();
+            try
+            {
+                var elementTypes = collection.getCollectionElementTypes();
+                if (elementTypes == null || elementTypes.allTypes().size() != 1
+                    || !(EcoreUtil.resolve(elementTypes.allTypes().get(0), context) instanceof Type element)
+                    || element.eIsProxy() || !"FormDataCollectionItem".equals(element.getName()) //$NON-NLS-1$
+                    || element.getContextDef() == null)
+                {
+                    Global.tempLog("form-collection-comment", trace + " element unavailable"); //$NON-NLS-1$ //$NON-NLS-2$
+                    return null;
+                }
+                List<Property> missing = missingDocumentedFields(documented, element);
+                if (missing.isEmpty())
+                {
+                    Global.tempLog("form-collection-comment", trace + " element already contains documented fields"); //$NON-NLS-1$ //$NON-NLS-2$
+                    return null;
+                }
+
+                Type elementCopy = EcoreUtil2.cloneWithProxies(element);
+                for (Property property : missing)
+                    elementCopy.getContextDef().getProperties().add(EcoreUtil2.cloneWithProxies(property));
+                elementCopy.eAdapters().add(new DocumentedCollectionElement());
+                var elements = McoreFactory.eINSTANCE.createTypeContainerDef();
+                elements.getTypes().add(elementCopy);
+                Global.tempLog("form-collection-comment", trace + " element=" + elementCopy.getName() //$NON-NLS-1$ //$NON-NLS-2$
+                    + " added=" + missing.stream().map(Property::getName).toList()); //$NON-NLS-1$
+                return elements;
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                Global.tempLogException("form-collection-comment", trace, failure); //$NON-NLS-1$
+                return null;
+            }
         }
 
         static void convertFormProperties(Collection<?> types, EObject context)

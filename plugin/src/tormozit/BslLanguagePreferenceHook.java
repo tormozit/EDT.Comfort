@@ -13,9 +13,17 @@ import org.eclipse.ui.IStartup;
 /** Подсказки страницы «Встроенный язык» (BslLanguageRootPreferencePage из bsl.ui). */
 public final class BslLanguagePreferenceHook implements IStartup
 {
-    private static final String PAGE_CLASS =
+    private static final String WORKSPACE_PAGE_CLASS =
         "com._1c.g5.v8.dt.internal.bsl.ui.preferences.BslLanguageRootPreferencePage"; //$NON-NLS-1$
+    private static final String PROJECT_PAGE_CLASS =
+        "com._1c.g5.v8.dt.bsl.ui.editor.BslLanguageRootPreferencePage"; //$NON-NLS-1$
     private static final String WIRED = "tormozit.bslLanguagePreferencesWired"; //$NON-NLS-1$
+    private static final String REPLACE_TYPES_LABEL = "Перезаписывать типы документирующим комментарием";
+    private static final String REPLACE_TYPES_LABEL_EN = "Replace types by documentation comment"; //$NON-NLS-1$
+    private static final String REPLACE_TYPES_TOOLTIP =
+        "При включённом флажке тип из комментария в конце строки присваивания заменяет тип, "
+        + "рассчитанный по коду. При выключенном флажке учитываются оба типа.\n"
+        + "Знак % в комментарии явно задаёт замещение, а знак ^ — объединение типов.";
     private static final String CONTENT_TYPES_LABEL = "Включить расчет типов контента для строковых литералов";
     private static final String CONTENT_TYPES_LABEL_EN = "Enable computing of content types of string literal"; //$NON-NLS-1$
     private static final String CONTENT_TYPES_TOOLTIP =
@@ -67,25 +75,30 @@ public final class BslLanguagePreferenceHook implements IStartup
             if (shell.isDisposed())
                 return;
             Object selected = dialog.getSelectedPage();
-            if (selected instanceof IPreferencePage page && PAGE_CLASS.equals(page.getClass().getName())
-                && page.getControl() instanceof Composite control && !control.isDisposed())
-                patchButtons(control);
+            if (!(selected instanceof IPreferencePage page)
+                || !(page.getControl() instanceof Composite control) || control.isDisposed())
+                return;
+            String pageClass = page.getClass().getName();
+            if (WORKSPACE_PAGE_CLASS.equals(pageClass))
+                patchButtons(control, CONTENT_TYPES_LABEL, CONTENT_TYPES_LABEL_EN, CONTENT_TYPES_TOOLTIP);
+            else if (PROJECT_PAGE_CLASS.equals(pageClass))
+                patchButtons(control, REPLACE_TYPES_LABEL, REPLACE_TYPES_LABEL_EN, REPLACE_TYPES_TOOLTIP);
         });
     }
 
-    private static void patchButtons(Composite parent)
+    private static void patchButtons(Composite parent, String labelRu, String labelEn, String tooltip)
     {
         for (Control child : parent.getChildren())
         {
             if (child instanceof Button button && (button.getStyle() & SWT.CHECK) != 0)
             {
                 String label = button.getText().replace("&", ""); //$NON-NLS-1$ //$NON-NLS-2$
-                if (CONTENT_TYPES_LABEL.equals(label) || CONTENT_TYPES_LABEL_EN.equals(label))
+                if (labelRu.equals(label) || labelEn.equals(label))
                     button.setToolTipText(TooltipText.wrap(button,
-                        CONTENT_TYPES_TOOLTIP + Global.pluginSignForTooltip()));
+                        tooltip + Global.pluginSignForTooltip()));
             }
             if (child instanceof Composite composite)
-                patchButtons(composite);
+                patchButtons(composite, labelRu, labelEn, tooltip);
         }
     }
 }

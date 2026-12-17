@@ -142,7 +142,7 @@ import com.e1c.g5.dt.core.api.platform.BmOperationContext;
  * вызову {@code Вставить("Бобр", Значение)} свойство {@code Бобр} с типами второго параметра.
  * Без второго параметра свойство создаётся с <b>пустым</b> списком типов — имя в списке есть,
  * типа нет. Мы дописываем типы из бокового комментария: не вместо вычисленных, а вместе с
- * ними (флажок проекта «Объединять документирующий тип», issue 509).
+ * ними (флажок проекта «Дополнять документирующий тип функции», issue 509).
  * <p>
  * <b>Почему подменяется экземпляр, а не класс.</b> Замер 13.09.2026: {@code BslTreeTypeSystem},
  * {@code TypesComputer}, {@code DynamicFeatureAccessComputer} — всё, что инжектор BSL создаёт
@@ -4159,7 +4159,7 @@ public final class BslStructureInsertCommentTypes
      * EDT сужает так только переменную ({@code CreatorTreeState.createTypesByPredicates}: тип из
      * {@code typeScope} по имени, разделённому точками); для {@code А.Б} внутри ветки берём тот же тип вместо
      * вычисленных. Присваивание пути, его начала или корневой переменной в ветке до обращения сужение отменяет.
-     * Сужение следует из условия BSL и действует при любом значении настройки «Объединять документирующий тип».
+     * Сужение следует из условия BSL и действует при любом значении настройки «Дополнять документирующий тип функции».
      * <p>Несколько проверок одного пути через «Или» дают объединение этих типов (#1157). Проверка другого пути
      * в той же скобке на всю ветку не переносится. «И» оставляет только типы, общие для обеих частей;
      * {@code <>} исключает тип. В самом условии это уже действует на правый операнд: после
@@ -6435,14 +6435,14 @@ public final class BslStructureInsertCommentTypes
             if (inferred.isEmpty() && call.getMethodAccess() instanceof DynamicFeatureAccess access)
             {
                 owners = expression(access.getSource(), environments, null);
-                List<TypeItem> unloaded = BslInvocationTypeRules.interactiveTabularUnload(call, access, owners);
+                List<TypeItem> unloaded = BslInvocationTypeRules.interactiveUnload(call, access, owners);
                 if (unloaded != null)
                     return unloaded;
                 add(inferred, members(owners, access.getName(), call, true, environments));
             }
             List<TypeItem> nativeResult = nativeTypes(call, environments, provided);
-            // Берём допустимые колонки из вычислителя выгрузки, сохраняя полноту найденного списка.
-            if (nativeResult.stream().anyMatch(BslInvocationTypeRules::hasCompleteUnloadColumns))
+            // Сохраняем состав выгрузки и его полноту без слияния с общим типом из сигнатуры.
+            if (nativeResult.stream().anyMatch(BslInvocationTypeRules::isComputedUnload))
                 return nativeResult;
             // Сигнатура ПолучитьМакет — «ТабличныйДокумент | ТекстовыйДокумент».
             // Вычислитель уже оставил тип конкретного макета; слияние вернуло бы пару.

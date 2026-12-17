@@ -109,7 +109,7 @@ import com._1c.g5.v8.dt.platform.version.Version;
  * <p>Расхождения с ИР — только там, где в EDT иначе нельзя: ИР получает типы реквизитов пустым запросом к базе
  * и макеты — вызовом на сервере, здесь они берутся из модели метаданных проекта.
  *
- * <p>Правила вызовов действуют независимо от флажка проекта «Объединять документирующий тип».
+ * <p>Правила вызовов действуют независимо от флажка проекта «Дополнять документирующий тип функции».
  */
 public class BslInvocationTypeRules
     implements IInvocationTypesComputerExtension
@@ -253,7 +253,7 @@ public class BslInvocationTypeRules
     /**
      * EDT bsl 28.0.1.v202605050943: UnloadRecordSetInvocationTypesComputer.getTypes возвращает
      * таблицу по первому найденному методу коллекции, игнорируя список колонок. Уточняем результат
-     * для наборов записей и табличных частей: вычислитель общий для TypesComputer и CreatorTreeState.
+     * для наборов записей, табличных частей и коллекций данных формы. Вычислитель общий для TypesComputer и CreatorTreeState.
      * Остальные правила видят уже исправленный ответ через computedByOthers и не добавляют второй тип.
      */
     static void installTabularUnload()
@@ -261,71 +261,125 @@ public class BslInvocationTypeRules
         TabularUnload.install();
     }
 
-    /**
-     * Колонки выгрузки из произведённого типа записи или строки. null означает неподдерживаемый
-     * вид получателя, пустой список — что колонки пока неизвестны.
-     */
-    static List<Property> unloadSourceColumns(Type receiver)
+    /** Известные колонки и подтверждение, что ими исчерпывается состав. */
+    record UnloadColumns(List<Property> columns, boolean complete)
     {
-        if (receiver == null || !(receiver.eContainer() instanceof MdType objectType))
+    }
+
+    /** Произведённый тип строки или записи задаёт состав конкретного объекта метаданных. */
+    private static Type unloadMetadataRow(Type receiver)
+    {
+        if (!(receiver.eContainer() instanceof MdType objectType))
             return null;
         EObject produced = objectType.eContainer();
-        Type row;
         if (produced instanceof TabularSectionTypes section && section.getObjectType() == objectType)
-            row = section.getRowType() != null ? section.getRowType().getType() : null;
-        else if (objectType instanceof MdRecordSetType)
+            return section.getRowType() != null ? section.getRowType().getType() : null;
+        if (objectType instanceof MdRecordSetType)
         {
             var feature = produced != null ? produced.eClass().getEStructuralFeature("recordType") : null; //$NON-NLS-1$
-            row = feature != null && produced.eGet(feature) instanceof MdRecordType record ? record.getType() : null;
+            return feature != null && produced.eGet(feature) instanceof MdRecordType record ? record.getType() : null;
         }
-        else
-            return null;
-        if (row == null || row.eIsProxy() || row.getContextDef() == null)
-            return List.of();
-        return row.getContextDef().getProperties().stream().filter(property -> !property.isDependsOnMetadata())
-            .toList();
+        return null;
     }
 
-    static boolean hasCompleteUnloadColumns(TypeItem type)
+    static boolean isComputedUnload(TypeItem type)
     {
-        return type.eAdapters().stream().anyMatch(CompleteUnloadColumns.class::isInstance);
+        return type.eAdapters().stream().anyMatch(UnloadComposition.class::isInstance);
     }
 
-    /** Полный состав колонок всех табличных частей, которые может вернуть выражение. */
-    static List<Property> tabularUnloadColumns(List<TypeItem> receivers, EObject context)
+    static boolean hasIncompleteUnloadColumns(Type type)
+    {
+        return type != null && type.eAdapters().stream()
+            .anyMatch(adapter -> adapter instanceof UnloadComposition composition && !composition.complete);
+    }
+
+    /** Колонки всех возможных получателей. Свойства платформенной строки сами по себе не доказывают полноту. */
+    static UnloadColumns unloadSourceColumns(List<TypeItem> receivers, EObject context)
     {
         List<Property> available = new ArrayList<>();
+        boolean recognized = false;
+        boolean complete = true;
         for (TypeItem item : receivers)
         {
             TypeItem receiver = Call.resolveItem(item, context);
-            // Неопределено не может выполнить Выгрузить и не добавляет колонок результата.
             if ("Undefined".equals(Call.typeName(receiver))) //$NON-NLS-1$
                 continue;
-            if (!(receiver instanceof Type type) || !Call.isTabularSection(type))
-                return null;
-            List<Property> columns = unloadSourceColumns(type);
-            if (columns == null || columns.isEmpty())
-                return null;
-            Call.mergeTabularColumns(available, columns);
+            if (!(receiver instanceof Type type) || !isUnloadCollection(type))
+            {
+                complete = false;
+                continue;
+            }
+            recognized = true;
+            Type row = unloadMetadataRow(type);
+            if (row != null && !row.eIsProxy() && row.getContextDef() != null && !row.getContextDef().getProperties().isEmpty())
+            {
+                List<Property> properties = row.getContextDef().getProperties();
+                complete &= properties.stream().noneMatch(Property::isDependsOnMetadata);
+                Call.mergeTabularColumns(available, Call.concreteColumns(properties));
+                continue;
+            }
+            boolean documented = false;
+            var container = type.getCollectionElementTypes();
+            if (container != null)
+            {
+                List<TypeItem> elements = container.allTypes();
+                for (TypeItem element : elements)
+                    if (Call.resolveItem(element, context) instanceof Type elementType && !elementType.eIsProxy()
+                        && elementType.getContextDef() != null)
+                    {
+                        Call.mergeTabularColumns(available,
+                            Call.concreteColumns(elementType.getContextDef().allProperties()));
+                        documented = elements.size() == 1
+                            && BslDocCommentTypeMerge.hasDocumentedCollectionColumns(type, elementType);
+                    }
+            }
+            complete &= documented;
         }
-        return available.isEmpty() ? null : available;
+        return recognized ? new UnloadColumns(available, complete) : null;
     }
 
-    private static boolean isUnloadMethod(DynamicFeatureAccess access)
+    private static boolean isUnloadCollection(Type type)
     {
-        return "Выгрузить".equalsIgnoreCase(access.getName()) || "Unload".equalsIgnoreCase(access.getName()); //$NON-NLS-1$ //$NON-NLS-2$
+        String name = Call.typeName(type);
+        String category = McoreUtil.getTypeCategory(type);
+        return Call.isTabularSection(type) || type.eContainer() instanceof MdRecordSetType
+            || category != null && category.endsWith("RecordSet") //$NON-NLS-1$
+            || "FormDataCollection".equals(name) || "FormDataStructureAndCollection".equals(name); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
-    static List<TypeItem> interactiveTabularUnload(Invocation invocation, DynamicFeatureAccess access,
+    private static int unloadColumnArgument(String name)
+    {
+        if ("Выгрузить".equalsIgnoreCase(name) || "Unload".equalsIgnoreCase(name)) //$NON-NLS-1$ //$NON-NLS-2$
+            return 1;
+        if ("ВыгрузитьКолонки".equalsIgnoreCase(name) || "UnloadColumns".equalsIgnoreCase(name)) //$NON-NLS-1$ //$NON-NLS-2$
+            return 0;
+        return -1;
+    }
+
+    static UnloadColumns unloadColumns(Invocation invocation, DynamicFeatureAccess access, List<TypeItem> receivers)
+    {
+        int argument = unloadColumnArgument(access.getName());
+        return argument < 0 ? null : new Call(invocation, access).unloadColumns(receivers, argument);
+    }
+
+    static List<TypeItem> interactiveUnload(Invocation invocation, DynamicFeatureAccess access,
         List<TypeItem> receivers)
     {
-        if (!isUnloadMethod(access) || Call.tabularSections(receivers).isEmpty())
+        int argument = unloadColumnArgument(access.getName());
+        if (argument < 0 || receivers.isEmpty())
             return null;
-        return new Call(invocation, access).tabularSectionUnload(receivers, "interactive"); //$NON-NLS-1$
+        Call call = new Call(invocation, access);
+        return call.collectionUnload(receivers, argument);
     }
 
-    private static final class CompleteUnloadColumns extends AdapterImpl
+    private static final class UnloadComposition extends AdapterImpl
     {
+        private final boolean complete;
+
+        private UnloadComposition(boolean complete)
+        {
+            this.complete = complete;
+        }
     }
 
     private static final class TabularUnload implements ClassFileTransformer
@@ -356,7 +410,9 @@ public class BslInvocationTypeRules
             Invocation invocation = (Invocation)args[1];
             if (!(invocation.getMethodAccess() instanceof DynamicFeatureAccess access))
                 return args[0];
-            boolean extended = BslDocCommentComputedTypes.isExtendedTypesEnabled(invocation);
+            int argument = unloadColumnArgument(access.getName());
+            if (argument < 0)
+                return args[0];
             Set<Invocation> active = computing.get();
             if (!active.add(invocation))
                 return args[0];
@@ -364,27 +420,10 @@ public class BslInvocationTypeRules
             {
                 Call call = new Call(invocation, access);
                 List<TypeItem> receivers = call.receiverTypes();
-                List<TypeItem> recordResult = call.recordSetUnload(receivers);
-                if (recordResult != null)
-                    return recordResult;
-                List<TypeItem> sections = Call.tabularSections(receivers);
-                for (TypeItem section : call.assignedTabularSections())
-                    Call.addDistinct(sections, section);
-                if (sections.isEmpty())
-                {
-                    if (isUnloadMethod(access))
-                        Global.tempLog("tabular-unload", "native module=" + call.resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                            + " offset=" + Call.offsetOf(invocation) + " extended=" + extended //$NON-NLS-1$ //$NON-NLS-2$
-                            + " receivers=" + receivers.stream().map(Call::typeName).toList() //$NON-NLS-1$
-                            + " no tabular sections"); //$NON-NLS-1$
-                    return args[0];
-                }
                 List<TypeItem> sources = new ArrayList<>(receivers);
-                for (TypeItem section : sections)
+                for (TypeItem section : call.assignedTabularSections())
                     Call.addDistinct(sources, section);
-                List<TypeItem> result = call.tabularSectionUnload(sources, "native extended=" + extended); //$NON-NLS-1$
-                if (result == null)
-                    result = call.copyColumns();
+                List<TypeItem> result = call.collectionUnload(sources, argument);
                 return result == null ? args[0] : result;
             }
             catch (java.util.concurrent.CancellationException | org.eclipse.core.runtime.OperationCanceledException canceled)
@@ -393,7 +432,7 @@ public class BslInvocationTypeRules
             }
             catch (RuntimeException | LinkageError failure)
             {
-                Global.tempLogException("tabular-unload", "native offset=" + Call.offsetOf(invocation), failure); //$NON-NLS-1$ //$NON-NLS-2$
+                Global.tempLogException("row-column-completeness", "unload offset=" + Call.offsetOf(invocation), failure); //$NON-NLS-1$ //$NON-NLS-2$
                 return args[0];
             }
             finally
@@ -1129,16 +1168,17 @@ public class BslInvocationTypeRules
             List<Property> all = concreteColumns(allRowProperties(receiverRows()));
             if (all.isEmpty() && names.isBlank())
                 return null;
-            List<Property> columns = names.isBlank() ? all : columnsByNames(all, names);
+            List<Property> columns = names.isBlank() ? all : columnsByNames(all, names, false);
             Type table = columns != null ? valueTableType(columns) : null;
             return table == null ? null : List.of(table);
         }
 
         /**
          * Имена из параметра. Колонки нет в известном составе: если в типе колонок нет вообще
-         * и таблица не собрана конструктором, имя принимается. Иначе — как отсутствующая колонка.
+         * и таблица не собрана конструктором, имя принимается. Для явной выгрузки коллекции формы
+         * имена берутся из параметра, даже если исходный тип содержит лишь часть её реквизитов.
          */
-        private List<Property> columnsByNames(List<Property> all, String names)
+        private List<Property> columnsByNames(List<Property> all, String names, boolean allowMissing)
         {
             List<Property> selected = new ArrayList<>();
             boolean missing = false;
@@ -1160,7 +1200,7 @@ public class BslInvocationTypeRules
                 else
                     selected.add(column);
             }
-            if (!missing)
+            if (!missing || allowMissing)
                 return selected;
             Expression source = access instanceof DynamicFeatureAccess dynamic ? dynamic.getSource() : null;
             // Известные колонки или пустой конструктор: чужое имя не выдумываем.
@@ -1179,86 +1219,47 @@ public class BslInvocationTypeRules
             return result;
         }
 
-        /** Список допустимых колонок целиком известен для конкретного набора записей. */
-        List<TypeItem> recordSetUnload(List<TypeItem> receivers)
+        UnloadColumns unloadColumns(List<TypeItem> receivers, int argumentIndex)
         {
-            Type owner = null;
-            for (TypeItem item : receivers)
-                if (resolve(item) instanceof Type type && type.eContainer() instanceof MdRecordSetType)
-                {
-                    owner = type;
-                    break;
-                }
-            if (owner == null)
+            UnloadColumns source = unloadSourceColumns(receivers, invocation);
+            if (source == null)
                 return null;
-            String ownerName = typeName(owner);
-            boolean singleSet = receivers.stream().allMatch(item -> ownerName.equals(typeName(resolve(item))));
-            List<Property> available = unloadSourceColumns(owner);
-            if (!singleSet || available == null || available.isEmpty())
-                return null;
-            String names = unloadColumnNames();
-            List<Property> selected = names == null ? null : selectColumns(available, names);
-            return completeUnload(selected != null && !selected.isEmpty() ? selected : available);
-        }
-
-        List<TypeItem> tabularSectionUnload(List<TypeItem> receivers, String mode)
-        {
-            List<Property> available = tabularUnloadColumns(receivers, invocation);
-            String names = unloadColumnNames();
-            List<Property> selected = available;
-            if (available != null && names != null && !names.isBlank())
+            Expression argument = param(argumentIndex);
+            String names = argument == null || text(argument).isEmpty() ? "" : stringValue(argument); //$NON-NLS-1$
+            UnloadColumns result = source;
+            if (names == null)
+                result = new UnloadColumns(source.columns(), false);
+            else if (!names.isBlank())
             {
-                selected = new ArrayList<>();
-                for (String part : names.split(",")) //$NON-NLS-1$
-                {
-                    Property column = byName(available, part.trim());
-                    if (column != null && !selected.contains(column))
-                        selected.add(column);
-                }
+                List<Property> selected = columnsByNames(source.columns(), names, !source.complete());
+                result = selected == null || selected.isEmpty()
+                    ? new UnloadColumns(List.of(), false) : new UnloadColumns(selected, true);
             }
-            List<TypeItem> result = selected == null ? null : completeUnload(selected);
-            Global.tempLog("tabular-unload", mode + " module=" + resource.getURI() + " offset=" + offsetOf(invocation) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " receivers=" + receivers.stream().map(Call::typeName).toList() + " requested=" + names //$NON-NLS-1$ //$NON-NLS-2$
-                + " available=" + (available == null ? null : available.stream().map(Property::getNameRu).toList()) //$NON-NLS-1$
-                + " selected=" + (selected == null ? null : selected.stream().map(Property::getNameRu).toList()) //$NON-NLS-1$
-                + " computed=" + (result != null)); //$NON-NLS-1$
+            Global.tempLog("row-column-completeness", "unload module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
+                + " offset=" + offsetOf(invocation) + " method=" + name + " receiver=" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + receivers.stream().map(Call::typeName).toList() + " requested=" + names //$NON-NLS-1$
+                + " available=" + source.columns().stream().map(Property::getNameRu).toList() //$NON-NLS-1$
+                + " sourceComplete=" + source.complete() + " columns=" + result.columns().stream().map(Property::getNameRu).toList() //$NON-NLS-1$ //$NON-NLS-2$
+                + " complete=" + result.complete()); //$NON-NLS-1$
             return result;
         }
 
-        private String unloadColumnNames()
+        List<TypeItem> collectionUnload(List<TypeItem> receivers, int argumentIndex)
         {
-            Expression argument = param(1);
-            return argument == null ? "" : stringValue(argument); //$NON-NLS-1$
-        }
-
-        private List<TypeItem> completeUnload(List<Property> columnsForResult)
-        {
+            UnloadColumns result = unloadColumns(receivers, argumentIndex);
+            if (result == null)
+                return null;
+            List<Property> columnsForResult = new ArrayList<>();
+            mergeColumnNames(columnsForResult, result.columns());
             Type table = valueTableType(columnsForResult);
-            if (table != null)
-            {
-                Type row = (Type)table.getCollectionElementTypes().allTypes().get(0);
-                Type columns = (Type)ValueTableDynamicContextDefProvider.getColumnCollectionType(table)
-                    .allTypes().get(0);
-                row.getContextDef().getProperties().removeIf(Property::isDependsOnMetadata);
-                columns.getContextDef().getProperties().removeIf(Property::isDependsOnMetadata);
-                table.eAdapters().add(new CompleteUnloadColumns());
-            }
-            return table == null ? null : List.of(table);
-        }
-
-        private static List<Property> selectColumns(List<Property> all, String names)
-        {
-            if (names.isBlank())
-                return all;
-            List<Property> selected = new ArrayList<>();
-            for (String part : names.split(",")) //$NON-NLS-1$
-            {
-                Property column = byName(all, part.trim());
-                if (column == null)
-                    return null;
-                selected.add(column);
-            }
-            return selected;
+            if (table == null)
+                return null;
+            TypeItem row = table.getCollectionElementTypes().allTypes().get(0);
+            TypeItem columns = ValueTableDynamicContextDefProvider.getColumnCollectionType(table).allTypes().get(0);
+            table.eAdapters().add(new UnloadComposition(result.complete()));
+            row.eAdapters().add(new UnloadComposition(result.complete()));
+            columns.eAdapters().add(new UnloadComposition(result.complete()));
+            return List.of(table);
         }
 
         /** {@code ВычислитьТаблицаЗначенийВыгрузитьКолонку}: массив значений колонки (имя или номер). */

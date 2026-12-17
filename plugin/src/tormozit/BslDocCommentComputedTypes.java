@@ -139,7 +139,7 @@ import com._1c.g5.v8.dt.mcore.util.McoreUtil;
  */
 public final class BslDocCommentComputedTypes
 {
-    /** Флажок проекта: «Объединять документирующий тип». */
+    /** Флажок проекта: «Дополнять документирующий тип функции». */
     public static final String PREF_EXTENDED_TYPE_COMPUTATION =
         "comfort.bsl.extendedTypeComputation"; //$NON-NLS-1$
 
@@ -726,7 +726,7 @@ public final class BslDocCommentComputedTypes
 
     // === Настройка проекта ===
 
-    /** Флажок «Объединять документирующий тип» для проекта. */
+    /** Флажок «Дополнять документирующий тип функции» для проекта. */
     public static boolean isExtendedTypesEnabled(IProject project)
     {
         if (project == null || !project.isAccessible())
@@ -761,12 +761,7 @@ public final class BslDocCommentComputedTypes
         }
     }
 
-    /**
-     * Записывает флажок проекта и форсирует штатный флажок EDT «Перезаписывать типы
-     * документирующим комментарием» во включённое состояние: он читается только для бокового
-     * комментария у присваивания, и включённый даёт там «заменять», как требует постановка.
-     * При выключении нашего флажка штатный не трогаем — его значение принадлежит пользователю.
-     */
+    /** Сохраняет настройку объединения типов Комфорта для проекта. */
     public static boolean setExtendedTypesEnabled(IProject project, boolean enabled)
     {
         if (project == null || !project.isAccessible())
@@ -777,12 +772,6 @@ public final class BslDocCommentComputedTypes
             own.putBoolean(PREF_EXTENDED_TYPE_COMPUTATION, enabled);
             own.flush();
             extendedTypesCache.put(project.getName(), Boolean.valueOf(enabled));
-            if (enabled)
-            {
-                IEclipsePreferences edt = new ProjectScope(project).getNode(EDT_BSL_NODE);
-                edt.putBoolean(EDT_REPLACE_KEY, true);
-                edt.flush();
-            }
             return true;
         }
         catch (Throwable t)

@@ -318,7 +318,6 @@
     <startup class="tormozit.CheckDevelopmentPageHook"/>
     <startup class="tormozit.DecoratorsPageHook"/>
     <startup class="tormozit.SuppressionSettingsDialogHook"/>
-    <startup class="tormozit.BslLanguageRootPageHook"/>
     <startup class="tormozit.MassiveChecksExemptionHook"/>
     <startup class="tormozit.SchemaPropertiesTabSyncHook"/>
     <startup class="tormozit.GcPressureToastHook"/>

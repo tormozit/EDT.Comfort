@@ -45,7 +45,7 @@ final class BslTypesComputerHook
 {
     private static final String TARGET = "com._1c.g5.v8.dt.bsl.resource.TypesComputer"; //$NON-NLS-1$
     private static final String CALLBACK = "tormozit.expression.plusTypes"; //$NON-NLS-1$
-    /** Схлопывает таблицы одного свойства. Список, возвращённый {@code _compute(Method)}, не подменяется. */
+    /** Подготавливает типы, прочитанные из экспортного индекса. */
     private static final String EXPORT_CALLBACK = "tormozit.export.methodTypes"; //$NON-NLS-1$
     private static final String DESCRIPTOR =
         "(Lcom/_1c/g5/v8/dt/bsl/model/BinaryExpression;Lcom/_1c/g5/v8/dt/mcore/util/Environments;)Ljava/util/List;"; //$NON-NLS-1$
@@ -62,7 +62,7 @@ final class BslTypesComputerHook
             return;
         BslInvocationTypeRules.installTabularUnload();
         System.getProperties().put(CALLBACK, (Function<Object[], Object>) BslTypesComputerHook::afterBinaryTypes);
-        System.getProperties().put(EXPORT_CALLBACK, (Function<Object[], Object>) BslTypesComputerHook::mergeExportTables);
+        System.getProperties().put(EXPORT_CALLBACK, (Function<Object[], Object>) BslTypesComputerHook::afterExportMethodTypes);
         if (Boolean.TRUE.equals(System.getProperties().get("tormozit.typeComputation.early"))) //$NON-NLS-1$
         {
             return;
@@ -73,10 +73,9 @@ final class BslTypesComputerHook
     }
 
     /**
-     * Состав таблиц значений в возврате экспортного метода. Несколько таблиц одного свойства
-     * схлопываются в одну: колонки складываются.
+     * Восстанавливает состав элементов коллекций данных формы и объединяет колонки таблиц одного свойства.
      */
-    private static Object mergeExportTables(Object[] args)
+    private static Object afterExportMethodTypes(Object[] args)
     {
         if (!(args[0] instanceof List<?> indexed) || !(args[1] instanceof BslContextDefMethod exported)
             || Boolean.TRUE.equals(EXPORT_REENTRY.get()))
@@ -84,7 +83,7 @@ final class BslTypesComputerHook
         EXPORT_REENTRY.set(Boolean.TRUE);
         try
         {
-            mergeSiblingValueTables(indexed, exported);
+            refineExportedTypes(indexed, exported);
             return args[0];
         }
         catch (RuntimeException ignored)
@@ -101,7 +100,7 @@ final class BslTypesComputerHook
      * Таблицы значений одного свойства (и одноимённые свойства альтернативных структур) становятся одной.
      * Живую модель с ресурсом не меняет.
      */
-    private static void mergeSiblingValueTables(Iterable<?> types, EObject context)
+    private static void refineExportedTypes(Iterable<?> types, EObject context)
     {
         mergeLevel(types, context, Collections.newSetFromMap(new IdentityHashMap<>()), 0);
     }
@@ -122,6 +121,7 @@ final class BslTypesComputerHook
                     mergeLevel(property.getTypes(), context, seen, depth + 1);
                 continue;
             }
+            BslDocCommentTypeMerge.restoreExportedCollectionElements(type, context);
             owned.add(type);
         }
         Map<String, List<Property>> sameName = new LinkedHashMap<>();

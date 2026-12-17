@@ -150,6 +150,7 @@ early	com.e1c.v8codestyle.bsl	com.e1c.v8codestyle.bsl.check.EmptyExceptStatement
 early	com.e1c.v8codestyle.bsl	com.e1c.v8codestyle.bsl.check.NstrStringLiteralFormatCheck	tormozit.early.Activator$NstrEmptyLanguageWeaving
 early	com.e1c.v8codestyle.bsl	com.e1c.v8codestyle.bsl.check.ModuleUnusedLocalVariableCheck	tormozit.early.Activator$UnusedLocalVariableWeaving
 early	com.e1c.v8codestyle.bsl	com.e1c.v8codestyle.bsl.check.RollbackTransactionCheck	tormozit.early.Activator$RollbackTransactionWeaving
+early	com.e1c.v8codestyle.bsl	com.e1c.v8codestyle.bsl.check.UnknownFormParameterAccessCheck	tormozit.early.Activator$UnknownFormParameterAccessWeaving
 early	org.eclipse.compare	org.eclipse.compare.CompareEditorInput	tormozit.early.Activator$CompareSideOrderWeaving
 early	org.eclipse.compare	org.eclipse.compare.internal.ChangePropertyAction	tormozit.early.Activator$CompareWhitespaceWeaving
 early	org.eclipse.compare	org.eclipse.compare.internal.ComparePreferencePage	tormozit.early.Activator$CompareWhitespaceWeaving

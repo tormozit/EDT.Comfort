@@ -78,6 +78,7 @@ import com._1c.g5.v8.dt.bsl.documentation.comment.BslMultiLineCommentDocumentati
 import com._1c.g5.v8.dt.bsl.model.BslContextDef;
 import com._1c.g5.v8.dt.bsl.model.BslIndexPackage;
 import com._1c.g5.v8.dt.bsl.model.Conditional;
+import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.ModuleContextDefIndex;
 import com._1c.g5.v8.dt.bsl.model.StringLiteral;
@@ -179,6 +180,7 @@ public class Activator extends AbstractUIPlugin
         NstrMainLanguageFix.start();
         UnusedLocalVariableExclusions.start();
         RollbackTransactionFix.start();
+        UnknownFormParameterAccessFix.start();
         DocCommentLinks.start();
         UiWaitCheckDeferral.start();
         QueryNullCastFix.start();
@@ -378,6 +380,7 @@ public class Activator extends AbstractUIPlugin
         NstrMainLanguageFix.stop();
         UnusedLocalVariableExclusions.stop();
         RollbackTransactionFix.stop();
+        UnknownFormParameterAccessFix.stop();
         DocCommentLinks.stop();
         UiWaitCheckDeferral.stop();
         RightsEditDialogHook.stop();
@@ -2773,6 +2776,23 @@ public class Activator extends AbstractUIPlugin
             String name = invocation.getMethodAccess().getName();
             return "ЗафиксироватьТранзакцию".equals(name) || "CommitTransaction".equals(name) //$NON-NLS-1$ //$NON-NLS-2$
                 || "ОтменитьТранзакцию".equals(name) || "RollbackTransaction".equals(name); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+    }
+
+    /** Проверка V8 Code Style использует общий расчёт свойств получателя (#1126). */
+    private static final class UnknownFormParameterAccessFix
+    {
+        private static final String CALLBACK = "tormozit.unknownFormParameterAccess.guard"; //$NON-NLS-1$
+
+        static void start()
+        {
+            System.getProperties().put(CALLBACK, (Predicate<Object>)target ->
+                target instanceof DynamicFeatureAccess access && BslLiteralValues.reportUnknownFormParameter(access));
+        }
+
+        static void stop()
+        {
+            System.getProperties().remove(CALLBACK);
         }
     }
 

@@ -293,9 +293,12 @@ public final class CodeEditorPreferencePage extends ComfortPreferencePage
         addTypeInfoLabel(mergeInfo, "% — запретить добавление рассчитанного типа.\n" //$NON-NLS-1$
             + "^ — добавить рассчитанный тип. Например, объединение с типом Массив: ^, Массив", plain, 0, 0); //$NON-NLS-1$
 
+        String comfortPageId = "tormozit.ComfortPropertyPage"; //$NON-NLS-1$
+        String bslPageId = "com._1c.g5.v8.dt.bsl.Bsl"; //$NON-NLS-1$
         Link link = new Link(mergeInfo, SWT.WRAP);
-        link.setText("Режим по умолчанию задаёт флажок <a>«" + MERGE_DOCUMENTED_TYPE_LABEL
-            + "»</a> в свойствах активного проекта."); //$NON-NLS-1$
+        link.setText("Режим по умолчанию задают флажки <a href=\"" + comfortPageId + "\">«" //$NON-NLS-1$ //$NON-NLS-2$
+            + MERGE_DOCUMENTED_TYPE_LABEL + "»</a> и <a href=\"" + bslPageId //$NON-NLS-1$
+            + "\">«Перезаписывать типы документирующим комментарием»</a> в свойствах проекта."); //$NON-NLS-1$
         link.setLayoutData(typeInfoRow(0, 0));
         link.addListener(SWT.Selection, event -> {
             var page = Global.getActivePage();
@@ -306,7 +309,7 @@ public final class CodeEditorPreferencePage extends ComfortPreferencePage
                 return;
             }
             var dialog = PreferencesUtil.createPropertyDialogOn(
-                link.getShell(), project, "tormozit.ComfortPropertyPage", null, null); //$NON-NLS-1$
+                link.getShell(), project, event.text, null, null);
             if (dialog != null)
                 dialog.open();
         });

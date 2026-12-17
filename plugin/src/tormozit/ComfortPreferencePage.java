@@ -74,9 +74,9 @@ public class ComfortPreferencePage
         implements IWorkbenchPreferencePage, IWorkbenchPropertyPage
 {
     private IAdaptable element;
-    static final String MERGE_DOCUMENTED_TYPE_LABEL = "Объединять документирующий тип"; //$NON-NLS-1$
+    static final String MERGE_DOCUMENTED_TYPE_LABEL = "Дополнять документирующий тип функции"; //$NON-NLS-1$
 
-    /** Флажок «Объединять документирующий тип» (только страница проекта). */
+    /** Флажок «Дополнять документирующий тип функции» (только страница проекта). */
     private Button extendedTypesCheck;
 
     private Text installedVersionText;
@@ -357,16 +357,7 @@ public class ComfortPreferencePage
     }
 
     /** Режим «По проекту»: только ссылка на словарь проекта. */
-    /**
-     * Флажок «Объединять документирующий тип» (issue 509).
-     * <p>
-     * Включённый флажок форсирует штатный флажок EDT «Перезаписывать типы документирующим
-     * комментарием» (Свойства проекта → Встроенный язык). Причина этого выводится там же, на
-     * странице «Встроенный язык» ({@link BslLanguageRootPageHook}), а не здесь: пользователь
-     * видит её в тот момент, когда упирается в недоступный флажок. Здесь подпись перечисляет
-     * возможности, а подробности — по ссылке «Подробнее». Выключенный флажок не меняет в
-     * поведении EDT ничего.
-     */
+    /** Флажок «Дополнять документирующий тип функции» (issue 509). */
     private void createProjectExtendedTypesSection(Composite parent)
     {
         Composite area = new Composite(parent, SWT.NONE);
@@ -392,7 +383,7 @@ public class ComfortPreferencePage
             e -> ComfortPreferences.openChangesUrl(EXTENDED_TYPES_DOC_URL));
 
         Label hint = new Label(area, SWT.WRAP);
-        hint.setText("По умолчанию объединяет документирующий тип с рассчитанным по коду."); //$NON-NLS-1$
+        hint.setText("По умолчанию объединяет документирующий тип результата функции с ее рассчитанным по коду типом."); //$NON-NLS-1$
         GridData hintGd = new GridData(SWT.FILL, SWT.TOP, true, false);
         hintGd.widthHint = 420;
         hint.setLayoutData(hintGd);
