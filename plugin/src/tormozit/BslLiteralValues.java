@@ -2631,8 +2631,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         private Boolean copiedColumnListComplete(Invocation invocation, DynamicFeatureAccess access,
             List<TypeItem> sourceTypes)
         {
-            if (!isTableType(sourceTypes)
-                || !in(access.getName(), "Скопировать", "Copy", "СкопироватьКолонки", "CopyColumns")) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+            if (!isTableType(sourceTypes) || !isColumnCopy(access))
                 return null;
             boolean second = in(access.getName(), "Скопировать", "Copy"); //$NON-NLS-1$ //$NON-NLS-2$
             int index = second ? 1 : 0;
@@ -2646,6 +2645,32 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 .allMatch(name -> !name.isEmpty() && known.stream().anyMatch(property ->
                     name.equalsIgnoreCase(property.getName()) || name.equalsIgnoreCase(property.getNameRu())));
             return complete;
+        }
+
+        private boolean isColumnCopy(DynamicFeatureAccess access)
+        {
+            return in(access.getName(), "Скопировать", "Copy", "СкопироватьКолонки", "CopyColumns"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+        }
+
+        /** Загрузка сохраняет колонки исходной таблицы, состав которых может быть неизвестен анализатору. */
+        private boolean loadsExternalColumns(Invocation invocation)
+        {
+            FeatureAccess access = invocation.getMethodAccess();
+            if (access == null)
+                return false;
+            String name = access.getName();
+            boolean global = access instanceof StaticFeatureAccess && in(name,
+                "ПолучитьИзВременногоХранилища", "GetFromTempStorage", "ЗначениеИзСтрокиВнутр", "ValueFromStringInternal", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+                "ЗначениеИзФайла", "ValueFromFile", "ПрочитатьЗначениеJSON", "ReadJSONValue", "XMLЗначение", "XMLValue"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$ //$NON-NLS-5$ //$NON-NLS-6$
+            boolean storage = access instanceof DynamicFeatureAccess && invocation.getParams().isEmpty()
+                && in(name, "Получить", "Get"); //$NON-NLS-1$ //$NON-NLS-2$
+            boolean xml = access instanceof DynamicFeatureAccess && in(name, "ПрочитатьXML", "ReadXML"); //$NON-NLS-1$ //$NON-NLS-2$
+            if (!global && !storage && !xml)
+                return false;
+            CallTarget target = resolvedCallTarget(invocation);
+            return target.feature() instanceof com._1c.g5.v8.dt.mcore.Method
+                && (global || storage && "ValueStorage".equals(target.ownerName()) //$NON-NLS-1$
+                    || xml && "XDTOSerializer".equals(target.ownerName())); //$NON-NLS-1$
         }
 
         /**
@@ -2760,6 +2785,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 return hasUnknownMemberAdd(scopeOf(expression), text(expression), columns, procedureDepth, depth);
             if (expression instanceof Invocation invocation)
             {
+                if (columns && loadsExternalColumns(invocation))
+                    return true;
                 if (returnsUnknownAdd(invocation, columns, procedureDepth, depth))
                     return true;
                 // Неполнота сохраняется и у одиночной строки, и у массива строк (НайтиСтроки).
@@ -2772,6 +2799,11 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     Boolean copiedColumnsComplete = copiedColumnListComplete(invocation, access, sourceTypes);
                     if (copiedColumnsComplete != null)
                         return !copiedColumnsComplete;
+                    // При копировании без явного списка неполнота приходит от источника. У результата загрузки
+                    // тип получателя может быть «Произвольный», а тип самой копии задан комментарием переменной.
+                    if (isColumnCopy(access) && (isTableType(sourceTypes) || resolvedCallTarget(invocation) == NO_CALL_TARGET)
+                        && expressionHasUnknownMembers(access.getSource(), true, procedureDepth, depth + 1))
+                        return true;
                     if (isTableType(sourceTypes))
                     {
                         List<TypeItem> resultTypes = typesOf(invocation);

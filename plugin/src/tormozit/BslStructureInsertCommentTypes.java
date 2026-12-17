@@ -4924,7 +4924,8 @@ public final class BslStructureInsertCommentTypes
 
         private record CallIndexKey(Module module) {}
         private record ReturnIndexKey(Method method) {}
-        private record ColumnChange(EObject source, String name, String oldName, boolean keepOriginal) {}
+        private record ColumnChange(EObject source, String name, String oldName, boolean keepOriginal,
+            boolean replaceExisting) {}
 
         /**
          * Вызовы модуля по имени метода, без учёта регистра, в порядке текста. Без индекса каждый
@@ -5006,8 +5007,11 @@ public final class BslStructureInsertCommentTypes
                 if (call != null)
                 {
                     String name = insertedKey(call);
-                    if (name != null && released != null && released.remove(name))
-                        changes.add(new ColumnChange(call, name, null, keepOriginal));
+                    boolean replaceExisting = name != null && released != null && released.remove(name);
+                    // При неизвестном исходном составе EDT может не отразить добавление в типе таблицы.
+                    // Если колонка уже есть в типе, сохраняем её данные, кроме повторного добавления после переименования.
+                    if (name != null && IDENTIFIER.matcher(name).matches() && !changes.isEmpty())
+                        changes.add(new ColumnChange(call, name, null, keepOriginal, replaceExisting));
                     continue;
                 }
                 String name = stringValue(statement.getRight(), plan, environments);
@@ -5019,7 +5023,7 @@ public final class BslStructureInsertCommentTypes
                     released.add(oldName);
                     released.remove(name);
                 }
-                changes.add(new ColumnChange(statement.getRight(), name, oldName, keepOriginal));
+                changes.add(new ColumnChange(statement.getRight(), name, oldName, keepOriginal, false));
             }
             if (changes.isEmpty())
                 return types;
@@ -5265,12 +5269,12 @@ public final class BslStructureInsertCommentTypes
             List<TypeItem> valueTypes = addition == null ? List.of() : addedColumnTypes(addition);
             for (TypeItem row : rows.allTypes())
                 if (row instanceof Type type && !renameProperty(type, oldName, name, source, method, keepOriginal))
-                    addProperty(type, name, source, method, true, valueTypes, addition != null, keepOriginal);
+                    addProperty(type, name, source, method, true, valueTypes, change.replaceExisting(), keepOriginal);
             Collection<TypeItem> columnTypes = TypeSystemUtil.getCollectionElementTypes(columns.allTypes(), source);
             for (TypeItem column : columns.allTypes())
                 if (column instanceof Type type && !renameProperty(type, oldName, name, source, method, keepOriginal))
                     addProperty(type, name, source, method, false, columnTypes == null ? List.of() : columnTypes,
-                        addition != null, keepOriginal);
+                        change.replaceExisting(), keepOriginal);
         }
 
         /** ОписаниеТипов в повторном добавлении разбираем так же, как при первом добавлении в EDT. */
@@ -6792,8 +6796,11 @@ public final class BslStructureInsertCommentTypes
                         Environments declared = candidate instanceof com._1c.g5.v8.dt.mcore.Environmental environmental
                             ? environmental.environments() : null;
                         boolean available = declared == null || declared.containsAny(environments);
-                        if (available && result.stream().noneMatch(existing -> existing == candidate))
-                            result.add(candidate);
+                        EObject member = available && candidate instanceof Property property
+                            ? DynamicFeatureAccessComputerHook.currentRowProperty(property, type, context.eResource())
+                            : candidate;
+                        if (available && result.stream().noneMatch(existing -> existing == member))
+                            result.add(member);
                     }
                 }
             }

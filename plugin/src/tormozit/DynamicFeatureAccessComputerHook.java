@@ -1237,10 +1237,15 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         }
     }
 
+    /** Интерактивный расчёт читает свойства напрямую из ContextDef. */
+    static Property currentRowProperty(Property property, Type owner, Resource resource)
+    {
+        return CurrentRowDefinition.specialize(property, owner, resource);
+    }
+
     /** Тип текущей строки из готового контекста получателя для анализатора и предложений EDT. */
     private static final class CurrentRowDefinition
     {
-        private static final String LOG = "form-table-current-row"; //$NON-NLS-1$
         private static final int PROPERTY_CODE = 7167;
 
         static Object members(Object result, Resource resource)
@@ -1294,58 +1299,64 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         {
             if (!(owner instanceof Type type) || !"FormTable".equals(type.getName())) //$NON-NLS-1$
                 return properties;
+            List<Object> updated = null;
+            int index = 0;
             for (Object item : properties)
             {
-                if (!(item instanceof Property property) || property.getCode() != PROPERTY_CODE
-                    || !"CurrentRow".equals(property.getName())) //$NON-NLS-1$
-                    continue;
-                try
+                if (item instanceof Property property)
                 {
-                    // У копии FormTable контейнер типов принадлежит свойству элемента формы. EDT
-                    // записывает сам элемент в source при построении контекста (как для CurrentData).
-                    EObject container = type.eContainer();
-                    Table table = container != null && container.eContainer() instanceof DerivedProperty itemProperty
-                        && itemProperty.getSource() instanceof Table source ? source : null;
-                    DynamicListExtInfo list = dynamicList(table);
-                    List<TypeItem> types = list == null ? List.of() : keyTypes(list, resource);
-                    if (types.isEmpty())
-                        types = platformType("Number", resource); //$NON-NLS-1$
-                    Global.tempLog(LOG, "receiver=" + (table == null ? "-" : table.getName()) //$NON-NLS-1$ //$NON-NLS-2$
-                        + " owner=" + (container == null ? null : container.eClass().getName()) //$NON-NLS-1$
-                        + " path=" + (table == null ? null : table.getDataPath()) //$NON-NLS-1$
-                        + " key=" + (list == null ? null : list.getKeyType()) //$NON-NLS-1$
-                        + " mainTable=" + (list == null || list.getMainTable() == null //$NON-NLS-1$
-                            ? null : list.getMainTable().getName())
-                        + " types=" + types.stream().map(McoreUtil::getTypeName).toList()); //$NON-NLS-1$
-                    if (types.isEmpty() || property.getTypes().equals(types))
-                        return properties;
-                    DerivedProperty replacement = McoreFactory.eINSTANCE.createDerivedProperty();
-                    replacement.setName(property.getName());
-                    replacement.setNameRu(property.getNameRu());
-                    replacement.setCode(property.getCode());
-                    replacement.setReadable(property.isReadable());
-                    replacement.setWritable(property.isWritable());
-                    replacement.setEnvironments(new Environments(property.environments().toArray()));
-                    replacement.setSource(property instanceof DerivedProperty derived ? derived.getSource() : property);
-                    var typeContainer = McoreFactory.eINSTANCE.createTypeContainerRef();
-                    typeContainer.getTypes().addAll(types);
-                    replacement.setTypeContainer(typeContainer);
-                    List<Object> updated = new ArrayList<>(properties.size());
-                    for (Object existing : properties)
-                        updated.add(existing == property ? replacement : existing);
-                    return updated;
+                    Property specialized = specialize(property, type, resource);
+                    if (specialized != property)
+                    {
+                        if (updated == null)
+                            updated = new ArrayList<>(properties);
+                        updated.set(index, specialized);
+                    }
                 }
-                catch (java.util.concurrent.CancellationException | org.eclipse.core.runtime.OperationCanceledException canceled)
-                {
-                    throw canceled;
-                }
-                catch (RuntimeException | LinkageError failure)
-                {
-                    Global.tempLogException(LOG, "Расчёт типа текущей строки", failure); //$NON-NLS-1$
-                    return properties;
-                }
+                index++;
             }
-            return properties;
+            return updated == null ? properties : updated;
+        }
+
+        private static Property specialize(Property property, Type owner, Resource resource)
+        {
+            if (property.getCode() != PROPERTY_CODE || !"CurrentRow".equals(property.getName()) //$NON-NLS-1$
+                || !"FormTable".equals(owner.getName())) //$NON-NLS-1$
+                return property;
+            try
+            {
+                // У копии FormTable контейнер типов принадлежит свойству элемента формы. EDT
+                // записывает сам элемент в source при построении контекста (как для CurrentData).
+                EObject container = owner.eContainer();
+                Table table = container != null && container.eContainer() instanceof DerivedProperty itemProperty
+                    && itemProperty.getSource() instanceof Table source ? source : null;
+                DynamicListExtInfo list = dynamicList(table);
+                List<TypeItem> types = list == null ? List.of() : keyTypes(list, resource);
+                if (types.isEmpty())
+                    types = platformType("Number", resource); //$NON-NLS-1$
+                if (types.isEmpty() || property.getTypes().equals(types))
+                    return property;
+                DerivedProperty replacement = McoreFactory.eINSTANCE.createDerivedProperty();
+                replacement.setName(property.getName());
+                replacement.setNameRu(property.getNameRu());
+                replacement.setCode(property.getCode());
+                replacement.setReadable(property.isReadable());
+                replacement.setWritable(property.isWritable());
+                replacement.setEnvironments(new Environments(property.environments().toArray()));
+                replacement.setSource(property instanceof DerivedProperty derived ? derived.getSource() : property);
+                var typeContainer = McoreFactory.eINSTANCE.createTypeContainerRef();
+                typeContainer.getTypes().addAll(types);
+                replacement.setTypeContainer(typeContainer);
+                return replacement;
+            }
+            catch (java.util.concurrent.CancellationException | org.eclipse.core.runtime.OperationCanceledException canceled)
+            {
+                throw canceled;
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                return property;
+            }
         }
 
         private static DynamicListExtInfo dynamicList(Table table)
