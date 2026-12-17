@@ -41,6 +41,7 @@ import org.eclipse.jface.viewers.TableViewer;
 import org.eclipse.jface.viewers.TableViewerColumn;
 import org.eclipse.jface.viewers.TreeViewer;
 import org.eclipse.jface.viewers.Viewer;
+import org.eclipse.jface.viewers.ViewerCell;
 import org.eclipse.jface.viewers.ViewerFilter;
 import org.eclipse.search.ui.ISearchResult;
 import org.eclipse.search.ui.ISearchResultPage;
@@ -174,8 +175,22 @@ public class CompareSearchResultPage implements ISearchResultPage
     private Image checkImageGrayed;
 
     private static final int TREE_CHECK_SYNC_DELAY_MS = 1000;
-    private static final String KEY_CHECKED = "tormozit.compareSearchChecked"; //$NON-NLS-1$
-    private static final String KEY_GRAYED = "tormozit.compareSearchGrayed"; //$NON-NLS-1$
+    private static final String KEY_CHECK_STATE = "tormozit.compareSearchCheckState"; //$NON-NLS-1$
+
+    private enum CheckState
+    {
+        UNAVAILABLE(""), //$NON-NLS-1$
+        UNCHECKED("Снята"),
+        CHECKED("Установлена"),
+        PARTIAL("Частично установлена");
+
+        private final String label;
+
+        CheckState(String label)
+        {
+            this.label = label;
+        }
+    }
 
     private static final String SETTINGS_SECTION = "CompareSearchResults"; //$NON-NLS-1$
     /** Второстепенные данные (порядок/ширина колонок) — в {@link IDialogSettings},
@@ -1262,37 +1277,57 @@ public class CompareSearchResultPage implements ISearchResultPage
         checkColumn.setResizable(false);
         checkColumn.setMoveable(false);
         checkColumn.setWidth(CHECK_COLUMN_WIDTH);
-        checkColumn.setToolTipText("Объединить" + Global.pluginSignForTooltip());
-        // Текст/image через label provider в owner-draw таблице не видны —
-        // флажок рисуется в SWT.PaintItem (колонка 0).
+        checkColumn.setToolTipText(TooltipText.wrap(table, "Объединить" + Global.pluginSignForTooltip()));
+        // Текст нужен отбору по значению. В ячейке SWT.PaintItem рисует пометку.
         col.setLabelProvider(new ColumnLabelProvider()
         {
             @Override
             public String getText(Object element)
             {
-                return "";
+                return element instanceof CompareSearchMatch match
+                    ? checkState(hookedTreeViewer, match).label : ""; //$NON-NLS-1$
+            }
+
+            @Override
+            public void update(ViewerCell cell)
+            {
+                cell.getItem().setData(KEY_CHECK_STATE, null);
             }
         });
     }
 
-    private Image checkImageFor(CompareSearchMatch match)
+    private static CheckState checkState(CheckboxTreeViewer viewer, CompareSearchMatch match)
     {
-        if (isMatchGrayed(match))
-            return checkImageGrayed;
-        return isMatchChecked(match) ? checkImageChecked : checkImageUnchecked;
+        if (!match.isCheckable())
+            return CheckState.UNAVAILABLE;
+        Object node = match.getComparisonNode();
+        Widget treeRow = findTreeRow(viewer, node);
+        if (treeRow instanceof TreeItem item && !item.isDisposed())
+            return checkState(item.getChecked(), item.getGrayed());
+        // Для свёрнутых и скрытых узлов TreeItem может не существовать.
+        if (node instanceof IPartialModelNode partial)
+            return checkState(partial.isChecked(), partial.isGrayed());
+        return CheckState.UNCHECKED;
+    }
+
+    private static CheckState checkState(boolean checked, boolean grayed)
+    {
+        if (!checked)
+            return CheckState.UNCHECKED;
+        return grayed ? CheckState.PARTIAL : CheckState.CHECKED;
     }
 
     private Image checkImageForTableItem(TableItem item, CompareSearchMatch match)
     {
-        Object cached = item.getData(KEY_CHECKED);
-        if (cached instanceof Boolean checked)
+        CheckState state = item.getData(KEY_CHECK_STATE) instanceof CheckState cached
+            ? cached : checkState(hookedTreeViewer, match);
+        return switch (state)
         {
-            boolean grayed = Boolean.TRUE.equals(item.getData(KEY_GRAYED));
-            if (!checked.booleanValue())
-                return checkImageUnchecked;
-            return grayed ? checkImageGrayed : checkImageChecked;
-        }
-        return checkImageFor(match);
+            case UNAVAILABLE -> null;
+            case UNCHECKED -> checkImageUnchecked;
+            case CHECKED -> checkImageChecked;
+            case PARTIAL -> checkImageGrayed;
+        };
     }
 
     private void ensureCheckImages()
@@ -1354,14 +1389,6 @@ public class CompareSearchResultPage implements ISearchResultPage
             return false;
         Object node = match.getComparisonNode();
         return node instanceof IPartialModelNode partial && partial.isChecked();
-    }
-
-    private static boolean isMatchGrayed(CompareSearchMatch match)
-    {
-        if (match == null || !match.isCheckable())
-            return false;
-        Object node = match.getComparisonNode();
-        return node instanceof IPartialModelNode partial && partial.isGrayed();
     }
 
     private void addPropertyColumn(IDialogSettings settings)
@@ -1832,41 +1859,20 @@ public class CompareSearchResultPage implements ISearchResultPage
         if (table == null || table.isDisposed())
             return;
         treeCheckDirty.set(false);
-        CheckboxTreeViewer ctv = getCheckboxTreeViewer();
+        if (tableInteraction.isColumnFiltered(0))
+        {
+            // Изменение пометки может вернуть в таблицу ранее скрытые результаты.
+            FormTableInteraction.SelectionSnapshot rows = tableInteraction.captureSelection();
+            tableViewer.refresh();
+            tableInteraction.restoreSelection(rows);
+        }
         for (TableItem item : table.getItems())
         {
             if (item.isDisposed() || !(item.getData() instanceof CompareSearchMatch match))
                 continue;
+            item.setData(KEY_CHECK_STATE, checkState(hookedTreeViewer, match));
             if (!match.isCheckable())
-            {
-                item.setData(KEY_CHECKED, null);
-                item.setData(KEY_GRAYED, null);
                 continue;
-            }
-            Object node = match.getComparisonNode();
-            boolean checked;
-            boolean grayed;
-            Widget treeRow = findTreeRow(ctv, node);
-            if (treeRow instanceof TreeItem ti && !ti.isDisposed())
-            {
-                // Строка дерева создана — берём её UI-состояние.
-                checked = ti.getChecked();
-                grayed = ti.getGrayed();
-            }
-            else if (node instanceof IPartialModelNode partial)
-            {
-                // Нет TreeItem (узел не развёрнут): ctv.getChecked() врёт (всегда false).
-                // Источник истины — модель узла.
-                checked = partial.isChecked();
-                grayed = partial.isGrayed();
-            }
-            else
-            {
-                checked = false;
-                grayed = false;
-            }
-            item.setData(KEY_CHECKED, Boolean.valueOf(checked));
-            item.setData(KEY_GRAYED, Boolean.valueOf(grayed));
             Rectangle bounds = item.getBounds(0);
             table.redraw(bounds.x, bounds.y, bounds.width, bounds.height, false);
         }
@@ -1874,7 +1880,7 @@ public class CompareSearchResultPage implements ISearchResultPage
 
     private static Widget findTreeRow(CheckboxTreeViewer ctv, Object node)
     {
-        if (ctv == null || node == null)
+        if (ctv == null || ctv.getControl().isDisposed() || node == null)
             return null;
         Object found = Global.invoke(ctv, "findItem", node); //$NON-NLS-1$
         if (found instanceof Widget widget)
@@ -2322,6 +2328,7 @@ public class CompareSearchResultPage implements ISearchResultPage
         {
             this.searchResult = csr;
             this.queryText = csr.getQueryText();
+            installTreeCheckListener();
             if (tableViewer != null && !table.isDisposed())
             {
                 // Режим слов заполняет таблицу сам (showWordsMatches) — один раз, после всех шагов.
@@ -2351,7 +2358,6 @@ public class CompareSearchResultPage implements ISearchResultPage
                 if (resultSplit != null && !resultSplit.isDisposed())
                     resultSplit.setVisible(true);
             }
-            installTreeCheckListener();
         }
         else if (search == null)
         {
