@@ -74,8 +74,6 @@ import com._1c.g5.v8.dt.metadata.mdclass.AbstractForm;
  * кладёт в {@code refContextDefs} только {@code Form.getFormContext()} (реквизиты/
  * элементы). Экспортные процедуры и переменные модуля живут в
  * {@code Module.getContextDef()} и туда не попадают — после точки их не видно.
- * Подмешивание экспорта — только при флажке проекта
- * {@link BslDocCommentComputedTypes#PREF_EXTENDED_TYPE_COMPUTATION}.
  * <p>
  * Допуск глобального {@code ПолучитьФорму} (реквизиты конкретной формы) — безусловный:
  * это дыра EDT в {@code StaticFeatureAccess}, не «расширенный» расчёт.
@@ -450,13 +448,10 @@ public final class BslFormTypeContextEnrichment
      * После {@code BslTreeTypeSystem.installTypeSystem}: типы из {@code см.} уже лежат
      * в состояниях параметров, но без экспорта модуля. Weaving {@code BslTreeTypeSystem}
      * невозможен (синглтон загружен до Comfort) — обогащаем состояния на месте.
-     * Только при «Расширенном вычислении типов».
      */
     public static void enrichModule(Module module)
     {
         if (module == null || module.eIsProxy())
-            return;
-        if (!BslDocCommentComputedTypes.isExtendedTypesEnabled(module))
             return;
         try
         {
@@ -471,13 +466,10 @@ public final class BslFormTypeContextEnrichment
 
     /**
      * Узкий проход для {@code lightInstallingTypeSystem} — только текущий метод.
-     * Только при «Расширенном вычислении типов».
      */
     public static void enrichMethod(Method method)
     {
         if (method == null || method.eIsProxy())
-            return;
-        if (!BslDocCommentComputedTypes.isExtendedTypesEnabled(method))
             return;
         enrichMethodUnchecked(method);
     }
@@ -498,7 +490,6 @@ public final class BslFormTypeContextEnrichment
 
     /**
      * Добавляет {@code Module.getContextDef()} к {@code refContextDefs} типа формы.
-     * Только при «Расширенном вычислении типов».
      */
     public static void enrichTypes(Collection<?> types)
     {
@@ -568,9 +559,6 @@ public final class BslFormTypeContextEnrichment
             EObject container = ref.eContainer();
             if (!(container instanceof AbstractForm form) || form.eIsProxy())
                 continue;
-            // Экспорт модуля — только «Расширенное вычисление типов»; реквизиты уже в ref.
-            if (!BslDocCommentComputedTypes.isExtendedTypesEnabled(form))
-                continue;
             Module module = form.getModule();
             if (module == null || module.eIsProxy())
                 continue;
@@ -609,8 +597,6 @@ public final class BslFormTypeContextEnrichment
     private static void ensureFormModuleTypesInstalled(Module module)
     {
         if (module == null || module.eIsProxy())
-            return;
-        if (!BslDocCommentComputedTypes.isExtendedTypesEnabled(module))
             return;
         if (FORM_MODULE_INSTALLED.contains(module))
             return;

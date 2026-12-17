@@ -221,10 +221,6 @@ public final class BslDocCommentDescriptionFix
      * посчитанном списке типов фиктивные «см. …» на {@code LinkContainsTypeDefinition}.
      * Имена остальных типов считает сам EDT — его логика («Массив из …», расширения в
      * квадратных скобках) не дублируется.
-     * <p>
-     * Подчинено флажку проекта «Расширенный расчет типов»
-     * ({@link BslDocCommentComputedTypes#isExtendedTypesEnabled(org.eclipse.emf.ecore.EObject)}):
-     * при выключенном флажке не меняется ничего.
      */
     private static final class TypeSectionLinkRepair
     {
@@ -239,10 +235,6 @@ public final class BslDocCommentDescriptionFix
 
         static void repair(Object comment)
         {
-            // Флажок первым: разбор комментария идёт для каждого метода каждого модуля, и при
-            // выключенном флажке здесь не должно тратиться вообще ничего.
-            if (!isEnabled(comment))
-                return;
             for (Object section : collectTypeSections(comment))
             {
                 if (isBrokenLinkSection(section))
@@ -346,23 +338,6 @@ public final class BslDocCommentDescriptionFix
             {
                 Global.logError("BslDocComment", "boundLink", t); //$NON-NLS-1$ //$NON-NLS-2$
             }
-        }
-
-        /**
-         * Флажок проекта. Комментарий, разобранный через
-         * {@code BslCommentUtils.parseTemplateComment}, собран конструктором без аргументов:
-         * ни модуля, ни метода в нём нет, и проект взять неоткуда. Так комментарий разбирает
-         * подсказка ввода — там флажок не проверяем и чиним всегда, иначе ссылка «см. …»
-         * осталась бы нераспознанной при любом состоянии флажка.
-         */
-        private static boolean isEnabled(Object comment)
-        {
-            Object owner = invokeCommentGetter(comment, "getMethod"); //$NON-NLS-1$
-            if (!(owner instanceof EObject))
-                owner = invokeCommentGetter(comment, "getModule"); //$NON-NLS-1$
-            if (!(owner instanceof EObject eObject))
-                return true;
-            return BslDocCommentComputedTypes.isExtendedTypesEnabled(eObject);
         }
 
         private static List<Object> collectTypeSections(Object comment)

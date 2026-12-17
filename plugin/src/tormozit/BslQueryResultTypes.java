@@ -182,7 +182,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
     /** Тип вызова из плана метода. Без {@code TypesComputer}: тот подмешивает платформенные перегрузки. */
     static List<TypeItem> typesOf(Invocation invocation)
     {
-        if (invocation == null || !BslDocCommentComputedTypes.isExtendedTypesEnabled(invocation))
+        if (invocation == null)
             return List.of();
         Resource resource = invocation.eResource();
         Session session = session(resource, false);
@@ -896,8 +896,6 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
     /** Только происхождение обращения к полю; схемы и типы запросов здесь не рассчитываются. */
     static boolean isQueryFieldAt(XtextResource resource, int offset)
     {
-        if (!BslDocCommentComputedTypes.isExtendedTypesEnabled(BslNodeLookup.rootAst(resource)))
-            return false;
         EObject object = BslNodeLookup.resolveContainedElementAt(resource, offset);
         DynamicFeatureAccess access = EcoreUtil2.getContainerOfType(object, DynamicFeatureAccess.class);
         Method method = access == null ? null : EcoreUtil2.getContainerOfType(access, Method.class);
@@ -918,8 +916,6 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
     static List<String> fieldNamesAt(XtextResource resource, int offset)
     {
         List<String> names = new ArrayList<>();
-        if (!BslDocCommentComputedTypes.isExtendedTypesEnabled(BslNodeLookup.rootAst(resource)))
-            return List.of();
         Object lock = Global.invoke(resource, "getLock"); //$NON-NLS-1$
         if (lock == null)
             return List.of();
@@ -989,15 +985,11 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
     /**
      * Имена параметров запроса для литерала — первого аргумента {@code Запрос.УстановитьПараметр("…")}:
      * текст запроса той же переменной ({@link Plan#queryLiteral}), параметры — из его схемы.
-     * {@code null} — расширенный расчёт типов выключен; пусто — смысл литерала не определён.
+     * Пустой результат означает, что назначение литерала не определено.
      * Вызывающий держит readOnly документа.
      */
     static Map<String, com._1c.g5.v8.dt.mcore.Property> queryParametersAt(XtextResource resource, int offset)
     {
-        if (!BslDocCommentComputedTypes.isExtendedTypesEnabled(BslNodeLookup.rootAst(resource)))
-        {
-            return null;
-        }
         EObject object = BslNodeLookup.containedAt(new EObjectAtOffsetHelper(), resource, offset);
         StringLiteral argument = EcoreUtil2.getContainerOfType(object, StringLiteral.class);
         if (argument == null || !(argument.eContainer() instanceof Invocation invocation)
@@ -1011,8 +1003,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
     /** Ожидаемые типы значения именованного параметра из схемы запроса. Вызывающий держит readOnly документа. */
     public static List<TypeItem> queryParameterTypes(Invocation invocation, String name)
     {
-        return BslDocCommentComputedTypes.isExtendedTypesEnabled(invocation)
-            ? queryParameterTypesForCheck(invocation, name) : List.of();
+        return queryParameterTypesForCheck(invocation, name);
     }
 
     /** Проверка типов параметров не зависит от флажка расширенного расчёта типов редактора. */
@@ -1220,9 +1211,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
     static void refresh(Resource resource, int offset, Consumer<String> status,
         Predicate<Method> recompute)
         {
-        if (!(resource instanceof XtextResource xtext)
-            || !BslDocCommentComputedTypes.isExtendedTypesEnabled(
-                BslNodeLookup.rootAst(resource)))
+        if (!(resource instanceof XtextResource xtext))
             return;
         Method method = EcoreUtil2.getContainerOfType(
             BslNodeLookup.containedAt(new EObjectAtOffsetHelper(), xtext, offset), Method.class);
@@ -1950,8 +1939,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             }
             if (!(target instanceof Invocation invocation)
                 || !(invocation.getMethodAccess() instanceof DynamicFeatureAccess access)
-                || access.getSource() == null || argument < 0
-                || !BslDocCommentComputedTypes.isExtendedTypesEnabled(invocation))
+                || access.getSource() == null || argument < 0)
                 return List.of();
             String name = lower(access.getName());
             if (name.equals("sort") || name.equals("сортировать")) //$NON-NLS-1$ //$NON-NLS-2$

@@ -345,8 +345,7 @@ final class BslExpressionDetails
                 object = occurrence.getVariable();
             }
             Method method = EcoreUtil2.getContainerOfType(object, Method.class);
-            if (method != null && !BslCallingModules.names(method).isEmpty()
-                && BslDocCommentComputedTypes.isExtendedTypesEnabled(method))
+            if (method != null && !BslCallingModules.names(method).isEmpty())
                 request.callingTargets.add(EcoreUtil.getURI(method));
             Environments environments = method == null ? Environments.ALL : method.environments();
             if (position < 0)

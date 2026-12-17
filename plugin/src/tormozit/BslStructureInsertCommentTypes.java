@@ -142,7 +142,7 @@ import com.e1c.g5.dt.core.api.platform.BmOperationContext;
  * вызову {@code Вставить("Бобр", Значение)} свойство {@code Бобр} с типами второго параметра.
  * Без второго параметра свойство создаётся с <b>пустым</b> списком типов — имя в списке есть,
  * типа нет. Мы дописываем типы из бокового комментария: не вместо вычисленных, а вместе с
- * ними (флажок проекта «Расширенный расчет типов», issue 509).
+ * ними (флажок проекта «Объединять документирующий тип», issue 509).
  * <p>
  * <b>Почему подменяется экземпляр, а не класс.</b> Замер 13.09.2026: {@code BslTreeTypeSystem},
  * {@code TypesComputer}, {@code DynamicFeatureAccessComputer} — всё, что инжектор BSL создаёт
@@ -386,8 +386,6 @@ public final class BslStructureInsertCommentTypes
             return;
         try
         {
-            if (!BslDocCommentComputedTypes.isExtendedTypesEnabled(module))
-                return;
             IProject project = projectOf(module);
             if (project == null)
                 return;
@@ -546,7 +544,6 @@ public final class BslStructureInsertCommentTypes
         if (cancellation.isCanceled())
             throw new org.eclipse.core.runtime.OperationCanceledException();
         if (resource == null || org.eclipse.swt.widgets.Display.getCurrent() != null
-            || !BslDocCommentComputedTypes.isExtendedTypesEnabled(BslNodeLookup.rootAst(resource))
             || !(peekTreeTypeSystem() instanceof ComfortTreeTypeSystem queryTree))
             return;
         refreshExternalFunctionTypes(resource, offset, cancellation);
@@ -589,7 +586,6 @@ public final class BslStructureInsertCommentTypes
     {
         if (resource == null || org.eclipse.swt.widgets.Display.getCurrent() != null
             || !(BslNodeLookup.rootAst(resource) instanceof Module module)
-            || !BslDocCommentComputedTypes.isExtendedTypesEnabled(module)
             || !(peekTreeTypeSystem() instanceof ComfortTreeTypeSystem queryTree))
             return;
         Object queryLock = Global.invoke(resource, "getLock"); //$NON-NLS-1$
@@ -657,7 +653,6 @@ public final class BslStructureInsertCommentTypes
         String variableKey)
     {
         if (method == null || !(resource instanceof org.eclipse.xtext.resource.XtextResource xtext)
-            || !BslDocCommentComputedTypes.isExtendedTypesEnabled(method)
             || !(peekTreeTypeSystem() instanceof ComfortTreeTypeSystem tree))
             return;
         Object lock = Global.invoke(resource, "getLock");
@@ -718,7 +713,6 @@ public final class BslStructureInsertCommentTypes
         if (revision == 0 || org.eclipse.swt.widgets.Display.getCurrent() != null
             || !(resource instanceof org.eclipse.xtext.resource.XtextResource xtext)
             || !(BslNodeLookup.rootAst(resource) instanceof Module module)
-            || !BslDocCommentComputedTypes.isExtendedTypesEnabled(module)
             || !(peekTreeTypeSystem() instanceof ComfortTreeTypeSystem tree))
             return;
         Object lock = Global.invoke(resource, "getLock");
@@ -1133,9 +1127,6 @@ public final class BslStructureInsertCommentTypes
             runInTransaction(self, project, context -> changed[0] = stampUntypedColumns(typed));
             try
             {
-            if (!BslDocCommentComputedTypes.isExtendedTypesEnabled(project))
-                return;
-
             IScopeProvider scopeProvider = (IScopeProvider)service(self, "scopeProvider"); //$NON-NLS-1$
             IQualifiedNameConverter nameConverter =
                 (IQualifiedNameConverter)service(self, "qualifiedNameConverter"); //$NON-NLS-1$
@@ -1224,18 +1215,12 @@ public final class BslStructureInsertCommentTypes
     /** Описания из Pass; после перезапуска тип может быть восстановлен EDT раньше нашего прохода. */
     private static String propertyDescription(Property property, EObject context)
     {
-        return propertyDescription(property, context, false);
-    }
-
-    private static String propertyDescription(Property property, EObject context, boolean projectEnabled)
-    {
         String templateDescription = BslTemplateTypes.propertyDescription(property);
         if (templateDescription != null)
             return templateDescription;
         if (!(property instanceof DerivedProperty derived)
             || !(derived.getSource() instanceof BslDerivedPropertySource source)
-            || source.getModuleUri() == null
-            || (!projectEnabled && !BslDocCommentComputedTypes.isExtendedTypesEnabled(context)))
+            || source.getModuleUri() == null)
             return null;
         PropertyDescriptions descriptions = PropertyDescriptions.forModuleUri(URI.createURI(source.getModuleUri()));
         if (!descriptions.contains(property))
@@ -1250,7 +1235,7 @@ public final class BslStructureInsertCommentTypes
         EObject context)
     {
         Module module = moduleFromSourceUri(URI.createURI(source.getModuleUri()), context);
-        if (module == null || !BslDocCommentComputedTypes.isExtendedTypesEnabled(module))
+        if (module == null)
             return null;
         // Внутри разбора комментария (commentFieldDescription) наш же хук возврата собирает
         // секцию и спрашивает описания снова — не входим повторно и не кэшируем пустое.
@@ -1471,8 +1456,7 @@ public final class BslStructureInsertCommentTypes
         if (!(property instanceof DerivedProperty derived)
             || !(derived.getSource() instanceof BslDerivedPropertySource source)
             || source.getModuleUri() == null || source.getMethodName() == null
-            || source.getMethodName().isEmpty()
-            || !BslDocCommentComputedTypes.isExtendedTypesEnabled(context))
+            || source.getMethodName().isEmpty())
             return List.of();
         Module module = moduleFromSourceUri(URI.createURI(source.getModuleUri()), context);
         if (module == null)
@@ -1988,13 +1972,10 @@ public final class BslStructureInsertCommentTypes
     {
         if (resource == null || resource.getContents().isEmpty())
             return null;
-        boolean extended = Boolean.TRUE.equals(isExtendedTypesEnabled(resource));
         Property first = null;
         for (EObject member : members)
         {
             if (!(member instanceof Property property))
-                continue;
-            if (!extended && !DynamicFeatureAccessComputerHook.isStringKey(property))
                 continue;
             if (first == null)
                 first = property;
@@ -2007,8 +1988,7 @@ public final class BslStructureInsertCommentTypes
     /** Тип переменной в месте использования — тот же getVariableTypesAtOffset, что у страницы EDT. */
     private static Property variablePropertyForHint(EObject object, Resource resource, int offset)
     {
-        if (object == null || resource == null || resource.getContents().isEmpty()
-            || !BslDocCommentComputedTypes.isExtendedTypesEnabled(resource.getContents().get(0)))
+        if (object == null || resource == null || resource.getContents().isEmpty())
             return null;
         List<? extends EObject> members = object instanceof com._1c.g5.v8.dt.bsl.model.ProposalElement proposal
             ? proposal.getList() : object instanceof StaticFeatureAccess access
@@ -2043,9 +2023,7 @@ public final class BslStructureInsertCommentTypes
         throws Exception
     {
         Object original = Global.invoke(value, "getGroups"); //$NON-NLS-1$
-        if (resource == null || resource.getContents().isEmpty()
-            || (!DynamicFeatureAccessComputerHook.isStringKey(property)
-                && !BslDocCommentComputedTypes.isExtendedTypesEnabled(resource.getContents().get(0))))
+        if (resource == null || resource.getContents().isEmpty())
             return original;
         // У штатного DerivedProperty одна группа. Сохраняем её описание и сноску:
         // это отдельные данные от ValueContent.description.
@@ -2466,13 +2444,6 @@ public final class BslStructureInsertCommentTypes
         }
     }
 
-    /** Флажок «Расширенный расчёт типов» проекта модуля, открытого в редакторе. */
-    private static Boolean isExtendedTypesEnabled(Resource resource)
-    {
-        return resource != null && !resource.getContents().isEmpty()
-            && BslDocCommentComputedTypes.isExtendedTypesEnabled(resource.getContents().get(0));
-    }
-
     /**
      * Единая точка для подсказки наведения и боковой подсказки списка (issue 828): ссылки
      * «см. …» в типах свойства или параметра под указателем.
@@ -2525,8 +2496,9 @@ public final class BslStructureInsertCommentTypes
         try
         {
             List<PropertySeeLink> links = ContentAssistSessionReloader.readOnlyPeekAst(document, resource -> {
-                Property property = Boolean.TRUE.equals(isExtendedTypesEnabled(resource))
-                    ? propertyAt(resource, offset) : null;
+                if (resource == null || resource.getContents().isEmpty())
+                    return List.<PropertySeeLink>of();
+                Property property = propertyAt(resource, offset);
                 return property == null ? List.<PropertySeeLink>of()
                     : propertySeeLinks(property, resource.getContents().get(0));
             });
@@ -2547,7 +2519,7 @@ public final class BslStructureInsertCommentTypes
         try
         {
             EObject object = ContentAssistSessionReloader.readOnlyPeekAst(document, resource -> {
-                if (!isExtendedTypesEnabled(resource))
+                if (resource == null || resource.getContents().isEmpty())
                     return null;
                 Property property = propertyAt(resource, offset);
                 if (property != null)
@@ -2927,9 +2899,7 @@ public final class BslStructureInsertCommentTypes
                 {
                     if (field.getDescription().getParts().isEmpty())
                     {
-                        // Вход из fillReturnSection уже проверил флажок проекта. Не ищем
-                        // тот же проект заново для каждого поля и каждой вложенной секции.
-                        String description = propertyDescription(property, context, true);
+                        String description = propertyDescription(property, context);
                         if (description != null)
                         {
                             field.getDescription().addPart(new TextPart(field.getDescription(),
@@ -4189,7 +4159,7 @@ public final class BslStructureInsertCommentTypes
      * EDT сужает так только переменную ({@code CreatorTreeState.createTypesByPredicates}: тип из
      * {@code typeScope} по имени, разделённому точками); для {@code А.Б} внутри ветки берём тот же тип вместо
      * вычисленных. Присваивание пути, его начала или корневой переменной в ветке до обращения сужение отменяет.
-     * Сужение следует из условия BSL и действует при любом значении настройки «Расширенный расчет типов».
+     * Сужение следует из условия BSL и действует при любом значении настройки «Объединять документирующий тип».
      * <p>Несколько проверок одного пути через «Или» дают объединение этих типов (#1157). Проверка другого пути
      * в той же скобке на всю ветку не переносится. «И» оставляет только типы, общие для обеих частей;
      * {@code <>} исключает тип. В самом условии это уже действует на правый операнд: после
@@ -4756,13 +4726,10 @@ public final class BslStructureInsertCommentTypes
         {
             if (types == null || variable == null || offset < 0)
                 return types;
-            boolean extended = BslDocCommentComputedTypes.isExtendedTypesEnabled(variable);
-            List<TypeItem> comment = extended ? BslDocCommentComputedTypes.iteratorCommentTypes(variable) : List.of();
+            List<TypeItem> comment = BslDocCommentComputedTypes.iteratorCommentTypes(variable);
             if (!comment.isEmpty())
                 return filterTypesByCommentMask(types, comment);
             types = moduleVariableAssignmentTypes(types, variable, offset, environments);
-            if (!extended)
-                return types;
             if (types.stream().anyMatch(type -> "Array".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
                 types = ArrayElementTypes.infer(types, variable, offset, environments);
             types = CollectionValueTypes.infer(types, variable, offset, environments);
@@ -4862,8 +4829,7 @@ public final class BslStructureInsertCommentTypes
         static List<TypeItem> inferReturn(List<TypeItem> types, com._1c.g5.v8.dt.bsl.model.Function function,
             Environments environments)
         {
-            if (types == null || types.stream().noneMatch(ColumnRenames::isTable)
-                || !BslDocCommentComputedTypes.isExtendedTypesEnabled(function))
+            if (types == null || types.stream().noneMatch(ColumnRenames::isTable))
                 return types;
             Set<EObject> returning = RETURNING.get();
             if (!returning.add(function))
@@ -5934,7 +5900,7 @@ public final class BslStructureInsertCommentTypes
     /** Вызывается фоновым расчётом сведений о параметрах; UI читает только его готовый кэш. */
     static List<TypeItem> callingModuleParameterTypes(Method method, int index)
     {
-        if (!BslDocCommentComputedTypes.isExtendedTypesEnabled(method) || BslCallingModules.names(method).isEmpty())
+        if (BslCallingModules.names(method).isEmpty())
             return List.of();
         try (var scope = interactiveTypes(() -> Thread.currentThread().isInterrupted()))
         {
@@ -5957,7 +5923,7 @@ public final class BslStructureInsertCommentTypes
     static List<TypeItem> interactivePropertyTypes(Property property, EObject context, Environments environments)
     {
         InteractiveTypes current = INTERACTIVE_TYPES.get();
-        if (current == null || current.nativeRead != 0 || !BslDocCommentComputedTypes.isExtendedTypesEnabled(context))
+        if (current == null || current.nativeRead != 0)
             return new ArrayList<>(property.getTypes());
         return current.propertyTypes(property, context, environments == null ? Environments.ALL : environments);
     }
@@ -6105,7 +6071,7 @@ public final class BslStructureInsertCommentTypes
             {
                 environments = Environments.ALL;
             }
-            if (!ready(object) || !BslDocCommentComputedTypes.isExtendedTypesEnabled(object))
+            if (!ready(object))
                 return nativeTypes(object, environments, provided);
             ExpressionKey key = new ExpressionKey(new Identity(object), frame, environments);
             List<TypeItem> cached = expressions.get(key);
@@ -6213,8 +6179,6 @@ public final class BslStructureInsertCommentTypes
                     return variableNative(variable, offset, environments, provided);
                 Method declaringMethod = EcoreUtil2.getContainerOfType(variable, Method.class);
                 boolean moduleVariable = declaringMethod == null;
-                if (moduleVariable && !BslDocCommentComputedTypes.isExtendedTypesEnabled(variable))
-                    return variableNative(variable, offset, environments, provided);
                 Method method = moduleVariable ? moduleVariableMethodAt(variable, offset) : declaringMethod;
                 if (method == null)
                     return variableNative(variable, offset, environments, provided);
@@ -6545,7 +6509,7 @@ public final class BslStructureInsertCommentTypes
                 return List.of();
             }
             var file = ForeignModuleModel.fileOf(uri);
-            if (file == null || !BslDocCommentComputedTypes.isExtendedTypesEnabled(file.getProject()))
+            if (file == null)
             {
                 return List.of();
             }
@@ -7408,8 +7372,7 @@ public final class BslStructureInsertCommentTypes
                 || !(item instanceof com._1c.g5.v8.dt.bsl.model.ExtendedCollectionType
                     || "Array".equals(McoreUtil.getTypeName(item)) //$NON-NLS-1$
                     || "ValueList".equals(McoreUtil.getTypeName(item))) //$NON-NLS-1$
-                || resource == null || resource.getContents().isEmpty()
-                || !BslDocCommentComputedTypes.isExtendedTypesEnabled(resource.getContents().get(0)))
+                || resource == null || resource.getContents().isEmpty())
                 return original;
             Set<TypeItem> references = REFERENCES.get();
             if (!references.add(item))

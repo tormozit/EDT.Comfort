@@ -106,8 +106,7 @@ public final class BslTemplateTypes
     @Override
     public List<TypeItem> getTypes(Invocation invocation)
     {
-        if (!(invocation.getMethodAccess() instanceof DynamicFeatureAccess access)
-            || !BslDocCommentComputedTypes.isExtendedTypesEnabled(invocation))
+        if (!(invocation.getMethodAccess() instanceof DynamicFeatureAccess access))
             return List.of();
         boolean compose = "Execute".equalsIgnoreCase(access.getName()) || "Выполнить".equalsIgnoreCase(access.getName()); //$NON-NLS-1$ //$NON-NLS-2$
         if (compose ? invocation.getParams().size() < 2 : invocation.getParams().size() != 1)
@@ -488,8 +487,7 @@ public final class BslTemplateTypes
     private static Object afterTypes(Object[] args)
     {
         if (!(args[0] instanceof List<?> types) || !(args[1] instanceof Invocation invocation)
-            || !(args[2] instanceof BasicTemplate template)
-            || !BslDocCommentComputedTypes.isExtendedTypesEnabled(invocation))
+            || !(args[2] instanceof BasicTemplate template))
             return args[0];
         try
         {

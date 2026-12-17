@@ -4,13 +4,19 @@ import org.eclipse.core.resources.IProject;
 import org.eclipse.jface.preference.BooleanFieldEditor;
 import org.eclipse.jface.preference.IntegerFieldEditor;
 import org.eclipse.jface.preference.StringFieldEditor;
+import org.eclipse.jface.resource.JFaceResources;
 import org.eclipse.swt.SWT;
+import org.eclipse.swt.graphics.Font;
+import org.eclipse.swt.graphics.Point;
 import org.eclipse.swt.layout.GridData;
+import org.eclipse.swt.layout.GridLayout;
 import org.eclipse.swt.widgets.Composite;
+import org.eclipse.swt.widgets.Label;
 import org.eclipse.swt.widgets.Link;
 import org.eclipse.swt.widgets.Text;
 import org.eclipse.ui.IWorkbenchWindow;
 import org.eclipse.ui.PlatformUI;
+import org.eclipse.ui.dialogs.PreferencesUtil;
 
 /** Страница «Параметры → Комфорт → Редактор кода». */
 public final class CodeEditorPreferencePage extends ComfortPreferencePage
@@ -266,5 +272,78 @@ public final class CodeEditorPreferencePage extends ComfortPreferencePage
         setFieldTooltip(economicalCommentField,
             "В этом режиме добавляется минимально необходимый комментарий для указания типа функции или параметра.", //$NON-NLS-1$
             parent);
+        createTypeCalculationInfo(parent);
+    }
+
+    private void createTypeCalculationInfo(Composite parent)
+    {
+        new Label(parent, SWT.SEPARATOR | SWT.HORIZONTAL).setLayoutData(typeInfoRow(6, 0));
+        Font plain = parent.getFont();
+        Font code = JFaceResources.getTextFont();
+        addTypeInfoLabel(parent, "Расширенный синтаксис документирующих комментариев", plain, 0, 0); //$NON-NLS-1$
+        addTypeInfoLabel(parent, "1. Объединение типов", plain, 6, 0); //$NON-NLS-1$
+
+        Composite mergeInfo = new Composite(parent, SWT.NONE);
+        GridLayout mergeLayout = new GridLayout(2, false);
+        mergeLayout.marginWidth = 0;
+        mergeLayout.marginHeight = 0;
+        mergeLayout.verticalSpacing = 0;
+        mergeInfo.setLayout(mergeLayout);
+        mergeInfo.setLayoutData(typeInfoRow(0, 12));
+        addTypeInfoLabel(mergeInfo, "% — запретить добавление рассчитанного типа.\n" //$NON-NLS-1$
+            + "^ — добавить рассчитанный тип. Например, объединение с типом Массив: ^, Массив", plain, 0, 0); //$NON-NLS-1$
+
+        Link link = new Link(mergeInfo, SWT.WRAP);
+        link.setText("Режим по умолчанию задаёт флажок <a>«" + MERGE_DOCUMENTED_TYPE_LABEL
+            + "»</a> в свойствах активного проекта."); //$NON-NLS-1$
+        link.setLayoutData(typeInfoRow(0, 0));
+        link.addListener(SWT.Selection, event -> {
+            var page = Global.getActivePage();
+            IProject project = ActiveProjectTracker.resolveContextProject(page);
+            if (project == null || !project.isAccessible())
+            {
+                ToastNotification.show("Проект", "Отсутствует активный проект"); //$NON-NLS-1$ //$NON-NLS-2$
+                return;
+            }
+            var dialog = PreferencesUtil.createPropertyDialogOn(
+                link.getShell(), project, "tormozit.ComfortPropertyPage", null, null); //$NON-NLS-1$
+            if (dialog != null)
+                dialog.open();
+        });
+
+        addTypeInfoLabel(parent, "2. Типы свойств и колонок", plain, 8, 0); //$NON-NLS-1$
+        addTypeInfoLabel(parent, "Тип свойства структуры или колонки можно указать в боковом комментарии при создании.", //$NON-NLS-1$
+            plain, 0, 12);
+        addTypeInfoLabel(parent, "Таблица.Колонки.Добавить(\"Свойства\"); // см. НоваяТаблицаСвойств\n" //$NON-NLS-1$
+            + "Структура.Вставить(\"Свойства\"); // см. НоваяТаблицаСвойств", code, 0, 12); //$NON-NLS-1$
+    }
+
+    private static void addTypeInfoLabel(Composite parent, String text, Font font, int topIndent, int leftIndent)
+    {
+        Label label = new Label(parent, SWT.WRAP);
+        label.setText(text);
+        label.setFont(font);
+        label.setLayoutData(typeInfoRow(topIndent, leftIndent));
+    }
+
+    private static GridData typeInfoRow(int topIndent, int leftIndent)
+    {
+        GridData data = new GridData(SWT.FILL, SWT.TOP, true, false, 2, 1);
+        data.widthHint = 1;
+        data.verticalIndent = topIndent;
+        data.horizontalIndent = leftIndent;
+        return data;
+    }
+
+    @Override
+    protected Point doComputeSize()
+    {
+        // Ширину определяют поля настроек. Высоту измеряем с уже известной шириной, чтобы
+        // диалог параметров учёл все строки надписи при расчёте области прокрутки.
+        Point preferred = super.doComputeSize();
+        Composite fields = getFieldEditorParent();
+        Point fieldsSize = fields.computeSize(SWT.DEFAULT, SWT.DEFAULT, true);
+        int wrappedHeight = fields.computeSize(fieldsSize.x, SWT.DEFAULT, true).y;
+        return new Point(preferred.x, preferred.y + wrappedHeight - fieldsSize.y);
     }
 }

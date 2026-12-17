@@ -1890,9 +1890,6 @@ public class Activator extends AbstractUIPlugin
                 ContentAssistContext assist = (ContentAssistContext)args[4];
                 ICompletionProposalAcceptor acceptor = (ICompletionProposalAcceptor)args[5];
                 BmOperationContext context = (BmOperationContext)args[6];
-                boolean enabled = BslDocCommentComputedTypes.isExtendedTypesEnabled(source);
-                if (!enabled)
-                    return;
                 // Точно как начало createProposalsForLinkPartCommentContent в EDT:
                 // offset и смещения частей находятся в координатах строки комментария.
                 int part = -1;
@@ -2240,9 +2237,6 @@ public class Activator extends AbstractUIPlugin
                 BmOperationContext context = (BmOperationContext)args[6];
                 if (source == null || scopes == null || context == null || projects == null)
                     return null;
-                boolean enabled = BslDocCommentComputedTypes.isExtendedTypesEnabled(source);
-                if (!enabled)
-                    return result;
                 // Предыдущий сегмент разрешается тем же общим механизмом. Это также
                 // позволяет ссылаться на параметр найденного неэкспортного метода.
                 EObject owner = link.getActualObjectForPart(part - 1, scopes, source, projects, context);
@@ -2479,19 +2473,13 @@ public class Activator extends AbstractUIPlugin
             // Несохранённый документ не заменяется моделью с диска.
             display.asyncExec(() ->
             {
-                if (!BslDocCommentComputedTypes.isExtendedTypesEnabled(source))
-                {
-                    PENDING.remove(resourceUri);
-                    return;
-                }
                 var document = file != null ? ForeignModuleModel.openDocument(file) : null;
                 org.eclipse.core.runtime.jobs.Job job = org.eclipse.core.runtime.jobs.Job.create(
                     "Подготовка метода по ссылке в комментарии", monitor ->
                     {
                         try
                         {
-                            if (file != null && !monitor.isCanceled()
-                                && BslDocCommentComputedTypes.isExtendedTypesEnabled(source))
+                            if (file != null && !monitor.isCanceled())
                             {
                                 IBmModel projectModel = activeProjectModel(file);
                                 if (projectModel == null)
@@ -2505,7 +2493,7 @@ public class Activator extends AbstractUIPlugin
                                     return new Model(file.getModificationStamp(), revision, projectModel, linked);
                                 });
                                 Model model = prepared.value();
-                                if (model != null && BslDocCommentComputedTypes.isExtendedTypesEnabled(source)
+                                if (model != null
                                     && (!"editor".equals(prepared.source()) || rememberModel(resourceUri, file, model)))
                                 {
                                     // Обновление типов потребителя выполняется отдельно от подсказки,

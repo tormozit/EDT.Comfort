@@ -719,8 +719,6 @@ public final class BslTempTableSessions
     {
         if (literal == null)
             return EMPTY;
-        if (!BslDocCommentComputedTypes.isExtendedTypesEnabled(literal))
-            return EMPTY;
         Cached cached = cachedSession(literal);
         long generation = BslQueryResultTypes.metadataGeneration();
         Object sourceStamp = BslStructureInsertCommentTypes.interactiveTypesActive()
@@ -775,7 +773,7 @@ public final class BslTempTableSessions
      */
     static Map<String, Table> collectionTables(Expression tables, CancelIndicator cancellation)
     {
-        if (!isFeature(tables, TABLES) || !BslDocCommentComputedTypes.isExtendedTypesEnabled(tables))
+        if (!isFeature(tables, TABLES))
             return Map.of();
         Analysis analysis = new Analysis(null, cancellation);
         try

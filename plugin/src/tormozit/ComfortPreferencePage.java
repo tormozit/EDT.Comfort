@@ -74,7 +74,9 @@ public class ComfortPreferencePage
         implements IWorkbenchPreferencePage, IWorkbenchPropertyPage
 {
     private IAdaptable element;
-    /** Флажок «Расширенный расчет типов» (только страница проекта). */
+    static final String MERGE_DOCUMENTED_TYPE_LABEL = "Объединять документирующий тип"; //$NON-NLS-1$
+
+    /** Флажок «Объединять документирующий тип» (только страница проекта). */
     private Button extendedTypesCheck;
 
     private Text installedVersionText;
@@ -356,7 +358,7 @@ public class ComfortPreferencePage
 
     /** Режим «По проекту»: только ссылка на словарь проекта. */
     /**
-     * Флажок «Расширенный расчет типов» (issue 509).
+     * Флажок «Объединять документирующий тип» (issue 509).
      * <p>
      * Включённый флажок форсирует штатный флажок EDT «Перезаписывать типы документирующим
      * комментарием» (Свойства проекта → Встроенный язык). Причина этого выводится там же, на
@@ -379,7 +381,7 @@ public class ComfortPreferencePage
         row.setLayoutData(new GridData(SWT.FILL, SWT.TOP, true, false));
 
         extendedTypesCheck = new Button(row, SWT.CHECK);
-        extendedTypesCheck.setText("Расширенный расчет типов"); //$NON-NLS-1$
+        extendedTypesCheck.setText(MERGE_DOCUMENTED_TYPE_LABEL);
         extendedTypesCheck.setSelection(
             BslDocCommentComputedTypes.isExtendedTypesEnabled(getProject()));
 
@@ -390,9 +392,7 @@ public class ComfortPreferencePage
             e -> ComfortPreferences.openChangesUrl(EXTENDED_TYPES_DOC_URL));
 
         Label hint = new Label(area, SWT.WRAP);
-        hint.setText(
-            "Объединяет документирующий тип с рассчитанным по коду. Типизирует создание свойства структуры и колонки таблицы значений боковым комментарием. "
-            + "Знаки в комментарии: % — запрет влития рассчитанного типа, ^ — приказ влития. Например - ^, Массив. Делает другие углубленные анализы."); //$NON-NLS-1$
+        hint.setText("По умолчанию объединяет документирующий тип с рассчитанным по коду."); //$NON-NLS-1$
         GridData hintGd = new GridData(SWT.FILL, SWT.TOP, true, false);
         hintGd.widthHint = 420;
         hint.setLayoutData(hintGd);
@@ -1825,7 +1825,7 @@ public class ComfortPreferencePage
             if (project == null)
                 return "— (активный проект не определён)"; //$NON-NLS-1$
             StringBuilder sb = new StringBuilder();
-            appendFlag(sb, "Расширенный расчет типов", //$NON-NLS-1$
+            appendFlag(sb, MERGE_DOCUMENTED_TYPE_LABEL,
                 BslDocCommentComputedTypes.isExtendedTypesEnabled(project));
             appendOtherProjectKeys(sb, project);
             return sb.toString();

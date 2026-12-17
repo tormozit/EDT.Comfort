@@ -187,7 +187,7 @@ final class FunctionReturnTypes
         if (value == null || !value.stamp().equals(currentStamp(target.module())))
             return List.of();
         IFile file = ForeignModuleModel.fileOf(target.module());
-        if (file == null || !BslDocCommentComputedTypes.isExtendedTypesEnabled(file.getProject()))
+        if (file == null)
             return List.of();
         List<TypeItem> result = new java.util.ArrayList<>();
         org.eclipse.emf.ecore.EObject context = method instanceof com._1c.g5.v8.dt.bsl.model.BslContextDefMockMethod mock
@@ -1473,8 +1473,7 @@ final class FunctionReturnTypes
             // Тип остаётся неизвестным.
         }
         var knownDocument = KNOWN_DOCUMENTS.get(target.module());
-        if ((knownDocument == null || knownDocument.get() == null)
-            && BslDocCommentComputedTypes.isExtendedTypesEnabled(request.file().getProject()))
+        if (knownDocument == null || knownDocument.get() == null)
         {
             RESULTS.put(target.key(), new Computed(stampOf(request.stamp(), false), type != null ? type : ""));
             publish();
@@ -1532,6 +1531,7 @@ final class FunctionReturnTypes
     private static String computeClosedFunction(IndexRequest request)
     {
         Target target = request.target();
+        long start = System.nanoTime();
         try
         {
             List<URI> semanticTypes = new java.util.ArrayList<>();
@@ -1602,6 +1602,11 @@ final class FunctionReturnTypes
         catch (Throwable error)
         {
             return null;
+        }
+        finally
+        {
+            Global.tempLog("closed-function-types", "module=" + target.module() + " method=" + target.name() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " elapsedMs=" + java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)); //$NON-NLS-1$
         }
     }
 

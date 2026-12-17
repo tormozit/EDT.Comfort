@@ -485,8 +485,7 @@ public final class BslFormDataTypes
             EObject source = derived.getSource();
             if (source.eIsProxy())
                 source = EcoreUtil.resolve(source, context != null ? context : property);
-            if (!(source instanceof com._1c.g5.v8.dt.metadata.mdclass.BasicFeature)
-                || !BslDocCommentComputedTypes.isExtendedTypesEnabled(source))
+            if (!(source instanceof com._1c.g5.v8.dt.metadata.mdclass.BasicFeature))
                 return Map.of();
             Map<String, TypeItem> result = new java.util.HashMap<>();
             for (String name : List.of("ValueStorage", "String")) //$NON-NLS-1$ //$NON-NLS-2$

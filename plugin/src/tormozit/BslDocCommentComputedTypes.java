@@ -139,7 +139,7 @@ import com._1c.g5.v8.dt.mcore.util.McoreUtil;
  */
 public final class BslDocCommentComputedTypes
 {
-    /** Флажок проекта: «Расширенный расчет типов». */
+    /** Флажок проекта: «Объединять документирующий тип». */
     public static final String PREF_EXTENDED_TYPE_COMPUTATION =
         "comfort.bsl.extendedTypeComputation"; //$NON-NLS-1$
 
@@ -726,7 +726,7 @@ public final class BslDocCommentComputedTypes
 
     // === Настройка проекта ===
 
-    /** Флажок «Расширенный расчет типов» для проекта. */
+    /** Флажок «Объединять документирующий тип» для проекта. */
     public static boolean isExtendedTypesEnabled(IProject project)
     {
         if (project == null || !project.isAccessible())
@@ -849,9 +849,8 @@ public final class BslDocCommentComputedTypes
                 return comment;
             if (seedCalleeReturnFromPartialParse(comment, methodObject))
                 return comment;
-            if (returnMark(comment) == MARK_BAN)
-                return comment;
-            if (!isExtendedTypesEnabled(resolveProject(methodObject)))
+            int mark = returnMark(comment);
+            if (mark == MARK_BAN || mark != MARK_FORCE && !isExtendedTypesEnabled(resolveProject(methodObject)))
                 return comment;
             if (Boolean.TRUE.equals(remembering.get()))
                 return comment;
@@ -864,6 +863,8 @@ public final class BslDocCommentComputedTypes
                 return comment;
             // Для простого JSON-конструктора достаточно его AST, даже если EDT ещё не заполнила кэш возврата.
             List<?> computed = docReturnTypesFor(methodObject);
+            if ((computed == null || computed.isEmpty()) && mark == MARK_FORCE)
+                computed = readyNormalReturnTypes(methodObject);
             if ((computed == null || computed.isEmpty()) && methodObject instanceof Method bslMethod)
                 computed = BslInvocationTypeRules.jsonReaderReturnTypes(bslMethod);
             if (computed != null && !computed.isEmpty())
@@ -1038,9 +1039,10 @@ public final class BslDocCommentComputedTypes
             if (!resolvingDocLink())
                 return comment;
             EObject context = source != null ? source : contextMethod;
+            int mark = returnMark(comment);
             if (!(contextDefMethod instanceof com._1c.g5.v8.dt.bsl.model.BslContextDefMethod exported)
-                || returnMark(comment) == MARK_BAN
-                || !isExtendedTypesEnabled(resolveProject(context))
+                || mark == MARK_BAN
+                || mark != MARK_FORCE && !isExtendedTypesEnabled(resolveProject(context))
                 || Boolean.TRUE.equals(remembering.get())
                 || source != null && docReturnTypesFor(source) != null)
                 return comment;
@@ -1169,8 +1171,8 @@ public final class BslDocCommentComputedTypes
         try
         {
             Integer mark = sideCommentMark.get();
-            return context instanceof EObject eObject
-                ? shouldReplaceSideComment(replace, eObject, mark == null ? MARK_NONE : mark.intValue())
+            return context instanceof EObject
+                ? shouldReplaceSideComment(replace, mark == null ? MARK_NONE : mark.intValue())
                 : replace;
         }
         catch (Throwable ignored)
@@ -1179,9 +1181,9 @@ public final class BslDocCommentComputedTypes
         return replace;
     }
 
-    private static boolean shouldReplaceSideComment(boolean replace, EObject context, int mark)
+    private static boolean shouldReplaceSideComment(boolean replace, int mark)
     {
-        return replace && (mark != MARK_FORCE || !isExtendedTypesEnabled(context));
+        return mark == MARK_BAN || (replace && mark != MARK_FORCE);
     }
 
     /**
@@ -1216,7 +1218,7 @@ public final class BslDocCommentComputedTypes
                         services.get(BslMultiLineCommentDocumentationProvider.class),
                         services.get(IV8ProjectManager.class), oldFormat, value, null);
                     replace = !documented.isEmpty() && shouldReplaceSideComment(
-                        isReplaceTypesByDocumentationComment(resolveProject(assignment)), assignment,
+                        isReplaceTypesByDocumentationComment(resolveProject(assignment)),
                         returnMark(comment));
                 }
                 finally
@@ -1352,7 +1354,7 @@ public final class BslDocCommentComputedTypes
     /**
      * Тот же признак замещения, что у {@link #skipReturnDepend}: единственный {@code Возврат}
      * с боковым комментарием и флажок «Перезаписывать типы документирующим комментарием»
-     * (знак {@code ^} при расширенных типах оставляет объединение), секция «Возвращаемое
+     * (знак {@code ^} оставляет объединение), секция «Возвращаемое
      * значение» при том же флажке, либо знак {@code %}.
      * Интерактивный обход выражений возврата читает его и не дописывает тип выражения
      * поверх уже записанного состояния.
@@ -1445,7 +1447,7 @@ public final class BslDocCommentComputedTypes
         return true;
     }
 
-    /** Типы секции «Возвращаемое значение» без требования знака {@code %}. */
+    /** Типы секции «Возвращаемое значение», когда комментарий допускает замещение. */
     private static Collection<?> methodReturnCommentTypes(com._1c.g5.v8.dt.bsl.model.Function function)
     {
         if (function == null || Boolean.TRUE.equals(READING_EXCLUSIVE_RETURN.get())
@@ -1461,7 +1463,8 @@ public final class BslDocCommentComputedTypes
         {
             READING_EXCLUSIVE_RETURN.remove();
         }
-        return comment == null ? null : computedCommentReturnTypes(comment, function, module);
+        return comment == null || returnMark(comment) == MARK_FORCE
+            ? null : computedCommentReturnTypes(comment, function, module);
     }
 
     /**
@@ -3025,8 +3028,7 @@ public final class BslDocCommentComputedTypes
                 && access.getSource() instanceof com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess collection
                 && ("Колонки".equalsIgnoreCase(collection.getName()) || "Columns".equalsIgnoreCase(collection.getName())) //$NON-NLS-1$ //$NON-NLS-2$
                 && ("Добавить".equalsIgnoreCase(access.getName()) || "Add".equalsIgnoreCase(access.getName()) //$NON-NLS-1$ //$NON-NLS-2$
-                    || "Вставить".equalsIgnoreCase(access.getName()) || "Insert".equalsIgnoreCase(access.getName())) //$NON-NLS-1$ //$NON-NLS-2$
-                && isExtendedTypesEnabled(invocation))
+                    || "Вставить".equalsIgnoreCase(access.getName()) || "Insert".equalsIgnoreCase(access.getName()))) //$NON-NLS-1$ //$NON-NLS-2$
         {
             synchronized (ASSIGNED_COLUMNS)
             {
@@ -3150,7 +3152,7 @@ public final class BslDocCommentComputedTypes
         static void link(Object creator)
         {
             Object rawBlock = Global.getField(creator, "block"); //$NON-NLS-1$
-            if (!(rawBlock instanceof Block block) || !isExtendedTypesEnabled(block)
+            if (!(rawBlock instanceof Block block)
                 || Global.getField(creator, "mode") != TypeSystemMode.NORMAL) //$NON-NLS-1$
                 return;
             var cancel = Global.getField(creator, "cancelIndicator"); //$NON-NLS-1$
@@ -3289,8 +3291,7 @@ public final class BslDocCommentComputedTypes
     /** Дополнение штатного распознавания ТипЗнч: результат сначала сохранён в переменной (#958). */
     public static Object afterTypeOfFeature(Object original, Object expression)
     {
-        if (original != null || !(expression instanceof StaticFeatureAccess access)
-            || !isExtendedTypesEnabled(access))
+        if (original != null || !(expression instanceof StaticFeatureAccess access))
             return original;
         try
         {

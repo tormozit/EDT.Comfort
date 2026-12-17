@@ -8976,8 +8976,7 @@ public final class ParamHintHtmlModifier
             var callingModulesMethod = resource != null && !resource.getContents().isEmpty()
                 && resource.getContents().get(0) instanceof com._1c.g5.v8.dt.bsl.model.Module module
                 ? module.allMethods().stream().filter(method -> methodName.equalsIgnoreCase(method.getName())
-                    && !BslCallingModules.names(method).isEmpty()
-                    && BslDocCommentComputedTypes.isExtendedTypesEnabled(method)).findFirst().orElse(null)
+                    && !BslCallingModules.names(method).isEmpty()).findFirst().orElse(null)
                 : null;
             if (callingModulesMethod == null || callingModulesMethod.getFormalParams().isEmpty())
                 return typesOfInScope(resource, methodName);

@@ -109,7 +109,7 @@ import com._1c.g5.v8.dt.platform.version.Version;
  * <p>Расхождения с ИР — только там, где в EDT иначе нельзя: ИР получает типы реквизитов пустым запросом к базе
  * и макеты — вызовом на сервере, здесь они берутся из модели метаданных проекта.
  *
- * <p>Работает при флажке проекта «Расширенный расчет типов», как и прочие расширения системы типов плагина.
+ * <p>Правила вызовов действуют независимо от флажка проекта «Объединять документирующий тип».
  */
 public class BslInvocationTypeRules
     implements IInvocationTypesComputerExtension
@@ -311,12 +311,15 @@ public class BslInvocationTypeRules
         return available.isEmpty() ? null : available;
     }
 
+    private static boolean isUnloadMethod(DynamicFeatureAccess access)
+    {
+        return "Выгрузить".equalsIgnoreCase(access.getName()) || "Unload".equalsIgnoreCase(access.getName()); //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
     static List<TypeItem> interactiveTabularUnload(Invocation invocation, DynamicFeatureAccess access,
         List<TypeItem> receivers)
     {
-        if (!"Выгрузить".equalsIgnoreCase(access.getName()) && !"Unload".equalsIgnoreCase(access.getName())) //$NON-NLS-1$ //$NON-NLS-2$
-            return null;
-        if (Call.tabularSections(receivers).isEmpty())
+        if (!isUnloadMethod(access) || Call.tabularSections(receivers).isEmpty())
             return null;
         return new Call(invocation, access).tabularSectionUnload(receivers, "interactive"); //$NON-NLS-1$
     }
@@ -351,9 +354,9 @@ public class BslInvocationTypeRules
         private static Object replace(Object[] args)
         {
             Invocation invocation = (Invocation)args[1];
-            if (!(invocation.getMethodAccess() instanceof DynamicFeatureAccess access)
-                || !BslDocCommentComputedTypes.isExtendedTypesEnabled(invocation))
+            if (!(invocation.getMethodAccess() instanceof DynamicFeatureAccess access))
                 return args[0];
+            boolean extended = BslDocCommentComputedTypes.isExtendedTypesEnabled(invocation);
             Set<Invocation> active = computing.get();
             if (!active.add(invocation))
                 return args[0];
@@ -368,11 +371,18 @@ public class BslInvocationTypeRules
                 for (TypeItem section : call.assignedTabularSections())
                     Call.addDistinct(sections, section);
                 if (sections.isEmpty())
+                {
+                    if (isUnloadMethod(access))
+                        Global.tempLog("tabular-unload", "native module=" + call.resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
+                            + " offset=" + Call.offsetOf(invocation) + " extended=" + extended //$NON-NLS-1$ //$NON-NLS-2$
+                            + " receivers=" + receivers.stream().map(Call::typeName).toList() //$NON-NLS-1$
+                            + " no tabular sections"); //$NON-NLS-1$
                     return args[0];
+                }
                 List<TypeItem> sources = new ArrayList<>(receivers);
                 for (TypeItem section : sections)
                     Call.addDistinct(sources, section);
-                List<TypeItem> result = call.tabularSectionUnload(sources, "native"); //$NON-NLS-1$
+                List<TypeItem> result = call.tabularSectionUnload(sources, "native extended=" + extended); //$NON-NLS-1$
                 if (result == null)
                     result = call.copyColumns();
                 return result == null ? args[0] : result;
@@ -410,8 +420,7 @@ public class BslInvocationTypeRules
         FeatureAccess access = invocation.getMethodAccess();
         Entry entry = access == null || access.getName() == null ? null
             : RULES.get(access.getName().toLowerCase(Locale.ROOT));
-        if (entry == null || STOCK.get().contains(invocation)
-            || !BslDocCommentComputedTypes.isExtendedTypesEnabled(invocation))
+        if (entry == null || STOCK.get().contains(invocation))
             return List.of();
         Set<Invocation> computing = COMPUTING.get();
         boolean entered = computing.add(invocation);

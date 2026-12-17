@@ -373,8 +373,6 @@ public final class BslDocCommentTypeMerge
         {
             try
             {
-                if (!BslDocCommentComputedTypes.isExtendedTypesEnabled(context))
-                    return null;
                 var services = IResourceServiceProvider.Registry.INSTANCE
                     .getResourceServiceProvider(context.eResource().getURI());
                 var scopes = services == null ? null : services.get(IScopeProvider.class);
