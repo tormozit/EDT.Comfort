@@ -1035,6 +1035,9 @@ boolean inLiteral = endCaret >= 0
             @Override
             public void documentChanged(DocumentEvent event)
             {
+                logAssistTiming(event.getDocument(), "edit", System.nanoTime(), //$NON-NLS-1$
+                    "offset=" + event.getOffset() + " removed=" + event.getLength() //$NON-NLS-1$ //$NON-NLS-2$
+                        + " inserted=" + (event.getText() == null ? 0 : event.getText().length())); //$NON-NLS-1$
                 noteDocumentChangedForValidation(event);
                 if (inputJumpProbe != null)
                     inputJumpProbe.documentChanged(event);
@@ -3079,10 +3082,12 @@ boolean inLiteral = endCaret >= 0
                     return null;
                 }
                 int attempt = ++attempts;
+                long attemptStarted = System.nanoTime();
                 MemberModelResult<T> result = withModelSyncHeld(doc, abort, true, () ->
                 {
                     if (abort != null && abort.getAsBoolean())
                         return null;
+                    long peekStarted = System.nanoTime();
                     Boolean ready = readOnlyPeekAst(doc, resource ->
                     {
                         if (!modelTextMatchesUpTo(doc, end))
@@ -3102,6 +3107,11 @@ boolean inLiteral = endCaret >= 0
                     SmartContentAssistProcessor.uiBlockLog("modelReady.attempt", //$NON-NLS-1$
                         "end=" + end + " attempt=" + attempt + " state=" + state[0] //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                             + " ready=" + ready + " ms=" + ((System.nanoTime() - started) / 1_000_000L)); //$NON-NLS-1$ //$NON-NLS-2$
+                    long checkedAt = System.nanoTime();
+                    logAssistTiming(doc, "modelCheck", checkedAt, //$NON-NLS-1$
+                        "end=" + end + " attempt=" + attempt + " state=" + state[0] + " ready=" + ready //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+                            + " syncHoldNs=" + (peekStarted - attemptStarted) //$NON-NLS-1$
+                            + " peekNs=" + (checkedAt - peekStarted)); //$NON-NLS-1$
                     if (!Boolean.TRUE.equals(ready))
                         return null;
                     return new MemberModelResult<>(body.get());
@@ -3117,7 +3127,15 @@ boolean inLiteral = endCaret >= 0
                     job.schedule();
                 if (job != null && job.getState() != org.eclipse.core.runtime.jobs.Job.NONE)
                 {
-                    if (!joinStep(job, abort))
+                    long joinStarted = System.nanoTime();
+                    int jobState = job.getState();
+                    boolean joined = joinStep(job, abort);
+                    long joinFinished = System.nanoTime();
+                    logAssistTiming(doc, "modelJoin", joinFinished, //$NON-NLS-1$
+                        "end=" + end + " attempt=" + attempt + " syncJob=" + System.identityHashCode(job) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                            + " jobStateBefore=" + jobState + " jobStateAfter=" + job.getState() //$NON-NLS-1$ //$NON-NLS-2$
+                            + " elapsedNs=" + (joinFinished - joinStarted) + " proceed=" + joined); //$NON-NLS-1$ //$NON-NLS-2$
+                    if (!joined)
                         return null;
                 }
                 else
@@ -3138,6 +3156,10 @@ boolean inLiteral = endCaret >= 0
         }
         finally
         {
+            long finished = System.nanoTime();
+            logAssistTiming(doc, "modelDone", finished, //$NON-NLS-1$
+                "end=" + end + " outcome=" + outcome + " attempts=" + attempts //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    + " elapsedNs=" + (finished - started)); //$NON-NLS-1$
             SmartContentAssistProcessor.uiBlockLog("modelReady.done", //$NON-NLS-1$
                 "end=" + end + " outcome=" + outcome + " attempts=" + attempts //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                     + " ms=" + ((System.nanoTime() - started) / 1_000_000L)); //$NON-NLS-1$
@@ -3315,8 +3337,12 @@ boolean inLiteral = endCaret >= 0
 
         private void deferValidation(org.eclipse.core.runtime.jobs.Job job, String phase)
         {
-            if (job.getState() != org.eclipse.core.runtime.jobs.Job.NONE)
-                interrupted.set(true);
+            int state = job.getState();
+            if (state == org.eclipse.core.runtime.jobs.Job.NONE)
+                return;
+            interrupted.set(true);
+            Global.tempLog("editor-module-validation", "assist deferred job=" //$NON-NLS-1$ //$NON-NLS-2$
+                + Integer.toHexString(System.identityHashCode(job)) + " phase=" + phase + " state=" + state); //$NON-NLS-1$ //$NON-NLS-2$
             job.cancel();
         }
 
@@ -3339,8 +3365,7 @@ boolean inLiteral = endCaret >= 0
         {
             // Отмена может завершиться уже ПОСЛЕ close() и первого resumeValidation().
             // В этом случае ждём фактического выхода проверки и восстанавливаем её.
-            if (users.get() == 0 && interrupted.getAndSet(false)
-                && (event.getResult() == null || !event.getResult().isOK()))
+            if (users.get() == 0 && interrupted.get())
             {
                 resume.schedule(VALIDATION_GUARD_DELAY_MS);
             }
@@ -3350,12 +3375,14 @@ boolean inLiteral = endCaret >= 0
         public void close()
         {
             int remaining = users.decrementAndGet();
-            if (remaining == 0)
+            if (remaining == 0 && interrupted.get())
                 resume.schedule(VALIDATION_GUARD_DELAY_MS);
         }
 
         private void resumeValidation()
         {
+            if (!interrupted.get())
+                return;
             IDocument doc = document.get();
             org.eclipse.core.runtime.jobs.Job job = validation.get();
             if (doc == null || job == null || Global.getField(doc, "resource") == null) //$NON-NLS-1$
@@ -3374,8 +3401,10 @@ boolean inLiteral = endCaret >= 0
                 resume.schedule(VALIDATION_GUARD_DELAY_MS);
                 return;
             }
-            if (job.getState() == org.eclipse.core.runtime.jobs.Job.NONE)
+            if (job.getState() == org.eclipse.core.runtime.jobs.Job.NONE && interrupted.compareAndSet(true, false))
             {
+                Global.tempLog("editor-module-validation", "assist resumed job=" //$NON-NLS-1$ //$NON-NLS-2$
+                    + Integer.toHexString(System.identityHashCode(job)));
                 Global.invokeVoid(doc, "checkAndUpdateAnnotations"); //$NON-NLS-1$
             }
         }
@@ -4582,7 +4611,18 @@ boolean inLiteral = endCaret >= 0
 
     private void onVerifyKeyForCompletionAutoOpen(VerifyEvent event)
     {
+        long keyAt = System.nanoTime();
         onVerifyKeyForCompletionAutoOpenImpl(event);
+        if (event.character != 0 && viewer != null)
+            logAssistTiming(viewer.getDocument(), "key", keyAt, //$NON-NLS-1$
+                "eventTime=" + Integer.toUnsignedString(event.time) //$NON-NLS-1$
+                    + " pending=" + pendingAutoOpen + " accepted=" + event.doit); //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
+    private static void logAssistTiming(IDocument doc, String phase, long atNs, String detail)
+    {
+        Global.tempLog("assist-latency", phase + " doc=" + System.identityHashCode(doc) //$NON-NLS-1$ //$NON-NLS-2$
+            + " atNs=" + atNs + " thread=" + Thread.currentThread().getName() + " " + detail); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
     }
 
     /**
@@ -7598,6 +7638,7 @@ return;
         /** С любого потока. Таймер уже тикает с такта нажатия ({@link #arm()}). */
         void request(String kind, Runnable action)
         {
+            long requested = System.nanoTime();
             synchronized (actions)
             {
                 actions.remove(kind);
@@ -7605,6 +7646,8 @@ return;
                 if (firstPendingNs == 0L)
                     firstPendingNs = System.nanoTime();
             }
+            logAssistTiming(host.viewer != null ? host.viewer.getDocument() : null, "showRequested", requested, //$NON-NLS-1$
+                "kind=" + kind); //$NON-NLS-1$
             SmartContentAssistProcessor.uiBlockLog("show.req", "kind=" + kind); //$NON-NLS-1$ //$NON-NLS-2$
             StyledText text = host.gateWidget();
             Display display = text != null ? text.getDisplay() : null;
@@ -7712,6 +7755,7 @@ return;
             }
             StringBuilder kinds = new StringBuilder();
             long t0 = System.nanoTime();
+            boolean popupWasVisible = ContentAssistPopupSync.isPopupVisible(host.assistant);
             for (java.util.Map.Entry<String, Runnable> entry : batch)
             {
                 if (kinds.length() > 0)
@@ -7750,11 +7794,15 @@ return;
                     "elapsedNs=" + (System.nanoTime() - afterUpdateNs) //$NON-NLS-1$
                         + " skipped=" + paintSkipped); //$NON-NLS-1$
             }
+            boolean popupVisible = ContentAssistPopupSync.isPopupVisible(host.assistant);
+            logAssistTiming(host.viewer != null ? host.viewer.getDocument() : null, "showPaintDone", System.nanoTime(), //$NON-NLS-1$
+                "kinds=" + kinds + " previouslyVisible=" + popupWasVisible + " visible=" + popupVisible //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    + " paintSkipped=" + paintSkipped + " gateWaitMs=" + waitMs); //$NON-NLS-1$ //$NON-NLS-2$
             SmartContentAssistProcessor.uiBlockLog("show.open", "kinds=" + kinds //$NON-NLS-1$ //$NON-NLS-2$
                 + " waitMs=" + waitMs //$NON-NLS-1$
                 + " gate=" + (why == null ? "ok" : "capRun:" + why) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 + " runMs=" + ((System.nanoTime() - t0) / 1_000_000L) //$NON-NLS-1$
-                + " popup=" + ContentAssistPopupSync.isPopupVisible(host.assistant)); //$NON-NLS-1$
+                + " popup=" + popupVisible); //$NON-NLS-1$
             arm();
         }
     }

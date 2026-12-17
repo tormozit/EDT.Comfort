@@ -120,7 +120,7 @@ public final class BslDocCommentTypeMerge
                 BslDocCommentComputedTypes.rememberDocReturnDependency(args[0], args[1]);
                 // Третий аргумент — посещённые методы (ранний бандл новее 01.11.2026).
                 return args.length > 2 && args[2] instanceof Set<?> visited
-                    ? skipVisitedLinkTarget(args[0] instanceof EObject target ? target : null, visited)
+                    ? skipVisitedLinkTarget(args[0] instanceof EObject target ? target : null, args[1], visited)
                     : args[0];
             });
         System.getProperties().put("tormozit.formData.valueTableRowAvailable", //$NON-NLS-1$
@@ -228,14 +228,14 @@ public final class BslDocCommentTypeMerge
 
     /**
      * Цель ссылки «см.» для {@code computeTypesByLinkPart}: {@code null}, если это функция модуля,
-     * уже посещённая в этом обходе ссылок. EDT разбирает комментарий цели до проверки
+     * уже посещённая в этом обходе ссылок или владелец текущего комментария. EDT разбирает комментарий цели до проверки
      * {@code visited} и при посещённом методе выбрасывает разбор — на {@code null} штатный код
      * сам приходит к пустому списку, минуя разбор. Самоссылающееся {@code ОписаниеУзла} в БСП
      * (~25 полей «см. ОписаниеУзла») давало так десятки тысяч разборов при открытии модуля.
      * Для {@code BslContextDefMethod} — только с текстом комментария: тогда URI метода в
      * разборе — {@code getSourceUri()}, иначе он берётся у разрешённого прокси.
      */
-    public static EObject skipVisitedLinkTarget(EObject target, Set<?> visited)
+    public static EObject skipVisitedLinkTarget(EObject target, Object documentation, Set<?> visited)
     {
         try
         {
@@ -251,9 +251,20 @@ public final class BslDocCommentTypeMerge
             if (uri == null)
                 return target;
             // Чтение множества — часть пути обхода для запоминания типов возврата, даже при пустом.
-            BslMethodParameterTypes.recordConsulted(uri.toString());
-            if (!visited.contains(uri.toString()))
+            String key = uri.toString();
+            BslMethodParameterTypes.recordConsulted(key);
+            if (visited.contains(key))
+                return null;
+            if (!(documentation instanceof BslDocumentationComment comment))
                 return target;
+            var owner = comment.getMethod();
+            Object ownerUri = owner != null ? EcoreUtil.getURI(owner) : Global.getField(comment, "methodURI"); //$NON-NLS-1$
+            if (!uri.equals(ownerUri))
+                return target;
+            if (target instanceof com._1c.g5.v8.dt.bsl.model.Method method
+                && "ТаблицаНаборовСимволов".equalsIgnoreCase(method.getName())) //$NON-NLS-1$
+                Global.tempLog("bsl-doc-return-cache", "self link skipped method=" + key //$NON-NLS-1$ //$NON-NLS-2$
+                    + " visited=" + visited.size() + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$ //$NON-NLS-2$
             return null;
         }
         catch (Throwable t)
@@ -1493,9 +1504,10 @@ public final class BslDocCommentTypeMerge
                                 if (visitedSlot >= 0)
                                 {
                                     // Без переходов: цель подменяется на null, дальше — штатные instanceof.
+                                    visitVarInsn(Opcodes.ALOAD, 0);
                                     visitVarInsn(Opcodes.ALOAD, visitedSlot);
                                     visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL, "skipVisitedLinkTarget", //$NON-NLS-1$
-                                        "(Lorg/eclipse/emf/ecore/EObject;Ljava/util/Set;)Lorg/eclipse/emf/ecore/EObject;", false); //$NON-NLS-1$
+                                        "(Lorg/eclipse/emf/ecore/EObject;Ljava/lang/Object;Ljava/util/Set;)Lorg/eclipse/emf/ecore/EObject;", false); //$NON-NLS-1$
                                 }
                                 touched.set(true);
                             }

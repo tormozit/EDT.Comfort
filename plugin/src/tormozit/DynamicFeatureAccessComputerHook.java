@@ -209,6 +209,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             (Function<Object[], Object>) DynamicFeatureAccessComputerHook::checkLastMember);
         System.getProperties().put("tormozit.bslValidator.unknownMemberDescription", //$NON-NLS-1$
             (java.util.function.BiFunction<Object[], String, String>) DynamicFeatureAccessComputerHook::unknownMemberDescription);
+        System.getProperties().put("tormozit.bslValidator.missingRowMember", //$NON-NLS-1$
+            (Function<Object[], String>) DynamicFeatureAccessComputerHook::missingRowMemberMessage);
         System.getProperties().put("tormozit.bslValidator.openType", //$NON-NLS-1$
             (Function<Object[], Object>) args -> AbstractTypeMembers.validatorOpenType(
                 args[0], args[1], args[2], args[3], args[4], args.length > 5 ? args[5] : null));
@@ -869,7 +871,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 var sourceTypes = types.computeTypes(part.getSource(), environments);
                 boolean closed = !sourceTypes.isEmpty()
                     && (sourceTypes.stream().allMatch(DynamicFeatureAccessComputerHook::isClosedPropertyOwner)
-                        || BslLiteralValues.columnRowSetComplete(part.getSource(), sourceTypes));
+                        || sourceTypes.stream().anyMatch(BslLiteralValues::isColumnRow)
+                            && BslLiteralValues.columnRowMemberMissing(part, sourceTypes));
                 if (sourceTypes.stream().anyMatch(type -> "FormDataCollectionItem".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
                     Global.tempLog("form-collection-comment", "property lookup context=" + EcoreUtil.getURI(part) //$NON-NLS-1$ //$NON-NLS-2$
                         + " member=" + part.getName() + " receiver=" + describeMemberTypes(sourceTypes) //$NON-NLS-1$ //$NON-NLS-2$
@@ -909,6 +912,34 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         return access.eContainer() instanceof Invocation invocation && invocation.getMethodAccess() == access;
     }
 
+    /** Решение о свойстве строки не зависит от того, как записан её получатель. */
+    private static String missingRowMemberMessage(Object[] args)
+    {
+        if (!(args[0] instanceof DynamicFeatureAccess access) || isMethodAccess(access) || access.getSource() == null)
+            return null;
+        try
+        {
+            List<?> candidates = unknownMemberReceiverTypes(access, args[1]);
+            List<TypeItem> types = candidates.stream().filter(TypeItem.class::isInstance).map(TypeItem.class::cast).toList();
+            if (types.size() != candidates.size() || types.stream().noneMatch(BslLiteralValues::isColumnRow))
+                return null;
+            boolean missing = BslLiteralValues.columnRowMemberMissing(access, types);
+            Global.tempLog("bsl-column-member-validation", "legacy row warning resource=" + access.eResource().getURI() //$NON-NLS-1$ //$NON-NLS-2$
+                + " member=" + access.getName() + " source=" + access.getSource().eClass().getName() //$NON-NLS-1$ //$NON-NLS-2$
+                + " issued=" + missing + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$ //$NON-NLS-2$
+            return missing ? formatUnknownMemberMessage(access, (String)args[2], types) : null;
+        }
+        catch (org.eclipse.core.runtime.OperationCanceledException | java.util.concurrent.CancellationException canceled)
+        {
+            throw canceled;
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+            Global.tempLogException("bsl-column-member-validation", "Расчёт предупреждения о колонке", failure); //$NON-NLS-1$ //$NON-NLS-2$
+            return null;
+        }
+    }
+
     /** Возвращает null, если по типу получателя отсутствие члена установить нельзя. */
     private static String unknownMemberDescription(Object[] args, String fallback)
     {
@@ -931,9 +962,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                     .map(TypeItem.class::cast).toList();
                 if (receiverTypes.stream().anyMatch(BslLiteralValues::isColumnRow))
                 {
-                    boolean complete = receiverTypes.size() == types.size()
-                        && BslLiteralValues.columnRowSetComplete(property.getSource(), receiverTypes);
-                    if (!complete)
+                    if (receiverTypes.size() != types.size()
+                        || !BslLiteralValues.columnRowMemberMissing(property, receiverTypes))
                         return null;
                 }
                 if (receiverTypes.stream().anyMatch(type -> "FormDataCollectionItem".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
@@ -1637,10 +1667,11 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 return false;
             if (!row)
                 return BslLiteralValues.columnSetComplete(parent);
-            if (!(receiverTypes instanceof List<?> candidates))
+            if (position == 0 || !(list.get(position - 1) instanceof DynamicFeatureAccess property)
+                || !(receiverTypes instanceof List<?> candidates))
                 return false;
             List<TypeItem> types = candidates.stream().filter(TypeItem.class::isInstance).map(TypeItem.class::cast).toList();
-            return types.size() == candidates.size() && BslLiteralValues.columnRowSetComplete(parent, types);
+            return types.size() == candidates.size() && BslLiteralValues.columnRowMemberMissing(property, types);
         }
 
         /**

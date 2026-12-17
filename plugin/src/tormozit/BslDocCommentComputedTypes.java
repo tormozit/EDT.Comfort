@@ -251,9 +251,10 @@ public final class BslDocCommentComputedTypes
      * редактора, {@code 0} — эта сторона текст ещё не считала. Для одного текста они получают
      * разный тип (сборка — без {@code null{}}), и при общем отпечатке каждая перетирала другую:
      * сборка всякий раз видела «изменились 47 функций» и делала полный второй проход (БСП, 18.10
-     * 10:02–10:04, 11 с на сборку). Каждая сторона сравнивает только со своим отпечатком.
+     * 10:02–10:04, 11 с на сборку). Каждая сторона хранит свои типы и сравнивает свой отпечаток.
      */
-    private record CachedReturn(java.lang.ref.WeakReference<List<?>> typesRef,
+    private record CachedReturn(java.lang.ref.WeakReference<List<?>> buildTypes,
+        java.lang.ref.WeakReference<List<?>> editorTypes,
         long buildHash, long editorHash, URI moduleUri)
     {
         long hash(boolean build)
@@ -261,17 +262,19 @@ public final class BslDocCommentComputedTypes
             return build ? buildHash : editorHash;
         }
 
-        List<?> types()
+        List<?> types(boolean build)
         {
-            return typesRef == null ? null : typesRef.get();
+            var reference = build ? buildTypes : editorTypes;
+            return reference == null ? null : reference.get();
         }
 
         static CachedReturn with(CachedReturn previous, List<?> types, boolean build, long hash, URI moduleUri)
         {
-            long other = previous == null ? 0L : previous.hash(!build);
             java.lang.ref.WeakReference<List<?>> typesRef = new java.lang.ref.WeakReference<>(types);
-            return build ? new CachedReturn(typesRef, hash, other, moduleUri)
-                : new CachedReturn(typesRef, other, hash, moduleUri);
+            if (previous == null)
+                previous = new CachedReturn(null, null, 0L, 0L, moduleUri);
+            return build ? new CachedReturn(typesRef, previous.editorTypes(), hash, previous.editorHash(), moduleUri)
+                : new CachedReturn(previous.buildTypes(), typesRef, previous.buildHash(), hash, moduleUri);
         }
     }
 
@@ -610,16 +613,30 @@ public final class BslDocCommentComputedTypes
     private static List<?> cachedReturnTypes(String cacheKey, EObject method)
     {
         String key = versionKey(cacheKey, method);
+        boolean build = isBuildThread() || isCheckThread();
+        List<?> types;
+        boolean local;
         synchronized (typeCacheByKey)
         {
-            CachedReturn cached = typeCacheByKey.get(key);
-            List<?> types = cached == null ? null : cached.types();
-            if (types != null)
-                return types;
             MethodReturnTypes owned = (MethodReturnTypes)EcoreUtil.getAdapter(
                 method.eAdapters(), MethodReturnTypes.class);
-            return owned != null && key.equals(owned.key) ? owned.types : null;
+            local = owned != null && key.equals(owned.key);
+            CachedReturn cached = local ? null : typeCacheByKey.get(key);
+            types = local ? owned.types : cached == null ? null : cached.types(build);
         }
+        traceReturnTypes("read", method, build, local, types); //$NON-NLS-1$
+        return types;
+    }
+
+    private static void traceReturnTypes(String phase, EObject method, boolean build, boolean local, List<?> types)
+    {
+        if (!(method instanceof Method source) || !("ТаблицаНаборовСимволов".equalsIgnoreCase(source.getName()) //$NON-NLS-1$
+            || "ОписаниеУзла".equalsIgnoreCase(source.getName()))) //$NON-NLS-1$
+            return;
+        Global.tempLog("bsl-doc-return-cache", phase + " method=" + EcoreUtil.getURI(source) //$NON-NLS-1$ //$NON-NLS-2$
+            + " build=" + build + " local=" + local + " model=" + System.identityHashCode(source.eResource()) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            + " typesId=" + System.identityHashCode(types) + " count=" + (types == null ? 0 : types.size()) //$NON-NLS-1$ //$NON-NLS-2$
+            + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$
     }
 
     /**
@@ -632,15 +649,19 @@ public final class BslDocCommentComputedTypes
         if (methodName == null || methodName.isEmpty())
             return List.of();
         String needle = methodName + "@"; //$NON-NLS-1$
+        boolean build = isBuildThread() || isCheckThread();
         synchronized (typeCacheByKey)
         {
             for (java.util.Map.Entry<String, CachedReturn> entry : typeCacheByKey.entrySet())
             {
                 String key = entry.getKey();
-                List<?> cached = entry.getValue() == null ? null : entry.getValue().types();
-                if (key == null || cached == null || cached.isEmpty())
-                    continue;
                 if (!key.regionMatches(true, 0, needle, 0, needle.length()))
+                    continue;
+                CachedReturn entryTypes = entry.getValue();
+                List<?> cached = entryTypes.types(build);
+                if (cached == null)
+                    cached = entryTypes.types(!build);
+                if (cached == null || cached.isEmpty())
                     continue;
                 List<TypeItem> types = new ArrayList<>();
                 for (Object item : cached)
@@ -848,7 +869,8 @@ public final class BslDocCommentComputedTypes
             // попадал в тип функции, оттуда снова в кэш — петля, старый ключ структуры не уходил
             // и у прямого вызова «Функция().» (18.10: «ДобавлятьПанельБыстрыхОтборов» после
             // переименования в «…1»).
-            if (!resolvingDocLink())
+            String docLink = docLinkOperation();
+            if (docLink == null || EXTENSION_FIELDS_LINK.equals(docLink) && hasDeclaredLinkFields(comment, methodObject))
                 return comment;
             // Для простого JSON-конструктора достаточно его AST, даже если EDT ещё не заполнила кэш возврата.
             List<?> computed = docReturnTypesFor(methodObject);
@@ -985,13 +1007,27 @@ public final class BslDocCommentComputedTypes
         return seen[0] && !seen[1];
     }
 
-    /** Разрешается ли сейчас ссылка «см. …» ({@code BslDocumentationComment.computeTypesByLinkPart}). */
-    private static boolean resolvingDocLink()
+    private static final String EXTENSION_FIELDS_LINK = "getDerivedPropertiesByLinkPartToExtensionFields"; //$NON-NLS-1$
+    private static final String RETURN_TYPE_LINK = "computeTypesByLinkPart"; //$NON-NLS-1$
+
+    /** Ближайшая операция со ссылкой определяет, читает EDT весь возврат или поля последнего типа. */
+    private static String docLinkOperation()
     {
-        return StackWalker.getInstance().walk(frames -> frames.limit(16)
-            .anyMatch(frame -> "computeTypesByLinkPart".equals(frame.getMethodName()) //$NON-NLS-1$
-                && "com._1c.g5.v8.dt.bsl.documentation.comment.BslDocumentationComment" //$NON-NLS-1$
-                    .equals(frame.getClassName())));
+        return StackWalker.getInstance().walk(frames ->
+        {
+            var links = frames.limit(16)
+                .filter(frame -> BslDocumentationComment.class.getName().equals(frame.getClassName()))
+                .map(StackWalker.StackFrame::getMethodName).iterator();
+            boolean extension = false;
+            while (links.hasNext())
+            {
+                String name = links.next();
+                if (RETURN_TYPE_LINK.equals(name))
+                    return extension ? EXTENSION_FIELDS_LINK : RETURN_TYPE_LINK;
+                extension |= EXTENSION_FIELDS_LINK.equals(name);
+            }
+            return null;
+        });
     }
 
     private static String methodLabel(EObject method)
@@ -1025,7 +1061,8 @@ public final class BslDocCommentComputedTypes
             EObject source = resolveContextDefSourceMethod(contextMethod);
             if (source != null)
                 afterParseTemplateComment(comment, source);
-            if (!resolvingDocLink())
+            String docLink = docLinkOperation();
+            if (docLink == null || EXTENSION_FIELDS_LINK.equals(docLink) && hasDeclaredLinkFields(comment, contextMethod))
                 return comment;
             EObject context = source != null ? source : contextMethod;
             int mark = returnMark(comment);
@@ -2084,6 +2121,28 @@ public final class BslDocCommentComputedTypes
             documentation.setReturnSection(returnSection);
     }
 
+    /** Для {@code Тип: см. Функция} EDT читает последнее определение последней секции возврата. */
+    private static boolean hasDeclaredLinkFields(Object comment, EObject context)
+    {
+        if (!(comment instanceof BslDocumentationComment documentation)
+            || documentation.getReturnSection() == null)
+            return false;
+        ReturnSection declared = documentation.getReturnSection();
+        var sections = declared.getReturnTypes();
+        if (sections.isEmpty())
+            return false;
+        var definitions = sections.get(sections.size() - 1).getTypeDefinitions();
+        if (definitions.isEmpty())
+            return false;
+        var target = definitions.get(definitions.size() - 1);
+        var fields = target.getFieldDefinitionExtension();
+        if (context instanceof Method method && "ТаблицаНаборовСимволов".equalsIgnoreCase(method.getName())) //$NON-NLS-1$
+            Global.tempLog("bsl-doc-return-cache", "extension fields method=" + EcoreUtil.getURI(method) //$NON-NLS-1$ //$NON-NLS-2$
+                + " type=" + target.getTypeName() + " declared=" //$NON-NLS-1$ //$NON-NLS-2$
+                + fields.stream().map(TypeSection.FieldDefinition::getName).toList());
+        return !fields.isEmpty();
+    }
+
     /**
      * Типы и поля объявленной секции возврата одной строкой — по ней {@link FruitlessFills}
      * узнаёт тот же комментарий в новом разборе: EDT разбирает комментарий заново на каждое
@@ -2330,7 +2389,7 @@ public final class BslDocCommentComputedTypes
     {
         if (module == null || module.eIsProxy() || !isExtendedTypesEnabled(resolveProject(module)))
             return java.util.Set.of();
-        boolean build = isBuildThread();
+        boolean build = isBuildThread() || isCheckThread();
         java.util.Set<String> changed = new java.util.HashSet<>();
         java.util.Map<URI, List<?>> changedSources = new java.util.HashMap<>();
         boolean selfReferenced = false;
@@ -2382,6 +2441,7 @@ public final class BslDocCommentComputedTypes
                     changedSources.put(org.eclipse.emf.ecore.util.EcoreUtil.getURI(method), types);
                 }
                 putVersion(method, label, key, types, build, hash, EcoreUtil.getURI(method));
+                traceReturnTypes("write", method, build, true, types); //$NON-NLS-1$
             }
             if (!changed.isEmpty())
             {

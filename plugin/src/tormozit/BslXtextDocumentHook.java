@@ -191,7 +191,6 @@ public final class BslXtextDocumentHook implements IStartup
         private static final String PREFIX = "tormozit.editorValidation.";
         private static final String SESSION = PREFIX + "session";
         private static final String JOB = "com._1c.g5.v8.dt.bsl.ui.editor.BslXtextDocumentProvider$BslValidationJob";
-        private static final String VALIDATION_LOG = "bsl-problem-marker"; //$NON-NLS-1$
         private static final java.util.Map<IDocument, java.lang.ref.WeakReference<State>> DOCUMENT_STATES =
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
         private static final ThreadLocal<java.lang.ref.WeakReference<Session>> CHECK_SCOPE = new ThreadLocal<>();
@@ -338,10 +337,9 @@ public final class BslXtextDocumentHook implements IStartup
             String declarationMethod;
             int commentSlash = -1;
             int originalMethodCount = -1;
-            int changePosition = -1;
-            int changeShift;
             Session active;
             Session prepared;
+            List<Issue> validatedIssues = List.of();
             java.lang.ref.WeakReference<IParseResult> validatedParse;
             String validatedHeader;
             String validatedScopeMethod;
@@ -350,14 +348,21 @@ public final class BslXtextDocumentHook implements IStartup
             final List<BodyEdit> bodyEdits = new ArrayList<>();
             final java.util.Set<String> affectedNames = new java.util.HashSet<>();
             final java.util.Set<String> validatedNames = new java.util.HashSet<>();
-            final java.util.Set<String> moduleChecks = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
             @Override public boolean isAdapterForType(Object type) { return type == State.class; }
         }
 
         private record Session(BslResource resource, IParseResult parse, int edits, boolean partial,
-            Method primary, boolean scopeOverride, Set<Method> methods, int position, int shift,
-            List<BodyEdit> positionEdits) { }
+            Method primary, boolean scopeOverride, Set<Method> methods, boolean multipleMethods,
+            List<BodyEdit> issueEdits, List<CheckedRange> checkedRanges) { }
+
+        private record CheckedRange(int start, int end)
+        {
+            boolean contains(int offset)
+            {
+                return start <= offset && offset < end;
+            }
+        }
 
         /** Координаты каждой правки относятся к тексту непосредственно перед ней. */
         private record BodyEdit(int offset, int removed, int inserted)
@@ -406,7 +411,7 @@ public final class BslXtextDocumentHook implements IStartup
             properties.put(PREFIX + "filter", (java.util.function.BiFunction<Object, Object, Object>) IncrementalEditorValidation::filter);
             properties.put(PREFIX + "finish", (java.util.function.BiConsumer<Object, Object>) IncrementalEditorValidation::finish);
             properties.put(PREFIX + "issuesBegin", (java.util.function.BiConsumer<Object, Object>) IncrementalEditorValidation::issuesBegin);
-            properties.put(PREFIX + "issuesEnd", (java.util.function.BiConsumer<Object, Object>) IncrementalEditorValidation::issuesEnd);
+            properties.put(PREFIX + "issuesEnd", (BiFunction<Object, Object, Object>) IncrementalEditorValidation::issuesEnd);
             properties.put(PREFIX + "graph", (java.util.function.BiFunction<Object, Object, Object>) IncrementalEditorValidation::graph);
             properties.put(PREFIX + "commentScope", (java.util.function.BiFunction<Object, Object, Object>) (original, target) ->
             {
@@ -415,19 +420,9 @@ public final class BslXtextDocumentHook implements IStartup
                     return original;
                 return original instanceof Boolean ? Boolean.TRUE : session.primary();
             });
-            properties.put(PREFIX + "offset", (java.util.function.BiFunction<Object, Object, Object>) (original, target) ->
-            {
-                Session session = session(target);
-                return session == null ? original : session.position();
-            });
-            properties.put(PREFIX + "shift", (java.util.function.BiFunction<Object, Object, Object>) (original, target) ->
-            {
-                Session session = session(target);
-                return session == null ? original : session.shift();
-            });
             properties.put(PREFIX + "module", (java.util.function.Consumer<Object[]>) event ->
             {
-                if (!(event[1] instanceof Module module))
+                if (!(event[0] instanceof Module module))
                     return;
                 if (!(module.eResource() instanceof BslResource resource))
                     return;
@@ -438,13 +433,9 @@ public final class BslXtextDocumentHook implements IStartup
                 {
                     if (state.active == null)
                         return;
-                    String code = (String)event[0];
-                    boolean scoped = scopedCheck(event[2]);
-                    if (Boolean.TRUE.equals(event[3]))
+                    if (Boolean.TRUE.equals(event[2]) && scopedCheck(event[1]) && state.active.partial())
                     {
-                        if (scoped && state.active.partial()) CHECK_SCOPE.set(new java.lang.ref.WeakReference<>(state.active));
-                        else CHECK_SCOPE.remove();
-                        if (scoped) state.moduleChecks.remove(code); else state.moduleChecks.add(code);
+                        CHECK_SCOPE.set(new java.lang.ref.WeakReference<>(state.active));
                     }
                     else
                     {
@@ -452,19 +443,16 @@ public final class BslXtextDocumentHook implements IStartup
                     }
                 }
             });
-            properties.put(PREFIX + "replace", (java.util.function.BiFunction<Object, Object, Object>) (original, argument) ->
+            properties.put(PREFIX + "skipNativeMerge", (BiFunction<Object, Object, Object>) (original, document) ->
             {
-                if (Boolean.TRUE.equals(original))
-                    return true;
-                if (argument instanceof Object[] values && values[0] instanceof String code && values[1] instanceof IDocument document)
+                State state = documentState(document);
+                if (state == null)
+                    return original;
+                synchronized (state)
                 {
-                    var reference = DOCUMENT_STATES.get(document);
-                    State state = reference == null ? null : reference.get();
-                    return state != null && state.moduleChecks.contains(code);
+                    return state.prepared != null && state.prepared.partial() ? Boolean.TRUE : original;
                 }
-                return false;
             });
-            properties.put(PREFIX + "position", (java.util.function.BiConsumer<Object, Object>) IncrementalEditorValidation::position);
             // При записи во время проверки частичный результат также не публикуется в «Проблемы».
             properties.put(PREFIX + "stamp", (java.util.function.BiFunction<Object, Object, Object>) (original, target) ->
             {
@@ -534,7 +522,7 @@ public final class BslXtextDocumentHook implements IStartup
             if (session == null || !(original instanceof java.util.Collection<?> collection))
                 return original;
             Set<Object> result = new LinkedHashSet<>();
-            if (session.positionEdits().isEmpty())
+            if (!session.multipleMethods())
                 result.addAll(collection);
             Method current = session.primary();
             for (Method method : session.methods())
@@ -591,7 +579,7 @@ public final class BslXtextDocumentHook implements IStartup
 
         private static boolean patchesReady()
         {
-            if (!Integer.valueOf(2).equals(System.getProperties().get(PREFIX + "revision")))
+            if (!Integer.valueOf(4).equals(System.getProperties().get(PREFIX + "revision")))
                 return false;
             for (String target : java.util.List.of("com._1c.g5.v8.dt.bsl.resource.BslResource", JOB, JOB + "$1",
                 "com._1c.g5.v8.dt.bsl.validation.BslCancelableDiagnostician",
@@ -794,8 +782,6 @@ public final class BslXtextDocumentHook implements IStartup
                     state.declarationMethod = null;
                     state.commentSlash = -1;
                     state.range = null;
-                    state.changePosition = state.changePosition < 0 ? offset : Math.min(state.changePosition, offset);
-                    state.changeShift += inserted.length() - removed;
                     if (!state.baseline || root == null || state.edits > 1 && previousHeader == null)
                         return;
                     String source = root.getText();
@@ -943,6 +929,7 @@ public final class BslXtextDocumentHook implements IStartup
                             reason = "edited-methods";
                     }
                     Set<Method> methods = new LinkedHashSet<>();
+                    List<CheckedRange> ranges = new ArrayList<>();
                     boolean partial = "body".equals(reason) || "unchanged-model".equals(reason);
                     boolean multipleMethods = partial && !edited.isEmpty();
                     if (partial)
@@ -958,23 +945,34 @@ public final class BslXtextDocumentHook implements IStartup
                             for (Method candidateMethod : module.allMethods())
                                 if ((unchanged ? state.validatedNames : state.affectedNames).contains(methodKey(candidateMethod)))
                                     methods.add(candidateMethod);
+                        for (Method checked : methods)
+                        {
+                            ICompositeNode node = NodeModelUtils.getNode(checked);
+                            if (node == null)
+                            {
+                                partial = false;
+                                break;
+                            }
+                            ranges.add(new CheckedRange(node.getTotalOffset(), node.getTotalEndOffset()));
+                        }
+                        if (state.bodyEdits.size() != state.edits)
+                        {
+                            partial = false;
+                        }
+                        if (state.validatedIssues.stream().anyMatch(issue -> issue.getOffset() == null || issue.getOffset() < 0))
+                        {
+                            partial = false;
+                        }
                     }
                     boolean scopeOverride = partial && method != nativeMethod;
-                    Session session = new Session(resource, parse, state.edits, partial, method, scopeOverride, methods,
-                        unchanged || multipleMethods ? 0 : Math.max(0, state.changePosition),
-                        unchanged || multipleMethods ? 0 : state.changeShift,
-                        multipleMethods ? List.copyOf(state.bodyEdits) : List.of());
+                    Session session = new Session(resource, parse, state.edits, partial, method, scopeOverride, methods, multipleMethods,
+                        partial ? List.copyOf(state.bodyEdits) : List.of(), List.copyOf(ranges));
                     state.active = session;
                     holder.getContext().put(SESSION, session);
-                    Global.tempLog(VALIDATION_LOG, "validate resource=" + resource.getURI() //$NON-NLS-1$
-                        + " mode=" + (partial ? "Частичный" : "Полный") + " reason=" + reason //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
-                        + " edits=" + state.edits + " methodCount=" + (partial ? methods.size() : "all")); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 }
                 catch (RuntimeException error)
                 {
                     state.active = null;
-                    Global.tempLog(VALIDATION_LOG, "validate resource=" + resource.getURI() //$NON-NLS-1$
-                        + " mode=Полный reason=scope-error edits=" + state.edits + " methodCount=all error=" + error); //$NON-NLS-1$ //$NON-NLS-2$
                 }
             }
         }
@@ -1041,22 +1039,32 @@ public final class BslXtextDocumentHook implements IStartup
             }
         }
 
-        /** Baseline принимается после слияния Issues, а не после одного расчёта модели. */
-        private static void issuesEnd(Object source, Object indicator)
+        /** Частичная проверка обновляет результаты в своём охвате и сохраняет остальные. */
+        @SuppressWarnings("unchecked")
+        private static Object issuesEnd(Object result, Object context)
         {
-            State state = documentState(source);
-            if (state == null || !(indicator instanceof org.eclipse.core.runtime.IProgressMonitor monitor)) return;
+            if (!(result instanceof List<?>) || !(context instanceof Object[] values)
+                || !(values[0] instanceof IDocument document) || !(values[1] instanceof IProgressMonitor monitor)
+                || !(values[2] instanceof Set<?> retainCodes))
+                return result;
+            State state = documentState(document);
+            if (state == null)
+                return result;
+            List<Issue> issues = (List<Issue>)result;
             synchronized (state)
             {
                 Session session = state.prepared;
                 state.prepared = null;
                 if (session == null)
-                    return;
+                    return issues;
                 boolean complete = !monitor.isCanceled() && session.resource().getParseResult() == session.parse()
                     && state.edits == session.edits();
                 state.baseline = complete;
                 if (complete)
                 {
+                    if (session.partial())
+                        issues = mergeIssues(state, session, document, issues, retainCodes);
+                    state.validatedIssues = List.copyOf(issues);
                     state.validatedParse = new java.lang.ref.WeakReference<>(session.parse());
                     Method method = session.primary();
                     state.validatedHeader = method == null ? null : header(method);
@@ -1073,41 +1081,70 @@ public final class BslXtextDocumentHook implements IStartup
                         state.header = null;
                         state.commentMethod = null;
                     }
-                    state.changePosition = -1;
-                    state.changeShift = 0;
                     state.originalMethodCount = -1;
                 }
+                else
+                    monitor.setCanceled(true);
             }
+            return issues;
         }
 
-        /** При правках разных методов EDT передаёт исходный offset с нулевым сдвигом. */
-        private static void position(Object source, Object candidate)
+        private static List<Issue> mergeIssues(State state, Session session, IDocument document, List<Issue> fresh, Set<?> retainCodes)
         {
-            if (!(source instanceof IDocument document) || !(candidate instanceof Issue.IssueImpl issue) || issue.getOffset() == null)
-                return;
+            record IssueKey(Integer offset, Integer length, String code, String message,
+                org.eclipse.xtext.diagnostics.Severity severity, org.eclipse.xtext.validation.CheckType type)
+            {
+                IssueKey(Issue issue)
+                {
+                    this(issue.getOffset(), issue.getLength(), issue.getCode(), issue.getMessage(),
+                        issue.getSeverity(), issue.getType());
+                }
+            }
+            Set<IssueKey> freshKeys = new java.util.HashSet<>();
+            for (Issue issue : fresh)
+                freshKeys.add(new IssueKey(issue));
+            List<Issue> merged = new ArrayList<>(fresh);
+            for (Issue old : state.validatedIssues)
+            {
+                String code = old.getCode();
+                int offset = old.getOffset();
+                int length = old.getLength() == null ? 0 : old.getLength();
+                int end = offset + length;
+                boolean positionChanged = false;
+                boolean removed = false;
+                for (BodyEdit edit : session.issueEdits())
+                {
+                    positionChanged |= edit.offset() <= end;
+                    removed |= edit.removed() != 0 && offset < edit.offset() + edit.removed()
+                        && Math.max(offset + 1, end) > edit.offset();
+                    offset = edit.translate(offset, false);
+                    end = length == 0 ? offset : Math.max(offset, edit.translate(end, true));
+                }
+                int currentOffset = offset;
+                if ((removed || session.checkedRanges().stream().anyMatch(range -> range.contains(currentOffset)))
+                    && (code == null || !retainCodes.contains(code)))
+                    continue;
+                Issue carried = positionChanged ? moveIssue(document, old, offset, end) : old;
+                if (!freshKeys.contains(new IssueKey(carried)))
+                    merged.add(carried);
+            }
+            return merged;
+        }
+
+        private static Issue moveIssue(IDocument document, Issue old, int offset, int end)
+        {
+            Issue.IssueImpl issue = new Issue.IssueImpl();
+            issue.setOffset(offset);
+            issue.setLength(old.getLength() == null ? null : end - offset);
+            issue.setCode(old.getCode());
+            issue.setMessage(old.getMessage());
+            issue.setSeverity(old.getSeverity());
+            issue.setType(old.getType());
+            issue.setData(old.getData());
+            issue.setUriToProblem(old.getUriToProblem());
+            issue.setSyntaxError(old.isSyntaxError());
             try
             {
-                int offset = issue.getOffset();
-                int length = issue.getLength() == null ? 0 : issue.getLength();
-                int end = offset + length;
-                State state = documentState(document);
-                Session session = null;
-                if (state != null)
-                    synchronized (state)
-                    {
-                        session = state.prepared;
-                    }
-                if (session != null && !session.positionEdits().isEmpty())
-                {
-                    for (BodyEdit edit : session.positionEdits())
-                    {
-                        offset = edit.translate(offset, false);
-                        end = length == 0 ? offset : Math.max(offset, edit.translate(end, true));
-                    }
-                    issue.setOffset(offset);
-                    if (issue.getLength() != null)
-                        issue.setLength(end - offset);
-                }
                 end = Math.min(document.getLength(), end);
                 int line = document.getLineOfOffset(offset);
                 int endLine = document.getLineOfOffset(end);
@@ -1119,6 +1156,7 @@ public final class BslXtextDocumentHook implements IStartup
             catch (org.eclipse.jface.text.BadLocationException error)
             {
             }
+            return issue;
         }
     }
 

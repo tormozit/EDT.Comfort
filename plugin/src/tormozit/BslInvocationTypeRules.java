@@ -293,6 +293,12 @@ public class BslInvocationTypeRules
             .anyMatch(adapter -> adapter instanceof UnloadComposition composition && !composition.complete);
     }
 
+    static boolean hasCompleteUnloadColumns(Type type)
+    {
+        return type != null && type.eAdapters().stream()
+            .anyMatch(adapter -> adapter instanceof UnloadComposition composition && composition.complete);
+    }
+
     /** Колонки всех возможных получателей. Свойства платформенной строки сами по себе не доказывают полноту. */
     static UnloadColumns unloadSourceColumns(List<TypeItem> receivers, EObject context)
     {
@@ -1230,10 +1236,16 @@ public class BslInvocationTypeRules
                 result = new UnloadColumns(source.columns(), false);
             else if (!names.isBlank())
             {
-                List<Property> selected = columnsByNames(source.columns(), names, !source.complete());
+                // Явный список задаёт колонки результата. Тип неизвестной исходной колонки — «Произвольный».
+                List<Property> selected = columnsByNames(source.columns(), names, true);
                 result = selected == null || selected.isEmpty()
                     ? new UnloadColumns(List.of(), false) : new UnloadColumns(selected, true);
             }
+            if (resource.getURI().toString().endsWith("/Documents/Документ1/ObjectModule.bsl")) //$NON-NLS-1$
+                Global.tempLog("bsl-column-member-validation", "unload resource=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
+                    + " requested=" + names + " sourceComplete=" + source.complete() //$NON-NLS-1$ //$NON-NLS-2$
+                    + " columns=" + result.columns().stream().map(Property::getName).toList() //$NON-NLS-1$
+                    + " complete=" + result.complete()); //$NON-NLS-1$
             return result;
         }
 
