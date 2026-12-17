@@ -3,6 +3,7 @@ package tormozit;
 import java.util.Set;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * Идентификаторы проверок, которые плагин добавляет в EDT.
@@ -46,6 +47,66 @@ public final class ComfortCheckIds
 
     /** Неизвестное динамическое свойство строки таблицы значений. */
     public static final String BSL_DYNAMIC_PROPERTY = "comfort-bsl-dynamic-property"; //$NON-NLS-1$
+
+    public static final String BSL_UNKNOWN_FORM_MEMBER = "comfort-bsl-unknown-form-member"; //$NON-NLS-1$
+
+    /** Коллекции одной формы, для которых проверку можно подавить раздельно. */
+    public enum FormMemberCollection
+    {
+        ELEMENTS("comfort-form-unknown-element", "comfort-form-elements", "Неизвестный элемент формы", "элементов"), //$NON-NLS-1$ //$NON-NLS-2$
+        COMMANDS("comfort-form-unknown-command", "comfort-form-commands", "Неизвестная команда формы", "команд"), //$NON-NLS-1$ //$NON-NLS-2$
+        ATTRIBUTES("comfort-form-unknown-attribute", "comfort-form-attributes", "Неизвестный реквизит формы", "реквизитов"); //$NON-NLS-1$ //$NON-NLS-2$
+
+        private final String code;
+        private final String cacheKey;
+        private final String problem;
+        private final String collection;
+        private final Pattern suppression;
+
+        FormMemberCollection(String code, String cacheKey, String problem, String collection)
+        {
+            this.code = code;
+            this.cacheKey = cacheKey;
+            this.problem = problem;
+            this.collection = collection;
+            suppression = Pattern.compile("^\\s*//\\s*@skip-check[ \\t]+(?:[\\w-]+[ \\t]*,[ \\t]*)*" //$NON-NLS-1$
+                + code + "(?=[ \\t,]|$)"); //$NON-NLS-1$
+        }
+
+        public String code()
+        {
+            return code;
+        }
+
+        /** Стабильный идентификатор коллекции в файловом кэше. */
+        String cacheKey()
+        {
+            return cacheKey;
+        }
+
+        public String problem(String name)
+        {
+            return problem + " «" + name + "»"; //$NON-NLS-1$ //$NON-NLS-2$
+        }
+
+        String suppressionTitle()
+        {
+            return "Подавить проверку " + collection + " этой формы";
+        }
+
+        public boolean isSuppression(String comment)
+        {
+            return suppression.matcher(comment).find();
+        }
+
+        static FormMemberCollection fromProblem(String message)
+        {
+            for (FormMemberCollection candidate : values())
+                if (message != null && message.startsWith(candidate.problem + " «")) //$NON-NLS-1$
+                    return candidate;
+            return null;
+        }
+    }
 
     /** Несовместимость типов выражений, аргументов и значений свойств платформы. */
     public static final String BSL_VALUE_TYPE = "comfort-bsl-value-type"; //$NON-NLS-1$

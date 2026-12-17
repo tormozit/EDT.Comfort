@@ -589,7 +589,8 @@ final class BslExpectedTypePremiums
         List<BslAddedWordProposal> added = snapshot != null ? snapshot.added() : List.of();
         Set<String> stockNames = new HashSet<>();
         for (ICompletionProposal proposal : raw)
-            if (!(SmartContentAssistProcessor.unwrapProposal(proposal) instanceof BslAddedWordProposal))
+            if (!(SmartContentAssistProcessor.unwrapProposal(proposal) instanceof BslAddedWordProposal word)
+                || word.isFormModuleMember())
                 stockNames.add(lower(SmartContentAssistProcessor.filterMatchName(proposal)));
         added = added.stream().filter(word -> !word.isGhostMember()
             || !stockNames.contains(lower(word.getWord()))).toList();
@@ -605,7 +606,7 @@ final class BslExpectedTypePremiums
         {
             if (proposal instanceof BslAddedWordProposal word)
             {
-                if (word.isSuppliedByLiteralProvider())
+                if (word.isSuppliedByLiteralProvider() || word.isFormModuleMember())
                 {
                     continue;
                 }
@@ -621,6 +622,7 @@ final class BslExpectedTypePremiums
         for (ICompletionProposal proposal : raw)
         {
             if (!(proposal instanceof BslAddedWordProposal word) || word.isSuppliedByLiteralProvider()
+                || word.isFormModuleMember()
                 || present.contains(proposal))
                 result.add(proposal);
         }

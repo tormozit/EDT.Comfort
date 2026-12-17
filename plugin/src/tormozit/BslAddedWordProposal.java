@@ -99,6 +99,8 @@ final class BslAddedWordProposal implements ICompletionProposal, ICompletionProp
     }
     /** Член найден в тексте метода, его наличие у приёмника EDT не подтверждает. */
     private boolean ghostMember;
+    private boolean formModuleMember;
+    private boolean formLiteralMember;
     private List<String> inferredTypes = List.of();
     private String additionalInfo;
     private Point selection;
@@ -146,6 +148,19 @@ final class BslAddedWordProposal implements ICompletionProposal, ICompletionProp
         proposal.ghostMember = true;
         proposal.inferredTypes = List.copyOf(types);
         return proposal.rankedWithStock();
+    }
+
+    static BslAddedWordProposal formModuleMember(String name, boolean literal)
+    {
+        BslAddedWordProposal proposal = ghostMember(name, false, List.of());
+        proposal.formModuleMember = true;
+        proposal.formLiteralMember = literal;
+        return proposal.withAdditionalInfo("Свойство встречается в других выражениях модуля формы.");
+    }
+
+    boolean isFormModuleMember()
+    {
+        return formModuleMember;
     }
 
     static BslAddedWordProposal loopIterator(String name, List<String> types)
@@ -421,6 +436,8 @@ final class BslAddedWordProposal implements ICompletionProposal, ICompletionProp
         int end = caret;
         while (end < document.getLength() && SmartContentAssistProcessor.isFilterChar(document.getChar(end)))
             end++;
+        if (formLiteralMember)
+            return end;
         String whole = document.get(start, end - start);
         return end > caret && word.regionMatches(true, 0, whole, 0, whole.length()) ? end : caret;
     }
@@ -636,7 +653,7 @@ final class BslAddedWordProposal implements ICompletionProposal, ICompletionProp
     {
         if (ghostMember)
         {
-            return "Добавлено, т.к. использовано в других выражениях метода" //$NON-NLS-1$
+            return (additionalInfo != null ? additionalInfo : "Добавлено, т.к. использовано в других выражениях метода") //$NON-NLS-1$
                 + (inferredTypes.isEmpty() ? "" : "\n\nТип: <" + String.join(" | ", inferredTypes) + ">"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
         }
         if (additionalInfo != null)

@@ -573,6 +573,18 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         return unknownLiteralParts(literal, canceled, pass, null);
     }
 
+    /** Исходная строка, которая однозначно достигает чтения переменной в текущем модуле. */
+    public static StringLiteral assignedStringLiteral(Expression expression, Pass pass, BooleanSupplier canceled)
+    {
+        if (expression instanceof StringLiteral literal)
+            return literal;
+        if (!(expression instanceof StaticFeatureAccess) || !(expression.eResource() instanceof XtextResource resource))
+            return null;
+        Analysis analysis = new Analysis(resource, false, false, "", offsetOf(expression), pass); //$NON-NLS-1$
+        analysis.canceled = canceled;
+        return analysis.assignedStringLiteral(expression);
+    }
+
     /** Члены строк проверяются по тем же рассчитанным типам, что и имена колонок в литералах. */
     public static List<DynamicFeatureAccess> unknownRowMembers(Module module, BooleanSupplier canceled)
     {
@@ -3959,6 +3971,40 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             }
             if (!full && manual)
                 comparedLiterals(scope, name, true);
+        }
+
+        private StringLiteral assignedStringLiteral(Expression expression)
+        {
+            while (expression instanceof StaticFeatureAccess access && isSimpleName(access))
+            {
+                checkCanceled();
+                Method method = methodOf(access);
+                EObject scope = scopeOf(access);
+                if (scope == null)
+                    return null;
+                LiteralAssignments assignments = pass.literalAssignments.computeIfAbsent(scope,
+                    key -> literalAssignments(key, method));
+                List<SimpleStatement> writes = assignments.writes().getOrDefault(lower(access.getName()), List.of());
+                List<LiteralBlock> useBlocks = literalBlocks(access, scope);
+                Expression value = null;
+                for (SimpleStatement write : writes)
+                {
+                    checkCanceled();
+                    List<LiteralBlock> blocks = literalBlocks(write, scope);
+                    // При чтении после ветви нельзя считать её присваивание безусловным.
+                    if (write.getRight() == null || !literalBlockPrefix(blocks, useBlocks))
+                        continue;
+                    LiteralSource source = new LiteralSource(access.getName(), write, blocks, false);
+                    if (literalReach(scope, source, access, writes, assignments.jumps()) == LiteralReach.CERTAIN)
+                    {
+                        if (value != null)
+                            return null;
+                        value = write.getRight();
+                    }
+                }
+                expression = value;
+            }
+            return expression instanceof StringLiteral literal ? literal : null;
         }
 
         private LiteralReach loggedLiteralReach(EObject scope, StringLiteral literal, LiteralSource source, EObject use,

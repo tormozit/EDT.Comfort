@@ -175,9 +175,10 @@ public final class BslDocCommentTypeMerge
             String cn = comment.getClass().getName();
             if (!TARGET_COMMENT.equals(cn))
                 return;
-            collectInParameters(comment);
-            collectInReturn(comment);
-            FormAttributeTypes.collectQualifiedReturn((BslDocumentationComment)comment);
+            BslDocumentationComment documentation = (BslDocumentationComment)comment;
+            collectInParameters(documentation);
+            collectInReturn(documentation);
+            FormAttributeTypes.collectQualifiedReturn(documentation);
         }
         catch (Throwable ignored)
         {
@@ -499,55 +500,75 @@ public final class BslDocCommentTypeMerge
         }
     }
 
-    private static int collectInParameters(Object comment)
+    private static void collectInParameters(BslDocumentationComment comment)
     {
-        Object section = BslDocCommentDescriptionFix.invokeCommentGetter(comment, "getParametersSection"); //$NON-NLS-1$
-        if (section == null)
-            return 0;
-        Object fieldsObj = BslDocCommentDescriptionFix.invokeCommentGetter(section, "getParameterDefinitions"); //$NON-NLS-1$
-        if (!(fieldsObj instanceof List<?> fields))
-            return 0;
-        int added = 0;
-        for (Object field : fields)
+        var parameters = comment.getParametersSection();
+        if (parameters == null)
+            return;
+        for (TypeSection.FieldDefinition field : parameters.getParameterDefinitions())
         {
             if (field == null)
                 continue;
-            Object sectionsObj = BslDocCommentDescriptionFix.invokeCommentGetter(field, "getTypeSections"); //$NON-NLS-1$
-            if (sectionsObj instanceof List<?> sections && sections.isEmpty()
-                && fieldHasTypeParts(field))
-            {
-                Object created = createNativeFieldTypeSection(comment, field);
-                if (created != null)
-                {
-                    @SuppressWarnings("unchecked")
-                    List<Object> writable = (List<Object>) sections;
-                    writable.add(created);
-                    added += 1;
-                }
-            }
-            added += collectInTypeSections(sectionsObj);
+            if (field.getTypeSections().isEmpty() && fieldHasTypeParts(field))
+                restoreFieldTypeSection(comment, field);
+            collectInTypeSections(comment, field.getTypeSections());
         }
-        return added;
     }
 
-    private static int collectInReturn(Object comment)
+    private static void collectInReturn(BslDocumentationComment comment)
     {
-        Object section = BslDocCommentDescriptionFix.invokeCommentGetter(comment, "getReturnSection"); //$NON-NLS-1$
-        if (section == null)
-            return 0;
-        return collectInTypeSections(BslDocCommentDescriptionFix.invokeCommentGetter(section, "getReturnTypes")); //$NON-NLS-1$
+        var result = comment.getReturnSection();
+        if (result != null)
+            collectInTypeSections(comment, result.getReturnTypes());
     }
 
-    private static int collectInTypeSections(Object sectionsObj)
+    private static void collectInTypeSections(BslDocumentationComment comment, List<TypeSection> sections)
     {
-        if (!(sectionsObj instanceof List<?>))
-            return 0;
-        @SuppressWarnings("unchecked")
-        List<Object> sections = (List<Object>) sectionsObj;
-        int added = consolidateSameLineSections(sections);
-        for (Object typeSection : new ArrayList<>(sections))
-            added += collectCommaTypesOnLine(typeSection);
-        return added;
+        consolidateSameLineSections(sections);
+        for (TypeSection section : sections)
+        {
+            collectCommaTypesOnLine(section);
+            for (TypeSection.TypeDefinition definition : section.getTypeDefinitions())
+                collectInNestedFields(comment, definition);
+        }
+    }
+
+    private static void collectInNestedFields(BslDocumentationComment comment, TypeSection.TypeDefinition definition)
+    {
+        for (TypeSection.FieldDefinition field : definition.getFieldDefinitionExtension())
+        {
+            // Без второго «-» EDT может оставить список типов в описании вложенного поля.
+            if (field.getTypeSections().isEmpty() && hasBareFieldTypeList(field))
+                restoreFieldTypeSection(comment, field);
+            for (TypeSection section : field.getTypeSections())
+                for (TypeSection.TypeDefinition fieldType : section.getTypeDefinitions())
+                    collectInNestedFields(comment, fieldType);
+        }
+        for (TypeSection.TypeDefinition element : definition.getContainTypes())
+            collectInNestedFields(comment, element);
+    }
+
+    private static boolean hasBareFieldTypeList(TypeSection.FieldDefinition field)
+    {
+        var parts = field.getDescription().getParts();
+        if (parts.isEmpty() || !(parts.get(0) instanceof TextPart first)
+            || parts.size() > 1 && parts.get(1).getLineNumber() == first.getLineNumber())
+            return false;
+        String text = first.getText().strip();
+        if (text.startsWith("-")) //$NON-NLS-1$
+            text = text.substring(1).stripLeading();
+        if (text.indexOf(',') < 0)
+            return false;
+        for (String name : text.split(",", -1)) //$NON-NLS-1$
+            if (!isTypeName(name.strip()))
+                return false;
+        return true;
+    }
+
+    private static void restoreFieldTypeSection(BslDocumentationComment comment, TypeSection.FieldDefinition field)
+    {
+        if (createNativeFieldTypeSection(comment, field) instanceof TypeSection section)
+            field.getTypeSections().add(section);
     }
 
     /**
@@ -556,12 +577,12 @@ public final class BslDocCommentTypeMerge
      * в первую, чтобы {@code computeTypes} слил контексты. Соседние строки
      * (другое {@code lineNumber}) не трогаем.
      */
-    private static int consolidateSameLineSections(List<Object> sections)
+    private static int consolidateSameLineSections(List<TypeSection> sections)
     {
         if (sections == null || sections.size() < 2)
             return 0;
-        LinkedHashMap<Integer, List<Object>> byLine = new LinkedHashMap<>();
-        for (Object section : sections)
+        LinkedHashMap<Integer, List<TypeSection>> byLine = new LinkedHashMap<>();
+        for (TypeSection section : sections)
         {
             Integer line = lineNumber(section);
             if (line == null)
@@ -569,16 +590,16 @@ public final class BslDocCommentTypeMerge
             byLine.computeIfAbsent(line, key -> new ArrayList<>()).add(section);
         }
         int moved = 0;
-        List<Object> extras = new ArrayList<>();
-        for (List<Object> group : byLine.values())
+        List<TypeSection> extras = new ArrayList<>();
+        for (List<TypeSection> group : byLine.values())
         {
             if (group.size() < 2)
                 continue;
-            Object first = group.get(0);
+            TypeSection first = group.get(0);
             int groupMoved = 0;
             for (int i = 1; i < group.size(); i++)
             {
-                Object extra = group.get(i);
+                TypeSection extra = group.get(i);
                 groupMoved += moveTypeDefinitions(extra, first);
                 extras.add(extra);
             }

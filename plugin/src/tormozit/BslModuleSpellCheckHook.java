@@ -3398,6 +3398,8 @@ public final class BslModuleSpellCheckHook implements IStartup
         ICompletionProposal[] existingSimilar = keepExistingSimilarName ? issue176Proposals(incoming)
             : new ICompletionProposal[0];
         ICompletionProposal[] base = withoutIssue176Proposals(incoming);
+        base = Arrays.stream(base).filter(proposal -> !(proposal instanceof FormCollectionSuppression))
+            .toArray(ICompletionProposal[]::new);
         // Свои "Заменить на '...'" визуально должны выглядеть как штатные исправления -
         // берём иконку у любого уже существующего предложения в этом же списке.
         Image fallbackIcon = null;
@@ -3413,6 +3415,12 @@ public final class BslModuleSpellCheckHook implements IStartup
         {
             base = ModuleAccessibilityAtClientFix.withLiveProposal(base, liveAnnotation, fallbackIcon);
             base = FormModuleMissingPragmaFix.withLiveProposal(base, liveAnnotation, fallbackIcon);
+            FormCollectionSuppression suppression = FormCollectionSuppression.from(liveAnnotation, fallbackIcon);
+            if (suppression != null)
+            {
+                base = Arrays.copyOf(base, base.length + 1);
+                base[base.length - 1] = suppression;
+            }
         }
         if (annotation instanceof XtextAnnotation createAnnotation)
         {
@@ -3459,6 +3467,71 @@ public final class BslModuleSpellCheckHook implements IStartup
         return base;
     }
 
+    private static final class FormCollectionSuppression implements ICompletionProposal
+    {
+        private final ComfortCheckIds.FormMemberCollection collection;
+        private final Image icon;
+
+        private FormCollectionSuppression(ComfortCheckIds.FormMemberCollection collection, Image icon)
+        {
+            this.collection = collection;
+            this.icon = icon;
+        }
+
+        static FormCollectionSuppression from(XtextAnnotation annotation, Image icon)
+        {
+            var issue = annotation.getIssue();
+            var collection = issue == null ? null : ComfortCheckIds.FormMemberCollection.fromProblem(issue.getMessage());
+            return collection == null ? null : new FormCollectionSuppression(collection, icon);
+        }
+
+        @Override
+        public void apply(IDocument document)
+        {
+            if (document.get().lines().anyMatch(collection::isSuppression))
+                return;
+            String delimiter = org.eclipse.jface.text.TextUtilities.getDefaultLineDelimiter(document);
+            try
+            {
+                document.replace(0, 0, "//@skip-check " + collection.code() + delimiter); //$NON-NLS-1$
+            }
+            catch (org.eclipse.jface.text.BadLocationException e)
+            {
+                Global.tempLogException("unknown-form-members", "Вставка подавления " + collection.code(), e); //$NON-NLS-1$
+            }
+        }
+
+        @Override
+        public String getDisplayString()
+        {
+            return collection.suppressionTitle();
+        }
+
+        @Override
+        public String getAdditionalProposalInfo()
+        {
+            return "Вставить директиву подавления в начало модуля формы." + Global.pluginSignForTooltip();
+        }
+
+        @Override
+        public Image getImage()
+        {
+            return icon;
+        }
+
+        @Override
+        public Point getSelection(IDocument document)
+        {
+            return null;
+        }
+
+        @Override
+        public IContextInformation getContextInformation()
+        {
+            return null;
+        }
+    }
+
     /** Штатный Ctrl+1 плюс общие исправления имён и литералов из подсказки ошибки. */
     private static final class QueryResultQuickAssistProcessor implements IQuickAssistProcessor
     {
@@ -3481,7 +3554,8 @@ public final class BslModuleSpellCheckHook implements IStartup
             return BslQueryLiteralSupport.isLiveQueryAnnotation(annotation)
                 || delegate != null && delegate.canFix(annotation)
                 || annotation instanceof XtextAnnotation live
-                    && similarNameProposalForUnresolvedReference(live, null, null, true) != null;
+                    && (FormCollectionSuppression.from(live, null) != null
+                        || similarNameProposalForUnresolvedReference(live, null, null, true) != null);
         }
 
         @Override
@@ -3525,7 +3599,9 @@ public final class BslModuleSpellCheckHook implements IStartup
                 }
                 if (!(annotation instanceof XtextAnnotation live))
                     continue;
-                ICompletionProposal proposal = similarNameProposalForUnresolvedReference(live, viewer, null, true);
+                ICompletionProposal proposal = FormCollectionSuppression.from(live, null);
+                if (proposal == null)
+                    proposal = similarNameProposalForUnresolvedReference(live, viewer, null, true);
                 if (proposal != null)
                     result.add(proposal);
             }

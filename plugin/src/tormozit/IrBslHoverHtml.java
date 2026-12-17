@@ -156,7 +156,9 @@ public final class IrBslHoverHtml
         String html = displayHtml(input, decoratedHtml(input));
         if (html != null)
         {
-            browser.setText(html);
+            boolean accepted = browser.setText(html);
+            if (html.contains(BslEditorHoverHook.COMMON_FORM_PROPERTY_CLASS))
+                Global.tempLog("unknown-form-members", "hover browser common property accepted=" + accepted); //$NON-NLS-1$ //$NON-NLS-2$
         }
     }
 

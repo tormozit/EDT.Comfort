@@ -696,17 +696,7 @@ public final class ComfortCheckRecompute
             return false;
         // Ручной запуск не должен глушиться режимом «Отключить массовые проверки».
         MassiveChecksExemptionHook.openManualWindow(project);
-        int[] marked = { 0 };
-        boolean scheduled = manager.updateDerivedData((session, model) ->
-        {
-            for (IFile moduleFile : files)
-            {
-                boolean ok = markLanguageSelectedChecks(session, moduleFile, L_CHECKS_SEGMENT, checkIds);
-                if (ok)
-                    marked[0]++;
-            }
-        }, 0L, "comfort-common-module-assign"); //$NON-NLS-1$
-        if (!scheduled || marked[0] == 0)
+        if (!queueModuleChecks(manager, files, checkIds, "comfort-common-module-assign")) //$NON-NLS-1$
             return false;
         long deadline = System.currentTimeMillis() + PROJECT_WAIT_TIMEOUT_MS;
         try
@@ -736,6 +726,32 @@ public final class ComfortCheckRecompute
                 display.asyncExec(onComplete);
         }
         return true;
+    }
+
+    /** Ставит проверки конкретных модулей в очередь, без ожидания и исключения из массового режима. */
+    static boolean queueModuleChecks(IProject project, Collection<IFile> files, Set<String> checkIds)
+    {
+        if (project == null || !project.isAccessible() || files.isEmpty() || checkIds.isEmpty())
+            return false;
+        IDerivedDataManagerProvider provider = Global.getOsgiService(IDerivedDataManagerProvider.class);
+        IDerivedDataManager manager = provider != null ? provider.get(project) : null;
+        List<IFile> accessible = files.stream().filter(file -> project.equals(file.getProject()) && file.isAccessible())
+            .toList();
+        return manager != null && !accessible.isEmpty()
+            && queueModuleChecks(manager, accessible, checkIds, "comfort-form-dynamic-names"); //$NON-NLS-1$
+    }
+
+    private static boolean queueModuleChecks(IDerivedDataManager manager, Collection<IFile> files,
+        Set<String> checkIds, String group)
+    {
+        int[] marked = { 0 };
+        boolean scheduled = manager.updateDerivedData((session, model) ->
+        {
+            for (IFile file : files)
+                if (markLanguageSelectedChecks(session, file, L_CHECKS_SEGMENT, checkIds))
+                    marked[0]++;
+        }, 0L, group);
+        return scheduled && marked[0] != 0;
     }
 
     private static void recomputeObjectsBody(IProject project, Collection<? extends EObject> objects)

@@ -4011,7 +4011,7 @@ public final class BslStructureInsertCommentTypes
         }
     }
 
-    static IProject projectOf(Module module)
+    public static IProject projectOf(Module module)
     {
         if (module == null)
             return null;

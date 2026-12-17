@@ -354,6 +354,7 @@ public class Activator extends AbstractUIPlugin
         BslTemplateTypes.install();
         BslDocCommentTypeMerge.install();
         BslLiteralValues.installTypeNameCache();
+        BslFormDynamicNames.start();
         BslXtextDocumentHook.install();
         QueryParameterAutoCloseFix.install();
     }
@@ -364,6 +365,7 @@ public class Activator extends AbstractUIPlugin
         ForeignModuleModel.stopPreparations();
         NaparnikManualModeHook.stopServiceRecovery();
         BslLiteralValues.stopTypeNameCache();
+        BslFormDynamicNames.stop();
         FunctionReturnTypes.stopLocalContextInvalidation();
         CheckRecomputeNotifications.stop();
         PortalLoginNotifications.stop();

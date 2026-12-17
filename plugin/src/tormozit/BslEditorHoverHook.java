@@ -12,6 +12,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import org.eclipse.jface.dialogs.IPageChangedListener;
 import org.eclipse.jface.dialogs.PageChangedEvent;
+import org.eclipse.jface.internal.text.html.BrowserInformationControl;
+import org.eclipse.jface.internal.text.html.HTMLPrinter;
+import org.eclipse.jface.resource.JFaceResources;
 import org.eclipse.jface.text.AbstractInformationControlManager;
 import org.eclipse.jface.text.IInformationControl;
 import org.eclipse.jface.text.ITextHover;
@@ -24,6 +27,7 @@ import org.eclipse.jface.text.source.Annotation;
 import org.eclipse.jface.text.source.IAnnotationModel;
 import org.eclipse.jface.text.source.ISourceViewer;
 import org.eclipse.jface.text.source.SourceViewer;
+import org.eclipse.jface.viewers.LabelProvider;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.browser.Browser;
 import org.eclipse.swt.widgets.Display;
@@ -50,6 +54,7 @@ import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.InternalEObject;
 import org.eclipse.emf.ecore.util.InternalEList;
 import org.eclipse.xtext.Keyword;
+import org.eclipse.xtext.EcoreUtil2;
 import org.eclipse.xtext.nodemodel.ILeafNode;
 import org.eclipse.xtext.nodemodel.INode;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
@@ -66,10 +71,13 @@ import org.eclipse.xtext.ui.editor.hover.html.XtextBrowserInformationControlInpu
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import org.eclipse.xtext.util.concurrent.IUnitOfWork;
 import com._1c.g5.v8.dt.bsl.model.BslPackage;
+import com._1c.g5.v8.dt.bsl.model.Expression;
+import com._1c.g5.v8.dt.bsl.model.FeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.ImplicitVariable;
 import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.ProposalElement;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
+import com._1c.g5.v8.dt.bsl.model.StringLiteral;
 
 /**
  * Дополняет doc-hover BSL описанием из ИР при подключённой сессии.
@@ -83,6 +91,9 @@ public final class BslEditorHoverHook implements IStartup
 {
     private static final String HOOK_MARKER = "tormozit.irHoverWrapped"; //$NON-NLS-1$
     private static final String HOVER_DIAGNOSTIC_MARKER = "tormozit.bslHoverDiagnostic"; //$NON-NLS-1$
+    static final String COMMON_FORM_PROPERTY_CLASS = "comfort-common-form-property"; //$NON-NLS-1$
+    private static final String COMMON_FORM_PROPERTY = "<div class=\"" + COMMON_FORM_PROPERTY_CLASS //$NON-NLS-1$
+        + "\">Общее динамическое свойство</div>"; //$NON-NLS-1$
 
     private final Set<DtGranularEditor<?>> hookedGranularEditors =
         Collections.newSetFromMap(new WeakHashMap<>());
@@ -368,7 +379,16 @@ public final class BslEditorHoverHook implements IStartup
                 ? ext.getInformation2(textViewer, subject)
                 : delegate.getInformation(textViewer, subject);
             if (subject != null && IrBslHoverHtml.isBslBrowserInput(info))
+            {
                 BslStructureInsertCommentTypes.completePropertyHover(info, textViewer, subject.getOffset());
+                if (textViewer.getDocument() instanceof IXtextDocument document)
+                {
+                    Object decorated = ContentAssistSessionReloader.readOnlyPeekAst(document,
+                        resource -> withCommonFormProperty(info, memberNameAt(resource, subject)));
+                    if (decorated != null)
+                        return decorated;
+                }
+            }
             return info;
         }
 
@@ -567,9 +587,31 @@ public final class BslEditorHoverHook implements IStartup
         ContentHover group = CommonModuleAssistGroups.groupHover(viewer, offset);
         if (group != null)
             return group;
+        ContentHover formName = commonFormLiteralHover(viewer, offset);
+        if (formName != null)
+            return formName;
         var query = BslQueryLiteralSupport.queryHover(editor, viewer, offset);
         return query != null ? new ContentHover(query.info(), query.creator())
             : BslLiteralValues.valueHover(viewer, offset);
+    }
+
+    /** Строку общего имени показываем и там, где EDT не создаёт штатную подсказку литерала. */
+    private static ContentHover commonFormLiteralHover(ITextViewer viewer, int offset)
+    {
+        if (BslLiteralValues.valueHoverRegion(viewer, offset) == null
+            || !(viewer.getDocument() instanceof IXtextDocument document))
+            return null;
+        return ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
+        {
+            if (resource == null)
+                return null;
+            EObject object = BslNodeLookup.containedAt(new EObjectAtOffsetHelper(), resource, offset);
+            StringLiteral literal = EcoreUtil2.getContainerOfType(object, StringLiteral.class);
+            if (literal == null || !BslFormDynamicNames.isCommon(literal))
+                return null;
+            return new ContentHover(renderCommonFormProperty(null, literal), parent ->
+                new BrowserInformationControl(parent, JFaceResources.DIALOG_FONT, false));
+        });
     }
 
     private static IRegion contentHoverRegion(ITextViewer viewer, int offset)
@@ -652,10 +694,75 @@ public final class BslEditorHoverHook implements IStartup
         Object recovered = recoverMemberDocumentation(viewer, member, -1, info);
         BslStructureInsertCommentTypes.completePropertyHover(recovered, member, viewer);
         Object decorated = PlatformTemplateTypes.withNote(decorateSideHint(recovered, member, viewer), member);
-        return FunctionReturnTypes.withFunctionReturnType(decorated, FunctionReturnTypes.targetOf(member, 0), viewer);
+        return withCommonFormProperty(
+            FunctionReturnTypes.withFunctionReturnType(decorated, FunctionReturnTypes.targetOf(member, 0), viewer), member);
     }
 
-    private record NativeDocumentation(Object info, EObject member) {}
+    private static Object withCommonFormProperty(Object info, EObject member)
+    {
+        if (!(member instanceof Expression access)
+            || !BslFormDynamicNames.isCommon(access))
+            return info;
+        return renderCommonFormProperty(info, access);
+    }
+
+    private static Object renderCommonFormProperty(Object info, Expression access)
+    {
+        if (info == null)
+        {
+            var node = NodeModelUtils.findActualNodeFor(access);
+            String label = access instanceof FeatureAccess feature ? feature.getName()
+                : node != null ? NodeModelUtils.getTokenText(node) : ""; //$NON-NLS-1$
+            String name = HTMLPrinter.convertToHTMLContent(label);
+            String html = IrBslHoverHtml.wrapForAssistBrowser("<div><b>" + name + "</b></div>" + COMMON_FORM_PROPERTY); //$NON-NLS-1$ //$NON-NLS-2$
+            return new XtextBrowserInformationControlInput(null, access, MetadataTypeMenu.style(html),
+                new LabelProvider()
+                {
+                    @Override
+                    public String getText(Object element)
+                    {
+                        return label;
+                    }
+                });
+        }
+        if (info instanceof String html)
+            return appendCommonFormProperty(html);
+        if (!IrBslHoverHtml.isBslBrowserInput(info))
+            return info;
+        return IrBslHoverHtml.withHtml(info, appendCommonFormProperty(IrBslHoverHtml.readDisplayHtml(info)));
+    }
+
+    private static String appendCommonFormProperty(String html)
+    {
+        Global.tempLog("unknown-form-members", "hover render common property htmlLength=" + html.length()); //$NON-NLS-1$ //$NON-NLS-2$
+        if (html.contains(COMMON_FORM_PROPERTY_CLASS))
+            return html;
+        int insertAt = html.indexOf("<div class=\"hover-content\">"); //$NON-NLS-1$
+        if (insertAt < 0)
+        {
+            int body = html.indexOf("<body"); //$NON-NLS-1$
+            insertAt = body < 0 ? 0 : html.indexOf('>', body) + 1;
+        }
+        return html.substring(0, insertAt) + COMMON_FORM_PROPERTY + html.substring(insertAt);
+    }
+
+    private static com._1c.g5.v8.dt.bsl.model.FeatureAccess memberNameAt(XtextResource resource, IRegion region)
+    {
+        EObject object = resource == null ? null
+            : BslNodeLookup.containedAt(new EObjectAtOffsetHelper(), resource, region.getOffset());
+        for (EObject current = object; current != null; current = current.eContainer())
+        {
+            if (!(current instanceof com._1c.g5.v8.dt.bsl.model.FeatureAccess candidate))
+                continue;
+            for (INode node : NodeModelUtils.findNodesForFeature(candidate, BslPackage.Literals.FEATURE_ACCESS__NAME))
+                if (region.getOffset() < node.getEndOffset()
+                    && region.getOffset() + Math.max(1, region.getLength()) > node.getOffset())
+                    return candidate;
+        }
+        return null;
+    }
+
+    private record NativeDocumentation(Object info, EObject member, boolean commonFormProperty) {}
 
     /** Штатное описание для позиции в готовом AST. Используется и при наведении. */
     private static NativeDocumentation readNativeDocumentation(BslDispatchingEObjectTextHover hover,
@@ -678,7 +785,9 @@ public final class BslEditorHoverHook implements IStartup
                 + (source == null ? null : source.getClass().getSimpleName()));
             Object info = interactiveDocumentation(canceled,
                 () -> hover.getHoverInfo(source, viewer, region));
-            return new NativeDocumentation(info, source);
+            if (source instanceof Expression access && BslFormDynamicNames.isCommon(access))
+                return new NativeDocumentation(info == null ? renderCommonFormProperty(null, access) : info, access, true);
+            return new NativeDocumentation(info, source, false);
         });
         hoverDiagnostic(viewer, "peek.end offset=" + region.getOffset() + " result="
             + (result == null || result.info() == null ? null : result.info().getClass().getSimpleName()));
@@ -906,7 +1015,9 @@ public final class BslEditorHoverHook implements IStartup
             return null;
         NativeDocumentation description = readNativeDocumentation(hover, viewer, region, document, () -> false);
         return description != null
-            ? recoverMemberDocumentation(viewer, description.member(), region.getOffset(), description.info()) : null;
+            ? withCommonFormProperty(
+                recoverMemberDocumentation(viewer, description.member(), region.getOffset(), description.info()),
+                description.member()) : null;
     }
 
     /** Оформляет готовое описание из кнопки аннотации в фоновом потоке. */
@@ -957,6 +1068,7 @@ public final class BslEditorHoverHook implements IStartup
         private volatile Map<String, String> lastMethodDescriptionLinks = Map.of();
         private volatile String lastPlatformAvailabilityHtml;
         private volatile boolean lastCreationSite;
+        private volatile boolean lastCommonFormProperty;
         private volatile HtmlIntegrityWatcher activeWatcher;
         private volatile ContentHover lastQueryHover;
         /** Функция конфигурации под указателем — её тип в заголовке ({@link FunctionReturnTypes}). */
@@ -1053,6 +1165,7 @@ public final class BslEditorHoverHook implements IStartup
         {
             lastQueryHover = null;
             lastFunctionTarget = null;
+            lastCommonFormProperty = false;
             lastHoverBaseInput = null;
             lastHoverOffset = -1;
             String probeAnnotation = hoverRegion == null ? null : annotationTextAt(textViewer, hoverRegion);
@@ -1139,6 +1252,7 @@ public final class BslEditorHoverHook implements IStartup
                     ? indicator : org.eclipse.xtext.util.CancelIndicator.NullImpl;
             NativeDocumentation nativeInfo = readNativeDocumentation(hover, viewer, region, document,
                 cancellation::isCanceled);
+            lastCommonFormProperty = nativeInfo != null && nativeInfo.commonFormProperty();
             return nativeInfo != null ? nativeInfo.info() : null;
         }
 
@@ -1425,9 +1539,10 @@ public final class BslEditorHoverHook implements IStartup
             if (withSeeLinks != null)
                 result = withSeeLinks;
             result = ParamHintHtmlModifier.injectMethodDescriptionLinks(result, lastMethodDescriptionLinks);
-            return MetadataTypeMenu.decorate(
+            result = MetadataTypeMenu.decorate(
                 PlatformWordAvailability.injectHoverBlock(result, lastPlatformAvailabilityHtml),
                 editor.getInternalSourceViewer(), editor);
+            return lastCommonFormProperty ? appendCommonFormProperty(result) : result;
         }
 
         private String resolveMemberSeeLinksHtml(ITextViewer textViewer, IRegion region)
@@ -1517,22 +1632,9 @@ public final class BslEditorHoverHook implements IStartup
             if (!(editor.getDocument() instanceof IXtextDocument document))
                 return;
             ContentAssistSessionReloader.readOnlyPeekAst(document, (IUnitOfWork<Void, XtextResource>) resource -> {
-                EObject object = resource == null ? null
-                    : BslNodeLookup.containedAt(new EObjectAtOffsetHelper(), resource, region.getOffset());
-                com._1c.g5.v8.dt.bsl.model.FeatureAccess access = null;
-                for (EObject current = object; current != null && access == null; current = current.eContainer())
-                {
-                    if (!(current instanceof com._1c.g5.v8.dt.bsl.model.FeatureAccess candidate))
-                        continue;
-                    for (INode node : NodeModelUtils.findNodesForFeature(candidate,
-                        BslPackage.Literals.FEATURE_ACCESS__NAME))
-                        if (region.getOffset() < node.getEndOffset()
-                            && region.getOffset() + Math.max(1, region.getLength()) > node.getOffset())
-                        {
-                            access = candidate;
-                            break;
-                        }
-                }
+                var access = memberNameAt(resource, region);
+                if (!lastCommonFormProperty && access != null)
+                    lastCommonFormProperty = BslFormDynamicNames.isCommon(access);
                 List<com._1c.g5.v8.dt.bsl.model.FeatureEntry> entries =
                     access instanceof StaticFeatureAccess staticAccess ? staticAccess.getFeatureEntries()
                     : access instanceof com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess dynamicAccess
