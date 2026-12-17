@@ -4,6 +4,7 @@
   <extension point="com._1c.g5.v8.dt.refactoring.core.refactoringContributors">
     <deleteChangeContributor class="tormozit.MdReferenceSupport$ConstantDeleteContributor"/>
     <deleteChangeContributor class="tormozit.FormAttributeDeleteContributor"/>
+    <deleteChangeContributor class="tormozit.CommonModuleDeleteContributor"/>
   </extension>
   <extension point="org.eclipse.ltk.core.refactoring.renameParticipants">
     <renameParticipant id="tormozit.comfort.parameterRename"

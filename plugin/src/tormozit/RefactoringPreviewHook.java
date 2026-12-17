@@ -99,13 +99,12 @@ import org.eclipse.ui.handlers.IHandlerService;
 import com._1c.g5.v8.bm.core.IBmObject;
 import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.core.platform.IResourceLookup;
-import com._1c.g5.v8.dt.form.model.AbstractFormAttribute;
 import com._1c.g5.v8.dt.lcore.refactoring.IFullTextSearchChange;
-import com._1c.g5.v8.dt.metadata.mdclass.BasicFeature;
-import com._1c.g5.v8.dt.metadata.mdclass.MdObject;
-import com._1c.g5.v8.dt.refactoring.core.CleanReferenceProblem;
 import com._1c.g5.v8.dt.metadata.mdclass.EventSubscription;
+import com._1c.g5.v8.dt.metadata.mdclass.MdObject;
+import com._1c.g5.v8.dt.metadata.mdclass.PredefinedItem;
 import com._1c.g5.v8.dt.metadata.mdclass.ScheduledJob;
+import com._1c.g5.v8.dt.refactoring.core.CleanReferenceProblem;
 
 /**
  * Все доработки окна мастера рефакторинга LTK — «Рефакторинг», «Переименовать элемент», «Мастер
@@ -270,7 +269,7 @@ public final class RefactoringPreviewHook
         viewer.setSelection(selection, true);
     }
 
-    /** Сводка о ссылках из реквизитов и запуск штатного поиска. */
+    /** Сводка о блокирующих ссылках и запуск поиска из мастера удаления. */
     private static final class StatusReferences
     {
         private static final String STATE_KEY = "tormozit.refactoringStatusReferences"; //$NON-NLS-1$
@@ -329,22 +328,8 @@ public final class RefactoringPreviewHook
             Map<URI, Summary> summaries = new LinkedHashMap<>();
             RefactoringStatus displayStatus = new RefactoringStatus();
             for (RefactoringStatusEntry entry : input.getEntries())
-            {
-                if (entry.getData() instanceof CleanReferenceProblem problem
-                    && referencesFromAttribute(problem)
-                    && metadataTarget(problem) instanceof IBmObject metadata)
-                {
-                    URI uri = metadata.bmGetUri();
-                    Summary summary = summaries.computeIfAbsent(uri,
-                        key -> new Summary(new Target(key, problem), entry.getSeverity(), new HashSet<>()));
-                    summary.locations().add(new ReferenceLocation(problem.getReferencingEngine().getId(),
-                        problem.getReferencingObjectId(), problem.getReference().getName()));
-                }
-                else
+                if (!addReference(entry, summaries))
                     displayStatus.addEntry(entry);
-            }
-            Global.tempLog("form-attribute-delete", "status entries=" + input.getEntries().length
-                + " objects with attribute references=" + summaries.size());
             if (summaries.isEmpty())
                 return;
 
@@ -377,6 +362,23 @@ public final class RefactoringPreviewHook
             state.original = input;
             state.displayed = displayStatus;
             state.scheduleSearch(summaries.values().stream().map(Summary::target).toList(), true);
+        }
+
+        private static boolean addReference(RefactoringStatusEntry entry, Map<URI, Summary> summaries)
+        {
+            if (!(entry.getData() instanceof CleanReferenceProblem problem))
+                return false;
+
+            EObject target = searchTarget(problem);
+            URI uri = target instanceof IBmObject metadata ? metadata.bmGetUri() : null;
+            if (uri == null)
+                return false;
+
+            Summary summary = summaries.computeIfAbsent(uri, key ->
+                new Summary(new Target(key, problem), entry.getSeverity(), new HashSet<>()));
+            summary.locations().add(new ReferenceLocation(problem.getReferencingEngine().getId(),
+                problem.getReferencingObjectId(), problem.getReference().getName()));
+            return true;
         }
 
         private Target selectedTarget()
@@ -428,7 +430,7 @@ public final class RefactoringPreviewHook
         {
             try
             {
-                MdObject metadata = metadataTarget(target.problem());
+                EObject metadata = searchTarget(target.problem());
                 if (metadata == null)
                 {
                     Global.tempLog("form-attribute-delete", "search target unavailable=" + target.uri());
@@ -457,25 +459,12 @@ public final class RefactoringPreviewHook
             }
         }
 
-        private static boolean referencesFromAttribute(CleanReferenceProblem problem)
-        {
-            EObject source = problem.getReferencingObject();
-            EObject container = source != null ? source.eContainer() : null;
-            // У обычного реквизита EDT присылает ссылку из TypeDescription, у формы — из самого реквизита.
-            boolean attribute = source instanceof AbstractFormAttribute || source instanceof BasicFeature
-                || container instanceof BasicFeature;
-            Global.tempLog("form-attribute-delete", "status reference source="
-                + (source != null ? source.eClass().getName() : null) + " container="
-                + (container != null ? container.eClass().getName() : null) + " attribute=" + attribute);
-            return attribute;
-        }
-
-        private static MdObject metadataTarget(CleanReferenceProblem problem)
+        private static EObject searchTarget(CleanReferenceProblem problem)
         {
             EObject target = problem.getObject();
             for (EObject object = target; object != null; object = object.eContainer())
-                if (object instanceof MdObject metadata)
-                    return metadata;
+                if (object instanceof MdObject || object instanceof PredefinedItem)
+                    return object;
             return target instanceof IBmObject object && object.bmGetTopObject() instanceof MdObject metadata
                 ? metadata : null;
         }

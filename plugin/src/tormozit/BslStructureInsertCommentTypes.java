@@ -5052,9 +5052,8 @@ public final class BslStructureInsertCommentTypes
                     () -> EcoreUtil2.getAllContentsOfType(method, SimpleStatement.class))));
         }
 
-        private static boolean hasRenameBefore(Method method, Expression collection, int offset)
+        private static boolean hasRenameBefore(Method method, Variable variable, int offset)
         {
-            Variable variable = collection instanceof StaticFeatureAccess ? sourceVariable(collection) : null;
             return variable != null && statementPlan(method).columnChanges.getOrDefault(variable, List.of()).stream()
                 .anyMatch(statement -> end(statement) <= offset && columnAddition(statement) == null);
         }
@@ -7061,9 +7060,21 @@ public final class BslStructureInsertCommentTypes
                 List<TypeItem> otherElements = new ArrayList<>();
                 Method method = EcoreUtil2.getContainerOfType(loop, Method.class);
                 Expression source = loop.getCollection();
+                Variable collectionVariable = source instanceof StaticFeatureAccess ? sourceVariable(source) : null;
+                int collectionOffset = collectionNode.getOffset();
                 boolean renamedColumns = method != null
-                    && ColumnRenames.hasRenameBefore(method, source, collectionNode.getOffset());
+                    && ColumnRenames.hasRenameBefore(method, collectionVariable, collectionOffset);
                 List<TypeItem> collectionTypes = computer.computeTypes(source, environments);
+                if (renamedColumns)
+                {
+                    // TypesComputer из инжектора возвращает штатный состав коллекции до переименований.
+                    List<TypeItem> refined = ColumnRenames.infer(collectionTypes, collectionVariable,
+                        collectionOffset, environments);
+                    Global.tempLog("row-column-completeness", "loop rename module=" + method.eResource().getURI() //$NON-NLS-1$ //$NON-NLS-2$
+                        + " offset=" + collectionOffset + " variable=" + collectionVariable.getName() //$NON-NLS-1$ //$NON-NLS-2$
+                        + " applied=" + (refined != collectionTypes)); //$NON-NLS-1$
+                    collectionTypes = refined;
+                }
                 for (TypeItem item : collectionTypes)
                 {
                     if ("Arbitrary".equals(McoreUtil.getTypeName(item))) //$NON-NLS-1$
