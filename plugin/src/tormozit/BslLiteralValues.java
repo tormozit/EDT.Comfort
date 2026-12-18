@@ -5936,7 +5936,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             && (("EnumValueName".equals(property.getName()) //$NON-NLS-1$
                 && "EnumManagerEnumerationName".equals(declaration.getName())) //$NON-NLS-1$
                 || ("ParameterName".equals(property.getName()) //$NON-NLS-1$
-                    && "SpreadsheetDocumentTemplateParameters".equals(declaration.getName())) //$NON-NLS-1$
+                    && ("SpreadsheetDocumentTemplateParameters".equals(declaration.getName()) //$NON-NLS-1$
+                        || BslQueryResultTypes.isPlatformQueryParameters(declaration)))
                 || ("MetadataDescriptionObjectName".equals(property.getName()) //$NON-NLS-1$
                     && "MetadataObjectCollection".equals(declaration.getName())) //$NON-NLS-1$
                 || ("AttributeName".equals(property.getName()) //$NON-NLS-1$

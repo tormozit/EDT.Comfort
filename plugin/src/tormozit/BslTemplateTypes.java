@@ -763,10 +763,8 @@ public final class BslTemplateTypes
     }
 
     /** Имена свойств коллекции из макета образуют закрытый список. */
-    public static boolean isUnknownSpreadsheetParameter(DynamicFeatureAccess access, Environments environments,
-        TypesComputer computer)
+    public static boolean isUnknownSpreadsheetParameter(DynamicFeatureAccess access, List<TypeItem> input)
     {
-        List<TypeItem> input = computer.computeTypes(access.getSource(), environments);
         List<TypeItem> types = preferCompleteSpreadsheetParameters(input);
         boolean complete = !types.isEmpty() && types.stream().allMatch(BslTemplateTypes::hasCompleteSpreadsheetParameters);
         if (!complete || input.stream().noneMatch(BslTemplateTypes::isSpreadsheetParameters))

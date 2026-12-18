@@ -1056,7 +1056,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
 
     private static boolean isClosedPropertyOwner(TypeItem type)
     {
-        return METADATA_MANAGERS.contains(java.util.Objects.toString(McoreUtil.getTypeName(type), ""))
+        return BslQueryResultTypes.hasCompleteQueryParameters(type)
+            || METADATA_MANAGERS.contains(java.util.Objects.toString(McoreUtil.getTypeName(type), ""))
             || type instanceof PropertyType property && isMetadataCollection(property.getName())
                 && !property.getPropertyName().isEmpty();
     }

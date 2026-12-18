@@ -62,6 +62,7 @@
     <computers computer="tormozit.BslTemplateTypes" name="Execute" nameRu="Выполнить"/>
     <computers computer="tormozit.BslQueryResultTypes" name="Execute" nameRu="Выполнить"/>
     <computers computer="tormozit.BslQueryResultTypes" name="ExecuteBatch" nameRu="ВыполнитьПакет"/>
+    <computers computer="tormozit.BslQueryResultTypes" name="FindParameters" nameRu="НайтиПараметры"/>
     <computers computer="tormozit.BslQueryResultTypes" name="Select" nameRu="Выбрать"/>
     <computers computer="tormozit.BslQueryResultTypes" name="Unload" nameRu="Выгрузить"/>
     <computers computer="tormozit.BslQueryResultTypes" name="Get" nameRu="Получить"/>

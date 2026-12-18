@@ -172,14 +172,14 @@ public abstract class StaticFeatureAccessChecks extends BasicCheck<Object>
             }
             if (group != Group.EVENT_HANDLER && computer != null && preferences != null
                 && (isUpperDynamicFeature(access) || group == Group.UNKNOWN_MEMBER && access.getSource() instanceof Invocation))
-                checkDynamic(access, computer, types, acceptor, group, projectManager, preferences, monitor);
+                checkDynamic(access, computer, types, acceptor, group, projectManager, preferences);
         }
     }
 
     /** Штатная ветка проверяет последнее звено цепочки, параметры запроса проверяются на месте доступа. */
     private static void checkDynamic(DynamicFeatureAccess access, DynamicFeatureAccessComputer computer,
         TypesComputer types, ResultAcceptor acceptor, Group group, IV8ProjectManager projectManager,
-        IBslPreferences preferences, IProgressMonitor monitor)
+        IBslPreferences preferences)
     {
         Environmental environmental = EcoreUtil2.getContainerOfType(access, Environmental.class);
         if (environmental == null)
@@ -187,14 +187,7 @@ public abstract class StaticFeatureAccessChecks extends BasicCheck<Object>
         Environments actualEnvs = preferences.getLoadEnvs(access).intersect(environmental.environments());
         if (actualEnvs.isEmpty())
             return;
-        if (group == Group.UNKNOWN_MEMBER
-            && BslQueryResultTypes.isUnknownQueryParameterMember(access, monitor::isCanceled))
-        {
-            new Copy(access, List.of(), acceptor, group, projectManager, preferences).checkDynamic(actualEnvs);
-            return;
-        }
-        if (!isUpperDynamicFeature(access))
-            return;
+        boolean upper = isUpperDynamicFeature(access);
         List<FeatureEntry> objects = computer.getLastObject(access, actualEnvs, true);
         if (types != null && access.getSource() != null && access.getName() != null && !access.getName().isEmpty()
             && BslUtil.getInvocation(access) == null
@@ -202,10 +195,17 @@ public abstract class StaticFeatureAccessChecks extends BasicCheck<Object>
                 && !(property instanceof DerivedProperty derived && derived.getSource() == null
                     && derived.eContainer() == null)
                 && (access.getName().equalsIgnoreCase(property.getName())
-                    || access.getName().equalsIgnoreCase(property.getNameRu())))
-            && BslTemplateTypes.isUnknownSpreadsheetParameter(access, actualEnvs, types))
-            new Copy(access, List.of(), acceptor, group, projectManager, preferences).checkDynamic(actualEnvs);
-        else if (!objects.isEmpty())
+                    || access.getName().equalsIgnoreCase(property.getNameRu()))))
+        {
+            List<TypeItem> receivers = types.computeTypes(access.getSource(), actualEnvs);
+            if (BslQueryResultTypes.isUnknownQueryParameterMember(access, receivers)
+                || upper && BslTemplateTypes.isUnknownSpreadsheetParameter(access, receivers))
+            {
+                new Copy(access, List.of(), acceptor, group, projectManager, preferences).checkDynamic(actualEnvs);
+                return;
+            }
+        }
+        if (upper && !objects.isEmpty())
             new Copy(access, objects, acceptor, group, projectManager, preferences).checkDynamic(actualEnvs);
     }
 
