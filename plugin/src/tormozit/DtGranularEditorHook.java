@@ -1,27 +1,39 @@
 package tormozit;
 
+import java.text.MessageFormat;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiPredicate;
 
+import org.eclipse.core.runtime.ICoreRunnable;
+import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.EStructuralFeature;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.jface.viewers.ISelection;
 import org.eclipse.jface.viewers.IStructuredSelection;
+import org.eclipse.swt.events.DisposeListener;
+import org.eclipse.swt.widgets.Composite;
+import org.eclipse.swt.widgets.Display;
 import org.eclipse.ui.forms.editor.FormEditor;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Handle;
 import org.objectweb.asm.Label;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
 import org.osgi.framework.Bundle;
 import org.osgi.framework.BundleContext;
 import org.osgi.framework.FrameworkUtil;
+import org.osgi.framework.Version;
 import org.osgi.framework.hooks.weaving.WeavingHook;
 import org.osgi.framework.hooks.weaving.WovenClass;
 
+import com._1c.g5.v8.dt.core.operations.model.IEditingContext;
 import com._1c.g5.v8.dt.metadata.mdclass.BasicForm;
 import com._1c.g5.v8.dt.metadata.mdclass.Role;
 import com._1c.g5.v8.dt.md.ui.editor.base.DtGranularEditor;
@@ -40,6 +52,7 @@ import com._1c.g5.v8.dt.ui.editor.input.IDtEditorInput;
  * или выделение) идут штатным путём.
  * <p>В редакторе роли страницей по умолчанию становится «Права»; явное свойство
  * по-прежнему выбирает соответствующую ему страницу штатным способом.
+ * При отложенном открытии существующего объекта ожидание модели перенесено в фоновую задачу.
  */
 final class DtGranularEditorHook
 {
@@ -48,7 +61,19 @@ final class DtGranularEditorHook
     private static final String INPUT_INTERNAL = "com/_1c/g5/v8/dt/ui/editor/input/IDtEditorInput"; //$NON-NLS-1$
     private static final String SHOW_DESC = "(L" + INPUT_INTERNAL + ";)V"; //$NON-NLS-1$ //$NON-NLS-2$
 
+    private static final String PROP_QUEUE_INITIALIZATION = "tormozit.dtGranularEditor.queueInitialization"; //$NON-NLS-1$
+    private static final String PROP_INITIALIZED_CONTEXT = "tormozit.dtGranularEditor.initializedContext"; //$NON-NLS-1$
+    private static final String EDITING_CONTEXT = "com/_1c/g5/v8/dt/core/operations/model/IEditingContext"; //$NON-NLS-1$
+    private static final String INITIALIZE_DESC = "(Ljava/lang/String;)V"; //$NON-NLS-1$
+    private static final String INIT_HELPER_DESC = "(L" + EDITING_CONTEXT + ";Ljava/lang/String;)V"; //$NON-NLS-1$
+    private static final String INIT_HELPER = "tormozit$initializeEditingContext"; //$NON-NLS-1$
+    private static final String PROJECT_CONTEXT =
+        "com._1c.g5.v8.dt.internal.core.operations.ProjectOperationApi$1$1"; //$NON-NLS-1$
+    private static final Version ASYNC_INITIALIZATION_VERSION = Version.valueOf("30.0.1.v202605050943"); //$NON-NLS-1$
+    private static final String INIT_LOG = "granular-editor-initialization"; //$NON-NLS-1$
+
     private static final AtomicBoolean weavingHookInstalled = new AtomicBoolean();
+    private static final ThreadLocal<IEditingContext> initializedContext = new ThreadLocal<>();
 
     private DtGranularEditorHook()
     {
@@ -60,6 +85,9 @@ final class DtGranularEditorHook
         if (!weavingHookInstalled.compareAndSet(false, true))
             return;
         System.getProperties().put(PROP_KEEP_PAGE, (BiPredicate<Object, Object>) DtGranularEditorHook::shouldKeepPage);
+        System.getProperties().put(PROP_QUEUE_INITIALIZATION,
+            (BiPredicate<Object[], Runnable>) DtGranularEditorHook::queueInitialization);
+        System.getProperties().put(PROP_INITIALIZED_CONTEXT, initializedContext);
         Bundle bundle = FrameworkUtil.getBundle(DtGranularEditorHook.class);
         BundleContext context = bundle != null ? bundle.getBundleContext() : null;
         if (context != null)
@@ -130,6 +158,166 @@ final class DtGranularEditorHook
         return ua != null && ua.equals(EcoreUtil.getURI(eb));
     }
 
+    // lambda$5 запускается в SWT после штатного submitContextCreation. Страница загрузки остаётся открытой
+    // до завершения AFTER_SYNC_DD, а штатное продолжение получает уже инициализированный контекст.
+    private static boolean queueInitialization(Object[] arguments, Runnable continuation)
+    {
+        DtGranularEditor<?> editor = (DtGranularEditor<?>)arguments[0];
+        IEditingContext context = editor.getApiEditingContext();
+        if (context != null && initializedContext.get() == context)
+            return false;
+        Composite container = (Composite)arguments[1];
+        var input = editor.getEditorInput();
+        Global.tempLog(INIT_LOG, "editor=" + arguments[2] + " context="
+            + (context == null ? "null" : context.getClass().getName()) + " container="
+            + (container != null) + " thread=" + Thread.currentThread().getName());
+        if (container != null && container.isDisposed())
+            return true;
+        if (container == null || context == null || !PROJECT_CONTEXT.equals(context.getClass().getName())
+            || input == null || !input.exists() || editor.getSite().getWorkbenchWindow() == null)
+            return false;
+        Object api = Global.getField(context, "api"); //$NON-NLS-1$
+        Object registry = Global.getField(api, "editingContexts"); //$NON-NLS-1$
+        Object key = Global.getField(context, "val$key"); //$NON-NLS-1$
+        Object delegate = Global.getField(context, "modelEditingContext"); //$NON-NLS-1$
+        boolean canDispose = registry instanceof Map<?, ?> && delegate instanceof IEditingContext;
+        Global.tempLog(INIT_LOG, "editor=" + arguments[2] + " context cleanup available=" + canDispose);
+        if (!canDispose)
+            return false;
+        String owner = MessageFormat.format("EditingContext for editor: {0} with input {1}", arguments[2], //$NON-NLS-1$
+            input.getName());
+        Runnable dispose = () -> disposeAbandonedContext((Map<?, ?>)registry, key, context, (IEditingContext)delegate);
+        new EditorInitialization(editor, container, context, input, owner, continuation, dispose).schedule();
+        return true;
+    }
+
+    private static void disposeAbandonedContext(Map<?, ?> registry, Object key, IEditingContext oldContext,
+        IEditingContext delegate)
+    {
+        try
+        {
+            if (!delegate.isDisposed())
+                delegate.dispose();
+        }
+        finally
+        {
+            // Штатный ProjectOperationApi$1$1.dispose удаляет запись только по ключу.
+            // При повторном открытии за этим ключом уже может быть контекст нового редактора.
+            Global.tempLog(INIT_LOG, "discarded context registry entry=" + registry.remove(key, oldContext));
+        }
+    }
+
+    private static final class EditorInitialization
+    {
+        private final DtGranularEditor<?> editor;
+        private final Composite container;
+        private final IEditingContext context;
+        private final IDtEditorInput<?> input;
+        private final String owner;
+        private final Runnable continuation;
+        private final Runnable dispose;
+        private final CompletableFuture<Void> backgroundDone = new CompletableFuture<>();
+        private final AtomicBoolean abandoned = new AtomicBoolean();
+        private final DisposeListener onClose = event -> abandon();
+
+        EditorInitialization(DtGranularEditor<?> editor, Composite container, IEditingContext context,
+            IDtEditorInput<?> input, String owner, Runnable continuation, Runnable dispose)
+        {
+            this.editor = editor;
+            this.container = container;
+            this.context = context;
+            this.input = input;
+            this.owner = owner;
+            this.continuation = continuation;
+            this.dispose = dispose;
+        }
+
+        void schedule()
+        {
+            Display display = container.getDisplay();
+            container.addDisposeListener(onClose);
+            Job job = Job.create("Подготовить редактор объекта", (ICoreRunnable) monitor -> initialize(display));
+            job.setSystem(true);
+            job.setPriority(Job.INTERACTIVE);
+            job.schedule();
+        }
+
+        private void initialize(Display display)
+        {
+            try
+            {
+                if (abandoned.get())
+                    return;
+                long started = System.nanoTime();
+                Global.tempLog(INIT_LOG, "waiting " + owner + " thread=" + Thread.currentThread().getName());
+                context.initialize(owner);
+                Global.tempLog(INIT_LOG, "ready " + owner + " elapsedMs=" + (System.nanoTime() - started) / 1_000_000);
+                if (!abandoned.get() && !display.isDisposed())
+                    display.asyncExec(this::continueOnUi);
+                else
+                    abandon();
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                Global.tempLogException(INIT_LOG, "initialization failed " + owner, failure);
+                abandon();
+                if (!display.isDisposed())
+                    display.asyncExec(this::closeIfCurrent);
+                throw failure;
+            }
+            finally
+            {
+                backgroundDone.complete(null);
+            }
+        }
+
+        private void continueOnUi()
+        {
+            boolean current = !container.isDisposed() && editor.getApiEditingContext() == context
+                && editor.getEditorInput() == input && input.exists();
+            Global.tempLog(INIT_LOG, "continue " + owner + " current=" + current
+                + " abandoned=" + abandoned.get() + " thread=" + Thread.currentThread().getName());
+            if (!current || abandoned.get() || context.isDisposed())
+            {
+                abandon();
+                closeIfCurrent();
+                return;
+            }
+            container.removeDisposeListener(onClose);
+            initializedContext.set(context);
+            try
+            {
+                continuation.run();
+            }
+            finally
+            {
+                initializedContext.remove();
+            }
+        }
+
+        private void closeIfCurrent()
+        {
+            if (!container.isDisposed() && editor.getApiEditingContext() == context)
+            {
+                container.removeDisposeListener(onClose);
+                editor.getSite().getPage().closeEditor(editor, false);
+            }
+        }
+
+        private void abandon()
+        {
+            if (!abandoned.compareAndSet(false, true))
+                return;
+            Global.tempLog(INIT_LOG, "discarding editor initialization " + owner);
+            backgroundDone.thenRun(() ->
+            {
+                Job disposal = Job.create("Освободить контекст редактора", (ICoreRunnable) monitor -> dispose.run());
+                disposal.setSystem(true);
+                disposal.schedule();
+            });
+        }
+    }
+
     private static final class EditorWeavingHook implements WeavingHook
     {
         @Override
@@ -139,17 +327,21 @@ final class DtGranularEditorHook
                 return;
             try
             {
-                byte[] transformed = transform(wovenClass.getBytes());
+                Version version = wovenClass.getBundleWiring().getBundle().getVersion();
+                boolean asyncInitialization = ASYNC_INITIALIZATION_VERSION.equals(version);
+                Global.tempLog(INIT_LOG, "weaving md.ui=" + version + " async=" + asyncInitialization);
+                byte[] transformed = transform(wovenClass.getBytes(), asyncInitialization);
                 if (transformed != null)
                     wovenClass.setBytes(transformed);
             }
-            catch (Throwable ignored)
+            catch (Throwable failure)
             {
+                Global.tempLogException(INIT_LOG, "weaving failed", failure);
             }
         }
     }
 
-    private static byte[] transform(byte[] classfileBuffer)
+    private static byte[] transform(byte[] classfileBuffer, boolean asyncInitialization)
     {
         ClassReader reader = new ClassReader(classfileBuffer);
         ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
@@ -157,6 +349,8 @@ final class DtGranularEditorHook
         reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
         {
             private String owner;
+            private boolean guardedInitialization;
+            private boolean redirectedInitialization;
 
             @Override
             public void visit(int version, int access, String name, String signature, String superName,
@@ -171,7 +365,37 @@ final class DtGranularEditorHook
                 String[] exceptions)
             {
                 MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
-                if (mv == null || !"showEditorInput".equals(name) || !SHOW_DESC.equals(descriptor)) //$NON-NLS-1$
+                if (mv == null)
+                    return mv;
+                if (asyncInitialization && "lambda$5".equals(name) && "()V".equals(descriptor)) //$NON-NLS-1$ //$NON-NLS-2$
+                    return new MethodVisitor(Opcodes.ASM9, mv)
+                    {
+                        @Override
+                        public void visitCode()
+                        {
+                            super.visitCode();
+                            emitInitializationGuard(this, owner, name);
+                            guardedInitialization = true;
+                        }
+                    };
+                if (asyncInitialization && "initWithExistingInput".equals(name) && "()V".equals(descriptor)) //$NON-NLS-1$ //$NON-NLS-2$
+                    return new MethodVisitor(Opcodes.ASM9, mv)
+                    {
+                        @Override
+                        public void visitMethodInsn(int opcode, String target, String method, String type,
+                            boolean isInterface)
+                        {
+                            if (opcode == Opcodes.INVOKEINTERFACE && EDITING_CONTEXT.equals(target)
+                                && "initialize".equals(method) && INITIALIZE_DESC.equals(type)) //$NON-NLS-1$
+                            {
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC, owner, INIT_HELPER, INIT_HELPER_DESC, false);
+                                redirectedInitialization = true;
+                            }
+                            else
+                                super.visitMethodInsn(opcode, target, method, type, isInterface);
+                        }
+                    };
+                if (!"showEditorInput".equals(name) || !SHOW_DESC.equals(descriptor)) //$NON-NLS-1$
                     return mv;
                 return new MethodVisitor(Opcodes.ASM9, mv)
                 {
@@ -184,8 +408,31 @@ final class DtGranularEditorHook
                     }
                 };
             }
+
+            @Override
+            public void visitEnd()
+            {
+                if (asyncInitialization)
+                {
+                    if (!guardedInitialization || !redirectedInitialization)
+                        throw new IllegalStateException("DtGranularEditor initialization methods do not match");
+                    emitInitializationHelper(super.visitMethod(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC
+                        | Opcodes.ACC_SYNTHETIC, INIT_HELPER, INIT_HELPER_DESC, null, null));
+                    touched.set(true);
+                }
+                super.visitEnd();
+            }
         }, ClassReader.EXPAND_FRAMES);
         return touched.get() ? writer.toByteArray() : null;
+    }
+
+    private static void emitGetProperty(MethodVisitor mv, String key)
+    {
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "getProperties", //$NON-NLS-1$ //$NON-NLS-2$
+            "()Ljava/util/Properties;", false); //$NON-NLS-1$
+        mv.visitLdcInsn(key);
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/Properties", "get", //$NON-NLS-1$ //$NON-NLS-2$
+            "(Ljava/lang/Object;)Ljava/lang/Object;", false); //$NON-NLS-1$
     }
 
     /**
@@ -195,11 +442,7 @@ final class DtGranularEditorHook
     private static void emitKeepPageGuard(MethodVisitor mv, String owner)
     {
         Object[] locals = { owner, INPUT_INTERNAL };
-        mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "getProperties", //$NON-NLS-1$ //$NON-NLS-2$
-            "()Ljava/util/Properties;", false); //$NON-NLS-1$
-        mv.visitLdcInsn(PROP_KEEP_PAGE);
-        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/Properties", "get", //$NON-NLS-1$ //$NON-NLS-2$
-            "(Ljava/lang/Object;)Ljava/lang/Object;", false); //$NON-NLS-1$
+        emitGetProperty(mv, PROP_KEEP_PAGE);
         mv.visitInsn(Opcodes.DUP);
         Label pop = new Label();
         Label end = new Label();
@@ -217,5 +460,81 @@ final class DtGranularEditorHook
         mv.visitInsn(Opcodes.POP);
         mv.visitLabel(end);
         mv.visitFrame(Opcodes.F_NEW, 2, locals, 0, new Object[0]);
+    }
+
+    private static void emitInitializationGuard(MethodVisitor mv, String owner, String method)
+    {
+        Label noHook = new Label();
+        Label original = new Label();
+        emitGetProperty(mv, PROP_QUEUE_INITIALIZATION);
+        mv.visitInsn(Opcodes.DUP);
+        mv.visitTypeInsn(Opcodes.INSTANCEOF, "java/util/function/BiPredicate"); //$NON-NLS-1$
+        mv.visitJumpInsn(Opcodes.IFEQ, noHook);
+        mv.visitTypeInsn(Opcodes.CHECKCAST, "java/util/function/BiPredicate"); //$NON-NLS-1$
+
+        mv.visitInsn(Opcodes.ICONST_3);
+        mv.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object"); //$NON-NLS-1$
+        mv.visitInsn(Opcodes.DUP);
+        mv.visitInsn(Opcodes.ICONST_0);
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitInsn(Opcodes.AASTORE);
+        mv.visitInsn(Opcodes.DUP);
+        mv.visitInsn(Opcodes.ICONST_1);
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, owner, "getContainer", "()Lorg/eclipse/swt/widgets/Composite;", false); //$NON-NLS-1$ //$NON-NLS-2$
+        mv.visitInsn(Opcodes.AASTORE);
+        mv.visitInsn(Opcodes.DUP);
+        mv.visitInsn(Opcodes.ICONST_2);
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, owner, "getEditorId", "()Ljava/lang/String;", false); //$NON-NLS-1$ //$NON-NLS-2$
+        mv.visitInsn(Opcodes.AASTORE);
+
+        // Продолжение — тот же Runnable EDT. При повторном входе контекст уже готов.
+        Handle metafactory = new Handle(Opcodes.H_INVOKESTATIC, "java/lang/invoke/LambdaMetafactory", "metafactory", //$NON-NLS-1$ //$NON-NLS-2$
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;" //$NON-NLS-1$
+                + "Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)" //$NON-NLS-1$
+                + "Ljava/lang/invoke/CallSite;", false); //$NON-NLS-1$
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitInvokeDynamicInsn("run", "(L" + owner + ";)Ljava/lang/Runnable;", metafactory, //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            Type.getMethodType("()V"), new Handle(Opcodes.H_INVOKESPECIAL, owner, method, "()V", false), //$NON-NLS-1$ //$NON-NLS-2$
+            Type.getMethodType("()V")); //$NON-NLS-1$
+        mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiPredicate", "test", //$NON-NLS-1$ //$NON-NLS-2$
+            "(Ljava/lang/Object;Ljava/lang/Object;)Z", true); //$NON-NLS-1$
+        mv.visitJumpInsn(Opcodes.IFEQ, original);
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitLabel(noHook);
+        Object[] locals = { owner };
+        mv.visitFrame(Opcodes.F_NEW, 1, locals, 1, new Object[] { "java/lang/Object" }); //$NON-NLS-1$
+        mv.visitInsn(Opcodes.POP);
+        mv.visitLabel(original);
+        mv.visitFrame(Opcodes.F_NEW, 1, locals, 0, new Object[0]);
+    }
+
+    private static void emitInitializationHelper(MethodVisitor mv)
+    {
+        Label noContext = new Label();
+        Label original = new Label();
+        mv.visitCode();
+        emitGetProperty(mv, PROP_INITIALIZED_CONTEXT);
+        mv.visitInsn(Opcodes.DUP);
+        mv.visitTypeInsn(Opcodes.INSTANCEOF, "java/lang/ThreadLocal"); //$NON-NLS-1$
+        mv.visitJumpInsn(Opcodes.IFEQ, noContext);
+        mv.visitTypeInsn(Opcodes.CHECKCAST, "java/lang/ThreadLocal"); //$NON-NLS-1$
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/ThreadLocal", "get", "()Ljava/lang/Object;", false); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitJumpInsn(Opcodes.IF_ACMPNE, original);
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitLabel(noContext);
+        Object[] locals = { EDITING_CONTEXT, "java/lang/String" }; //$NON-NLS-1$
+        mv.visitFrame(Opcodes.F_NEW, 2, locals, 1, new Object[] { "java/lang/Object" }); //$NON-NLS-1$
+        mv.visitInsn(Opcodes.POP);
+        mv.visitLabel(original);
+        mv.visitFrame(Opcodes.F_NEW, 2, locals, 0, new Object[0]);
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitVarInsn(Opcodes.ALOAD, 1);
+        mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, EDITING_CONTEXT, "initialize", INITIALIZE_DESC, true); //$NON-NLS-1$
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
     }
 }

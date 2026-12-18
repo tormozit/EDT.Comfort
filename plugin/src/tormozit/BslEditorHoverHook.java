@@ -8,6 +8,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.lang.management.ManagementFactory;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import org.eclipse.jface.dialogs.IPageChangedListener;
@@ -1071,6 +1074,7 @@ public final class BslEditorHoverHook implements IStartup
         private volatile boolean lastCommonFormProperty;
         private volatile HtmlIntegrityWatcher activeWatcher;
         private volatile ContentHover lastQueryHover;
+        private volatile long lastProblemInfoReadyNanos;
         /** Функция конфигурации под указателем — её тип в заголовке ({@link FunctionReturnTypes}). */
         private volatile FunctionReturnTypes.Target lastFunctionTarget;
         /** Штатная подсказка последнего наведения — основа перерисовки после расчёта типа функции. */
@@ -1133,11 +1137,21 @@ public final class BslEditorHoverHook implements IStartup
         @Override
         public org.eclipse.jface.text.IInformationControlCreator getHoverControlCreator()
         {
+            long started = System.nanoTime();
+            long problemReady = lastProblemInfoReadyNanos;
+            boolean problem = problemReady != 0L;
+            String wrapper = Integer.toHexString(System.identityHashCode(this));
+            hoverDiagnostic(null, "creator.begin wrapper=" + wrapper + " problem=" + problem
+                + " dispatchMs=" + (problem ? (started - problemReady) / 1_000_000L : -1L));
             ContentHover queryHover = lastQueryHover;
-            var creator = queryHover != null ? HoverAffordanceText.wrapCreator(queryHover.creator())
-                : delegateExt == null ? null : HoverAffordanceText.wrapCreator(delegateExt.getHoverControlCreator());
-            hoverDiagnostic(editor == null ? null : editor.getInternalSourceViewer(), "creator="
-                + (creator == null ? null : creator.getClass().getName()));
+            var nativeCreator = queryHover != null ? queryHover.creator()
+                : delegateExt == null ? null : delegateExt.getHoverControlCreator();
+            long nativeFinished = System.nanoTime();
+            var creator = problem ? nativeCreator : HoverAffordanceText.wrapCreator(nativeCreator);
+            hoverDiagnostic(null, "creator.end wrapper=" + wrapper + " problem=" + problem
+                + " creator=" + (creator == null ? null : creator.getClass().getName())
+                + " nativeMs=" + (nativeFinished - started) / 1_000_000L
+                + " totalMs=" + (System.nanoTime() - started) / 1_000_000L);
             return creator;
         }
 
@@ -1149,8 +1163,13 @@ public final class BslEditorHoverHook implements IStartup
             try
             {
                 Object info = computeHoverInfo(textViewer, hoverRegion);
+                lastProblemInfoReadyNanos = info instanceof AnnotationWithQuickFixesHover.AnnotationInfo
+                    ? System.nanoTime() : 0L;
+                if (lastProblemInfoReadyNanos != 0L)
+                    traceProblemPresentation(textViewer, offset);
                 hoverDiagnostic(textViewer, "info.end offset=" + offset + " result="
-                    + (info == null ? null : info.getClass().getSimpleName()));
+                    + (info == null ? null : info.getClass().getSimpleName())
+                    + " wrapper=" + Integer.toHexString(System.identityHashCode(this)));
                 return info;
             }
             catch (RuntimeException | LinkageError failure)
@@ -1163,13 +1182,14 @@ public final class BslEditorHoverHook implements IStartup
 
         private Object computeHoverInfo(ITextViewer textViewer, IRegion hoverRegion)
         {
+            lastProblemInfoReadyNanos = 0L;
             lastQueryHover = null;
             lastFunctionTarget = null;
             lastCommonFormProperty = false;
             lastHoverBaseInput = null;
             lastHoverOffset = -1;
-            String probeAnnotation = hoverRegion == null ? null : annotationTextAt(textViewer, hoverRegion);
-            if (hoverRegion != null && probeAnnotation == null)
+            boolean problemHover = hoverRegion != null && annotationTextAt(textViewer, hoverRegion) != null;
+            if (hoverRegion != null && !problemHover)
             {
                 ContentHover queryHover =
                     contentHover(editor, textViewer, hoverRegion.getOffset());
@@ -1181,7 +1201,7 @@ public final class BslEditorHoverHook implements IStartup
                     return queryInfo;
                 }
             }
-            if (suppressPointerHover)
+            if (suppressPointerHover && !problemHover)
             {
                 String reason = hoverSuppressionReason(textViewer, hoverRegion);
                 if (reason != null)
@@ -1192,11 +1212,12 @@ public final class BslEditorHoverHook implements IStartup
                     return null;
                 }
             }
-            // Подсказка читает готовые типы; пересчёт цепочки зависимостей здесь не запускается — только
-            // план результатов запросов метода (поля выборки), как перед списком.
-            refreshQueryTypesBeforeHover(textViewer, hoverRegion);
+            // Досчёт типов и сеансов временных таблиц уже планируется при открытии
+            // и после разбора правки. Подсказка читает готовый результат.
+            long nativeStarted = System.nanoTime();
             Object info = nativeHoverInfo(textViewer, hoverRegion);
-            hoverDiagnostic(textViewer, "info.native result=" + (info == null ? null : info.getClass().getSimpleName()));
+            hoverDiagnostic(textViewer, "info.native result=" + (info == null ? null : info.getClass().getSimpleName())
+                + " problem=" + problemHover + " ms=" + (System.nanoTime() - nativeStarted) / 1_000_000L);
             if (info == null || hoverRegion == null || editor == null)
                 return info;
             if (!IrBslHoverHtml.isBslBrowserInput(info))
@@ -1225,6 +1246,37 @@ public final class BslEditorHoverHook implements IStartup
             scheduleNativeInputSync(baseInput, offset, gen);
             session.executor.submit(() -> scheduleIrEnrichment(session, baseInput, payload, offset, gen));
             return maybeDecorateHoverInfo(info);
+        }
+
+        private static void traceProblemPresentation(ITextViewer viewer, int offset)
+        {
+            long threadId = Thread.currentThread().getId();
+            long started = System.nanoTime();
+            String request = "viewer=" + Integer.toHexString(System.identityHashCode(viewer)) //$NON-NLS-1$
+                + " offset=" + offset + " threadId=" + threadId; //$NON-NLS-1$ //$NON-NLS-2$
+            CompletableFuture.delayedExecutor(250, TimeUnit.MILLISECONDS).execute(() ->
+            {
+                var thread = ManagementFactory.getThreadMXBean().getThreadInfo(threadId, 16);
+                Global.tempLog("bsl-problem-hover-dispatch", request + " elapsedMs=" //$NON-NLS-1$ //$NON-NLS-2$
+                    + (System.nanoTime() - started) / 1_000_000L + " presenter=" + thread); //$NON-NLS-1$
+                Display display = PlatformUI.isWorkbenchRunning() ? PlatformUI.getWorkbench().getDisplay() : null;
+                if (display != null && !display.isDisposed())
+                {
+                    display.asyncExec(() ->
+                    {
+                        Object hoverManager = Global.getField(viewer, "fTextHoverManager"); //$NON-NLS-1$
+                        Object token = Global.getField(viewer, "fWidgetTokenKeeper"); //$NON-NLS-1$
+                        IInformationControl control = hoverManager instanceof AbstractInformationControlManager manager
+                            ? manager.getInternalAccessor().getCurrentInformationControl() : null;
+                        boolean visible = control instanceof IInformationControlExtension5 extension && extension.isVisible();
+                        Global.tempLog("bsl-problem-hover-dispatch", request + " uiMs=" //$NON-NLS-1$ //$NON-NLS-2$
+                            + (System.nanoTime() - started) / 1_000_000L + " visible=" + visible //$NON-NLS-1$
+                            + " control=" + (control == null ? null : control.getClass().getName()) //$NON-NLS-1$
+                            + " token=" + (token == null ? null : token.getClass().getName()) //$NON-NLS-1$
+                            + " tokenIsHoverManager=" + (token != null && token == hoverManager)); //$NON-NLS-1$
+                    });
+                }
+            });
         }
 
         /**
@@ -1263,7 +1315,8 @@ public final class BslEditorHoverHook implements IStartup
             lastDirective = (directive != null && !directive.isBlank()) ? directive : null;
             lastCreationSite = isImplicitVariableCreationAt(region);
             resolveMemberTargets(region);
-            if (editor.getDocument() instanceof IXtextDocument document)
+            IXtextDocument document = editor.getDocument();
+            if (document != null)
             {
                 var descriptionLinks = ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
                     ParamHintHtmlModifier.methodDescriptionLinksForInput(info, document.getResourceURI(),
@@ -1550,7 +1603,8 @@ public final class BslEditorHoverHook implements IStartup
             try
             {
                 var links = BslStructureInsertCommentTypes.seeLinksAt(textViewer, region.getOffset());
-                if (links.isEmpty() || !(editor.getDocument() instanceof IXtextDocument document))
+                IXtextDocument document = editor.getDocument();
+                if (links.isEmpty() || document == null)
                     return null;
                 return ParamHintHtmlModifier.memberSeeLinksBlock(links, document.getResourceURI(),
                     MethodDefinitionLink::registerAction);
@@ -1564,7 +1618,8 @@ public final class BslEditorHoverHook implements IStartup
         private Map<String, DefinedTypeLinks.Link> resolveDefinedTypeLinks(String html)
         {
             Set<String> names = DefinedTypeLinks.names(html);
-            if (names.isEmpty() || !(editor.getDocument() instanceof IXtextDocument document))
+            IXtextDocument document = editor.getDocument();
+            if (names.isEmpty() || document == null)
                 return Map.of();
             return ContentAssistSessionReloader.readOnlyPeekAst(document, (IUnitOfWork<Map<String, DefinedTypeLinks.Link>, XtextResource>) resource ->
                 DefinedTypeLinks.resolve(names, resource));
@@ -1602,34 +1657,12 @@ public final class BslEditorHoverHook implements IStartup
             });
         }
 
-        /** {@link BslStructureInsertCommentTypes#refreshQueryTypesForAssist} для места подсказки; в UI-потоке — нет. */
-        private static void refreshQueryTypesBeforeHover(ITextViewer textViewer, IRegion hoverRegion)
-        {
-            if (hoverRegion == null || org.eclipse.swt.widgets.Display.getCurrent() != null
-                || !(textViewer != null && textViewer.getDocument() instanceof IXtextDocument document))
-                return;
-            try
-            {
-                int offset = hoverRegion.getOffset();
-                ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
-                {
-                    BslStructureInsertCommentTypes.refreshQueryTypesForAssist(resource, offset, status -> {});
-                    // Сеансы менеджера временных таблиц метода под курсором (issue 889)
-                    BslTempTableSessions.refreshDocument(document, resource, offset);
-                    return null;
-                });
-            }
-            catch (RuntimeException ignored)
-            {
-                // Досчёт не удался — подсказка покажет то, что есть в модели.
-            }
-        }
-
         private void resolveMemberTargets(IRegion region)
         {
             lastFunctionTarget = null;
             lastMethodDescriptionLinks = Map.of();
-            if (!(editor.getDocument() instanceof IXtextDocument document))
+            IXtextDocument document = editor.getDocument();
+            if (document == null)
                 return;
             ContentAssistSessionReloader.readOnlyPeekAst(document, (IUnitOfWork<Void, XtextResource>) resource -> {
                 var access = memberNameAt(resource, region);
@@ -1661,7 +1694,8 @@ public final class BslEditorHoverHook implements IStartup
          */
         private String resolveFormHandlersHtml(IRegion region)
         {
-            if (!(editor.getDocument() instanceof IXtextDocument document))
+            IXtextDocument document = editor.getDocument();
+            if (document == null)
                 return null;
             try
             {

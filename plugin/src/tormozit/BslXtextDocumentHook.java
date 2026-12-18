@@ -30,16 +30,30 @@ import org.eclipse.emf.common.notify.impl.AdapterImpl;
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.EStructuralFeature;
+import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.jface.text.IDocument;
+import org.eclipse.jface.text.IDocumentExtension4;
+import org.eclipse.jface.text.BadLocationException;
+import org.eclipse.jface.text.Position;
+import org.eclipse.jface.text.source.Annotation;
+import org.eclipse.jface.text.source.AnnotationModelEvent;
+import org.eclipse.jface.text.source.IAnnotationModel;
+import org.eclipse.jface.text.source.IAnnotationModelExtension;
+import org.eclipse.jface.text.source.IAnnotationModelListener;
+import org.eclipse.jface.text.source.IAnnotationModelListenerExtension;
 import org.eclipse.xtext.EcoreUtil2;
+import org.eclipse.xtext.diagnostics.Severity;
 import org.eclipse.xtext.nodemodel.ICompositeNode;
 import org.eclipse.xtext.nodemodel.INode;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.parser.IParseResult;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import org.eclipse.xtext.ui.editor.model.XtextDocument;
+import org.eclipse.xtext.ui.editor.validation.AnnotationIssueProcessor;
+import org.eclipse.xtext.ui.editor.validation.XtextAnnotation;
 import org.eclipse.xtext.util.CancelIndicator;
+import org.eclipse.xtext.validation.CheckType;
 import org.eclipse.xtext.validation.Issue;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.widgets.Display;
@@ -81,7 +95,14 @@ import com._1c.g5.v8.dt.core.platform.IResourceLookup;
 import com._1c.g5.v8.dt.mcore.util.Environments;
 import com._1c.g5.v8.dt.metadata.mdclass.CommonModule;
 import com._1c.g5.v8.dt.metadata.mdclass.MdClassPackage;
+import com._1c.g5.v8.dt.validation.marker.Marker;
+import com._1c.g5.v8.dt.validation.marker.MarkerFilter;
+import com._1c.g5.v8.dt.validation.marker.MarkerIndex;
+import com._1c.g5.v8.dt.validation.marker.MarkerSeverity;
+import com._1c.g5.v8.dt.validation.marker.StandardExtraInfo;
+import com._1c.g5.v8.dt.validation.marker.v2.IMarkerManagerV2;
 import com.e1c.g5.dt.core.api.naming.INamingService;
+import com.e1c.g5.v8.dt.check.ICheck;
 
 /**
  * Штатная EDT в {@code CustomXtextDocumentLocker.waitUpdatingDataModel} на UI-потоке
@@ -193,7 +214,285 @@ public final class BslXtextDocumentHook implements IStartup
         private static final String JOB = "com._1c.g5.v8.dt.bsl.ui.editor.BslXtextDocumentProvider$BslValidationJob";
         private static final java.util.Map<IDocument, java.lang.ref.WeakReference<State>> DOCUMENT_STATES =
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+        private static final Map<IDocument, Long> OPENING_DOCUMENT_STAMPS =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
         private static final ThreadLocal<java.lang.ref.WeakReference<Session>> CHECK_SCOPE = new ThreadLocal<>();
+        private static final ThreadLocal<CheckSample> CHECK_TIMING = new ThreadLocal<>();
+
+        private static void attachValidation(Object source, Object candidate)
+        {
+            AutomaticValidationProbe.attach(source, candidate);
+            if (source instanceof IXtextDocument document && source instanceof IDocumentExtension4 stamped
+                && candidate instanceof Job job)
+            {
+                OPENING_DOCUMENT_STAMPS.put(document, stamped.getModificationStamp());
+                BslQueryResultTypes.registerEditorTypeResource(document);
+                SavedEditorProblems.schedule(document, stamped, job);
+            }
+        }
+
+        /** Показывает сохранённые проблемы проекта до первой публикации живой проверки редактора. */
+        private static final class SavedEditorProblems extends JobChangeAdapter
+        {
+            private static final String LOG = "bsl-module-open"; //$NON-NLS-1$
+
+            private final IXtextDocument document;
+            private final IDocumentExtension4 stamped;
+            private final IAnnotationModelExtension model;
+            private final AnnotationIssueProcessor processor;
+            private final URI module;
+            private final Display display;
+            private final long stamp;
+            private final AtomicBoolean validated = new AtomicBoolean();
+            private Annotation[] shown = {};
+
+            private record SavedProblem(Severity severity, String code, String message, URI problemUri,
+                boolean syntaxError, Integer offset, Integer length, Integer line) {}
+
+            private SavedEditorProblems(IXtextDocument document, IDocumentExtension4 stamped,
+                IAnnotationModelExtension model, AnnotationIssueProcessor processor, URI module, Display display)
+            {
+                this.document = document;
+                this.stamped = stamped;
+                this.model = model;
+                this.processor = processor;
+                this.module = module;
+                this.display = display;
+                stamp = stamped.getModificationStamp();
+            }
+
+            static void schedule(IXtextDocument document, IDocumentExtension4 stamped, Job validationJob)
+            {
+                URI module = document.getResourceURI();
+                Display display = PlatformUI.isWorkbenchRunning() ? PlatformUI.getWorkbench().getDisplay() : null;
+                Object annotationModel = Global.getField(validationJob, "annotationModel"); //$NON-NLS-1$
+                Object issueProcessor = Global.getField(validationJob, "validationIssueProcessor"); //$NON-NLS-1$
+                if (module == null || !module.isPlatformResource() || display == null || display.isDisposed()
+                    || !(annotationModel instanceof IAnnotationModelExtension model)
+                    || !(issueProcessor instanceof AnnotationIssueProcessor processor))
+                {
+                    Global.tempLog(LOG, "saved problems annotation processor unavailable module=" + module //$NON-NLS-1$
+                        + " processor=" + (issueProcessor == null ? null : issueProcessor.getClass().getName())); //$NON-NLS-1$
+                    return;
+                }
+                var preview = new SavedEditorProblems(document, stamped, model, processor, module, display);
+                validationJob.addJobChangeListener(preview);
+                Job read = Job.createSystem("Комфорт: сохранённые проблемы модуля", preview::read); //$NON-NLS-1$
+                read.setPriority(Job.SHORT);
+                read.schedule();
+            }
+
+            private void read(IProgressMonitor monitor)
+            {
+                long started = System.nanoTime();
+                var markerManager = Global.getOsgiService(IMarkerManagerV2.class);
+                IFile file = ForeignModuleModel.fileOf(module);
+                if (markerManager == null || file == null)
+                {
+                    Global.tempLog(LOG, "saved problems unavailable module=" + module); //$NON-NLS-1$
+                    return;
+                }
+                var project = file.getProject();
+                Set<Object> paths = new LinkedHashSet<>();
+                paths.add(file.getFullPath().toString());
+                paths.add(module.toPlatformString(false));
+                paths.add(module.toPlatformString(true));
+                paths.add(module.toString());
+                var bySource = MarkerFilter.createProjectFilter(project);
+                paths.forEach(path -> bySource.addValue(MarkerIndex.SOURCE_OBJECT_ID, path));
+                List<SavedProblem> problems = new ArrayList<>();
+                try
+                {
+                    var reader = markerManager.createReader(project);
+                    try (var markers = reader.markers(MarkerFilter.createObjectFilter(project, paths)))
+                    {
+                        collect(markers.iterator(), problems, Set.of(), monitor, "object"); //$NON-NLS-1$
+                    }
+                    try (var markers = reader.markers(bySource))
+                    {
+                        collect(markers.iterator(), problems, paths, monitor, "source"); //$NON-NLS-1$
+                    }
+                    // У языкового маркера объектом может быть URI отдельного элемента с фрагментом.
+                    // Если индекс по файлу промахнулся, отбираем по URI из самих маркеров хранилища.
+                    if (problems.isEmpty() && !monitor.isCanceled() && !validated.get())
+                    {
+                        try (var markers = reader.markers(MarkerFilter.createProjectFilter(project)))
+                        {
+                            collect(markers.iterator(), problems, Set.of(), monitor, "project"); //$NON-NLS-1$
+                        }
+                    }
+                }
+                catch (RuntimeException | LinkageError failure)
+                {
+                    Global.tempLogException(LOG, "saved problems read failed module=" + module, failure); //$NON-NLS-1$
+                    return;
+                }
+                Global.tempLog(LOG, "saved problems read module=" + module + " positioned=" + problems.size() //$NON-NLS-1$ //$NON-NLS-2$
+                    + " ms=" + (System.nanoTime() - started) / 1_000_000L); //$NON-NLS-1$
+                if (!monitor.isCanceled() && !validated.get() && !problems.isEmpty() && !display.isDisposed())
+                {
+                    var additions = createAnnotations(problems, monitor);
+                    if (!display.isDisposed() && !monitor.isCanceled())
+                    {
+                        long submitted = System.nanoTime();
+                        display.asyncExec(() -> show(additions, submitted));
+                    }
+                }
+            }
+
+            private void collect(java.util.Iterator<Marker> markers, List<SavedProblem> problems,
+                Set<Object> alreadyScannedObjectIds, IProgressMonitor monitor, String index)
+            {
+                int scanned = 0;
+                int found = 0;
+                int overlap = 0;
+                int addedBefore = problems.size();
+                while (!monitor.isCanceled() && !validated.get() && markers.hasNext())
+                {
+                    Marker marker = markers.next();
+                    scanned++;
+                    if (!ProblemIndicatorSupport.inModule(marker, module))
+                        continue;
+                    found++;
+                    // Пересечение индексов не должно добавлять запись дважды. Совпадающие
+                    // сообщения из одного индекса остаются отдельными записями хранилища EDT.
+                    Object objectId = MarkerIndex.OBJECT_ID.getValue(marker);
+                    if (objectId != null && alreadyScannedObjectIds.contains(objectId))
+                    {
+                        overlap++;
+                        continue;
+                    }
+                    Integer offset = StandardExtraInfo.TEXT_OFFSET.get(marker);
+                    Integer length = StandardExtraInfo.TEXT_LENGTH.get(marker);
+                    Integer line = StandardExtraInfo.TEXT_LINE.get(marker);
+                    String message = marker.getMessage();
+                    MarkerSeverity severity = marker.getSeverity();
+                    if ((offset == null || offset < 0) && (line == null || line <= 0)
+                        || message == null || message.isBlank() || severity == null || severity == MarkerSeverity.NONE)
+                        continue;
+                    Severity diagnostic = switch (severity)
+                    {
+                        case ERRORS, BLOCKER, CRITICAL, MAJOR -> Severity.ERROR;
+                        case MINOR -> Severity.WARNING;
+                        case TRIVIAL, NONE -> Severity.INFO;
+                    };
+                    problems.add(new SavedProblem(diagnostic, marker.getCheckId(), message,
+                        ProblemIndicatorSupport.markerUri(marker),
+                        Boolean.TRUE.equals(StandardExtraInfo.TEXT_SYNTAX_ERROR.get(marker)), offset, length, line));
+                }
+                Global.tempLog(LOG, "saved problems index=" + index + " module=" + module //$NON-NLS-1$ //$NON-NLS-2$
+                    + " scanned=" + scanned + " matched=" + found + " overlap=" + overlap //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    + " added=" + (problems.size() - addedBefore)); //$NON-NLS-1$
+            }
+
+            private Map<Annotation, Position> createAnnotations(List<SavedProblem> problems, IProgressMonitor monitor)
+            {
+                long started = System.nanoTime();
+                List<Issue> issues = new ArrayList<>();
+                for (SavedProblem problem : problems)
+                {
+                    Position position = position(problem);
+                    if (position == null)
+                        continue;
+                    var issue = new Issue.IssueImpl();
+                    issue.setOffset(position.getOffset());
+                    issue.setLength(position.getLength());
+                    issue.setCode(problem.code());
+                    issue.setMessage(problem.message());
+                    issue.setSeverity(problem.severity());
+                    issue.setType(org.eclipse.xtext.validation.CheckType.NORMAL);
+                    issue.setUriToProblem(problem.problemUri());
+                    issue.setSyntaxError(problem.syntaxError());
+                    issue.setData(new String[0]);
+                    issues.add(issue);
+                }
+                try
+                {
+                    long positionsReady = System.nanoTime();
+                    // Этот же метод Xtext создаёт живые аннотации редактора. processIssues здесь
+                    // заменил бы весь набор диагностик и вызвал бы потребителей новой проверки.
+                    Class<?> multimap = AnnotationIssueProcessor.class.getClassLoader()
+                        .loadClass("com.google.common.collect.ArrayListMultimap"); //$NON-NLS-1$
+                    Object positions = Global.invoke(multimap, "create"); //$NON-NLS-1$
+                    Object result = positions == null ? null
+                        : Global.invoke(processor, "getAnnotationsToAdd", positions, issues, monitor); //$NON-NLS-1$
+                    var annotations = new LinkedHashMap<Annotation, Position>();
+                    if (result instanceof Map<?, ?> generated)
+                        generated.forEach((key, value) ->
+                        {
+                            if (key instanceof XtextAnnotation annotation && value instanceof Position position)
+                                annotations.put(annotation, position);
+                        });
+                    Global.tempLog(LOG, "saved problems native annotations module=" + module + " issues=" + issues.size() //$NON-NLS-1$ //$NON-NLS-2$
+                        + " generated=" + annotations.size() + " factory=" + (result instanceof Map<?, ?>) //$NON-NLS-1$ //$NON-NLS-2$
+                        + " positionUs=" + (positionsReady - started) / 1_000L //$NON-NLS-1$
+                        + " annotationUs=" + (System.nanoTime() - positionsReady) / 1_000L); //$NON-NLS-1$
+                    return annotations;
+                }
+                catch (ClassNotFoundException | RuntimeException | LinkageError failure)
+                {
+                    Global.tempLogException(LOG, "saved problems native annotations failed module=" + module, failure); //$NON-NLS-1$
+                    return Map.of();
+                }
+            }
+
+            private void show(Map<Annotation, Position> additions, long submitted)
+            {
+                long entered = System.nanoTime();
+                boolean current = module.equals(document.getResourceURI()) && stamp == stamped.getModificationStamp();
+                if (current && !validated.get() && !additions.isEmpty())
+                {
+                    shown = additions.keySet().toArray(Annotation[]::new);
+                    model.replaceAnnotations(new Annotation[0], additions);
+                }
+                Global.tempLog(LOG, "saved problems shown module=" + module + " count=" + shown.length //$NON-NLS-1$ //$NON-NLS-2$
+                    + " currentDocument=" + current + " validated=" + validated.get() //$NON-NLS-1$ //$NON-NLS-2$
+                    + " uiQueueUs=" + (entered - submitted) / 1_000L //$NON-NLS-1$
+                    + " applyUs=" + (System.nanoTime() - entered) / 1_000L); //$NON-NLS-1$
+            }
+
+            private Position position(SavedProblem problem)
+            {
+                Integer offset = problem.offset();
+                Integer length = problem.length();
+                int documentLength = document.getLength();
+                if (offset != null && offset >= 0 && offset <= documentLength
+                    && length != null && length >= 0 && length <= documentLength - offset)
+                    return new Position(offset, length);
+                if (problem.line() != null && problem.line() > 0)
+                {
+                    try
+                    {
+                        var line = document.getLineInformation(problem.line() - 1);
+                        return new Position(line.getOffset(), 0);
+                    }
+                    catch (BadLocationException ignored)
+                    {
+                        // Сохранённая строка вышла за пределы текущего документа.
+                    }
+                }
+                return offset != null && offset >= 0 && offset <= documentLength ? new Position(offset, 0) : null;
+            }
+
+            @Override
+            public void done(IJobChangeEvent event)
+            {
+                if (!event.getResult().isOK())
+                    return;
+                validated.set(true);
+                event.getJob().removeJobChangeListener(this);
+                if (!display.isDisposed())
+                    display.asyncExec(() ->
+                    {
+                        if (shown.length != 0)
+                        {
+                            model.replaceAnnotations(shown, Map.of());
+                            shown = new Annotation[0];
+                            Global.tempLog(LOG, "saved problems replaced module=" + module); //$NON-NLS-1$
+                        }
+                    });
+            }
+        }
 
         /** Замер повторно используемого задания автопроверки редактора BSL. */
         private static final class AutomaticValidationProbe extends JobChangeAdapter
@@ -242,6 +541,12 @@ public final class BslXtextDocumentHook implements IStartup
                 try
                 {
                     job.addJobChangeListener(new AutomaticValidationProbe(job, document));
+                    Object annotationModel = Global.getField(job, "annotationModel"); //$NON-NLS-1$
+                    if (annotationModel instanceof IAnnotationModel model)
+                        model.addAnnotationModelListener(new AnnotationProbe(job, document));
+                    Global.tempLog(LOG, "attached job=" + Integer.toHexString(System.identityHashCode(job)) //$NON-NLS-1$
+                        + " module=" + document.getResourceURI() + " annotationModel=" //$NON-NLS-1$ //$NON-NLS-2$
+                        + (annotationModel instanceof IAnnotationModel));
                 }
                 catch (RuntimeException failure)
                 {
@@ -258,7 +563,11 @@ public final class BslXtextDocumentHook implements IStartup
                     + " run=" + ++sequence + " module=" + document.getResourceURI(); //$NON-NLS-1$ //$NON-NLS-2$
                 Run run = new Run(System.nanoTime(), detail);
                 active = run;
-                Global.tempLog(LOG, "scheduled" + detail); //$NON-NLS-1$
+                var caller = StackWalker.getInstance().walk(frames -> frames.skip(1)
+                    .filter(frame -> !frame.getClassName().startsWith("org.eclipse.core.internal.jobs.") //$NON-NLS-1$
+                        && !frame.getClassName().equals(Job.class.getName()))
+                    .limit(10).map(StackWalker.StackFrame::toString).toList());
+                Global.tempLog(LOG, "scheduled" + detail + " caller=" + caller); //$NON-NLS-1$ //$NON-NLS-2$
                 pending = TIMER.schedule(() -> capture(run), DELAY_SECONDS, java.util.concurrent.TimeUnit.SECONDS);
             }
 
@@ -280,6 +589,41 @@ public final class BslXtextDocumentHook implements IStartup
                 Global.tempLog(LOG, "done" + active.detail() + " elapsedMs=" + active.elapsedMs() //$NON-NLS-1$ //$NON-NLS-2$
                     + " severity=" + event.getResult().getSeverity()); //$NON-NLS-1$
                 active = null;
+            }
+
+            private static final class AnnotationProbe
+                implements IAnnotationModelListener, IAnnotationModelListenerExtension
+            {
+                private final String jobId;
+                private final java.lang.ref.WeakReference<IXtextDocument> document;
+
+                AnnotationProbe(Job job, IXtextDocument document)
+                {
+                    jobId = Integer.toHexString(System.identityHashCode(job));
+                    this.document = new java.lang.ref.WeakReference<>(document);
+                }
+
+                @Override
+                public void modelChanged(IAnnotationModel model)
+                {
+                    Global.tempLog(LOG, "annotation model changed job=" + jobId + " module=" + module()); //$NON-NLS-1$ //$NON-NLS-2$
+                }
+
+                @Override
+                public void modelChanged(AnnotationModelEvent event)
+                {
+                    long added = java.util.Arrays.stream(event.getAddedAnnotations()).filter(XtextAnnotation.class::isInstance).count();
+                    long changed = java.util.Arrays.stream(event.getChangedAnnotations()).filter(XtextAnnotation.class::isInstance).count();
+                    long removed = java.util.Arrays.stream(event.getRemovedAnnotations()).filter(XtextAnnotation.class::isInstance).count();
+                    Global.tempLog(LOG, "annotations job=" + jobId + " module=" + module() + " added=" + added //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                        + " changed=" + changed + " removed=" + removed); //$NON-NLS-1$ //$NON-NLS-2$
+                }
+
+                private URI module()
+                {
+                    IXtextDocument current = document.get();
+                    return current == null ? null : current.getResourceURI();
+                }
             }
 
             private void capture(Run run)
@@ -352,9 +696,61 @@ public final class BslXtextDocumentHook implements IStartup
             @Override public boolean isAdapterForType(Object type) { return type == State.class; }
         }
 
-        private record Session(BslResource resource, IParseResult parse, int edits, boolean partial,
+        private record Session(BslResource resource, IParseResult parse, int edits, boolean partial, boolean opening,
             Method primary, boolean scopeOverride, Set<Method> methods, boolean multipleMethods,
-            List<BodyEdit> issueEdits, List<CheckedRange> checkedRanges) { }
+            List<BodyEdit> issueEdits, List<CheckedRange> checkedRanges, ValidationTiming timing) { }
+
+        private record CheckSample(java.lang.ref.WeakReference<ValidationTiming> timing,
+            String check, long started, CheckSample previous) { }
+
+        private static final class ValidationTiming
+        {
+            private record CheckTotals(java.util.concurrent.atomic.LongAdder calls,
+                java.util.concurrent.atomic.LongAdder nanos, java.util.concurrent.atomic.LongAccumulator maximum)
+            {
+                CheckTotals()
+                {
+                    this(new java.util.concurrent.atomic.LongAdder(), new java.util.concurrent.atomic.LongAdder(),
+                        new java.util.concurrent.atomic.LongAccumulator(Long::max, 0));
+                }
+            }
+
+            private final long started = System.nanoTime();
+            private final Map<String, CheckTotals> checks = new ConcurrentHashMap<>();
+
+            void finishCheck(String name, long elapsed)
+            {
+                CheckTotals totals = checks.computeIfAbsent(name, key -> new CheckTotals());
+                totals.calls().increment();
+                totals.nanos().add(elapsed);
+                totals.maximum().accumulate(elapsed);
+            }
+
+            void phase(Resource resource, String name)
+            {
+                Global.tempLog("bsl-validation-timing", "phase=" + name + " module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    + " run=" + started + " sinceContextUs=" + (System.nanoTime() - started) / 1_000L //$NON-NLS-1$ //$NON-NLS-2$
+                    + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$
+            }
+
+            void report(Resource resource, boolean complete)
+            {
+                String prefix = "module=" + resource.getURI() + " run=" + started; //$NON-NLS-1$ //$NON-NLS-2$
+                long elapsed = System.nanoTime() - started;
+                var totalsByCheck = checks.entrySet().stream()
+                    .sorted(java.util.Comparator.comparingLong((Map.Entry<String, CheckTotals> entry) ->
+                        entry.getValue().nanos().sum()).reversed())
+                    .map(entry ->
+                    {
+                        CheckTotals totals = entry.getValue();
+                        return "check=" + entry.getKey() //$NON-NLS-1$
+                            + " calls=" + totals.calls().sum() + " sumUs=" + totals.nanos().sum() / 1_000L //$NON-NLS-1$ //$NON-NLS-2$
+                            + " maxUs=" + totals.maximum().get() / 1_000L; //$NON-NLS-1$
+                    }).toList();
+                Global.tempLog("bsl-validation-timing", prefix + " complete=" + complete //$NON-NLS-1$ //$NON-NLS-2$
+                    + " totalUs=" + elapsed / 1_000L + " checks=" + totalsByCheck); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+        }
 
         private record CheckedRange(int start, int end)
         {
@@ -405,7 +801,7 @@ public final class BslXtextDocumentHook implements IStartup
         static void install()
         {
             var properties = System.getProperties();
-            properties.put(PREFIX + "automaticJob", (BiConsumer<Object, Object>) AutomaticValidationProbe::attach);
+            properties.put(PREFIX + "automaticJob", (BiConsumer<Object, Object>) IncrementalEditorValidation::attachValidation);
             properties.put(PREFIX + "before", (java.util.function.Consumer<Object[]>) IncrementalEditorValidation::beforeUpdate);
             properties.put(PREFIX + "mark", (java.util.function.BiConsumer<Object, Object>) IncrementalEditorValidation::mark);
             properties.put(PREFIX + "filter", (java.util.function.BiFunction<Object, Object, Object>) IncrementalEditorValidation::filter);
@@ -413,6 +809,17 @@ public final class BslXtextDocumentHook implements IStartup
             properties.put(PREFIX + "issuesBegin", (java.util.function.BiConsumer<Object, Object>) IncrementalEditorValidation::issuesBegin);
             properties.put(PREFIX + "issuesEnd", (BiFunction<Object, Object, Object>) IncrementalEditorValidation::issuesEnd);
             properties.put(PREFIX + "graph", (java.util.function.BiFunction<Object, Object, Object>) IncrementalEditorValidation::graph);
+            properties.put(PREFIX + "singleThreadValidation",
+                (BiFunction<Object, Object, Object>) IncrementalEditorValidation::singleThreadValidation);
+            properties.put(PREFIX + "diagnosticPhase",
+                (BiConsumer<Object, Object>) IncrementalEditorValidation::diagnosticPhase);
+            properties.put(PREFIX + "linkPhase", (BiConsumer<Object, Object>) (resource, phase) ->
+            {
+                if (resource instanceof BslResource bsl)
+                    Global.tempLog("bsl-module-open", "link " + phase + " module=" + bsl.getURI() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                        + " resourceId=" + Integer.toHexString(System.identityHashCode(bsl)) //$NON-NLS-1$
+                        + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$
+            });
             properties.put(PREFIX + "commentScope", (java.util.function.BiFunction<Object, Object, Object>) (original, target) ->
             {
                 Session session = session(target);
@@ -422,6 +829,7 @@ public final class BslXtextDocumentHook implements IStartup
             });
             properties.put(PREFIX + "module", (java.util.function.Consumer<Object[]>) event ->
             {
+                timeLanguageCheck(event[0], event[1], Boolean.TRUE.equals(event[2]));
                 if (!(event[0] instanceof Module module))
                     return;
                 if (!(module.eResource() instanceof BslResource resource))
@@ -512,6 +920,49 @@ public final class BslXtextDocumentHook implements IStartup
             synchronized (state)
             {
                 return state.active == session && state.edits == session.edits() ? session : null;
+            }
+        }
+
+        private static Session validationSession(Object object)
+        {
+            if (!(object instanceof EObject target) || !(target.eResource() instanceof BslResource resource))
+                return null;
+            ContextHolderAdapter holder = resource.getContextHolder();
+            if (holder == null)
+                return null;
+            Object value = holder.getContext().get(SESSION);
+            return value instanceof Session session && session.resource() == resource ? session : null;
+        }
+
+        private static void diagnosticPhase(Object target, Object phase)
+        {
+            Session session = target instanceof Module ? validationSession(target) : null;
+            if (session != null)
+                session.timing().phase(session.resource(), String.valueOf(phase));
+        }
+
+        private static void timeLanguageCheck(Object target, Object check, boolean entering)
+        {
+            Session session = validationSession(target);
+            if (session == null)
+                return;
+            CheckSample sample = CHECK_TIMING.get();
+            if (entering)
+            {
+                String name = check instanceof ICheck languageCheck ? languageCheck.getCheckId() : null;
+                if (name == null)
+                    name = check.getClass().getName();
+                CheckSample parent = sample != null && sample.timing().get() == session.timing() ? sample : null;
+                CHECK_TIMING.set(new CheckSample(new java.lang.ref.WeakReference<>(session.timing()), name,
+                    System.nanoTime(), parent));
+            }
+            else if (sample != null && sample.timing().get() == session.timing())
+            {
+                session.timing().finishCheck(sample.check(), System.nanoTime() - sample.started());
+                if (sample.previous() == null)
+                    CHECK_TIMING.remove();
+                else
+                    CHECK_TIMING.set(sample.previous());
             }
         }
 
@@ -965,8 +1416,23 @@ public final class BslXtextDocumentHook implements IStartup
                         }
                     }
                     boolean scopeOverride = partial && method != nativeMethod;
-                    Session session = new Session(resource, parse, state.edits, partial, method, scopeOverride, methods, multipleMethods,
-                        partial ? List.copyOf(state.bodyEdits) : List.of(), List.copyOf(ranges));
+                    Long openingStamp = OPENING_DOCUMENT_STAMPS.get(document);
+                    boolean opening = false;
+                    if (openingStamp != null && document instanceof IDocumentExtension4 stamped)
+                    {
+                        boolean sameText = openingStamp.longValue() == stamped.getModificationStamp();
+                        boolean fullParse = parse != null && !resource.isOnlyMethodReparse();
+                        opening = sameText && state.edits == 0 && !partial && fullParse;
+                        Global.tempLog("bsl-module-open", "opening validation scope module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
+                            + " sameText=" + sameText + " fullParse=" + fullParse + " partial=" + partial //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                            + " edits=" + state.edits + " opening=" + opening //$NON-NLS-1$ //$NON-NLS-2$
+                            + " resourceId=" + Integer.toHexString(System.identityHashCode(resource)) //$NON-NLS-1$
+                            + " parseId=" + Integer.toHexString(System.identityHashCode(parse)) //$NON-NLS-1$
+                            + " typesGeneration=" + BslDocCommentComputedTypes.typesGeneration()); //$NON-NLS-1$
+                    }
+                    Session session = new Session(resource, parse, state.edits, partial, opening,
+                        method, scopeOverride, methods, multipleMethods,
+                        partial ? List.copyOf(state.bodyEdits) : List.of(), List.copyOf(ranges), new ValidationTiming());
                     state.active = session;
                     holder.getContext().put(SESSION, session);
                 }
@@ -984,6 +1450,30 @@ public final class BslXtextDocumentHook implements IStartup
                     methods.add(dependent);
             methods.addAll(method.getCallees());
             methods.add(method);
+        }
+
+        private static Object singleThreadValidation(Object original, Object target)
+        {
+            if (!(target instanceof Module module) || !(module.eResource() instanceof BslResource resource))
+                return original;
+            ContextHolderAdapter holder = resource.getContextHolder();
+            if (holder == null || !(holder.getContext().get(SESSION) instanceof Session session))
+                return original;
+            session.timing().phase(resource, "blockChecks.begin"); //$NON-NLS-1$
+            if (!session.opening())
+                return original;
+            State state = state(resource);
+            boolean eligible;
+            synchronized (state)
+            {
+                eligible = state.active == session && state.edits == session.edits()
+                    && resource.getParseResult() == session.parse() && session.parse().getRootASTElement() == module;
+            }
+            Global.tempLog("bsl-module-open", "opening validation mode module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
+                + " originalSingleThread=" + original + " forkJoin=" + eligible //$NON-NLS-1$ //$NON-NLS-2$
+                + " thread=" + Thread.currentThread().getName() //$NON-NLS-1$
+                + " typesGeneration=" + BslDocCommentComputedTypes.typesGeneration()); //$NON-NLS-1$
+            return eligible ? Boolean.FALSE : original;
         }
 
         /** Меняет только ответ двух условий выбора охвата; настоящий контекст остаётся установленным. */
@@ -1008,17 +1498,21 @@ public final class BslXtextDocumentHook implements IStartup
             if (!(target instanceof BslResource resource) || !(indicator instanceof CancelIndicator cancel))
                 return;
             State state = state(resource);
+            Session session;
+            boolean complete;
             synchronized (state)
             {
-                Session session = state.active;
+                session = state.active;
                 state.active = null;
                 if (session == null)
                     return;
-                boolean complete = !cancel.isCanceled() && resource.getParseResult() == session.parse() && state.edits == session.edits();
+                complete = !cancel.isCanceled() && resource.getParseResult() == session.parse() && state.edits == session.edits();
                 state.prepared = complete ? session : null;
                 if (!complete)
                     state.baseline = false;
             }
+            CHECK_TIMING.remove();
+            session.timing().report(resource, complete);
         }
 
         private static State documentState(Object source)
@@ -1062,8 +1556,21 @@ public final class BslXtextDocumentHook implements IStartup
                 state.baseline = complete;
                 if (complete)
                 {
+                    OPENING_DOCUMENT_STAMPS.remove(document);
                     if (session.partial())
                         issues = mergeIssues(state, session, document, issues, retainCodes);
+                    List<String> signatures = issues.stream().map(issue ->
+                        java.util.Objects.toString(issue.getUriToProblem()) + '\t' + issue.getCode() + '\t'
+                            + issue.getOffset() + '\t' + issue.getLength() + '\t' + issue.getSeverity() + '\t'
+                            + issue.getMessage()).sorted().toList();
+                    String signature = java.util.UUID.nameUUIDFromBytes(String.join("\n", signatures) //$NON-NLS-1$
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+                    Global.tempLog("bsl-module-open", "validation diagnostics module=" + session.resource().getURI() //$NON-NLS-1$ //$NON-NLS-2$
+                        + " count=" + issues.size() + " signature=" + signature); //$NON-NLS-1$ //$NON-NLS-2$
+                    Global.tempLog("bsl-module-issues", "module=" + session.resource().getURI() //$NON-NLS-1$ //$NON-NLS-2$
+                        + " signature=" + signature + " issues=" + issues.stream() //$NON-NLS-1$ //$NON-NLS-2$
+                            .map(issue -> issue.getCode() + "@" + issue.getOffset() + "+" + issue.getLength()) //$NON-NLS-1$ //$NON-NLS-2$
+                            .sorted().toList());
                     state.validatedIssues = List.copyOf(issues);
                     state.validatedParse = new java.lang.ref.WeakReference<>(session.parse());
                     Method method = session.primary();
@@ -1085,6 +1592,7 @@ public final class BslXtextDocumentHook implements IStartup
                 }
                 else
                     monitor.setCanceled(true);
+                session.timing().phase(session.resource(), complete ? "issues.ready" : "issues.canceled"); //$NON-NLS-1$ //$NON-NLS-2$
             }
             return issues;
         }

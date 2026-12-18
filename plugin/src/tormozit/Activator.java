@@ -2431,8 +2431,11 @@ public class Activator extends AbstractUIPlugin
                 return null;
             long stamp = file.getModificationStamp();
             long revision = modelsRevision();
+            long started = System.nanoTime();
             var services = IResourceServiceProvider.Registry.INSTANCE.getResourceServiceProvider(resourceUri);
             var set = services != null ? BslOccurrenceContextResolver.newLiveResourceSet(services, file.getProject()) : null;
+            Global.tempLog("bsl-dependency-timing", "resourceSet=" + resourceUri + " created=" + (set != null) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " us=" + (System.nanoTime() - started) / 1_000L); //$NON-NLS-1$
             if (set == null)
                 return null;
             Boolean previous = PREPARING.get();
@@ -2444,9 +2447,13 @@ public class Activator extends AbstractUIPlugin
                 XtextResource resource = BslOccurrenceContextResolver.loadLinkedResource(resourceUri, set);
                 if (!ready(resource) || stamp != file.getModificationStamp() || activeProjectModel(file) != projectModel)
                     return null;
+                long publishStarted = System.nanoTime();
                 publishReturnTypes(resource);
                 Model model = new Model(stamp, revision, projectModel, resource);
-                return rememberModel(resourceUri, file, model) ? model : null;
+                boolean remembered = rememberModel(resourceUri, file, model);
+                Global.tempLog("bsl-dependency-timing", "published=" + resourceUri + " cached=" + remembered //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    + " us=" + (System.nanoTime() - publishStarted) / 1_000L); //$NON-NLS-1$
+                return remembered ? model : null;
             }
             finally
             {

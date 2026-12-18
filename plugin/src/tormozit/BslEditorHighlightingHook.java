@@ -179,6 +179,7 @@ public final class BslEditorHighlightingHook implements IStartup
                     @Override
                     protected IStatus run(IProgressMonitor monitor)
                     {
+                        long started = System.nanoTime();
                         try
                         {
                             if (monitor.isCanceled())
@@ -193,6 +194,9 @@ public final class BslEditorHighlightingHook implements IStartup
                         }
                         finally
                         {
+                            Global.tempLog("bsl-module-open", "highlight job module=" + document.getResourceURI() //$NON-NLS-1$ //$NON-NLS-2$
+                                + " ms=" + (System.nanoTime() - started) / 1_000_000L //$NON-NLS-1$
+                                + " canceled=" + monitor.isCanceled()); //$NON-NLS-1$
                             synchronized (pendingApplyJobs)
                             {
                                 if (pendingApplyJobs.get(hr) == this)
@@ -316,8 +320,12 @@ public final class BslEditorHighlightingHook implements IStartup
 
                 // Раскраска читает готовый AST: чтение для автодополнения отменяет проверку
                 // и запускает её заново, из-за чего при каждом вводе мигают маркеры проблем (#1042).
+                long readStarted = System.nanoTime();
                 HighlightingRead prepared = ContentAssistSessionReloader.readOnlyPeekAstLowPriority(document, monitor,
                     resource -> {
+                        long acquired = System.nanoTime();
+                        Global.tempLog("bsl-module-open", "highlight read module=" + document.getResourceURI() //$NON-NLS-1$ //$NON-NLS-2$
+                            + " waitMs=" + (acquired - readStarted) / 1_000_000L); //$NON-NLS-1$
                         if (monitor.isCanceled() || resource == null || resource.getParseResult() == null
                             || resource.getParseResult().getRootNode() == null
                             || !resource.getParseResult().getRootNode().getText().equals(document.get()))
@@ -326,7 +334,15 @@ public final class BslEditorHighlightingHook implements IStartup
                             return null;
                         }
                         resetDelegateStamp(hr);
-                        reconcileMethod.invoke(hr, resource, (CancelIndicator) monitor::isCanceled);
+                        try
+                        {
+                            reconcileMethod.invoke(hr, resource, (CancelIndicator) monitor::isCanceled);
+                        }
+                        finally
+                        {
+                            Global.tempLog("bsl-module-open", "highlight reconcile module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
+                                + " ms=" + (System.nanoTime() - acquired) / 1_000_000L); //$NON-NLS-1$
+                        }
                         return new HighlightingRead(resource,
                             ((org.eclipse.jface.text.IDocumentExtension4) document).getModificationStamp(),
                             new ArrayList<>((List<AttributedPosition>) addedField.get(hr)),
@@ -337,7 +353,11 @@ public final class BslEditorHighlightingHook implements IStartup
                 // Текстовая presentation использует готовые позиции, а не AST. Модель уже свободна.
                 List<AttributedPosition> added = prepared.added();
                 List<AttributedPosition> removed = prepared.removed();
+                long presentationStarted = System.nanoTime();
                 TextPresentation textPresentation = presenter.createPresentation(added, removed);
+                Global.tempLog("bsl-module-open", "highlight presentation module=" + document.getResourceURI() //$NON-NLS-1$ //$NON-NLS-2$
+                    + " us=" + (System.nanoTime() - presentationStarted) / 1_000L //$NON-NLS-1$
+                    + " added=" + added.size() + " removed=" + removed.size()); //$NON-NLS-1$ //$NON-NLS-2$
                 if (textPresentation == null
                     || presenter.isCanceled()
                     || (monitor != null && monitor.isCanceled()))
@@ -348,7 +368,10 @@ public final class BslEditorHighlightingHook implements IStartup
                     monitor.setCanceled(true);
                     return;
                 }
+                long updateStarted = System.nanoTime();
                 updateMethod.invoke(hr, textPresentation, added, removed, prepared.resource());
+                Global.tempLog("bsl-module-open", "highlight submit module=" + document.getResourceURI() //$NON-NLS-1$ //$NON-NLS-2$
+                    + " us=" + (System.nanoTime() - updateStarted) / 1_000L); //$NON-NLS-1$
             }
             finally
             {

@@ -108,8 +108,8 @@ public final class CreateParameterQuickfixProvider extends AbstractExternalQuick
         String code = issue.getCode();
         try
         {
-            List<String> names = document.readOnly(resource -> {
-                if (!isManyParametersCheck(resource, code))
+            List<String> names = ContentAssistSessionReloader.readOnlyPeekAst(document, resource -> {
+                if (resource == null || resource.getParseResult() == null || !isManyParametersCheck(resource, code))
                     return null;
                 ILeafNode leaf = BslNodeLookup.leafAt(resource.getParseResult().getRootNode(), offset);
                 Invocation invocation = leaf == null ? null

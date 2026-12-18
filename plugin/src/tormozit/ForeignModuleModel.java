@@ -6,6 +6,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
 import org.eclipse.core.resources.IFile;
@@ -34,6 +35,7 @@ import org.eclipse.xtext.resource.XtextResource;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 
 import com._1c.g5.v8.bm.core.BmPlatform;
+import com._1c.g5.v8.dt.bsl.resource.BslResolveCrossReferencesJob;
 import com._1c.g5.v8.dt.bsl.resource.BslResource;
 import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
 import com._1c.g5.v8.dt.core.platform.IBmModelManager;
@@ -53,6 +55,8 @@ final class ForeignModuleModel
     /** Подготовка одной модели может обслужить несколько вызывающих модулей. */
     private static final Map<Dependency, Set<LiteralValidationBatch>> PENDING = new HashMap<>();
     private static final Object PREPARATION_FAMILY = new Object();
+    private static final IStatus EDITOR_MODEL_READY =
+        new Status(IStatus.OK, "tormozit.comfort", "BSL editor model ready"); //$NON-NLS-1$ //$NON-NLS-2$
     private static volatile BmPlatform stoppedPlatform;
     private static volatile boolean stopping;
     private static final QualifiedName LITERAL_VALIDATION =
@@ -206,6 +210,9 @@ final class ForeignModuleModel
         var prepared = Activator.prepareBslModule(source, file, false);
         if (prepared.resource() == null && prepareMissing && !Activator.isPreparingBslModule())
         {
+            BslResource editorResource = openEditorResource(source);
+            if (readyEditorResource(editorResource))
+                return editorResource;
             Job job;
             synchronized (PENDING)
             {
@@ -213,9 +220,60 @@ final class ForeignModuleModel
                     ? queuePreparation(new Dependency(source, file.getModificationStamp()), file, null) : null;
             }
             if (job != null)
-                job.schedule();
+            {
+                Global.tempLog("bsl-module-model-preparation", "requested source=" + source
+                    + " context=" + (context == null ? null : context.getURI()) + " caller="
+                    + StackWalker.getInstance().walk(frames -> frames.skip(1).limit(5)
+                        .map(frame -> frame.getClassName() + "." + frame.getMethodName()).toList()));
+                scheduleAfterEditorLinking(job, editorResource);
+            }
         }
         return prepared.resource();
+    }
+
+    private static BslResource openEditorResource(URI uri)
+    {
+        var documents = BslQueryResultTypes.openDocuments(uri);
+        return documents.size() == 1 && Global.getField(documents.get(0), "resource") instanceof BslResource resource
+            && uri.equals(resource.getURI()) ? resource : null;
+    }
+
+    private static boolean readyEditorResource(BslResource resource)
+    {
+        return resource != null && resource.isLinkedBatch() && resource.isFullyInitialized()
+            && resource.getParseResult() != null;
+    }
+
+    /** Во время связывания редактора откладываем запуск подготовки без ожидания под SERIAL. */
+    private static void scheduleAfterEditorLinking(Job preparation, BslResource resource)
+    {
+        var linkJobs = resource == null ? List.<BslResolveCrossReferencesJob>of()
+            : BslResolveCrossReferencesJob.findJobsByResource(resource);
+        for (var linkJob : linkJobs)
+        {
+            // EDT ищет семейство по URI. Убедимся, что задание считает именно ресурс редактора.
+            if (linkJob.getState() != Job.RUNNING || Global.getField(linkJob, "resource") != resource)
+                continue;
+            URI uri = resource.getURI();
+            Global.tempLog("bsl-module-model-preparation", "deferred until editor linking source=" + uri);
+            AtomicBoolean scheduled = new AtomicBoolean();
+            JobChangeAdapter listener = new JobChangeAdapter()
+            {
+                @Override public void done(IJobChangeEvent event)
+                {
+                    if (scheduled.compareAndSet(false, true))
+                    {
+                        linkJob.removeJobChangeListener(this);
+                        preparation.schedule();
+                    }
+                }
+            };
+            linkJob.addJobChangeListener(listener);
+            if (linkJob.getState() == Job.NONE)
+                listener.done(null);
+            return;
+        }
+        preparation.schedule();
     }
 
     static EObject peekObject(URI uri, Resource context)
@@ -326,6 +384,23 @@ final class ForeignModuleModel
                     return Status.CANCEL_STATUS;
                 try
                 {
+                    if (consumer == null && readyEditorResource(openEditorResource(uri)))
+                    {
+                        boolean hintsOnly;
+                        synchronized (PENDING)
+                        {
+                            hintsOnly = subscribers.isEmpty();
+                        }
+                        if (hintsOnly)
+                        {
+                            Global.tempLog("bsl-module-model-preparation", "reused editor source=" + uri);
+                            return EDITOR_MODEL_READY;
+                        }
+                    }
+                    if (monitor.isCanceled() || !preparationsAllowed()
+                        || file.getModificationStamp() != dependency.stamp())
+                        return Status.CANCEL_STATUS;
+                    Global.tempLog("bsl-module-model-preparation", "prepare shared source=" + uri);
                     return Activator.prepareBslModule(uri, file, true).resource() != null
                         ? Status.OK_STATUS : Status.CANCEL_STATUS;
                 }
@@ -347,16 +422,29 @@ final class ForeignModuleModel
             public void done(IJobChangeEvent event)
             {
                 boolean allowed = preparationsAllowed();
-                boolean ready = allowed && event.getResult().isOK();
+                boolean editorReady = event.getResult() == EDITOR_MODEL_READY;
+                boolean ready = allowed && (editorReady || event.getResult().isOK());
                 boolean current = allowed && file.getModificationStamp() == dependency.stamp();
                 List<LiteralValidationBatch> rechecks = new ArrayList<>();
+                Job sharedPreparation = null;
                 synchronized (PENDING)
                 {
                     PENDING.remove(dependency);
                     for (LiteralValidationBatch batch : subscribers)
-                        if (batch.complete(dependency, ready && current) && allowed)
+                    {
+                        // Проверка могла подписаться после решения использовать только модель редактора.
+                        if (editorReady && current)
+                        {
+                            Job next = queuePreparation(dependency, file, batch);
+                            if (next != null)
+                                sharedPreparation = next;
+                        }
+                        else if (batch.complete(dependency, ready && current) && allowed)
                             rechecks.add(batch);
+                    }
                 }
+                if (sharedPreparation != null)
+                    sharedPreparation.schedule();
                 for (LiteralValidationBatch batch : rechecks)
                 {
                     try

@@ -3112,6 +3112,9 @@ return;
                 DELEGATE_STALE_CHECK.set(() -> epoch != wordListEpoch
                     || gen != memberStockContextGen);
                 BslExpectedTypePremiums.beginInitialContextRead();
+                Runnable resumeCallers = !inspectJob && ContentAssistSessionReloader.hasPeekRead(xtextDocument)
+                    ? ContentAssistSessionReloader.deferCallersAndValidationForAssist(xtextDocument)
+                    : () -> {};
                 try
                 {
                 ICompletionProposal[] raw = EMPTY;
@@ -3348,6 +3351,7 @@ return;
                     DELEGATE_STALE_CHECK.remove();
                     BslXtextDocumentHook.markAssistBackground(false);
                     restoreAssistWorkerPriority(worker, workerPriority);
+                    resumeCallers.run();
                 }
             }
         };
@@ -10646,6 +10650,7 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                 // Дождавшись замка, считать уже незачем, если контекст сменился.
                 DELEGATE_STALE_CHECK.set(() -> contextGen != memberStockContextGen);
                 BslExpectedTypePremiums.beginInitialContextRead();
+                Runnable resumeCallers = ContentAssistSessionReloader.deferCallersAndValidationForAssist((IXtextDocument)doc);
                 try (var external = new BslStructureInsertCommentTypes.ExportedMemberTypesPreparation(callingModules.pending()))
                 {
                     uiBlockLog("memberStock.bg.run", "dot=" + dotContextKey); //$NON-NLS-1$ //$NON-NLS-2$
@@ -10809,6 +10814,7 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                     BslXtextDocumentHook.markAssistBackground(false);
                     restoreAssistWorkerPriority(worker, workerPriority);
                     DELEGATE_LOCK_WAIT_BG.remove();
+                    resumeCallers.run();
                 }
             }
 

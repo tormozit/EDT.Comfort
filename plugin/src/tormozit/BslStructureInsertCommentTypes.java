@@ -31,6 +31,7 @@ import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.emf.ecore.resource.ResourceSet;
 import org.eclipse.emf.ecore.util.EcoreUtil;
+import org.eclipse.jface.text.IDocument;
 import org.eclipse.jface.text.ITextViewer;
 import org.eclipse.ui.IStartup;
 import org.eclipse.ui.PlatformUI;
@@ -197,8 +198,31 @@ public final class BslStructureInsertCommentTypes
      * Подмена экземпляра системы типов. Идемпотентна: повторный вызов при уже подменённом
      * поле ничего не делает.
      */
+    static Runnable deferCallersForAssist(IXtextDocument document)
+    {
+        Object resource = Global.getField(document, "resource"); //$NON-NLS-1$
+        if (!(resource instanceof Resource model))
+            return () -> {};
+        return ComfortTreeTypeSystem.CallerDeferral.begin(model, document);
+    }
+
+    static boolean hasDeferredCallerTypes(IDocument document)
+    {
+        Object resource = Global.getField(document, "resource"); //$NON-NLS-1$
+        if (!(resource instanceof Resource model))
+            return false;
+        synchronized (ComfortTreeTypeSystem.CallerDeferral.ACTIVE)
+        {
+            var deferral = ComfortTreeTypeSystem.CallerDeferral.ACTIVE.get(model);
+            return deferral != null && !deferral.pending.isEmpty();
+        }
+    }
+
     public static void install()
     {
+        System.getProperties().put(ComfortTreeTypeSystem.CallerDeferral.FILTER,
+            (java.util.function.BiFunction<Object, Object, Object>) (callers, method) ->
+                ComfortTreeTypeSystem.CallerDeferral.ROOT.get() == method ? List.of() : callers);
         if (installed.get())
             return;
         try
@@ -304,7 +328,7 @@ public final class BslStructureInsertCommentTypes
             if (liveTypes == null || liveTypes.isEmpty())
                 return;
             TypeContainerRef container = McoreFactory.eINSTANCE.createTypeContainerRef();
-            for (TypeItem item : liveTypes)
+            for (Object item : liveTypes)
             {
                 if (item instanceof EObject eObject)
                     container.getTypes().add((TypeItem)EcoreUtil.copy(eObject));
@@ -579,8 +603,7 @@ public final class BslStructureInsertCommentTypes
      * Типы результатов запросов всех методов модуля — первый досчёт после открытия: тип в одном методе может
      * зависеть от запроса в другом (параметр по вызову). Проверки и поиск — один раз на модуль, без внешних
      * возвратов и поиска метода по смещению ({@link #refreshQueryTypesForAssist} на каждый метод — 25 с на
-     * модуле БСП из 882 методов). Блокировка перевязки — на каждый метод отдельно. Фоновый поток под
-     * {@code readOnly} документа.
+     * модуле БСП из 882 методов). Фоновый поток под {@code readOnly} документа.
      */
     static void refreshQueryTypesForModule(Resource resource, CancelIndicator cancellation)
     {
@@ -592,17 +615,11 @@ public final class BslStructureInsertCommentTypes
         if (queryLock == null)
             return;
         var recompute = queryRecompute(queryTree, resource, cancellation);
-        List<Method> methods = new ArrayList<>(module.allMethods());
-        for (Method method : methods)
+        ComfortTreeTypeSystem.underLinkLock(resource, queryLock, () ->
         {
-            if (cancellation.isCanceled())
-                throw new org.eclipse.core.runtime.OperationCanceledException();
-            ComfortTreeTypeSystem.underLinkLock(resource, queryLock, () ->
-            {
-                BslQueryResultTypes.refresh(resource, method, status -> {}, recompute);
-                return true;
-            });
-        }
+            BslQueryResultTypes.refreshModule(resource, module, recompute, cancellation);
+            return true;
+        });
     }
 
     private static final java.util.Map<Method, Long> EXTERNAL_RETURN_REVISIONS =
@@ -1568,6 +1585,27 @@ public final class BslStructureInsertCommentTypes
         return EcoreUtil2.getContainerOfType(semantic, Invocation.class);
     }
 
+    /** EDT использует один тип ссылки на источник для описанного поля и колонки из операции Добавить/Вставить. */
+    static boolean isColumnAdditionSource(BslDerivedPropertySource source, XtextResource context)
+    {
+        if (source.getModuleUri() == null || source.getModuleUri().isEmpty())
+            return false;
+        URI uri = URI.createURI(source.getModuleUri()).trimFragment();
+        Resource origin = uri.equals(context.getURI()) ? context : context.getResourceSet() == null ? null
+            : context.getResourceSet().getResource(uri, false);
+        Module module = origin instanceof XtextResource xtext && xtext.getParseResult() != null
+            && xtext.getParseResult().getRootASTElement() instanceof Module parsed ? parsed : null;
+        String methodName = source.getMethodName();
+        Block block = module == null ? null : methodName == null || methodName.isEmpty()
+            ? module : methodNamed(module, methodName);
+        Invocation invocation = block == null ? null : invocationAtSource(source, block);
+        boolean addition = invocation != null && invocation.getMethodAccess() instanceof DynamicFeatureAccess access
+            && isColumnCollection(access.getSource()) && insertedKeyLiteral(invocation) != null;
+        Global.tempLog("bsl-column-origin", "uri=" + uri + " method=" + methodName //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            + " offset=" + source.getLocalOffset() + " loaded=" + (block != null) + " addition=" + addition); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        return addition;
+    }
+
     /** Описание типа в вызове, по которому EDT создала ключ структуры или колонку. */
     static BslExpectedTypeQuickFix.Target expectedPropertyTypeTarget(Property property, EObject context,
         boolean columnsOnly)
@@ -1656,7 +1694,7 @@ public final class BslStructureInsertCommentTypes
         Statement statement = EcoreUtil2.getContainerOfType(invocation, Statement.class);
         Block block = statement == null ? null : EcoreUtil2.getContainerOfType(statement, Block.class);
         ICompositeNode blockNode = block == null ? null : NodeModelUtils.findActualNodeFor(block);
-        if (blockNode == null)
+        if (blockNode == null || !mayHaveSideComment(statement, blockNode))
             return null;
         boolean oldFormat = oldCommentFormat(module);
         List<String> lines = TypeSystemUtil.getCommentAfterObject(statement, blockNode, oldFormat);
@@ -1676,7 +1714,7 @@ public final class BslStructureInsertCommentTypes
             SimpleStatement statement = EcoreUtil2.getContainerOfType(value, SimpleStatement.class);
             Block block = statement == null ? null : EcoreUtil2.getContainerOfType(statement, Block.class);
             ICompositeNode blockNode = block == null ? null : NodeModelUtils.findActualNodeFor(block);
-            if (statement == null || blockNode == null)
+            if (statement == null || blockNode == null || !mayHaveSideComment(statement, blockNode))
                 return List.of();
             boolean oldFormat = oldCommentFormat(module);
             List<String> lines = TypeSystemUtil.getCommentAfterObject(statement, blockNode, oldFormat);
@@ -1700,6 +1738,33 @@ public final class BslStructureInsertCommentTypes
         {
             return List.of();
         }
+    }
+
+    /**
+     * Штатный {@code getCommentAfterObject} копирует текст всего блока, чтобы найти «//» до LF.
+     * Проверяем этот диапазон в тексте корня. Разбор найденного комментария остаётся штатным.
+     */
+    private static boolean mayHaveSideComment(Statement statement, ICompositeNode blockNode)
+    {
+        ICompositeNode statementNode = NodeModelUtils.findActualNodeFor(statement);
+        ICompositeNode root = blockNode.getRootNode();
+        if (statementNode == null || root == null || statementNode.getRootNode() != root)
+            return true;
+        int rootOffset = root.getTotalOffset();
+        int start = statementNode.getTotalEndOffset() - rootOffset;
+        int limit = blockNode.getTotalEndOffset() - rootOffset;
+        String text = root.getText();
+        if (start < blockNode.getTotalOffset() - rootOffset || start < 0 || start > limit || limit > text.length())
+            return true;
+        for (int i = start; i + 1 < limit; i++)
+        {
+            char current = text.charAt(i);
+            if (current == '\n')
+                return false;
+            if (current == '/' && text.charAt(i + 1) == '/')
+                return true;
+        }
+        return false;
     }
 
     /**
@@ -7849,7 +7914,21 @@ public final class BslStructureInsertCommentTypes
             // Признак частичности снят на весь расчёт: и второй проход должен идти полным.
             try
             {
-                installTypeSystemPass(module, cancelIndicator);
+                var deferred = CallerDeferral.forPartialPass(module);
+                Method previous = CallerDeferral.ROOT.get();
+                if (deferred != null)
+                    CallerDeferral.ROOT.set(deferred);
+                try
+                {
+                    installTypeSystemPass(module, cancelIndicator);
+                }
+                finally
+                {
+                    if (previous == null)
+                        CallerDeferral.ROOT.remove();
+                    else
+                        CallerDeferral.ROOT.set(previous);
+                }
                 secondPassIfNeeded(module, cancelIndicator);
             }
             finally
@@ -8107,6 +8186,187 @@ public final class BslStructureInsertCommentTypes
             }
         }
 
+        /** Вызывающие методы частичного разбора ждут завершения запроса автодополнения. */
+        private static final class CallerDeferral
+        {
+            private static final String FILTER = "tormozit.bslTypes.assistCallers"; //$NON-NLS-1$
+            private static final ThreadLocal<Method> ROOT = new ThreadLocal<>();
+            private static final Map<Resource, CallerDeferral> ACTIVE = new java.util.WeakHashMap<>();
+            private static final long IDLE_DELAY_MS = 500;
+
+            private final java.lang.ref.WeakReference<IXtextDocument> document;
+            private final java.lang.ref.WeakReference<Resource> resource;
+            private final Map<String, Integer> pending = new HashMap<>();
+            private final Job refresh;
+            private int users;
+            private int revision;
+
+            private CallerDeferral(Resource resource, IXtextDocument document)
+            {
+                this.document = new java.lang.ref.WeakReference<>(document);
+                this.resource = new java.lang.ref.WeakReference<>(resource);
+                refresh = new Job("Комфорт: обновление типов вызывающих методов") //$NON-NLS-1$
+                {
+                    @Override
+                    protected IStatus run(IProgressMonitor monitor)
+                    {
+                        CallerDeferral.this.refresh(monitor);
+                        return Status.OK_STATUS;
+                    }
+                };
+                refresh.setSystem(true);
+                refresh.setPriority(Job.DECORATE);
+            }
+
+            static Runnable begin(Resource resource, IXtextDocument document)
+            {
+                CallerDeferral state;
+                synchronized (ACTIVE)
+                {
+                    state = ACTIVE.computeIfAbsent(resource, model -> new CallerDeferral(model, document));
+                    state.users++;
+                }
+                state.refresh.cancel();
+                return state::close;
+            }
+
+            static Method forPartialPass(Module module)
+            {
+                if (!Boolean.getBoolean(FILTER + ".woven") || BslDocCommentComputedTypes.isBuildThread() //$NON-NLS-1$
+                    || !(module.eResource() instanceof com._1c.g5.v8.dt.bsl.resource.BslResource resource)
+                    || !resource.isOnlyMethodReparse())
+                    return null;
+                Method method = resource.getReparseMethod();
+                if (method == null || method.getName() == null || method.getCallers().isEmpty())
+                    return null;
+                synchronized (ACTIVE)
+                {
+                    CallerDeferral deferral = ACTIVE.get(resource);
+                    if (deferral == null || deferral.users == 0)
+                        return null;
+                    deferral.pending.put(method.getName(), ++deferral.revision);
+                }
+                Global.tempLog(TYPE_INSTALL_LOG, "assist caller deferral module=" + resource.getURI() //$NON-NLS-1$
+                    + " method=" + method.getName() + " directCallers=" + method.getCallers().size() //$NON-NLS-1$ //$NON-NLS-2$
+                    + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$
+                return method;
+            }
+
+            static Collection<?> callers(Method method)
+            {
+                return ROOT.get() == method ? List.of()
+                    : com._1c.g5.v8.dt.bsl.util.BslUtil.getDependMethodsTree(method);
+            }
+
+            private void close()
+            {
+                synchronized (ACTIVE)
+                {
+                    users--;
+                }
+                schedule();
+            }
+
+            private void schedule()
+            {
+                synchronized (ACTIVE)
+                {
+                    if (users == 0 && !pending.isEmpty() && document.get() != null && resource.get() != null)
+                        refresh.schedule(IDLE_DELAY_MS);
+                }
+            }
+
+            private void refresh(IProgressMonitor monitor)
+            {
+                Map<String, Integer> batch;
+                synchronized (ACTIVE)
+                {
+                    if (users != 0 || pending.isEmpty())
+                        return;
+                    batch = new HashMap<>(pending);
+                }
+                IXtextDocument doc = document.get();
+                Resource expected = resource.get();
+                if (doc == null || expected == null || Global.getField(doc, "resource") != expected) //$NON-NLS-1$
+                    return;
+                try
+                {
+                    Boolean done = ContentAssistSessionReloader.readOnlyPeekAstLowPriority(doc, monitor, live ->
+                    {
+                        if (live != expected || monitor.isCanceled()
+                            || !ContentAssistSessionReloader.isAssistModelReadyUpTo(doc, live, Integer.MAX_VALUE)
+                            || !(BslNodeLookup.rootAst(live) instanceof Module module)
+                            || !(peekTreeTypeSystem() instanceof ComfortTreeTypeSystem tree))
+                            return false;
+                        Object lock = Global.invoke(live, "getLock"); //$NON-NLS-1$
+                        if (lock == null)
+                            return false;
+                        return underLinkLock(live, lock, () -> refreshMethods(tree, module, batch.keySet(), monitor));
+                    });
+                    boolean readyForValidation = false;
+                    if (Boolean.TRUE.equals(done))
+                    {
+                        synchronized (ACTIVE)
+                        {
+                            batch.forEach((name, version) -> pending.remove(name, version));
+                            readyForValidation = pending.isEmpty();
+                        }
+                    }
+                    Global.tempLog(TYPE_INSTALL_LOG, "assist callers refresh module=" + expected.getURI() //$NON-NLS-1$
+                        + " roots=" + batch.keySet() + " done=" + done + " canceled=" + monitor.isCanceled() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                        + " validationReady=" + readyForValidation); //$NON-NLS-1$
+                    if (readyForValidation)
+                        ContentAssistSessionReloader.deferredCallerTypesReady(doc);
+                }
+                finally
+                {
+                    schedule();
+                }
+            }
+
+            private static boolean refreshMethods(ComfortTreeTypeSystem tree, Module module, Set<String> names,
+                IProgressMonitor monitor)
+            {
+                var methods = new ArrayList<Method>();
+                for (Method method : module.allMethods())
+                    if (names.contains(method.getName()))
+                        methods.add(method);
+                return underNonInterruptableBm(tree, module, () ->
+                {
+                    if (methods.size() != names.size())
+                    {
+                        tree.recomputeModuleFully(module, monitor::isCanceled);
+                    }
+                    else
+                    {
+                        for (Method method : methods)
+                        {
+                            if (monitor.isCanceled())
+                                return false;
+                            Object partial = partialParseResult(module);
+                            Runnable restore = partial == null ? installTemporaryPartialParse(module, method)
+                                : substituteReparseMethod(partial, method);
+                            if (restore == null)
+                                return false;
+                            try
+                            {
+                                tree.installTypeSystemPass(module, monitor::isCanceled);
+                            }
+                            finally
+                            {
+                                restore.run();
+                            }
+                        }
+                    }
+                    if (monitor.isCanceled())
+                        return false;
+                    BslDocCommentComputedTypes.rememberModuleReturnTypes(module);
+                    BslDocCommentComputedTypes.bumpTypesGeneration();
+                    return true;
+                });
+            }
+        }
+
         /**
          * Функции модуля, сменившие версию после его последнего полного расчёта, — их «см.» в
          * других методах разрешены по прежнему типу. Методы пересчитываются по одному, лениво:
@@ -8339,15 +8599,27 @@ public final class BslStructureInsertCommentTypes
          */
         private void stockInstall(Module module, CancelIndicator cancelIndicator)
         {
+            long started = System.nanoTime();
             java.util.Map<EObject, List<?>> previous = BslDocCommentComputedTypes.captureCalleeReturns(module);
+            long captured = System.nanoTime();
+            long nativeStarted = 0L;
             try
             {
                 resetPartialMethodStates(module, cancelIndicator);
+                nativeStarted = System.nanoTime();
                 super.installTypeSystem(module, cancelIndicator);
             }
             finally
             {
+                long nativeFinished = System.nanoTime();
                 BslDocCommentComputedTypes.releaseCalleeReturns(previous);
+                Resource resource = module.eResource();
+                Global.tempLog(TYPE_INSTALL_LOG, "stock phases module=" + (resource == null ? null : resource.getURI()) //$NON-NLS-1$
+                    + " captureNs=" + (captured - started) //$NON-NLS-1$
+                    + " resetNs=" + ((nativeStarted == 0L ? nativeFinished : nativeStarted) - captured) //$NON-NLS-1$
+                    + " edtNs=" + (nativeStarted == 0L ? -1L : nativeFinished - nativeStarted) //$NON-NLS-1$
+                    + " restoreNs=" + (System.nanoTime() - nativeFinished) //$NON-NLS-1$
+                    + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$
             }
         }
 
@@ -8369,7 +8641,7 @@ public final class BslStructureInsertCommentTypes
                 return;
             java.util.Set<Method> methods = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
             methods.add(reparsed);
-            for (Object caller : com._1c.g5.v8.dt.bsl.util.BslUtil.getDependMethodsTree(reparsed))
+            for (Object caller : CallerDeferral.callers(reparsed))
                 if (caller instanceof Method method)
                     methods.add(method);
             for (Method method : methods)
@@ -8381,17 +8653,22 @@ public final class BslStructureInsertCommentTypes
         private void installTypeSystemPass(Module module, CancelIndicator cancelIndicator)
         {
             long nativeFinished = 0L;
+            long nativeStarted = 0L;
+            long variablesNanos = 0L;
+            long formNanos = 0L;
+            long enrichNanos = 0L;
             List<Method> affected = null;
-            if (module.eResource() instanceof com._1c.g5.v8.dt.bsl.resource.BslResource resource
-                && resource.isOnlyMethodReparse() && resource.getReparseMethod() != null)
+            Method reparsed = module.eResource() instanceof BslResource resource && resource.isOnlyMethodReparse()
+                ? resource.getReparseMethod() : null;
+            if (reparsed != null)
             {
                 // Тот же набор, что у штатного initFinalStateForMethod: вызывающие и сам метод.
                 affected = new ArrayList<>();
-                for (Object caller : com._1c.g5.v8.dt.bsl.util.BslUtil.getDependMethodsTree(resource.getReparseMethod()))
+                for (Object caller : CallerDeferral.callers(reparsed))
                     if (caller instanceof Method method && !affected.contains(method))
                         affected.add(method);
-                if (!affected.contains(resource.getReparseMethod()))
-                    affected.add(resource.getReparseMethod());
+                if (!affected.contains(reparsed))
+                    affected.add(reparsed);
             }
             String moduleUri = module.eResource() == null ? "" : String.valueOf(module.eResource().getURI()); //$NON-NLS-1$
             String thread = Thread.currentThread().getName();
@@ -8399,28 +8676,47 @@ public final class BslStructureInsertCommentTypes
             long started = System.nanoTime();
             BslQueryResultTypes.beginSchemaAccounting();
             Global.tempLog(TYPE_INSTALL_LOG, "begin module=" + moduleUri + " partial=" + partial //$NON-NLS-1$ //$NON-NLS-2$
+                + " rootMethod=" + (reparsed == null ? null : reparsed.getName()) //$NON-NLS-1$
+                + " partialMethods=" + (affected == null ? -1 : affected.size()) //$NON-NLS-1$
                 + " thread=" + thread); //$NON-NLS-1$
             try
             {
-                stockInstall(module, cancelIndicator);
-                nativeFinished = System.nanoTime();
+                try (var plans = partial ? null : BslQueryResultTypes.prepareInitialEditorPlans(module, cancelIndicator))
+                {
+                    nativeStarted = System.nanoTime();
+                    stockInstall(module, cancelIndicator);
+                    nativeFinished = System.nanoTime();
+                    if (plans != null && !isCanceled(cancelIndicator))
+                        plans.completed();
+                }
                 if (isCanceled(cancelIndicator))
                     return;
+                long stage = System.nanoTime();
                 ModuleVariableStates.fix(module);
+                variablesNanos = System.nanoTime() - stage;
+                stage = System.nanoTime();
                 if (affected == null)
                 {
                     BslFormTypeContextEnrichment.enrichModule(module);
+                    formNanos = System.nanoTime() - stage;
+                    stage = System.nanoTime();
                     enrich(this, module, null);
+                    enrichNanos = System.nanoTime() - stage;
                 }
                 else
                 {
                     enrichExportModuleVariables(module);
+                    enrichNanos = System.nanoTime() - stage;
                     for (Method method : affected)
                     {
                         if (isCanceled(cancelIndicator))
                             return;
+                        stage = System.nanoTime();
                         BslFormTypeContextEnrichment.enrichMethod(method);
+                        formNanos += System.nanoTime() - stage;
+                        stage = System.nanoTime();
                         enrich(this, module, method);
+                        enrichNanos += System.nanoTime() - stage;
                     }
                 }
             }
@@ -8429,6 +8725,10 @@ public final class BslStructureInsertCommentTypes
                 long[] schemas = BslQueryResultTypes.endSchemaAccounting();
                 Global.tempLog(TYPE_INSTALL_LOG, "end ms=" + (System.nanoTime() - started) / 1_000_000L //$NON-NLS-1$
                     + " stockMs=" + (nativeFinished == 0L ? -1L : (nativeFinished - started) / 1_000_000L) //$NON-NLS-1$
+                    + " initialPlansUs=" + (nativeStarted == 0L ? -1L : (nativeStarted - started) / 1_000L) //$NON-NLS-1$
+                    + " nativeInstallUs=" + (nativeFinished == 0L ? -1L : (nativeFinished - nativeStarted) / 1_000L) //$NON-NLS-1$
+                    + " variableStatesUs=" + variablesNanos / 1_000L + " formContextUs=" + formNanos / 1_000L //$NON-NLS-1$ //$NON-NLS-2$
+                    + " semanticEnrichmentUs=" + enrichNanos / 1_000L //$NON-NLS-1$
                     + " schemas=" + schemas[0] + " schemaMs=" + schemas[1] / 1_000_000L //$NON-NLS-1$ //$NON-NLS-2$
                     + " partial=" + partial + " module=" + moduleUri + " thread=" + thread); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             }

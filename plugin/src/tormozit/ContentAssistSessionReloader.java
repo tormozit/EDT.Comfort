@@ -3282,6 +3282,37 @@ boolean inLiteral = endCaret >= 0
      * Отмена кооперативная: BslValidationJob передаёт свой монитор в CancelIndicator.
      * Признак skip не меняем: им управляют EDT и ContentAssistResourceSync.
      */
+    static Runnable deferCallersAndValidationForAssist(IXtextDocument document)
+    {
+        AssistPriority priority = AssistPriority.begin(document);
+        Runnable finishCallers = BslStructureInsertCommentTypes.deferCallersForAssist(document);
+        return () -> {
+            try
+            {
+                finishCallers.run();
+            }
+            finally
+            {
+                if (priority != null)
+                    priority.close();
+            }
+        };
+    }
+
+    static void deferredCallerTypesReady(IXtextDocument document)
+    {
+        AssistPriority state;
+        synchronized (AssistPriority.STATES)
+        {
+            state = AssistPriority.STATES.get(document);
+        }
+        if (state != null)
+        {
+            state.interrupted.set(true);
+            state.resume.schedule(VALIDATION_GUARD_DELAY_MS);
+        }
+    }
+
     private static final class AssistPriority extends org.eclipse.core.runtime.jobs.JobChangeAdapter
         implements AutoCloseable
     {
@@ -3349,14 +3380,14 @@ boolean inLiteral = endCaret >= 0
         @Override
         public void scheduled(org.eclipse.core.runtime.jobs.IJobChangeEvent event)
         {
-            if (users.get() > 0)
+            if (users.get() > 0 || BslStructureInsertCommentTypes.hasDeferredCallerTypes(document.get()))
                 deferValidation(event.getJob(), "scheduled"); //$NON-NLS-1$
         }
 
         @Override
         public void aboutToRun(org.eclipse.core.runtime.jobs.IJobChangeEvent event)
         {
-            if (users.get() > 0)
+            if (users.get() > 0 || BslStructureInsertCommentTypes.hasDeferredCallerTypes(document.get()))
                 deferValidation(event.getJob(), "aboutToRun"); //$NON-NLS-1$
         }
 
@@ -3395,6 +3426,8 @@ boolean inLiteral = endCaret >= 0
             {
                 return; // последний close() снова запланирует возобновление
             }
+            if (BslStructureInsertCommentTypes.hasDeferredCallerTypes(doc))
+                return; // deferredCallerTypesReady возобновит проверку после расчёта.
             boolean busy = isModelSyncBusy(doc);
             if (skip || busy)
             {
@@ -3560,7 +3593,15 @@ boolean inLiteral = endCaret >= 0
             for (org.eclipse.core.runtime.IProgressMonitor holder : LOW_PRIORITY_HOLDERS)
                 holder.setCanceled(true);
         long t0 = System.nanoTime();
-        if (!attachHoldRule(job, abort))
+        boolean ruleWasAttached = queueDuringSync && job.getRule() == syncHoldRule(job);
+        boolean attached = attachHoldRule(job, abort);
+        long attachedAt = System.nanoTime();
+        if (queueDuringSync)
+            Global.tempLog("assist-latency", "syncRuleAttach job=" + System.identityHashCode(job) //$NON-NLS-1$ //$NON-NLS-2$
+                + " atNs=" + attachedAt + " thread=" + Thread.currentThread().getName() //$NON-NLS-1$ //$NON-NLS-2$
+                + " alreadyAttached=" + ruleWasAttached + " attached=" + attached //$NON-NLS-1$ //$NON-NLS-2$
+                + " elapsedNs=" + (attachedAt - t0)); //$NON-NLS-1$
+        if (!attached)
             return abort != null ? null : Boolean.FALSE;
         if (abort != null && !queueDuringSync)
         {
@@ -3586,6 +3627,13 @@ boolean inLiteral = endCaret >= 0
                 } : null;
             org.eclipse.core.runtime.jobs.Job.getJobManager().beginRule(syncHoldRule(job), waitMonitor);
             held = true;
+            if (queueDuringSync)
+            {
+                long acquiredAt = System.nanoTime();
+                Global.tempLog("assist-latency", "syncRuleAcquire job=" + System.identityHashCode(job) //$NON-NLS-1$ //$NON-NLS-2$
+                    + " atNs=" + acquiredAt + " thread=" + Thread.currentThread().getName() //$NON-NLS-1$ //$NON-NLS-2$
+                    + " elapsedNs=" + (acquiredAt - attachedAt)); //$NON-NLS-1$
+            }
             traceHoldAcquired(t0, preemptLowPriority ? "assist" : "low", job); //$NON-NLS-1$ //$NON-NLS-2$
         }
         catch (org.eclipse.core.runtime.OperationCanceledException e)
@@ -3989,7 +4037,8 @@ boolean inLiteral = endCaret >= 0
     {
         watch.guardPending.set(false);
         IDocument doc = watch.document == null ? null : watch.document.get();
-        if (doc == null || isEditorValidationClosed(doc) || watch.validatedAt >= watch.changedAt)
+        if (doc == null || isEditorValidationClosed(doc) || watch.validatedAt >= watch.changedAt
+            || BslStructureInsertCommentTypes.hasDeferredCallerTypes(doc))
             return;
         Object jobObject = Global.invoke(doc, "getValidationJob"); //$NON-NLS-1$
         if (!(jobObject instanceof org.eclipse.core.runtime.jobs.Job job)
@@ -4124,7 +4173,8 @@ boolean inLiteral = endCaret >= 0
         {
             IDocument doc = entry.getKey();
             ValidationWatch watch = entry.getValue();
-            if (doc == null || watch.validatedAt >= watch.changedAt)
+            if (doc == null || watch.validatedAt >= watch.changedAt
+                || BslStructureInsertCommentTypes.hasDeferredCallerTypes(doc))
                 continue;
             Object jobObject = Global.invoke(doc, "getValidationJob"); //$NON-NLS-1$
             if (!(jobObject instanceof org.eclipse.core.runtime.jobs.Job job))

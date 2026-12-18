@@ -184,16 +184,17 @@ public final class ModuleAccessibilityAtClientFix extends AbstractExternalQuickf
             return base;
         try
         {
-            ICompletionProposal proposal = document.readOnly(resource -> {
-                URI uri = resource.getURI();
-                if (uri == null || !uri.isPlatformResource())
-                    return null;
-                IProject project = ResourcesPlugin.getWorkspace().getRoot()
-                    .getFile(new Path(uri.toPlatformString(true))).getProject();
-                ICheckRepository repository = Global.getOsgiService(ICheckRepository.class);
-                CheckUid uid = repository == null ? null
-                    : repository.getUidForShortUid(issue.getCode(), project);
-                if (!CHECK_UID.equals(uid))
+            URI uri = document.getResourceURI();
+            if (uri == null || !uri.isPlatformResource())
+                return base;
+            IProject project = ResourcesPlugin.getWorkspace().getRoot()
+                .getFile(new Path(uri.toPlatformString(true))).getProject();
+            ICheckRepository repository = Global.getOsgiService(ICheckRepository.class);
+            CheckUid uid = repository == null ? null : repository.getUidForShortUid(issue.getCode(), project);
+            if (!CHECK_UID.equals(uid))
+                return base;
+            ICompletionProposal proposal = ContentAssistSessionReloader.readOnlyPeekAst(document, resource -> {
+                if (resource == null || resource.getParseResult() == null || !uri.equals(resource.getURI()))
                     return null;
                 Method method = liveMethod(resource, issue);
                 if (method == null || !canFix(method))

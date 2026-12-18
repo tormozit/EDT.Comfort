@@ -30,10 +30,12 @@ import com._1c.g5.v8.dt.bsl.model.ImplicitVariable;
 import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.Module;
+import com._1c.g5.v8.dt.bsl.model.ModuleType;
 import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.StringLiteral;
 import com._1c.g5.v8.dt.bsl.model.util.BslUtil;
+import com._1c.g5.v8.dt.mcore.util.Environments;
 
 /**
  * Дополнительная семантическая подсветка BSL-редактора. Оборачивается вокруг
@@ -78,16 +80,41 @@ public final class BslEditorHighlighting
         if (root == null)
             return;
 
-        highlightKeywordMemberNames(root, acceptor, cancelIndicator);
-
-        boolean serverCalls = ComfortSettings.isServerCallHighlightingEnabled();
-        boolean implicitVars = ComfortSettings.isImplicitVariableHighlightingEnabled();
-        if (serverCalls)
-            highlightServerCalls(root, acceptor, cancelIndicator);
-        if (implicitVars && !isCanceled(cancelIndicator))
-            highlightImplicitVariableCreations(root, acceptor, cancelIndicator);
-        if (ComfortSettings.isQueryLiteralHighlightingEnabled() && !isCanceled(cancelIndicator))
-            QueryLiterals.highlight(nativeCalculator, root, acceptor, cancelIndicator);
+        Module module = root instanceof Module bslModule ? bslModule : null;
+        Environments environments = module != null ? module.environments() : null;
+        ModuleType moduleType = module != null ? module.getModuleType() : null;
+        // Для общего модуля EDT добавляет ALL_SERVERS из флага «Серверный»,
+        // MNG_CLIENTS — из флага «КлиентУправляемоеПриложение».
+        boolean skipServerCalls = environments != null && environments.containsAny(Environments.ALL_SERVERS)
+            && (moduleType == ModuleType.COMMON_MODULE ? !environments.containsAny(Environments.MNG_CLIENTS)
+                : Environments.ALL_SERVERS.containsAll(environments));
+        boolean serverCalls = !skipServerCalls && ComfortSettings.isServerCallHighlightingEnabled();
+        Global.tempLog("bsl-module-open", "highlight server calls module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
+            + " moduleType=" + moduleType + " environments=" + environments //$NON-NLS-1$ //$NON-NLS-2$
+            + " skipServerCalls=" + skipServerCalls + " scan=" + serverCalls); //$NON-NLS-1$ //$NON-NLS-2$
+        long start = System.nanoTime();
+        long members = 0L;
+        long variables = 0L;
+        long queries = 0L;
+        try
+        {
+            highlightMemberNamesAndServerCalls(root, acceptor, cancelIndicator, serverCalls);
+            members = System.nanoTime() - start;
+            long stage = System.nanoTime();
+            if (ComfortSettings.isImplicitVariableHighlightingEnabled() && !isCanceled(cancelIndicator))
+                highlightImplicitVariableCreations(root, acceptor, cancelIndicator);
+            variables = System.nanoTime() - stage;
+            stage = System.nanoTime();
+            if (ComfortSettings.isQueryLiteralHighlightingEnabled() && !isCanceled(cancelIndicator))
+                QueryLiterals.highlight(nativeCalculator, root, acceptor, cancelIndicator);
+            queries = System.nanoTime() - stage;
+        }
+        finally
+        {
+            Global.tempLog("bsl-module-open", "highlight phases module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
+                + " memberAndServerUs=" + members / 1_000L + " implicitVariablesUs=" + variables / 1_000L //$NON-NLS-1$ //$NON-NLS-2$
+                + " queryLiteralsUs=" + queries / 1_000L + " totalUs=" + (System.nanoTime() - start) / 1_000L); //$NON-NLS-1$ //$NON-NLS-2$
+        }
     }
 
     /**
@@ -95,10 +122,10 @@ public final class BslEditorHighlighting
      * ({@code Запрос.Выполнить()}). Стиль без цвета — обычный текст; места
      * серверных вызовов пропускаются: их окраска важнее.
      */
-    private void highlightKeywordMemberNames(EObject root, IHighlightedPositionAcceptor acceptor,
-        CancelIndicator cancelIndicator)
+    private void highlightMemberNamesAndServerCalls(EObject root, IHighlightedPositionAcceptor acceptor,
+        CancelIndicator cancelIndicator, boolean serverCalls)
     {
-        boolean serverCalls = ComfortSettings.isServerCallHighlightingEnabled();
+        List<Invocation> serverInvocations = serverCalls ? new ArrayList<>() : List.of();
         TreeIterator<EObject> iterator = root.eAllContents();
         while (iterator.hasNext())
         {
@@ -106,6 +133,8 @@ public final class BslEditorHighlighting
                 return;
 
             EObject element = iterator.next();
+            if (serverCalls && element instanceof Invocation invocation && invocation.isIsServerCall())
+                serverInvocations.add(invocation);
             if (!(element instanceof DynamicFeatureAccess access))
                 continue;
             List<INode> nodes = NodeModelUtils.findNodesForFeature(access,
@@ -120,6 +149,13 @@ public final class BslEditorHighlighting
                     acceptor.addPosition(node.getOffset(), node.getLength(),
                         BslServerCallHighlightingConfiguration.KEYWORD_MEMBER_NAME_ID);
             }
+        }
+        // Сохраняем порядок выдачи позиций: сначала имена членов, затем серверные вызовы.
+        for (Invocation invocation : serverInvocations)
+        {
+            if (isCanceled(cancelIndicator))
+                return;
+            highlightInvocation(invocation, acceptor);
         }
     }
 
@@ -170,21 +206,6 @@ public final class BslEditorHighlighting
             cur = parent;
         }
         return false;
-    }
-
-    private void highlightServerCalls(EObject root, IHighlightedPositionAcceptor acceptor,
-        CancelIndicator cancelIndicator)
-    {
-        TreeIterator<EObject> iterator = root.eAllContents();
-        while (iterator.hasNext())
-        {
-            if (isCanceled(cancelIndicator))
-                return;
-
-            EObject element = iterator.next();
-            if (element instanceof Invocation inv && inv.isIsServerCall())
-                highlightInvocation(inv, acceptor);
-        }
     }
 
     /**
@@ -388,6 +409,8 @@ public final class BslEditorHighlighting
             Object lexer = null;
             java.lang.reflect.Method update = null;
             java.lang.reflect.Method start = null;
+            ICompositeNode textRoot = null;
+            String text = ""; //$NON-NLS-1$
             TreeIterator<EObject> iterator = root.eAllContents();
             while (iterator.hasNext())
             {
@@ -400,12 +423,22 @@ public final class BslEditorHighlighting
                     continue;
                 int offset = node.getOffset();
                 int end = node.getEndOffset();
-                String text = node.getRootNode().getText();
+                ICompositeNode nodeRoot = node.getRootNode();
+                if (nodeRoot != textRoot)
+                {
+                    textRoot = nodeRoot;
+                    text = textRoot.getText();
+                }
                 if (end > text.length() || end - offset < 3 || text.charAt(offset) != '"')
                     continue;
-                String content = text.substring(offset + 1,
-                    text.charAt(end - 1) == '"' ? end - 1 : end);
-                if (content.indexOf('\n') < 0 || !startsWithQueryWord(content))
+                int contentEnd = text.charAt(end - 1) == '"' ? end - 1 : end;
+                int newline = offset + 1;
+                while (newline < contentEnd && text.charAt(newline) != '\n')
+                    newline++;
+                if (newline == contentEnd)
+                    continue;
+                String content = text.substring(offset + 1, contentEnd);
+                if (!startsWithQueryWord(content))
                     continue;
                 if (lexer == null)
                 {

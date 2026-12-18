@@ -74,10 +74,8 @@ import org.eclipse.jdt.ui.PreferenceConstants;
 import org.eclipse.jface.text.IDocument;
 import org.eclipse.jface.text.IDocumentExtension4;
 import org.eclipse.jface.text.contentassist.CompletionProposal;
-import org.eclipse.jface.text.contentassist.ContentAssistant;
 import org.eclipse.jface.text.contentassist.ICompletionProposal;
 import org.eclipse.jface.text.contentassist.IContextInformation;
-import org.eclipse.jface.text.contentassist.IContentAssistProcessor;
 import org.eclipse.jface.text.quickassist.IQuickAssistInvocationContext;
 import org.eclipse.jface.text.quickassist.IQuickAssistAssistant;
 import org.eclipse.jface.text.quickassist.IQuickAssistProcessor;
@@ -239,6 +237,7 @@ public final class BslModuleSpellCheckHook implements IStartup
      */
     private static final WeakHashMap<ISourceViewer, ICompletionProposal[]> NON_SPELL_PROPOSALS =
         new WeakHashMap<>();
+    private static final Map<Object, java.lang.ref.WeakReference<Annotation>> HOVER_FIX_REQUESTS = new WeakHashMap<>();
     /** Активные сессии подсказок по слову (lowercase). */
     private static final ConcurrentHashMap<String, SuggestSession> SUGGEST_SESSIONS =
         new ConcurrentHashMap<>();
@@ -2353,8 +2352,7 @@ public final class BslModuleSpellCheckHook implements IStartup
      * Обновить открытый Xtext annotation hover новым списком proposals
      * ({@code AnnotationInformationControl#setInput}).
      * <p>
-     * Только если сейчас показан наш {@link SpellingAnnotation} — чужой hover ошибки
-     * валидации не трогаем.
+     * Только если сейчас показана та же аннотация.
      */
     private static void refreshAnnotationHover(ISourceViewer viewer, Annotation annotation,
         Position position, ICompletionProposal[] proposals)
@@ -2371,15 +2369,14 @@ public final class BslModuleSpellCheckHook implements IStartup
             Object prevInfo = hover.manager != null
                 ? Global.getField(hover.manager, "fInformation") : null; //$NON-NLS-1$
             Object controlInfo = Global.getField(hover.control, "fInput"); //$NON-NLS-1$
-            if (!isOurSpellingAnnotationInfo(controlInfo, annotation)
-                && !isOurSpellingAnnotationInfo(prevInfo, annotation))
+            if (!isCurrentAnnotationInfo(controlInfo, annotation)
+                && !isCurrentAnnotationInfo(prevInfo, annotation))
             {
                 return;
             }
             // Не подменять BslAnnotationInfo новым Xtext AnnotationInfo — иначе fillToolBar
             // не вызывает IBslHoverContributor и setInput стирает кнопки навигации.
-            Object live = isOurSpellingAnnotationInfo(controlInfo, annotation) ? controlInfo
-                : (isOurSpellingAnnotationInfo(prevInfo, annotation) ? prevInfo : null);
+            Object live = isCurrentAnnotationInfo(controlInfo, annotation) ? controlInfo : prevInfo;
             Object info = live;
             boolean mutated = false;
             if (live != null)
@@ -2478,6 +2475,12 @@ public final class BslModuleSpellCheckHook implements IStartup
             return false;
         return a == b || a.offset == b.offset && a.length == b.length
             && (a.word == null ? b.word == null : a.word.equals(b.word));
+    }
+
+    private static boolean isCurrentAnnotationInfo(Object info, Annotation annotation)
+    {
+        return isAnnotationInfo(info) && (Global.getField(info, "annotation") == annotation //$NON-NLS-1$
+            || isOurSpellingAnnotationInfo(info, annotation));
     }
 
     private static boolean isAnnotationInfo(Object info)
@@ -2707,8 +2710,10 @@ public final class BslModuleSpellCheckHook implements IStartup
             String code = issue.getCode();
             try
             {
-                List<Target> targets = document.readOnly(
+                List<Target> targets = ContentAssistSessionReloader.readOnlyPeekAst(document,
                     (IUnitOfWork<List<Target>, XtextResource>) resource -> findTargets(resource, offset, code));
+                if (targets == null)
+                    return List.of();
                 List<ICompletionProposal> result = new ArrayList<>();
                 for (Target target : targets)
                     result.add(new Proposal(target, icon));
@@ -2731,6 +2736,8 @@ public final class BslModuleSpellCheckHook implements IStartup
 
         private static List<Target> findTargets(XtextResource resource, int offset, String code)
         {
+            if (resource == null || resource.getParseResult() == null)
+                return List.of();
             URI uri = resource.getURI();
             ILeafNode leaf = BslNodeLookup.leafAt(resource.getParseResult().getRootNode(), offset);
             if (uri == null || !uri.isPlatformResource() || leaf == null)
@@ -3149,8 +3156,10 @@ public final class BslModuleSpellCheckHook implements IStartup
             String code = issue.getCode();
             try
             {
-                com._1c.g5.v8.dt.bsl.model.Method method = document.readOnly(
+                com._1c.g5.v8.dt.bsl.model.Method method = ContentAssistSessionReloader.readOnlyPeekAst(document,
                     (IUnitOfWork<com._1c.g5.v8.dt.bsl.model.Method, XtextResource>) resource -> {
+                        if (resource == null || resource.getParseResult() == null)
+                            return null;
                         ILeafNode leaf = BslNodeLookup.leafAt(resource.getParseResult().getRootNode(), offset);
                         EObject element = leaf == null ? null : NodeModelUtils.findActualSemanticObjectFor(leaf);
                         if (!isReturnCheck(resource, code, element instanceof com._1c.g5.v8.dt.bsl.model.Function))
@@ -3455,7 +3464,7 @@ public final class BslModuleSpellCheckHook implements IStartup
             return appendProposals(base, existingSimilar);
         ICompletionProposal extra = null;
         if (annotation instanceof XtextAnnotation xa)
-            extra = similarNameProposalForUnresolvedReference(xa, viewer, fallbackIcon);
+            extra = similarNameProposalForUnresolvedReference(xa, fallbackIcon, false);
         else if (annotation instanceof MarkerAnnotation ma)
             extra = similarNameProposalForIrUnknownWord(ma.getMarker(), viewer, fallbackIcon);
         if (extra != null)
@@ -3555,7 +3564,7 @@ public final class BslModuleSpellCheckHook implements IStartup
                 || delegate != null && delegate.canFix(annotation)
                 || annotation instanceof XtextAnnotation live
                     && (FormCollectionSuppression.from(live, null) != null
-                        || similarNameProposalForUnresolvedReference(live, null, null, true) != null);
+                        || similarNameProposalForUnresolvedReference(live, null, true) != null);
         }
 
         @Override
@@ -3601,7 +3610,7 @@ public final class BslModuleSpellCheckHook implements IStartup
                     continue;
                 ICompletionProposal proposal = FormCollectionSuppression.from(live, null);
                 if (proposal == null)
-                    proposal = similarNameProposalForUnresolvedReference(live, viewer, null, true);
+                    proposal = similarNameProposalForUnresolvedReference(live, null, true);
                 if (proposal != null)
                     result.add(proposal);
             }
@@ -3632,7 +3641,7 @@ public final class BslModuleSpellCheckHook implements IStartup
             if (offset < 0 || end <= offset || !(viewer.getDocument() instanceof IXtextDocument document))
                 return null;
             int length = end - offset;
-            return buildSimilarNameProposal(document, viewer, offset, length, icon, marker);
+            return buildSimilarNameProposal(document, offset, length, icon, marker, false);
         }
         catch (Exception e)
         {
@@ -3664,13 +3673,7 @@ public final class BslModuleSpellCheckHook implements IStartup
         BslLinkingDiagnosticErrorCodes.UNDEFINED_TYPE);
 
     private static ICompletionProposal similarNameProposalForUnresolvedReference(XtextAnnotation xa,
-        ISourceViewer viewer, Image icon)
-    {
-        return similarNameProposalForUnresolvedReference(xa, viewer, icon, false);
-    }
-
-    private static ICompletionProposal similarNameProposalForUnresolvedReference(XtextAnnotation xa,
-        ISourceViewer viewer, Image icon, boolean onlyComfortCheck)
+        Image icon, boolean onlyComfortCheck)
     {
         try
         {
@@ -3692,8 +3695,8 @@ public final class BslModuleSpellCheckHook implements IStartup
             boolean unknownMethodCheck = false;
             if (onlyComfortCheck || !(isLinking || isDeclaredNameCode))
             {
-                int checkKind = document.readOnly((IUnitOfWork<Integer, XtextResource>) resource -> {
-                    IProject project = projectOf(resource);
+                Integer checkKind = ContentAssistSessionReloader.readOnlyPeekAst(document, resource -> {
+                    IProject project = resource == null ? null : projectOf(resource);
                     ICheckRepository repository = Global.getOsgiService(ICheckRepository.class);
                     CheckUid uid = project == null || repository == null || code == null ? null
                         : repository.getUidForShortUid(code, project);
@@ -3709,6 +3712,8 @@ public final class BslModuleSpellCheckHook implements IStartup
                         return 4;
                     return 0;
                 });
+                if (checkKind == null)
+                    return null;
                 queryFieldCheck = checkKind == 1;
                 literalCheck = checkKind == 2;
                 unknownMethodCheck = checkKind == 3;
@@ -3721,7 +3726,7 @@ public final class BslModuleSpellCheckHook implements IStartup
             if (onlyComfortCheck ? !queryFieldCheck
                 : !(isLinking || isDeclaredNameCode || queryFieldCheck || unknownMethodCheck))
                 return null;
-            return buildSimilarNameProposal(document, viewer, offset, length, icon, null, queryFieldCheck);
+            return buildSimilarNameProposal(document, offset, length, icon, null, queryFieldCheck);
         }
         catch (Exception e)
         {
@@ -3732,8 +3737,8 @@ public final class BslModuleSpellCheckHook implements IStartup
     /** Общий поиск по Левенштейну, ограниченный допустимыми значениями текущего литерала. */
     private static ICompletionProposal similarLiteralProposal(IXtextDocument document, int offset, Image icon)
     {
-        return document.readOnly((IUnitOfWork<ICompletionProposal, XtextResource>) resource -> {
-            if (resource.getParseResult() == null)
+        return ContentAssistSessionReloader.readOnlyPeekAst(document, resource -> {
+            if (resource == null || resource.getParseResult() == null)
                 return null;
             INode leaf = BslNodeLookup.leafAt(resource.getParseResult().getRootNode(), offset);
             EObject semantic = leaf == null ? null : NodeModelUtils.findActualSemanticObjectFor(leaf);
@@ -3776,8 +3781,9 @@ public final class BslModuleSpellCheckHook implements IStartup
      */
     private static ICompletionProposal similarLabelProposal(IXtextDocument document, int offset, Image icon)
     {
-        return document.readOnly((IUnitOfWork<ICompletionProposal, XtextResource>) resource -> {
-            if (resource.getContents().isEmpty() || resource.getParseResult() == null)
+        return ContentAssistSessionReloader.readOnlyPeekAst(document, resource -> {
+            if (resource == null || resource.getParseResult() == null
+                || !(resource.getParseResult().getRootASTElement() instanceof Module module))
                 return null;
             ILeafNode leaf = BslNodeLookup.leafAt(resource.getParseResult().getRootNode(), offset);
             if (leaf == null)
@@ -3787,8 +3793,7 @@ public final class BslModuleSpellCheckHook implements IStartup
                 return null;
             GotoStatement target = null;
             INode labelNode = null;
-            for (GotoStatement goTo : EcoreUtil2.getAllContentsOfType(resource.getContents().get(0),
-                GotoStatement.class))
+            for (GotoStatement goTo : EcoreUtil2.getAllContentsOfType(module, GotoStatement.class))
             {
                 for (INode node : NodeModelUtils.findNodesForFeature(goTo,
                     BslPackage.Literals.GOTO_STATEMENT__LABEL))
@@ -3850,49 +3855,20 @@ public final class BslModuleSpellCheckHook implements IStartup
     }
 
     /**
-     * issue #176: сначала штатный список автодополнения в этой позиции
-     * ({@link #matchFromContentAssist}) - только он даёт "Слово найдено". Если в нём ничего
-     * похожего нет - запасной подбор замены: {@link IScope} несвязавшейся cross-reference, затем
-     * {@link #candidateNameTable(XtextResource)}; такой вариант помечается
-     * {@link #NOT_IN_STOCK_LIST_SUFFIX}. Для полей результата запроса - только их список.
-     *
-     * <p>{@link #matchFromContentAssist} вызывается только после выхода из
-     * {@code document.readOnly}: он ждёт UI-поток через {@code syncExec}, а UI-поток сам берёт
-     * блокировку того же документа ({@code readOnly}/{@code modify} у
-     * {@code BslXtextDocument.CustomXtextDocumentLocker} - общий монитор). Вызов изнутри
-     * {@code readOnly} давал вечную взаимную блокировку (UI висел в {@code disposeInput}, поток
-     * подсказки при наведении - в {@code syncExec}).
+     * issue #176: кандидаты из готовой области ссылки и индекса имён. Штатный список
+     * автодополнения через readOnlyForContentAssist отменяет текущую проверку модуля.
+     * Для полей запроса точность имени подтверждает список колонок конкретной выборки.
      */
     private static ICompletionProposal buildSimilarNameProposal(IXtextDocument document,
-        ISourceViewer viewer, int offset, int length, Image icon, IMarker markerToClear)
+        int offset, int length, Image icon, IMarker markerToClear, boolean queryFields)
     {
-        return buildSimilarNameProposal(document, viewer, offset, length, icon, markerToClear, false);
-    }
-
-    private static ICompletionProposal buildSimilarNameProposal(IXtextDocument document,
-        ISourceViewer viewer, int offset, int length, Image icon, IMarker markerToClear, boolean queryFields)
-    {
-        LockedNameLookup found = document.readOnly(
+        LockedNameLookup found = ContentAssistSessionReloader.readOnlyPeekAst(document,
             (IUnitOfWork<LockedNameLookup, XtextResource>) resource -> lookupNameUnderLock(resource, offset, queryFields));
         if (found == null)
             return null;
         String typed = found.typed;
         NameMatch match = found.match;
-        String suffix = ""; //$NON-NLS-1$
-        if (!queryFields)
-        {
-            // Сначала штатный список автодополнения в этой позиции - точные члены. Область
-            // ссылки и общая таблица (имена разных родителей) - только запасной подбор замены:
-            // их точное совпадение ничего не доказывает, а вариант помечается.
-            NameMatch assist = matchFromContentAssist(viewer, offset, typed);
-            if (assist != null)
-                match = assist;
-            else if (match == null || match.exact)
-                return null;
-            else
-                suffix = NOT_IN_STOCK_LIST_SUFFIX;
-        }
-        if (match == null)
+        if (match == null || !queryFields && match.exact)
             return null;
         if (match.exact)
         {
@@ -3904,13 +3880,10 @@ public final class BslModuleSpellCheckHook implements IStartup
         if (match.name.equals(typed))
             return null;
         if (markerToClear != null)
-            return new MarkerClearingReplaceProposal(match.name, offset, length, icon, markerToClear, suffix);
+            return new MarkerClearingReplaceProposal(match.name, offset, length, icon, markerToClear);
         return new CompletionProposal(match.name, offset, length, match.name.length(), icon,
-            ISSUE176_PROPOSAL_PREFIX + match.name + "'" + suffix, null, null); //$NON-NLS-1$
+            ISSUE176_PROPOSAL_PREFIX + match.name + "'", null, null); //$NON-NLS-1$
     }
-
-    /** Пометка варианта замены, найденного не в штатном списке автодополнения. */
-    private static final String NOT_IN_STOCK_LIST_SUFFIX = " (нет в штатном списке)"; //$NON-NLS-1$
 
     /** Результат части поиска, выполняемой под блокировкой документа. */
     private static final class LockedNameLookup
@@ -3932,6 +3905,8 @@ public final class BslModuleSpellCheckHook implements IStartup
      */
     private static LockedNameLookup lookupNameUnderLock(XtextResource resource, int offset, boolean queryFields)
     {
+        if (resource == null || resource.getParseResult() == null)
+            return null;
         ILeafNode leaf = BslNodeLookup.leafAt(resource.getParseResult().getRootNode(),
             offset);
         if (leaf == null)
@@ -3970,11 +3945,11 @@ public final class BslModuleSpellCheckHook implements IStartup
         private final IMarker marker;
 
         MarkerClearingReplaceProposal(String replacement, int offset, int length, Image icon,
-            IMarker marker, String suffix)
+            IMarker marker)
         {
             super(replacement, offset, length, replacement.length());
             setImage(icon);
-            setDisplayString(ISSUE176_PROPOSAL_PREFIX + replacement + "'" + suffix); //$NON-NLS-1$
+            setDisplayString(ISSUE176_PROPOSAL_PREFIX + replacement + "'"); //$NON-NLS-1$
             setAutoInsertable(false);
             this.marker = marker;
         }
@@ -4114,90 +4089,6 @@ public final class BslModuleSpellCheckHook implements IStartup
                 return false;
         }
         return true;
-    }
-
-    /**
-     * Тот же список, что даёт штатный Ctrl+Space в этой позиции - через delegate
-     * {@link IContentAssistProcessor} BSL-редактора. Вызывается на UI-потоке через
-     * {@link Display#syncExec} - hover считается на фоновом потоке (прямой вызов без syncExec
-     * падал {@code SWTException: Invalid thread access} - см. лог issue176 от 2026-07-19).
-     * <b>Никогда не вызывать под блокировкой документа</b> ({@code readOnly}/{@code modify}):
-     * UI-поток ждёт тот же монитор - вечная взаимная блокировка.
-     */
-    private static NameMatch matchFromContentAssist(ISourceViewer viewer, int offset, String typed)
-    {
-        if (!(viewer instanceof SourceViewer sourceViewer))
-        {
-            return null;
-        }
-        Display display = Display.getDefault();
-        if (display == null || display.isDisposed())
-            return null;
-        ICompletionProposal[][] holder = new ICompletionProposal[1][];
-        display.syncExec(() ->
-        {
-            try
-            {
-                ContentAssistant contentAssist = ContentAssistPatcher.getContentAssistant(sourceViewer);
-                if (contentAssist == null)
-                {
-                    return;
-                }
-                IContentAssistProcessor current =
-                    contentAssist.getContentAssistProcessor(IDocument.DEFAULT_CONTENT_TYPE);
-                IContentAssistProcessor xtextProcessor = current instanceof SmartContentAssistProcessor scp
-                    ? scp.getDelegate() : current;
-                if (xtextProcessor == null)
-                {
-                    return;
-                }
-                // offset - начало ещё не набранного слова, чтобы получить полный список
-                // кандидатов в этой позиции, без префиксной фильтрации по опечатке.
-                holder[0] = xtextProcessor.computeCompletionProposals(viewer, offset);
-                // issue #176 (2026-07-20): при одинаковых offset/viewer/processor/selection
-                // результат детерминированно чередуется 12/0/12/0 - внутреннее состояние
-                // XtextContentAssistProcessor (мы вызываем его напрямую, в обход обычного
-                // жизненного цикла сессии автодополнения от реального ContentAssistant). Пустой
-                // результат - не "нет кандидатов", а сбой этого состояния - повторный вызов
-                // в рамках того же самого вычисления детерминированно возвращает верный список.
-                if (holder[0] == null || holder[0].length == 0)
-                {
-                    holder[0] = xtextProcessor.computeCompletionProposals(viewer, offset);
-                }
-            }
-            catch (Exception e)
-            {
-                // список подсказок недоступен - кандидатов из content assist нет
-            }
-        });
-        ICompletionProposal[] raw = holder[0];
-        if (raw == null)
-            return null;
-        List<String> baseNames = new ArrayList<>(raw.length);
-        for (ICompletionProposal p : raw)
-        {
-            String candidate = p instanceof ConfigurableCompletionProposal ccp
-                ? ccp.getReplacementString() : p.getDisplayString();
-            // Шаблоны методов приходят как "Имя(, , );" - расстояние правки сравниваем
-            // по голому имени, до скобки параметров (как normalizeFilterKey в IrBslCompletionSupport).
-            String replacementName = baseNameOf(candidate);
-            String displayName = SmartContentAssistProcessor.parseProposalListName(p.getDisplayString());
-            // Текст вставки EDT может содержать ключ индекса в нижнем регистре.
-            // Подпись списка содержит написание имени для пользователя. Берём её
-            // только для того же идентификатора, не затрагивая шаблоны и квалификаторы.
-            String name = displayName.equalsIgnoreCase(replacementName) ? displayName : replacementName;
-            baseNames.add(name);
-        }
-        return matchInNames(baseNames, typed);
-    }
-
-    /** "Имя(, , );" / "Имя()" → "Имя" - как {@code IrBslCompletionSupport.normalizeFilterKey}. */
-    private static String baseNameOf(String text)
-    {
-        if (text == null)
-            return null;
-        int paren = text.indexOf('(');
-        return (paren >= 0 ? text.substring(0, paren) : text).strip();
     }
 
     private static NameMatch matchFromScope(XtextResource resource, ILeafNode leaf, String typed)
@@ -5209,6 +5100,7 @@ public final class BslModuleSpellCheckHook implements IStartup
         ICompletionProposal[] fromMerged = withoutComfortSpellingProposals(merged);
         ICompletionProposal[] cached = viewer != null ? NON_SPELL_PROPOSALS.get(viewer) : null;
         boolean spellingPage = annotation instanceof SpellingAnnotation;
+        boolean prepareFixes = !spellingPage && viewer != null;
         ICompletionProposal[] nonSpelling;
         ICompletionProposal[] filtered;
         if (spellingPage)
@@ -5224,13 +5116,13 @@ public final class BslModuleSpellCheckHook implements IStartup
             // «Заменить на …» уже в этом AnnotationInfo (фоновый расчёт). Пересчёт
             // из fillToolBar его теряет — оставляем готовые ссылки этой же отметки.
             ICompletionProposal[] alreadySimilar = issue176Proposals(fromMerged);
-            filtered = proposalsForAnnotation(annotation, viewer, nonSpelling,
-                alreadySimilar.length > 0);
+            filtered = prepareFixes ? fromMerged
+                : proposalsForAnnotation(annotation, viewer, nonSpelling, alreadySimilar.length > 0);
             if (alreadySimilar.length > 0 && !hasIssue176Proposal(filtered))
                 filtered = appendProposals(filtered, alreadySimilar);
             if (filtered.length > 0 && viewer != null)
                 NON_SPELL_PROPOSALS.put(viewer, filtered);
-            else if (nonSpelling.length > 0)
+            else if (!prepareFixes && nonSpelling.length > 0)
                 filtered = nonSpelling;
         }
         int index = indexOfAnnotation(atOffset, annotation);
@@ -5242,10 +5134,57 @@ public final class BslModuleSpellCheckHook implements IStartup
                 : (cached != null ? cached : nonSpelling);
             annotationHoverNav = new AnnotationHoverNavState(viewer, atOffset, store, index);
         }
-        boolean ok = true;
         if (filtered != merged)
-            ok = Global.setFieldForce(info, "proposals", filtered); //$NON-NLS-1$
+            Global.setFieldForce(info, "proposals", filtered); //$NON-NLS-1$
+        if (prepareFixes)
+            prepareAnnotationHoverFixes(info, viewer, annotation, filtered);
         return filtered.length;
+    }
+
+    private static void prepareAnnotationHoverFixes(Object info, ISourceViewer viewer,
+        Annotation annotation, ICompletionProposal[] base)
+    {
+        if (!(viewer.getDocument() instanceof IDocumentExtension4 document))
+            return;
+        Display display = PlatformUI.getWorkbench().getDisplay();
+        if (display.isDisposed())
+            return;
+        long stamp = document.getModificationStamp();
+        synchronized (HOVER_FIX_REQUESTS)
+        {
+            var previous = HOVER_FIX_REQUESTS.get(info);
+            if (previous != null && previous.get() == annotation)
+                return;
+            HOVER_FIX_REQUESTS.put(info, new java.lang.ref.WeakReference<>(annotation));
+        }
+        Job.createSystem("Комфорт: исправления для подсказки проблемы", monitor -> {
+            long started = System.nanoTime();
+            ICompletionProposal[] proposals = base;
+            try
+            {
+                if (!monitor.isCanceled() && document.getModificationStamp() == stamp)
+                    proposals = proposalsForAnnotation(annotation, viewer, base, hasIssue176Proposal(base));
+            }
+            finally
+            {
+                Global.tempLog("bsl-problem-hover-dispatch", "quick fixes prepared stamp=" + stamp //$NON-NLS-1$ //$NON-NLS-2$
+                    + " native=" + base.length + " total=" + proposals.length //$NON-NLS-1$ //$NON-NLS-2$
+                    + " ms=" + (System.nanoTime() - started) / 1_000_000L); //$NON-NLS-1$
+            }
+            if (monitor.isCanceled() || display.isDisposed() || Arrays.equals(base, proposals))
+                return;
+            ICompletionProposal[] ready = proposals;
+            display.asyncExec(() -> {
+                if (viewer.getDocument() != document || document.getModificationStamp() != stamp
+                    || annotation.isMarkedDeleted() || Global.getField(info, "annotation") != annotation) //$NON-NLS-1$
+                    return;
+                Global.setFieldForce(info, "proposals", ready); //$NON-NLS-1$
+                var model = viewer.getAnnotationModel();
+                Position position = model == null ? null : model.getPosition(annotation);
+                if (position != null && !position.isDeleted)
+                    refreshAnnotationHover(viewer, annotation, position, ready);
+            });
+        }).schedule();
     }
 
     private static ISourceViewer findViewerForAnnotations(List<Annotation> annotations)
@@ -5764,7 +5703,9 @@ public final class BslModuleSpellCheckHook implements IStartup
                     ? arr : new ICompletionProposal[0]));
         if (!(target instanceof SpellingAnnotation) && nonSpell.length > 0)
             NON_SPELL_PROPOSALS.put(viewer, nonSpell);
-        ICompletionProposal[] proposals = proposalsForAnnotation(target, viewer, nonSpell);
+        boolean prepareFixes = !(target instanceof SpellingAnnotation)
+            && !BslQueryLiteralSupport.isLiveQueryAnnotation(target);
+        ICompletionProposal[] proposals = prepareFixes ? nonSpell : proposalsForAnnotation(target, viewer, nonSpell);
         Object info = curInfo;
         boolean mutated = false;
         if (isAnnotationInfo(curInfo))
@@ -5780,6 +5721,8 @@ public final class BslModuleSpellCheckHook implements IStartup
         {
             return;
         }
+        if (prepareFixes)
+            prepareAnnotationHoverFixes(info, viewer, target, proposals);
         annotationHoverNav = new AnnotationHoverNavState(viewer, list, nonSpell, next);
         patchManagerInformation(hover.manager, info);
         // Сигнатура текущего setInput — async refresh с тем же списком не дублирует UI.

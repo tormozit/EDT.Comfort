@@ -917,20 +917,43 @@ public final class BslOccurrenceContextResolver
     /** То же для указанного набора ресурсов (например, нового из {@link #newLiveResourceSet}). */
     static XtextResource loadLinkedResource(URI uri, ResourceSet resourceSet)
     {
-        Resource resource = resourceSet.getResource(uri, true);
-        if (!(resource instanceof XtextResource xtextResource))
-            return null;
-        // Конвейер редактора/сборщика, без которого TypesComputer даёт пустоту: пакетное
-        // связывание и производное состояние ресурса (окружения операторов, контекст модуля
-        // его объектом-владельцем, установки обращений) — BslDerivedStateComputer.
-        if (resource instanceof BslResource bslResource)
+        long started = System.nanoTime();
+        long loaded = 0L;
+        long linked = 0L;
+        String phase = "load"; //$NON-NLS-1$
+        boolean alreadyLinked = false;
+        try
         {
-            bslResource.setDeepAnalysis(true);
-            if (!bslResource.isLinkedBatch())
-                bslResource.linkBatched(null);
-            bslResource.installDerivedState(false);
+            Resource resource = resourceSet.getResource(uri, true);
+            loaded = System.nanoTime();
+            if (!(resource instanceof XtextResource xtextResource))
+                return null;
+            // Конвейер редактора/сборщика, без которого TypesComputer даёт пустоту: пакетное
+            // связывание и производное состояние ресурса (окружения операторов, контекст модуля
+            // его объектом-владельцем, установки обращений) — BslDerivedStateComputer.
+            if (resource instanceof BslResource bslResource)
+            {
+                phase = "link"; //$NON-NLS-1$
+                bslResource.setDeepAnalysis(true);
+                alreadyLinked = bslResource.isLinkedBatch();
+                if (!alreadyLinked)
+                    bslResource.linkBatched(null);
+                linked = System.nanoTime();
+                phase = "derived"; //$NON-NLS-1$
+                bslResource.installDerivedState(false);
+            }
+            phase = "ready"; //$NON-NLS-1$
+            return xtextResource;
         }
-        return xtextResource;
+        finally
+        {
+            long finished = System.nanoTime();
+            Global.tempLog("bsl-dependency-timing", "resource=" + uri + " phase=" + phase //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " loadUs=" + ((loaded == 0 ? finished : loaded) - started) / 1_000L //$NON-NLS-1$
+                + " linkUs=" + (loaded != 0 && linked != 0 ? (linked - loaded) / 1_000L : 0L) //$NON-NLS-1$
+                + " derivedUs=" + (linked != 0 ? (finished - linked) / 1_000L : 0L) //$NON-NLS-1$
+                + " totalUs=" + (finished - started) / 1_000L + " alreadyLinked=" + alreadyLinked); //$NON-NLS-1$ //$NON-NLS-2$
+        }
     }
 
     private static String resolveTypeFromModel(XtextResource xtextResource, IFile file, String content,

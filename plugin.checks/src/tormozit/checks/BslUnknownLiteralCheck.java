@@ -20,6 +20,7 @@ import com.e1c.g5.v8.dt.check.settings.IssueType;
 
 import tormozit.BslLiteralValues;
 import tormozit.ComfortCheckIds;
+import tormozit.Global;
 
 /**
  * ПроверитьВыраженияУровня из ирКлсПолеТекстаПрограммы; список и полнота — общий анализатор.
@@ -69,6 +70,15 @@ public final class BslUnknownLiteralCheck extends BasicCheck<Object>
             return;
         var parseResult = resource.getParseResult();
         var root = parseResult != null ? parseResult.getRootNode() : null;
+        long started = System.nanoTime();
+        long analysisNanos = 0L;
+        long stockNanos = 0L;
+        long reportNanos = 0L;
+        long maxAnalysisNanos = 0L;
+        int maxAnalysisOffset = -1;
+        int nodes = 0;
+        int literals = 0;
+        int issues = 0;
         try (var analysis = BslLiteralValues.validationPass(module,
             () -> monitor.isCanceled() || !TypeUtil.isStringLiteralContentTypesEnabled()))
         {
@@ -76,10 +86,22 @@ public final class BslUnknownLiteralCheck extends BasicCheck<Object>
             while (all.hasNext() && !monitor.isCanceled() && TypeUtil.isStringLiteralContentTypesEnabled())
             {
                 EObject next = all.next();
+                nodes++;
                 if (!(next instanceof StringLiteral literal))
                     continue;
+                literals++;
+                long stage = System.nanoTime();
                 var parts = BslLiteralValues.unknownLiteralParts(literal,
                     () -> monitor.isCanceled() || !TypeUtil.isStringLiteralContentTypesEnabled(), analysis.pass());
+                long analysisElapsed = System.nanoTime() - stage;
+                analysisNanos += analysisElapsed;
+                if (analysisElapsed > maxAnalysisNanos)
+                {
+                    maxAnalysisNanos = analysisElapsed;
+                    var node = NodeModelUtils.getNode(literal);
+                    maxAnalysisOffset = node == null ? -1 : node.getOffset();
+                }
+                stage = System.nanoTime();
                 if (!parts.isEmpty())
                 {
                     var part = parts.get(0);
@@ -95,11 +117,32 @@ public final class BslUnknownLiteralCheck extends BasicCheck<Object>
                         var location = new DirectLocation(part.offset(), part.length(), line, literal);
                         acceptor.addIssue(new BslDirectLocationIssue(message, location));
                     }
+                    issues++;
                 }
-                for (String message : BslLiteralValues.stockOutsideMessages(literal))
+                reportNanos += System.nanoTime() - stage;
+                stage = System.nanoTime();
+                var stock = BslLiteralValues.stockOutsideMessages(literal);
+                stockNanos += System.nanoTime() - stage;
+                stage = System.nanoTime();
+                for (String message : stock)
+                {
                     acceptor.addIssue(message, literal);
+                    issues++;
+                }
+                reportNanos += System.nanoTime() - stage;
             }
             analysis.complete();
+        }
+        finally
+        {
+            long total = System.nanoTime() - started;
+            Global.tempLog("bsl-literal-timing", "check module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
+                + " thread=" + Thread.currentThread().getName() + " nodes=" + nodes + " literals=" + literals //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " issues=" + issues + " canceled=" + monitor.isCanceled() + " totalUs=" + total / 1_000L //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " analysisUs=" + analysisNanos / 1_000L + " stockUs=" + stockNanos / 1_000L //$NON-NLS-1$ //$NON-NLS-2$
+                + " maxAnalysisUs=" + maxAnalysisNanos / 1_000L + " maxAnalysisOffset=" + maxAnalysisOffset //$NON-NLS-1$ //$NON-NLS-2$
+                + " reportUs=" + reportNanos / 1_000L //$NON-NLS-1$
+                + " traversalAndSetupUs=" + (total - analysisNanos - stockNanos - reportNanos) / 1_000L); //$NON-NLS-1$
         }
     }
 

@@ -106,7 +106,7 @@ final class ProblemIndicatorSupport
         return result;
     }
 
-    private static URI markerUri(Marker marker)
+    static URI markerUri(Marker marker)
     {
         URI markerUri = marker instanceof PlainEObjectMarker plain ? plain.getURI() : null;
         String textUri = StandardExtraInfo.TEXT_URI_TO_PROBLEM.get(marker);
@@ -115,10 +115,14 @@ final class ProblemIndicatorSupport
         return markerUri;
     }
 
-    private static boolean inModule(Marker marker, URI uri)
+    static boolean inModule(Marker marker, URI uri)
     {
         URI markerUri = markerUri(marker);
-        return markerUri != null && uri.equals(markerUri.trimFragment());
+        if (markerUri == null)
+            return false;
+        markerUri = markerUri.trimFragment();
+        return uri.equals(markerUri) || uri.isPlatformResource() && markerUri.isPlatformResource()
+            && uri.toPlatformString(true).equals(markerUri.toPlatformString(true));
     }
 
     private static boolean inMethod(Marker marker, org.eclipse.emf.ecore.resource.Resource resource,

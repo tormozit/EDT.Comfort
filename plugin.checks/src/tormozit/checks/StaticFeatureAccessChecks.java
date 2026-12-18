@@ -53,6 +53,7 @@ import com.e1c.g5.v8.dt.check.components.BasicCheck;
 import com.e1c.g5.v8.dt.check.settings.IssueSeverity;
 import com.e1c.g5.v8.dt.check.settings.IssueType;
 
+import tormozit.BslQueryResultTypes;
 import tormozit.BslTemplateTypes;
 import tormozit.ComfortCheckIds;
 import tormozit.DynamicFeatureAccessComputerHook;
@@ -169,21 +170,30 @@ public abstract class StaticFeatureAccessChecks extends BasicCheck<Object>
                 // Для BSL Method используем ту же проверку, что и при вызове без точки.
                 new Copy(access, entries, acceptor, group, projectManager, preferences).check();
             }
-            if (group != Group.EVENT_HANDLER && computer != null && preferences != null && isUpperDynamicFeature(access))
-                checkDynamic(access, computer, types, acceptor, group, projectManager, preferences);
+            if (group != Group.EVENT_HANDLER && computer != null && preferences != null
+                && (isUpperDynamicFeature(access) || group == Group.UNKNOWN_MEMBER && access.getSource() instanceof Invocation))
+                checkDynamic(access, computer, types, acceptor, group, projectManager, preferences, monitor);
         }
     }
 
-    /** Ветка {@code BslJavaValidator.checkDynamicFeatureAccess}: проверяется только последнее звено цепочки. */
+    /** Штатная ветка проверяет последнее звено цепочки, параметры запроса проверяются на месте доступа. */
     private static void checkDynamic(DynamicFeatureAccess access, DynamicFeatureAccessComputer computer,
         TypesComputer types, ResultAcceptor acceptor, Group group, IV8ProjectManager projectManager,
-        IBslPreferences preferences)
+        IBslPreferences preferences, IProgressMonitor monitor)
     {
         Environmental environmental = EcoreUtil2.getContainerOfType(access, Environmental.class);
         if (environmental == null)
             return;
         Environments actualEnvs = preferences.getLoadEnvs(access).intersect(environmental.environments());
         if (actualEnvs.isEmpty())
+            return;
+        if (group == Group.UNKNOWN_MEMBER
+            && BslQueryResultTypes.isUnknownQueryParameterMember(access, monitor::isCanceled))
+        {
+            new Copy(access, List.of(), acceptor, group, projectManager, preferences).checkDynamic(actualEnvs);
+            return;
+        }
+        if (!isUpperDynamicFeature(access))
             return;
         List<FeatureEntry> objects = computer.getLastObject(access, actualEnvs, true);
         if (types != null && access.getSource() != null && access.getName() != null && !access.getName().isEmpty()
