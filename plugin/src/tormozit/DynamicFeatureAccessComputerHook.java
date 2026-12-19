@@ -169,6 +169,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
     private static final String TARGET_INTERNAL = TARGET.replace('.', '/');
     private static final String GET_DESC = "(Ljava/lang/String;)Ljava/util/Collection;"; //$NON-NLS-1$
     private static final String PROP_PROPERTY_TRACE = "tormozit.dynamicFeatureAccess.propertyTrace"; //$NON-NLS-1$
+    private static final String ANY_REF = "AnyRef"; //$NON-NLS-1$
 
     private static final AtomicBoolean weavingHookInstalled = new AtomicBoolean();
     private static volatile boolean woven;
@@ -201,7 +202,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 null, false));
         System.getProperties().put("tormozit.dynamicFeatureAccess.methodTypes", //$NON-NLS-1$
             (Function<Object[], Object>) args -> AbstractTypeMembers.withNodeOwners(
-                AbstractTypeMembers.withChildren(FormItemTypes.expand(args), args[1], args[2]), args[1], args[2], true));
+                AbstractTypeMembers.withChildren(withPlatformAnyRef(FormItemTypes.expand(args), args[1]),
+                    args[1], args[2]), args[1], args[2], true));
         System.getProperties().put("tormozit.dynamicFeatureAccess.propertyTypes", //$NON-NLS-1$
             (Function<Object[], Object>) args -> AbstractTypeMembers.withNodeOwners(
                 AbstractTypeMembers.withPropertyOwners(FormItemTypes.expand(args), args[1], args[2]), args[1], args[2], false));
@@ -2661,6 +2663,55 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         return uri != null
             && uri.toString().startsWith("platform:/plugin/com._1c.g5.v8.dt.platform_v") //$NON-NLS-1$
             && "Filter.type".equals(uri.lastSegment()); //$NON-NLS-1$
+    }
+
+    /**
+     * В модели платформы {@code УдалениеОбъекта.Ссылка} указывает на {@code AnyRef} в {@code TypeSets/Md},
+     * а набор с базовыми типами ссылок зарегистрирован в {@code TypeSets/AnyRef}. Добавляем его к поиску
+     * методов, чтобы EDT сама разрешила платформенные методы с учётом окружения вызова.
+     */
+    private static Object withPlatformAnyRef(Object types, Object resource)
+    {
+        if (!(types instanceof Collection<?> receivers) || !(resource instanceof XtextResource module)
+            || module.getResourceServiceProvider() == null)
+            return types;
+        for (Object receiver : receivers)
+            if (receiver instanceof TypeSet set && isAnyRef(set))
+            {
+                try
+                {
+                    var versions = module.getResourceServiceProvider().get(IRuntimeVersionSupport.class);
+                    Version version = versions.getRuntimeVersionOrDefault(module, Version.LATEST);
+                    IEObjectProvider provider = IEObjectProvider.Registry.INSTANCE.get(McorePackage.Literals.TYPE_ITEM,
+                        version);
+                    var description = provider == null ? null : provider.getEObjectDescription(ANY_REF);
+                    if (description == null)
+                        return types;
+                    if (!(EcoreUtil.resolve(description.getEObjectOrProxy(), module) instanceof TypeSet platformSet)
+                        || platformSet.eIsProxy() || platformSet.getBaseTypes().isEmpty()
+                        || receivers.contains(platformSet))
+                        return types;
+                    List<Object> result = new ArrayList<>(receivers);
+                    result.add(platformSet);
+                    return result;
+                }
+                catch (org.eclipse.core.runtime.OperationCanceledException | java.util.concurrent.CancellationException canceled)
+                {
+                    throw canceled;
+                }
+                catch (RuntimeException | LinkageError failure)
+                {
+                    return types;
+                }
+            }
+        return types;
+    }
+
+    private static boolean isAnyRef(TypeSet set)
+    {
+        URI uri = EcoreUtil.getURI(set);
+        return "v8".equals(uri.scheme()) && "/AnyRef".equals(uri.fragment()) //$NON-NLS-1$ //$NON-NLS-2$
+            || ANY_REF.equals(McoreUtil.getTypeName(set));
     }
 
     /**

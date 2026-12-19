@@ -6754,9 +6754,7 @@ public final class Activator
                 Object model = args[1];
                 String segment = (String) call(derivedContext, "getSegmentId"); //$NON-NLS-1$
                 Stop stop = stops.get(model);
-                boolean stopped = stop != null && stop.segments.contains(segment);
-                traceServiceModuleDispatch(derivedContext, segment, stopped);
-                if (stopped)
+                if (stop != null && stop.segments.contains(segment))
                 {
                     Object objectId = call(derivedContext, "getObjectId"); //$NON-NLS-1$
                     // Открытое в редакторе считается и при остановке — как в шлюзе MassChanges
@@ -6784,23 +6782,6 @@ public final class Activator
             {
             }
             return Boolean.FALSE;
-        }
-
-        private void traceServiceModuleDispatch(Object context, String segment, boolean stopped)
-        {
-            if (!"L_CHECKS_SEGMENT".equals(segment) && !"CL_CHECKS_SEGMENT".equals(segment)) //$NON-NLS-1$ //$NON-NLS-2$
-                return;
-            try
-            {
-                Object objectId = call(context, "getObjectId"); //$NON-NLS-1$
-                if (ServiceModuleCheckTrace.matches(objectId))
-                    ServiceModuleCheckTrace.write("dispatch module=" + objectId + " segment=" + segment //$NON-NLS-1$ //$NON-NLS-2$
-                        + " segmentStopped=" + stopped); //$NON-NLS-1$
-            }
-            catch (ReflectiveOperationException | RuntimeException error)
-            {
-                ServiceModuleCheckTrace.write("dispatch diagnostic error=" + error); //$NON-NLS-1$
-            }
         }
 
         /** Ручной запуск проекта (шлюз {@code MassChanges}): остановка проекта снимается. */
@@ -12206,33 +12187,6 @@ public final class Activator
         }
     }
 
-    /** Временная трассировка языковых проверок веб- и HTTP-сервисов. */
-    private static final class ServiceModuleCheckTrace
-    {
-        private static final java.nio.file.Path LOG = diagnosticPath("temp-logs/service-module-check.log"); //$NON-NLS-1$
-
-        static boolean matches(Object objectId)
-        {
-            return objectId instanceof String path && path.endsWith(".bsl") //$NON-NLS-1$
-                && (path.contains("/src/WebServices/") || path.contains("/src/HTTPServices/")); //$NON-NLS-1$ //$NON-NLS-2$
-        }
-
-        static synchronized void write(String text)
-        {
-            try
-            {
-                java.nio.file.Files.createDirectories(LOG.getParent());
-                java.nio.file.Files.writeString(LOG, java.time.OffsetDateTime.now() + " [" //$NON-NLS-1$
-                    + Thread.currentThread().getName() + "] " + text + "\r\n", //$NON-NLS-1$ //$NON-NLS-2$
-                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
-            }
-            catch (Exception ignored)
-            {
-                // Запись временного журнала не влияет на проверки.
-            }
-        }
-    }
-
     /** Системный журнал инициаторов полного пересчёта и уведомления; без зависимости от Workbench. */
     private static final class CheckRecomputeNotifications implements WeavingHook
     {
@@ -12249,7 +12203,6 @@ public final class Activator
         private static final String TRANSACTION = "Lcom/_1c/g5/v8/bm/core/IBmTransaction;"; //$NON-NLS-1$
         private static final String MONITOR = "Lorg/eclipse/core/runtime/IProgressMonitor;"; //$NON-NLS-1$
         private static final String REQUEST = PROJECT + "Ljava/util/Set;Ljava/util/Collection;"; //$NON-NLS-1$
-        private static final String LANGUAGE_SCOPE = "language-rebuild-scope"; //$NON-NLS-1$
 
         private final FrameworkLog log;
         private final String bundleId;
@@ -12370,9 +12323,7 @@ public final class Activator
                         String event = event(name, method, descriptor);
                         if (event == null || (access & (Opcodes.ACC_STATIC | Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0)
                             return visitor;
-                        // Этот временный замер не обязателен для основных вплетений планировщика.
-                        if (!LANGUAGE_SCOPE.equals(event))
-                            matches[0]++;
+                        matches[0]++;
                         if (CONTROLLER.equals(name))
                             return new MethodVisitor(Opcodes.ASM9, visitor)
                             {
@@ -12762,10 +12713,6 @@ public final class Activator
                     && descriptor.equals("(" + PROJECT + "Ljava/util/Set;" //$NON-NLS-1$ //$NON-NLS-2$
                         + "Lcom/e1c/g5/v8/dt/check/CheckComplexity;" + TRANSACTION + MONITOR + ")V")) //$NON-NLS-1$ //$NON-NLS-2$
                     return "full-check-scope"; //$NON-NLS-1$
-                if ("updateDerivedDataWithRebuildScope".equals(method) //$NON-NLS-1$
-                    && descriptor.equals("(" + PROJECT //$NON-NLS-1$
-                        + "Lcom/e1c/g5/v8/dt/check/CheckComplexity;Ljava/util/Map;)V")) //$NON-NLS-1$
-                    return LANGUAGE_SCOPE;
             }
             if (METADATA.equals(type) && "scheduleChangedCheckRecomputationIfNecessary".equals(method) //$NON-NLS-1$
                 && "()V".equals(descriptor)) //$NON-NLS-1$
@@ -12784,15 +12731,6 @@ public final class Activator
             try
             {
                 String phase = (String) event[0];
-                if (LANGUAGE_SCOPE.equals(phase))
-                {
-                    Map<?, ?> modules = (Map<?, ?>) event[3];
-                    List<String> services = modules.keySet().stream().map(String::valueOf)
-                        .filter(ServiceModuleCheckTrace::matches).sorted().toList();
-                    ServiceModuleCheckTrace.write("schedule project=" + event[1] + " complexity=" + event[2] //$NON-NLS-1$ //$NON-NLS-2$
-                        + " modules=" + modules.size() + " services=" + services); //$NON-NLS-1$ //$NON-NLS-2$
-                    return;
-                }
                 // Полный пересчёт — новая работа: «Стоп» прежней больше не действует.
                 if (DerivedCheckCancellation.instance != null
                     && ("derived-recompute-all".equals(phase) || "full-check-scope".equals(phase))) //$NON-NLS-1$ //$NON-NLS-2$
@@ -13003,7 +12941,6 @@ public final class Activator
                 try
                 {
                     Object result = decide(args);
-                    traceServiceModule(args, result);
                     // Прошедший контекст основной бандл снимает с постоянного списка отложенных
                     if (Boolean.FALSE.equals(result) && args[4] != null)
                         passed(project(args[4]), args[2]);
@@ -13013,24 +12950,6 @@ public final class Activator
                 {
                     owner.write("check gate failed; cause=" + args[3] + "; error=" + error, null); //$NON-NLS-1$ //$NON-NLS-2$
                     return args[0];
-                }
-            }
-
-            private void traceServiceModule(Object[] args, Object result)
-            {
-                try
-                {
-                    if (args[2] == null || !args[2].getClass().getName().endsWith(".LanguageCheckObjectContext")) //$NON-NLS-1$
-                        return;
-                    Object objectId = call(args[2], "getObjectId"); //$NON-NLS-1$
-                    if (ServiceModuleCheckTrace.matches(objectId))
-                        ServiceModuleCheckTrace.write("collect module=" + objectId //$NON-NLS-1$
-                            + " segment=" + call(args[2], "getSegmentId") + " cause=" + causeName(args[3]) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                            + " stockInactive=" + args[0] + " inactive=" + result); //$NON-NLS-1$ //$NON-NLS-2$
-                }
-                catch (ReflectiveOperationException | RuntimeException error)
-                {
-                    ServiceModuleCheckTrace.write("collect diagnostic error=" + error); //$NON-NLS-1$
                 }
             }
 

@@ -137,7 +137,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             Global.tempLog(VALUE_TYPE_LOG, "end ms=" + (System.nanoTime() - started) / 1_000_000L //$NON-NLS-1$
                 + " resolves=" + session.resolveLoads + " cacheHits=" + session.resolveCacheHits //$NON-NLS-1$ //$NON-NLS-2$
                 + " resolveMs=" + session.resolveNanos / 1_000_000L //$NON-NLS-1$
-                + " module=" + moduleUri + " thread=" + thread + " preparedHits=" + session.preparedHits); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " module=" + moduleUri + " thread=" + thread); //$NON-NLS-1$ //$NON-NLS-2$
             BslQueryResultTypes.endOpenModuleCalculation(queryScopeOwner);
         }
     }
@@ -163,7 +163,6 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
         /** Исходные BSL-методы экспортных методов модулей по URI: разрешение грузит модуль вызываемого метода. */
         private final Map<URI, com._1c.g5.v8.dt.bsl.model.Method> sourceMethods = new HashMap<>();
         private int resolveCacheHits;
-        private int preparedHits;
         private int resolveLoads;
         private long resolveNanos;
 
@@ -323,7 +322,6 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 + " from=" + (contextResource == null ? "" : contextResource.getURI()) //$NON-NLS-1$ //$NON-NLS-2$
                 + " thread=" + thread); //$NON-NLS-1$
             long started = System.nanoTime();
-            boolean prepared = false;
             try
             {
                 if (projectValidation && !loaded && contextResource != null)
@@ -333,17 +331,12 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                         method = BslMethodParameterTypes.peekPreparedSourceMethod(uri, contextResource.getURI(),
                             exported.getName());
                     }
-                    catch (RuntimeException error)
+                    catch (RuntimeException ignored)
                     {
-                        Global.tempLog(VALUE_TYPE_LOG, "prepared lookup failed uri=" + uri + " " + error); //$NON-NLS-1$ //$NON-NLS-2$
+                        // При недоступной подготовленной модели используем штатное разрешение.
                     }
                 }
-                if (method != null)
-                {
-                    prepared = true;
-                    preparedHits++;
-                }
-                else
+                if (method == null)
                 {
                     EObject proxy = EcoreFactory.eINSTANCE.createEObject();
                     ((InternalEObject)proxy).eSetProxyURI(uri);
@@ -363,8 +356,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 resolveLoads++;
                 resolveNanos += nanos;
                 Global.tempLog(VALUE_TYPE_LOG, "resolve end ms=" + nanos / 1_000_000L //$NON-NLS-1$
-                    + " uri=" + uri + " resolved=" + (method != null) + " thread=" + thread //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    + " prepared=" + prepared); //$NON-NLS-1$
+                    + " uri=" + uri + " resolved=" + (method != null) + " thread=" + thread); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             }
             sourceMethods.put(uri, method);
             return method;

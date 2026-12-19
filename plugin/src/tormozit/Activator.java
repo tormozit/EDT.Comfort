@@ -3,11 +3,9 @@ package tormozit;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
-import java.nio.file.FileSystemException;
 import java.security.ProtectionDomain;
 import java.util.Collection;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -25,9 +23,7 @@ import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
-import org.eclipse.core.runtime.ILogListener;
 import org.eclipse.core.runtime.IProgressMonitor;
-import org.eclipse.core.runtime.IStatus;
 import org.eclipse.core.runtime.OperationCanceledException;
 import org.eclipse.core.runtime.Plugin;
 import org.eclipse.core.runtime.Platform;
@@ -144,13 +140,6 @@ import com.e1c.g5.v8.dt.check.settings.ICheckSettings;
 import com.e1c.g5.v8.dt.check.BslDirectLocationIssue;
 import com.e1c.g5.v8.dt.check.DirectLocation;
 import com.e1c.g5.v8.dt.check.components.BasicCheck;
-import com.sun.jna.Native;
-import com.sun.jna.Structure;
-import com.sun.jna.WString;
-import com.sun.jna.platform.win32.WinBase.FILETIME;
-import com.sun.jna.platform.win32.WinError;
-import com.sun.jna.ptr.IntByReference;
-import com.sun.jna.win32.StdCallLibrary;
 
 /**
  * Activator (точка входа) плагина EDT Compare - Open Object.
@@ -178,7 +167,6 @@ public class Activator extends AbstractUIPlugin
 
         super.start(context);
         instance = this;
-        BmBlobDeleteDiagnostics.start();
         ForeignModuleModel.startPreparations();
         BslFormatterHook.installStockTimingCallback();
         PortalLoginNotifications.install();
@@ -376,7 +364,6 @@ public class Activator extends AbstractUIPlugin
     @Override
     public void stop(BundleContext context) throws Exception
     {
-        BmBlobDeleteDiagnostics.stop();
         ForeignModuleModel.stopPreparations();
         NaparnikManualModeHook.stopServiceRecovery();
         BslLiteralValues.stopTypeNameCache();
@@ -408,166 +395,6 @@ public class Activator extends AbstractUIPlugin
 
         instance = null;
         super.stop(context);
-    }
-
-    private static final class BmBlobDeleteDiagnostics
-    {
-        private static final String LOG = "bm-blob-delete"; //$NON-NLS-1$
-        private static final String BLOB_MANAGER = "com._1c.g5.v8.bm.core.internal.blob.BlobManager"; //$NON-NLS-1$
-        private static final ILogListener LISTENER = (status, plugin) -> {
-            if (status.getSeverity() != IStatus.ERROR
-                || !(status.getException() instanceof FileSystemException error) || error.getFile() == null)
-                return;
-            var stack = error.getStackTrace();
-            if (Arrays.stream(stack).noneMatch(frame -> BLOB_MANAGER.equals(frame.getClassName())
-                    && "doDisposeTransaction".equals(frame.getMethodName())) //$NON-NLS-1$
-                || Arrays.stream(stack).noneMatch(frame -> "java.nio.file.Files".equals(frame.getClassName()) //$NON-NLS-1$
-                    && ("deleteIfExists".equals(frame.getMethodName()) || "delete".equals(frame.getMethodName())))) //$NON-NLS-1$ //$NON-NLS-2$
-                return;
-
-            String file = error.getFile();
-            long pid = ProcessHandle.current().pid();
-            Global.tempLog(LOG, "delete-failed file=" + file + " exception=" + error.getClass().getSimpleName()
-                + " reason=" + error.getReason() + " edtPid=" + pid
-                + " reportingThread=" + Thread.currentThread().getName());
-            long reported = System.nanoTime();
-            Thread probe = new Thread(() -> probe(file, pid, reported), "Comfort BM blob delete diagnostics");
-            probe.setDaemon(true);
-            probe.start();
-        };
-
-        private static void start()
-        {
-            if (Platform.OS_WIN32.equals(Platform.getOS()))
-                Platform.addLogListener(LISTENER);
-        }
-
-        private static void stop()
-        {
-            if (Platform.OS_WIN32.equals(Platform.getOS()))
-                Platform.removeLogListener(LISTENER);
-        }
-
-        private static void probe(String file, long pid, long reported)
-        {
-            try
-            {
-                var stacks = Thread.getAllStackTraces();
-                long queryDelayMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - reported);
-                try
-                {
-                    Global.tempLog(LOG, "restart-manager file=" + file + " queryDelayMs=" + queryDelayMs
-                        + " " + processesUsing(file, pid));
-                }
-                catch (RuntimeException | LinkageError error)
-                {
-                    Global.tempLogException(LOG, "restart-manager failed file=" + file, error);
-                }
-
-                int blobThreads = 0;
-                for (var entry : stacks.entrySet())
-                {
-                    var stack = entry.getValue();
-                    if (Arrays.stream(stack).noneMatch(frame -> frame.getClassName().startsWith(BLOB_MANAGER)))
-                        continue;
-                    blobThreads++;
-                    var thread = entry.getKey();
-                    Global.tempLog(LOG, "blob-thread file=" + file + " javaId=" + thread.getId()
-                        + " name=" + thread.getName() + " stack=" + Arrays.toString(stack));
-                }
-                Global.tempLog(LOG, "blob-thread-count file=" + file + " count=" + blobThreads);
-            }
-            catch (RuntimeException | LinkageError error)
-            {
-                Global.tempLogException(LOG, "probe failed file=" + file, error);
-            }
-            finally
-            {
-                Global.flushTempLogs();
-            }
-        }
-
-        private static String processesUsing(String file, long pid)
-        {
-            RestartManager manager = Native.load("Rstrtmgr", RestartManager.class); //$NON-NLS-1$
-            var handle = new IntByReference();
-            // CCH_RM_SESSION_KEY + the terminating NUL.
-            int result = manager.RmStartSession(handle, 0, new char[33]);
-            if (result != WinError.ERROR_SUCCESS)
-                return "RmStartSession win32=" + result;
-
-            int session = handle.getValue();
-            try
-            {
-                result = manager.RmRegisterResources(session, 1, new WString[] {new WString(file)},
-                    0, null, 0, null);
-                if (result != WinError.ERROR_SUCCESS)
-                    return "RmRegisterResources win32=" + result;
-
-                var needed = new IntByReference();
-                var count = new IntByReference();
-                var rebootReasons = new IntByReference();
-                result = manager.RmGetList(session, needed, count, null, rebootReasons);
-                if (result == WinError.ERROR_SUCCESS)
-                    return "processes=[] rebootReasons=" + rebootReasons.getValue();
-                if (result != WinError.ERROR_MORE_DATA)
-                    return "RmGetList win32=" + result;
-
-                var processes = (ProcessInfo[]) new ProcessInfo().toArray(needed.getValue());
-                count.setValue(processes.length);
-                result = manager.RmGetList(session, needed, count, processes, rebootReasons);
-                if (result != WinError.ERROR_SUCCESS)
-                    return "RmGetList win32=" + result + " needed=" + needed.getValue();
-
-                var holders = new ArrayList<String>(count.getValue());
-                for (int i = 0; i < count.getValue(); i++)
-                {
-                    var process = processes[i];
-                    long holderPid = Integer.toUnsignedLong(process.process.id);
-                    holders.add("pid=" + holderPid + " sameJvm=" + (holderPid == pid)
-                        + " name=" + Native.toString(process.appName) + " service=" + Native.toString(process.service));
-                }
-                return "processes=" + holders + " rebootReasons=" + rebootReasons.getValue();
-            }
-            finally
-            {
-                int close = manager.RmEndSession(session);
-                if (close != WinError.ERROR_SUCCESS)
-                    Global.tempLog(LOG, "RmEndSession file=" + file + " win32=" + close);
-            }
-        }
-
-        public interface RestartManager extends StdCallLibrary
-        {
-            int RmStartSession(IntByReference session, int flags, char[] key);
-
-            int RmRegisterResources(int session, int fileCount, WString[] files,
-                int applicationCount, UniqueProcess[] applications, int serviceCount, WString[] services);
-
-            int RmGetList(int session, IntByReference needed, IntByReference count,
-                ProcessInfo[] processes, IntByReference rebootReasons);
-
-            int RmEndSession(int session);
-        }
-
-        @Structure.FieldOrder({"id", "started"})
-        public static final class UniqueProcess extends Structure
-        {
-            public int id;
-            public FILETIME started;
-        }
-
-        @Structure.FieldOrder({"process", "appName", "service", "type", "status", "sessionId", "restartable"})
-        public static final class ProcessInfo extends Structure
-        {
-            public UniqueProcess process;
-            public char[] appName = new char[256];
-            public char[] service = new char[64];
-            public int type;
-            public int status;
-            public int sessionId;
-            public int restartable;
-        }
     }
 
     /** #1025: одно уведомление за сеанс, включая запросы до запуска основного бандла. */
@@ -1865,7 +1692,6 @@ public class Activator extends AbstractUIPlugin
                     {
                         long stamp = file.getModificationStamp();
                         long revision = modelsRevision();
-                        logSharedLoad("start stamp=" + stamp + " revision=" + revision, uri, attempt);
                         var prepared = prepareBslModule(uri, file, true);
                         if (activeProjectModel(file) != projectModel)
                             continue;
@@ -1876,37 +1702,20 @@ public class Activator extends AbstractUIPlugin
                     {
                         SHARED_LOADS.remove(uri, attempt);
                         attempt.complete(loaded);
-                        logSharedLoad("finish source=" + (loaded == null ? "aborted" : loaded.prepared().source()),
-                            uri, attempt);
                     }
                 }
 
                 // Проверка и фоновое задание разделяют расчёт, запущенный первым из них в собственном ResourceSet.
                 // Ожидающий не захватывает блокировку кэша и отменяет только собственное ожидание.
-                logSharedLoad("join", uri, current);
                 SharedLoad loaded = awaitSharedLoad(current, checkCanceled);
                 if (loaded == null || loaded.stamp() != file.getModificationStamp()
                     || loaded.revision() != modelsRevision() || loaded.projectModel() != activeProjectModel(file))
-                {
-                    logSharedLoad("retry reason=aborted-or-version-changed", uri, current);
                     continue;
-                }
                 var prepared = loaded.prepared();
                 XtextResource resource = prepared.resource();
                 if (resource == null || ready(resource) && sameSource(peekNativeResource(uri), resource))
-                {
-                    logSharedLoad("joined source=" + prepared.source(), uri, current);
                     return new PreparedBslModule(resource, "shared:" + prepared.source());
-                }
-                logSharedLoad("retry reason=resource-not-ready-or-source-changed", uri, current);
             }
-        }
-
-        private static void logSharedLoad(String event, URI uri, CompletableFuture<SharedLoad> load)
-        {
-            Global.tempLog("bsl-shared-module-load", event + " uri=" + uri
-                + " loadId=" + Integer.toHexString(System.identityHashCode(load))
-                + " thread=" + Thread.currentThread().getName());
         }
 
         private static SharedLoad awaitSharedLoad(CompletableFuture<SharedLoad> current, Runnable checkCanceled)

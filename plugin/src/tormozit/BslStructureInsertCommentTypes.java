@@ -4720,6 +4720,9 @@ public final class BslStructureInsertCommentTypes
     /** Позиция обращения, переданная штатному вычислителю; используется и проверками закрытых модулей. */
     public static List<TypeItem> arrayExpressionTypes(List<TypeItem> types, EObject object, Environments environments)
     {
+        if (object instanceof DynamicFeatureAccess access
+            && !(access.eContainer() instanceof Invocation call && call.getMethodAccess() == access))
+            types = ConditionalPropertyAssignments.enrich(types, access, environments);
         InteractiveTypes interactive = INTERACTIVE_TYPES.get();
         if (interactive != null && interactive.nativeRead == 0 && types != null
             && (object instanceof Expression || object instanceof com._1c.g5.v8.dt.bsl.model.Function)
@@ -4871,6 +4874,131 @@ public final class BslStructureInsertCommentTypes
         if (filtered.isEmpty())
             return comment;
         return filtered;
+    }
+
+    /** Тип значения динамического свойства с учётом условных записей в том же методе. */
+    private static final class ConditionalPropertyAssignments
+    {
+        private record Write(SimpleStatement statement, int end, List<Branch> path) {}
+
+        private static final BslSourceModelCache WRITES = new BslSourceModelCache();
+        private static final ThreadLocal<Set<DynamicFeatureAccess>> ACTIVE =
+            ThreadLocal.withInitial(() -> java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()));
+
+        static List<TypeItem> enrich(List<TypeItem> types, DynamicFeatureAccess access, Environments environments)
+        {
+            if (!(access.eResource() instanceof XtextResource resource) || access.getName() == null
+                || access.eContainer() instanceof SimpleStatement statement && statement.getLeft() == access)
+                return types;
+            StaticFeatureAccess root = rootAccess(access.getSource());
+            Method method = root == null ? null : EcoreUtil2.getContainerOfType(access, Method.class);
+            if (method == null || root.getName() == null)
+                return types;
+            List<Write> writes = WRITES.get(method, resource, () -> index(method)).get(root.getName());
+            if (writes == null || sourceVariable(root) == null)
+                return types;
+            ICompositeNode node = NodeModelUtils.findActualNodeFor(access);
+            if (node == null)
+                return types;
+            Environments readEnvironments = environments != null ? environments : method.environments();
+            if (readEnvironments == null)
+                readEnvironments = Environments.ALL;
+            Set<DynamicFeatureAccess> active = ACTIVE.get();
+            if (!active.add(access))
+                return types;
+            try
+            {
+                List<TypeItem> assigned = collect(access, method, node.getOffset(), readEnvironments, writes,
+                    resource.getResourceServiceProvider().get(TypesComputer.class));
+                if (assigned.isEmpty())
+                    return types;
+                List<TypeItem> result = types == null ? new ArrayList<>() : new ArrayList<>(types);
+                result.addAll(assigned);
+                dropRepeatedTypes(result);
+                return result;
+            }
+            finally
+            {
+                active.remove(access);
+                if (active.isEmpty())
+                    ACTIVE.remove();
+            }
+        }
+
+        private static List<TypeItem> collect(DynamicFeatureAccess access, Method method, int offset,
+            Environments environments, List<Write> writes, TypesComputer computer)
+        {
+            List<Branch> readPath = branchPath(access, method);
+            List<TypeItem> result = new ArrayList<>();
+            for (int i = writes.size() - 1; i >= 0; i--)
+            {
+                BslNodeLookup.checkCanceled();
+                Write write = writes.get(i);
+                if (write.end() > offset || conflicts(write.path(), readPath))
+                    continue;
+                SimpleStatement statement = write.statement();
+                Expression left = statement.getLeft();
+                boolean sameProperty = TypeOfBranchNarrowing.samePath(left, access);
+                boolean replacesReceiver = false;
+                for (Expression prefix = access.getSource(); !sameProperty && prefix != null && !replacesReceiver;
+                    prefix = prefix instanceof DynamicFeatureAccess part ? part.getSource() : null)
+                    replacesReceiver = TypeOfBranchNarrowing.samePath(left, prefix);
+                if (!sameProperty && !replacesReceiver)
+                    continue;
+                Environmental scope = EcoreUtil2.getContainerOfType(statement, Environmental.class);
+                Environments available = scope == null ? null : scope.environments();
+                if (available != null && !available.containsAny(environments))
+                    continue;
+                if (write.path().isEmpty() && ColumnRenames.outsideLoopsAndTry(statement, method)
+                    && (available == null || available.containsAll(environments)))
+                    break;
+                if (sameProperty && !write.path().isEmpty())
+                {
+                    Environments written = available == null ? environments : available.intersect(environments);
+                    List<TypeItem> assigned = computer.computeTypes(statement.getRight(), written);
+                    Global.tempLog("bsl-property-assignment-types", "module=" + method.eResource().getURI()
+                        + " method=" + method.getName() + " property=" + access.getName() + " read=" + offset
+                        + " writeEnd=" + write.end() + " types="
+                        + (assigned == null ? List.of() : assigned.stream().map(McoreUtil::getTypeName).toList()));
+                    if (assigned != null)
+                        result.addAll(assigned);
+                }
+            }
+            return result;
+        }
+
+        private static Map<String, List<Write>> index(Method method)
+        {
+            Map<String, List<Write>> writes = new java.util.TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            Set<String> conditionalRoots = new java.util.TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            for (var contents = method.eAllContents(); contents.hasNext();)
+            {
+                BslNodeLookup.checkCanceled();
+                EObject object = contents.next();
+                if (object instanceof SimpleStatement || object instanceof Expression)
+                    contents.prune();
+                if (!(object instanceof SimpleStatement statement) || statement.getRight() == null)
+                    continue;
+                StaticFeatureAccess root = rootAccess(statement.getLeft());
+                ICompositeNode node = NodeModelUtils.findActualNodeFor(statement);
+                if (root == null || root.getName() == null || node == null)
+                    continue;
+                List<Branch> path = branchPath(statement, method);
+                writes.computeIfAbsent(root.getName(), ignored -> new ArrayList<>())
+                    .add(new Write(statement, node.getEndOffset(), path));
+                if (!path.isEmpty() && statement.getLeft() instanceof DynamicFeatureAccess)
+                    conditionalRoots.add(root.getName());
+            }
+            writes.keySet().retainAll(conditionalRoots);
+            return writes;
+        }
+
+        private static StaticFeatureAccess rootAccess(Expression expression)
+        {
+            while (expression instanceof DynamicFeatureAccess access)
+                expression = access.getSource();
+            return expression instanceof StaticFeatureAccess access ? access : null;
+        }
     }
 
     private record Branch(IfStatement statement, Conditional arm) {}
