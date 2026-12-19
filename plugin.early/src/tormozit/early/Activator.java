@@ -574,6 +574,7 @@ public final class Activator
         private static final String CALLBACK = "tormozit.bslFormat.stockTiming"; //$NON-NLS-1$
         private static final String RANGE_COMPARE = CALLBACK + ".rangeCompare"; //$NON-NLS-1$
         private static final String RANGE_ACTIVE = CALLBACK + ".rangeActive"; //$NON-NLS-1$
+        private static final String SYNTAX_DIAGNOSTIC = CALLBACK + ".syntaxDiagnostic"; //$NON-NLS-1$
         private static final String BEGIN_HANDLY_BATCH = CALLBACK + ".beginHandlyBatch"; //$NON-NLS-1$
         private static final String BEFORE_CHANGE = CALLBACK + ".beforeChange"; //$NON-NLS-1$
         private static final String RECORD_CHANGE = CALLBACK + ".recordChange"; //$NON-NLS-1$
@@ -586,6 +587,7 @@ public final class Activator
                 ((org.eclipse.xtext.formatting2.IFormatter2) formatter)
                     .format((org.eclipse.xtext.formatting2.FormatterRequest) request));
             System.getProperties().putIfAbsent(RANGE_ACTIVE, (java.util.function.BooleanSupplier) () -> false);
+            System.getProperties().putIfAbsent(SYNTAX_DIAGNOSTIC, (BiConsumer<Object, Object>) (owner, diagnostic) -> {});
             System.getProperties().putIfAbsent(BEGIN_HANDLY_BATCH, (BiFunction<Object, Object, Object>) (document, edit) -> edit);
             System.getProperties().putIfAbsent(BEFORE_CHANGE, (Consumer<Object>) event -> {});
             System.getProperties().putIfAbsent(RECORD_CHANGE, (java.util.function.BiPredicate<Object, Object>) (pending, event) -> false);
@@ -712,6 +714,19 @@ public final class Activator
                         public void visitMethodInsn(int opcode, String owner, String called, String desc, boolean isInterface)
                         {
                             String phase = phase(type, name, owner, called);
+                            if (BSL_FORMATTER_RULES.equals(type) && "findAllUnproducingAndErrors".equals(name) //$NON-NLS-1$
+                                && "java/util/Set".equals(owner) && "add".equals(called) //$NON-NLS-1$ //$NON-NLS-2$
+                                && "(Ljava/lang/Object;)Z".equals(desc)) //$NON-NLS-1$
+                            {
+                                // EDT кладёт в errors узел метода или модуля; в локальной переменной 13
+                                // здесь уже проверенный XtextSyntaxDiagnostic (бандлы EDT 2026.1/2026.2).
+                                super.visitInsn(Opcodes.DUP);
+                                EarlyWeaving.emitGetProperty(mv, SYNTAX_DIAGNOSTIC, "java/util/function/BiConsumer"); //$NON-NLS-1$
+                                super.visitInsn(Opcodes.SWAP);
+                                super.visitVarInsn(Opcodes.ALOAD, 13);
+                                super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer", "accept", //$NON-NLS-1$ //$NON-NLS-2$
+                                    "(Ljava/lang/Object;Ljava/lang/Object;)V", true); //$NON-NLS-1$
+                            }
                             if ("applyEdits".equals(phase)) //$NON-NLS-1$
                                 emitBeginHandlyBatch();
                             if (phase != null)
