@@ -59,7 +59,7 @@ public final class BslFormDataTypes
     private static final Map<Object, String> FORM_REFERENCES = Collections.synchronizedMap(new WeakHashMap<>());
     private static final Map<Object, CommonModule> COMMON_MODULE_REFERENCES = Collections.synchronizedMap(new WeakHashMap<>());
     private static final Map<Property, Property> PROPERTY_DOCUMENTATION = Collections.synchronizedMap(new WeakHashMap<>());
-    private static final Map<TypeItem, TypeItem> CONTENT_TYPES = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<TypeItem, List<TypeItem>> CONTENT_TYPES = Collections.synchronizedMap(new WeakHashMap<>());
 
     private record Origin(String typeName, String label) {}
 
@@ -298,14 +298,14 @@ public final class BslFormDataTypes
             if (resolved != null)
                 original = resolved;
         }
-        Map<String, TypeItem> contents = contentTypes(original, context);
+        Map<String, List<TypeItem>> contents = contentTypes(original, context);
         if (contents.isEmpty())
             return recordKeyDocumentation(original);
         Property copy = org.eclipse.xtext.EcoreUtil2.cloneWithProxies(original);
         var container = com._1c.g5.v8.dt.mcore.McoreFactory.eINSTANCE.createTypeContainerRef();
         for (TypeItem item : original.getTypes())
         {
-            TypeItem content = contents.get(McoreUtil.getTypeName(item));
+            List<TypeItem> content = contents.get(McoreUtil.getTypeName(item));
             if (content == null)
                 container.getTypes().add(item);
             else
@@ -466,17 +466,23 @@ public final class BslFormDataTypes
     private static Map<String, String> contentLabels(Property property, EObject context)
     {
         Map<String, String> labels = new java.util.HashMap<>();
-        contentTypes(property, context).forEach((name, content) -> {
-            String label = McoreUtil.getTypeNameRu(content);
-            if (label == null || label.isBlank())
-                label = McoreUtil.getTypeName(content);
-            if (label != null && !label.isBlank())
-                labels.put(name, label);
+        contentTypes(property, context).forEach((name, contents) -> {
+            List<String> names = new ArrayList<>();
+            for (TypeItem content : contents)
+            {
+                String label = McoreUtil.getTypeNameRu(content);
+                if (label == null || label.isBlank())
+                    label = McoreUtil.getTypeName(content);
+                if (label != null && !label.isBlank() && !names.contains(label))
+                    names.add(label);
+            }
+            if (!names.isEmpty())
+                labels.put(name, String.join(" | ", names)); //$NON-NLS-1$
         });
         return labels;
     }
 
-    private static Map<String, TypeItem> contentTypes(Property property, EObject context)
+    private static Map<String, List<TypeItem>> contentTypes(Property property, EObject context)
     {
         if (!(property instanceof DerivedProperty derived) || derived.getSource() == null)
             return Map.of();
@@ -487,11 +493,11 @@ public final class BslFormDataTypes
                 source = EcoreUtil.resolve(source, context != null ? context : property);
             if (!(source instanceof com._1c.g5.v8.dt.metadata.mdclass.BasicFeature))
                 return Map.of();
-            Map<String, TypeItem> result = new java.util.HashMap<>();
+            Map<String, List<TypeItem>> result = new java.util.HashMap<>();
             for (String name : List.of("ValueStorage", "String")) //$NON-NLS-1$ //$NON-NLS-2$
             {
-                var content = BslInvocationTypeRules.metadataContentType(source, name, context);
-                if (content != null)
+                var content = BslInvocationTypeRules.metadataContentTypes(source, name, context);
+                if (!content.isEmpty())
                     result.put(name, content);
             }
             return result;
@@ -534,7 +540,7 @@ public final class BslFormDataTypes
         {
             if (reference != null && type != null)
             {
-                TypeItem content = CONTENT_TYPES.get(type);
+                List<TypeItem> content = CONTENT_TYPES.get(type);
                 if (content != null)
                     return contentReference(reference, type, content, resource);
                 TypeItem resolved = (TypeItem)EcoreUtil.resolve(type, resource);
@@ -585,7 +591,7 @@ public final class BslFormDataTypes
     }
 
     /** Как у массива с элементами: две штатные ссылки в PlatformReference без внешней ссылки. */
-    private static Object contentReference(Object reference, TypeItem base, TypeItem content, Resource resource)
+    private static Object contentReference(Object reference, TypeItem base, List<TypeItem> contents, Resource resource)
     {
         try
         {
@@ -599,17 +605,25 @@ public final class BslFormDataTypes
             String first = (String)Global.getField(reference, "firstName"); //$NON-NLS-1$
             Object provider = BslSyntaxAssist.documentationProvider();
             EObject context = resource != null && !resource.getContents().isEmpty()
-                ? resource.getContents().get(0) : content;
+                ? resource.getContents().get(0) : contents.get(0);
             Object version = Global.invoke(provider, "getVersion", context); //$NON-NLS-1$
             boolean russian = !java.util.Objects.equals(first, McoreUtil.getTypeName(base));
-            Object nested = Global.invoke(provider, "convertTypeItemToReference", //$NON-NLS-1$
-                content, resource, Boolean.valueOf(russian), version, Boolean.FALSE);
-            if (nested == null)
+            List<String> links = new ArrayList<>();
+            for (TypeItem content : contents)
             {
-                return reference;
+                Object nested = Global.invoke(provider, "convertTypeItemToReference", //$NON-NLS-1$
+                    content, resource, Boolean.valueOf(russian), version, Boolean.FALSE);
+                if (nested != null)
+                {
+                    String html = BslStructureInsertCommentTypes.typeReferenceHtml(nested);
+                    if (!links.contains(html))
+                        links.add(html);
+                }
             }
+            if (links.isEmpty())
+                return reference;
             String shown = BslStructureInsertCommentTypes.typeReferenceHtml(reference) + ": " //$NON-NLS-1$
-                + BslStructureInsertCommentTypes.typeReferenceHtml(nested);
+                + String.join(" | ", links); //$NON-NLS-1$
             Object result = referenceClass.getConstructor(String.class, String.class, String.class)
                 .newInstance(null, shown, null);
             return result;

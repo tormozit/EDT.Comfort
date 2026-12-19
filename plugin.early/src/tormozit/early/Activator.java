@@ -69,6 +69,7 @@ public final class Activator
         WeavingFailures.install();
         LocalModelNetworkGuard.install(context);
         PlatformModelUriWeaving.install(context);
+        PlatformDocWeaving.install(context);
         StockTimingWeaving.install(context);
         InlineDebuggerWeaving.install(context);
         BslPoolWeaving.install(context);
@@ -99,12 +100,11 @@ public final class Activator
         AssistTypeCallersWeaving.install(context);
         VariableTypeStateChildrenWeaving.install(context);
         ArrayElementTypesWeaving.install(context);
-        ArrayTypeReferenceWeaving.install(context);
+        PlatformDocWeaving.installTypeReferences(context);
         StringLiteralTypeNamesWeaving.install(context);
         QuickFixPresentationWeaving.install(context);
         DynamicFeatureWeaving.install(context);
-        StructureKeyWeaving.install(context);
-        SystemEnumEnvironmentWeaving.install(context);
+        PlatformDocWeaving.installMemberCorrections(context);
         UnknownMemberWeaving.install(context);
         UnknownMemberMessageWeaving.install(context);
         PreprocessorPartRangeWeaving.install(context);
@@ -1189,7 +1189,7 @@ public final class Activator
     }
 
     /** Подтверждённые отказы вплетений за время работы EDT. */
-    private static final class WeavingFailures
+    static final class WeavingFailures
     {
         private static final String REPORT = "tormozit.weaving.failures"; //$NON-NLS-1$
         private static final Set<String> FAILURES = new ConcurrentSkipListSet<>();
@@ -7647,192 +7647,6 @@ public final class Activator
     }
 
     /**
-     * ContextDefImpl.allProperties в mcore 8.6.0.v202607090722 добавляет наследуемый Key вторым. Результат
-     * allMethods проходит через свою функцию: члены типов-наследников абстрактного типа («ОбъектМетаданных»)
-     * добавляет основной бандл.
-     */
-    private static final class StructureKeyWeaving implements WeavingHook
-    {
-        private static final String CALLBACK = "tormozit.platform.structureKey"; //$NON-NLS-1$
-        private static final String METHODS_CALLBACK = "tormozit.platform.contextMethods"; //$NON-NLS-1$
-        private static final String UTIL_METHODS_DESC = "(Lcom/_1c/g5/v8/dt/mcore/ContextDef;" //$NON-NLS-1$
-            + "Lcom/_1c/g5/v8/dt/bsl/model/Module;Lcom/e1c/g5/dt/core/api/naming/INamingService;)Ljava/util/List;"; //$NON-NLS-1$
-
-        static void install(BundleContext context)
-        {
-            System.getProperties().putIfAbsent(CALLBACK, (Function<Object[], Object>) args -> args[0]);
-            System.getProperties().putIfAbsent(METHODS_CALLBACK, (Function<Object[], Object>) args -> args[0]);
-            context.registerService(WeavingHook.class, new StructureKeyWeaving(), null);
-        }
-
-        @Override
-        public void weave(WovenClass woven)
-        {
-            boolean util = "com._1c.g5.v8.dt.bsl.util.BslUtil".equals(woven.getClassName()); //$NON-NLS-1$
-            if (woven.getState() != WovenClass.TRANSFORMING
-                || !util && !"com._1c.g5.v8.dt.mcore.impl.ContextDefImpl".equals(woven.getClassName())) //$NON-NLS-1$
-                return;
-            try
-            {
-                ClassReader reader = new ClassReader(woven.getBytes());
-                ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
-                AtomicBoolean touched = new AtomicBoolean();
-                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
-                {
-                    @Override
-                    public MethodVisitor visitMethod(int access, String name, String descriptor,
-                        String signature, String[] exceptions)
-                    {
-                        MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
-                        // Редактор ищет члены не через ContextDef.allMethods, а через BslUtil.allMethods: у типа берутся
-                        // только собственные методы и ссылочные контексты — наследники абстрактного типа не видны.
-                        String callback = util ? "allMethods".equals(name) ? METHODS_CALLBACK : null //$NON-NLS-1$
-                            : "allProperties".equals(name) ? CALLBACK //$NON-NLS-1$
-                            : "allMethods".equals(name) ? METHODS_CALLBACK : null; //$NON-NLS-1$
-                        if (callback == null || !(util ? UTIL_METHODS_DESC : "()Lorg/eclipse/emf/common/util/EList;") //$NON-NLS-1$
-                            .equals(descriptor))
-                            return mv;
-                        String resultType = util ? "java/util/List" : "org/eclipse/emf/common/util/EList"; //$NON-NLS-1$ //$NON-NLS-2$
-                        return new MethodVisitor(Opcodes.ASM9, mv)
-                        {
-                            @Override
-                            public void visitInsn(int opcode)
-                            {
-                                if (opcode == Opcodes.ARETURN)
-                                {
-                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "getProperties", //$NON-NLS-1$ //$NON-NLS-2$
-                                        "()Ljava/util/Properties;", false); //$NON-NLS-1$
-                                    super.visitLdcInsn(callback);
-                                    super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/Properties", "get", //$NON-NLS-1$ //$NON-NLS-2$
-                                        "(Ljava/lang/Object;)Ljava/lang/Object;", false); //$NON-NLS-1$
-                                    super.visitTypeInsn(Opcodes.CHECKCAST, "java/util/function/Function"); //$NON-NLS-1$
-                                    super.visitInsn(Opcodes.SWAP);
-                                    super.visitInsn(Opcodes.ICONST_2);
-                                    super.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object"); //$NON-NLS-1$
-                                    super.visitInsn(Opcodes.DUP_X1);
-                                    super.visitInsn(Opcodes.SWAP);
-                                    super.visitInsn(Opcodes.ICONST_0);
-                                    super.visitInsn(Opcodes.SWAP);
-                                    super.visitInsn(Opcodes.AASTORE);
-                                    super.visitInsn(Opcodes.DUP);
-                                    super.visitInsn(Opcodes.ICONST_1);
-                                    super.visitVarInsn(Opcodes.ALOAD, 0);
-                                    super.visitInsn(Opcodes.AASTORE);
-                                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Function", "apply", //$NON-NLS-1$ //$NON-NLS-2$
-                                        "(Ljava/lang/Object;)Ljava/lang/Object;", true); //$NON-NLS-1$
-                                    super.visitTypeInsn(Opcodes.CHECKCAST, resultType);
-                                    touched.set(true);
-                                }
-                                super.visitInsn(opcode);
-                            }
-                        };
-                    }
-                }, 0);
-                if (touched.get())
-                    woven.setBytes(writer.toByteArray());
-                else
-                    WeavingFailures.unmatched(woven, getClass());
-                if (!util)
-                    System.getProperties().put(CALLBACK + ".woven", touched.get()); //$NON-NLS-1$
-            }
-            catch (RuntimeException | LinkageError failure)
-            {
-                WeavingFailures.failed(woven, getClass(), failure);
-                throw failure;
-            }
-        }
-    }
-
-    /**
-     * {@code EnvironmentalExtension.environments(EObject)} — окружение любого члена платформенного типа: им
-     * пользуются проверки, подсказки и переход к определению. В данных платформы у значений части системных
-     * перечислений окружение уже окружения самого перечисления (в справке доступность одна на всё
-     * перечисление), и проверка членов после точки выдаёт ложную ошибку. Каждый возврат метода проходит через
-     * функцию основного бандла {@code {окружение, член}}; до основного бандла она возвращает окружение без
-     * изменений.
-     */
-    private static final class SystemEnumEnvironmentWeaving implements WeavingHook
-    {
-        private static final String CALLBACK = "tormozit.platform.environments"; //$NON-NLS-1$
-        private static final String ENVIRONMENTS = "com/_1c/g5/v8/dt/mcore/util/Environments"; //$NON-NLS-1$
-
-        static void install(BundleContext context)
-        {
-            System.getProperties().putIfAbsent(CALLBACK, (Function<Object[], Object>) args -> args[0]);
-            context.registerService(WeavingHook.class, new SystemEnumEnvironmentWeaving(), null);
-        }
-
-        @Override
-        public void weave(WovenClass woven)
-        {
-            if (woven.getState() != WovenClass.TRANSFORMING
-                || !"com._1c.g5.v8.dt.mcore.impl.EnvironmentalExtension".equals(woven.getClassName())) //$NON-NLS-1$
-                return;
-            try
-            {
-                ClassReader reader = new ClassReader(woven.getBytes());
-                ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
-                AtomicBoolean touched = new AtomicBoolean();
-                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
-                {
-                    @Override
-                    public MethodVisitor visitMethod(int access, String name, String descriptor,
-                        String signature, String[] exceptions)
-                    {
-                        MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
-                        if (mv == null || !"environments".equals(name) //$NON-NLS-1$
-                            || !("(Lorg/eclipse/emf/ecore/EObject;)L" + ENVIRONMENTS + ";").equals(descriptor)) //$NON-NLS-1$ //$NON-NLS-2$
-                            return mv;
-                        return new MethodVisitor(Opcodes.ASM9, mv)
-                        {
-                            @Override
-                            public void visitInsn(int opcode)
-                            {
-                                if (opcode == Opcodes.ARETURN)
-                                {
-                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "getProperties", //$NON-NLS-1$ //$NON-NLS-2$
-                                        "()Ljava/util/Properties;", false); //$NON-NLS-1$
-                                    super.visitLdcInsn(CALLBACK);
-                                    super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/Properties", "get", //$NON-NLS-1$ //$NON-NLS-2$
-                                        "(Ljava/lang/Object;)Ljava/lang/Object;", false); //$NON-NLS-1$
-                                    super.visitTypeInsn(Opcodes.CHECKCAST, "java/util/function/Function"); //$NON-NLS-1$
-                                    super.visitInsn(Opcodes.SWAP);
-                                    super.visitInsn(Opcodes.ICONST_2);
-                                    super.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object"); //$NON-NLS-1$
-                                    super.visitInsn(Opcodes.DUP_X1);
-                                    super.visitInsn(Opcodes.SWAP);
-                                    super.visitInsn(Opcodes.ICONST_0);
-                                    super.visitInsn(Opcodes.SWAP);
-                                    super.visitInsn(Opcodes.AASTORE);
-                                    super.visitInsn(Opcodes.DUP);
-                                    super.visitInsn(Opcodes.ICONST_1);
-                                    super.visitVarInsn(Opcodes.ALOAD, 0);
-                                    super.visitInsn(Opcodes.AASTORE);
-                                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Function", "apply", //$NON-NLS-1$ //$NON-NLS-2$
-                                        "(Ljava/lang/Object;)Ljava/lang/Object;", true); //$NON-NLS-1$
-                                    super.visitTypeInsn(Opcodes.CHECKCAST, ENVIRONMENTS);
-                                    touched.set(true);
-                                }
-                                super.visitInsn(opcode);
-                            }
-                        };
-                    }
-                }, 0);
-                if (touched.get())
-                    woven.setBytes(writer.toByteArray());
-                else
-                    WeavingFailures.unmatched(woven, getClass());
-                System.getProperties().put(CALLBACK + ".woven", touched.get()); //$NON-NLS-1$
-            }
-            catch (RuntimeException | LinkageError failure)
-            {
-                WeavingFailures.failed(woven, getClass(), failure);
-                throw failure;
-            }
-        }
-    }
-
-    /**
      * {@code BslJavaValidator} (#1012): сообщение об отсутствующем свойстве или методе содержит имя и тип
      * получателя. {@code unknownLeftPart} передаёт готовые типы, {@code checkDynamicFeatureAccess} — окружения.
      */
@@ -9188,99 +9002,6 @@ public final class Activator
         }
     }
 
-    /** Полный тип массива в штатных ссылках документации — общий для наведения и автодополнения. */
-    private static final class ArrayTypeReferenceWeaving implements WeavingHook
-    {
-        private static final String TARGET = "com._1c.g5.v8.dt.internal.bsl.ui.documentation.BslDocumentationProvider"; //$NON-NLS-1$
-        private static final String CALLBACK = "tormozit.arrayElementTypes.reference"; //$NON-NLS-1$
-        private static final String STATUS = "tormozit.arrayTypeReference.early"; //$NON-NLS-1$
-
-        static void install(BundleContext context)
-        {
-            System.getProperties().putIfAbsent(CALLBACK,
-                (Function<Object, Object>) payload -> ((Object[])payload)[0]);
-            context.registerService(WeavingHook.class, new ArrayTypeReferenceWeaving(), null);
-            System.getProperties().put(STATUS, Boolean.TRUE);
-        }
-
-        @Override
-        public void weave(WovenClass woven)
-        {
-            if (woven.getState() != WovenClass.TRANSFORMING || !TARGET.equals(woven.getClassName()))
-                return;
-            try
-            {
-                byte[] transformed = transform(woven.getBytes());
-                System.getProperties().put(STATUS + ".woven", transformed != null); //$NON-NLS-1$
-                if (transformed != null)
-                    woven.setBytes(transformed);
-                else
-                    WeavingFailures.unmatched(woven, getClass());
-            }
-            catch (RuntimeException | LinkageError failure)
-            {
-                WeavingFailures.failed(woven, getClass(), failure);
-                throw failure;
-            }
-        }
-
-        static byte[] transform(byte[] bytes)
-        {
-            var reader = new ClassReader(bytes);
-            var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
-            AtomicBoolean changed = new AtomicBoolean();
-            reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
-            {
-                @Override
-                public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
-                    String[] exceptions)
-                {
-                    MethodVisitor original = super.visitMethod(access, name, descriptor, signature, exceptions);
-                    if (!"convertTypeItemToReference".equals(name) || !descriptor.equals( //$NON-NLS-1$
-                        "(Lcom/_1c/g5/v8/dt/mcore/TypeItem;Lorg/eclipse/emf/ecore/resource/Resource;ZLcom/_1c/g5/v8/dt/platform/version/Version;Z)Lcom/_1c/g5/v8/dt/internal/bsl/ui/documentation/page/IPageReference;")) //$NON-NLS-1$
-                        return original;
-                    return new MethodVisitor(Opcodes.ASM9, original)
-                    {
-                        @Override
-                        public void visitInsn(int opcode)
-                        {
-                            if (opcode == Opcodes.ARETURN)
-                            {
-                                super.visitVarInsn(Opcodes.ASTORE, 6);
-                                super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "getProperties", //$NON-NLS-1$ //$NON-NLS-2$
-                                    "()Ljava/util/Properties;", false); //$NON-NLS-1$
-                                super.visitLdcInsn(CALLBACK);
-                                super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/Properties", "get", //$NON-NLS-1$ //$NON-NLS-2$
-                                    "(Ljava/lang/Object;)Ljava/lang/Object;", false); //$NON-NLS-1$
-                                super.visitTypeInsn(Opcodes.CHECKCAST, "java/util/function/Function"); //$NON-NLS-1$
-                                super.visitLdcInsn(6);
-                                super.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object"); //$NON-NLS-1$
-                                for (int index = 0; index < 6; index++)
-                                {
-                                    super.visitInsn(Opcodes.DUP);
-                                    super.visitLdcInsn(index);
-                                    int slot = index == 0 ? 6 : index == 5 ? 0 : index;
-                                    super.visitVarInsn(index == 3 ? Opcodes.ILOAD : Opcodes.ALOAD, slot);
-                                    if (index == 3)
-                                        super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Boolean", "valueOf", //$NON-NLS-1$ //$NON-NLS-2$
-                                            "(Z)Ljava/lang/Boolean;", false); //$NON-NLS-1$
-                                    super.visitInsn(Opcodes.AASTORE);
-                                }
-                                super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Function", "apply", //$NON-NLS-1$ //$NON-NLS-2$
-                                    "(Ljava/lang/Object;)Ljava/lang/Object;", true); //$NON-NLS-1$
-                                super.visitTypeInsn(Opcodes.CHECKCAST,
-                                    "com/_1c/g5/v8/dt/internal/bsl/ui/documentation/page/IPageReference"); //$NON-NLS-1$
-                                changed.set(true);
-                            }
-                            super.visitInsn(opcode);
-                        }
-                    };
-                }
-            }, 0);
-            return changed.get() ? writer.toByteArray() : null;
-        }
-    }
-
     /** Общий каталог имён типов перед штатным расчётом проверки и автодополнения. */
     private static final class StringLiteralTypeNamesWeaving implements WeavingHook
     {
@@ -10189,9 +9910,10 @@ public final class Activator
         {
             if (!TARGETS.contains(className))
                 return null;
-            ClassReader reader = new ClassReader(bytes);
+            byte[] isolated = COMMENT.equals(className) ? isolateDocumentedCollectionMembers(bytes) : null;
+            ClassReader reader = new ClassReader(isolated != null ? isolated : bytes);
             ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
-            AtomicBoolean touched = new AtomicBoolean();
+            AtomicBoolean touched = new AtomicBoolean(isolated != null);
             reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
             {
                 @Override
@@ -10482,6 +10204,114 @@ public final class Activator
                 }
             }, 0);
             return touched.get() ? writer.toByteArray() : null;
+        }
+
+        /**
+         * EDT bsl.comment 6.1.0.v202605050943: тип из комментария ссылается на члены исходного типа.
+         * «Колонки», «Строки», «Родитель» и сигнатуры методов меняются на собственных копиях.
+         */
+        private static byte[] isolateDocumentedCollectionMembers(byte[] bytes)
+        {
+            String comment = COMMENT.replace('.', '/');
+            String type = "com/_1c/g5/v8/dt/mcore/Type"; //$NON-NLS-1$
+            String property = "com/_1c/g5/v8/dt/mcore/Property"; //$NON-NLS-1$
+            String methodType = "com/_1c/g5/v8/dt/mcore/Method"; //$NON-NLS-1$
+            String lookup = "(L" + type + ";Ljava/lang/String;)Ljava/util/Optional;"; //$NON-NLS-1$ //$NON-NLS-2$
+            String processTree = "(L" + type + ";L" + type + ";Lorg/eclipse/emf/ecore/EObject;" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + "Lorg/eclipse/xtext/scoping/IScope;)L" + type + ";"; //$NON-NLS-1$ //$NON-NLS-2$
+            String processColumn = "(L" + property + ";ZLjava/lang/String;Lorg/eclipse/xtext/scoping/IScope;" //$NON-NLS-1$ //$NON-NLS-2$
+                + "Lorg/eclipse/emf/ecore/EObject;L" + type + ";)L" + type + ";"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            String replaceReturn = "(L" + methodType + ";L" + type + ";Ljava/lang/String;L" + type + ";)V"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+            String ownProperty = "cloneAndMovePropertyByNameFromContextDefWithRefItem"; //$NON-NLS-1$
+            String columnProperty = "processColumnProperty"; //$NON-NLS-1$
+            String methodReturn = "replaceReturnTypeInMethod"; //$NON-NLS-1$
+            List<String> expected = List.of("Rows", "Parent", "Parent", "Rows"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+            var lookedUp = new java.util.ArrayList<String>();
+            var ownershipChecks = new java.util.HashMap<String, Integer>();
+            ClassReader reader = new ClassReader(bytes);
+            ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+            reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+            {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor,
+                    String signature, String[] exceptions)
+                {
+                    MethodVisitor visitor = super.visitMethod(access, name, descriptor, signature, exceptions);
+                    boolean tree = "processValueTreeType".equals(name) && processTree.equals(descriptor); //$NON-NLS-1$
+                    int ownerSlot;
+                    if (ownProperty.equals(name) && lookup.equals(descriptor))
+                        ownerSlot = 1;
+                    else if (methodReturn.equals(name) && replaceReturn.equals(descriptor))
+                        ownerSlot = 2;
+                    else if (columnProperty.equals(name) && processColumn.equals(descriptor))
+                        ownerSlot = 6;
+                    else
+                        ownerSlot = -1;
+                    if (visitor == null || !tree && ownerSlot < 0)
+                        return visitor;
+                    String memberType = ownerSlot == 2 ? methodType : property;
+                    return new MethodVisitor(Opcodes.ASM9, visitor)
+                    {
+                        private Object propertyName;
+                        private boolean compareOwner;
+
+                        @Override
+                        public void visitLdcInsn(Object value)
+                        {
+                            propertyName = value;
+                            super.visitLdcInsn(value);
+                        }
+
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String method, String desc, boolean itf)
+                        {
+                            if (tree && comment.equals(owner) && lookup.equals(desc) && "findPropertyByName".equals(method)) //$NON-NLS-1$
+                            {
+                                // Первый поиск «Строки» обрабатывает штатный processColumnProperty.
+                                if (!lookedUp.isEmpty())
+                                    method = ownProperty;
+                                lookedUp.add(String.valueOf(propertyName));
+                            }
+                            if (ownerSlot >= 0 && opcode == Opcodes.INVOKEINTERFACE && memberType.equals(owner)
+                                && "eResource".equals(method) && "()Lorg/eclipse/emf/ecore/resource/Resource;".equals(desc)) //$NON-NLS-1$ //$NON-NLS-2$
+                            {
+                                // Оставляем исходный член только в собственном отсоединённом контексте.
+                                super.visitInsn(Opcodes.DUP);
+                                super.visitMethodInsn(opcode, owner, method, desc, itf);
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/Objects", "isNull", //$NON-NLS-1$ //$NON-NLS-2$
+                                    "(Ljava/lang/Object;)Z", false); //$NON-NLS-1$
+                                super.visitInsn(Opcodes.SWAP);
+                                super.visitMethodInsn(opcode, owner, "eContainer", "()Lorg/eclipse/emf/ecore/EObject;", true); //$NON-NLS-1$ //$NON-NLS-2$
+                                super.visitVarInsn(Opcodes.ALOAD, ownerSlot);
+                                super.visitMethodInsn(opcode, type, "getContextDef", "()L" + CONTEXT_DEF + ";", true); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/Objects", "equals", //$NON-NLS-1$ //$NON-NLS-2$
+                                    "(Ljava/lang/Object;Ljava/lang/Object;)Z", false); //$NON-NLS-1$
+                                super.visitInsn(Opcodes.IAND);
+                                compareOwner = true;
+                                return;
+                            }
+                            super.visitMethodInsn(opcode, owner, method, desc, itf);
+                        }
+
+                        @Override
+                        public void visitJumpInsn(int opcode, Label label)
+                        {
+                            if (compareOwner)
+                            {
+                                compareOwner = false;
+                                if (opcode == Opcodes.IFNULL)
+                                {
+                                    ownershipChecks.merge(name, 1, Integer::sum);
+                                    opcode = Opcodes.IFNE;
+                                }
+                            }
+                            super.visitJumpInsn(opcode, label);
+                        }
+                    };
+                }
+            }, 0);
+            return lookedUp.equals(expected) && ownershipChecks.equals(Map.of(ownProperty, 1, columnProperty, 1, methodReturn, 1))
+                ? writer.toByteArray() : null;
         }
     }
 

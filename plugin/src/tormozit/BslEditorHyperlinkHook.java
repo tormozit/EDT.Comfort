@@ -587,17 +587,8 @@ public final class BslEditorHyperlinkHook implements IStartup
                 INode paramNode = NodeModelUtils.findActualNodeFor(parameter);
                 boolean declaration = paramNode != null && leaf.getOffset() >= paramNode.getOffset()
                     && leaf.getOffset() < paramNode.getOffset() + paramNode.getLength();
-                var comment = BslStructureInsertCommentTypes.parseMethodComment(method, module);
-                var definition = comment == null || comment.getParametersSection() == null ? null
-                    : comment.getParametersSection().getParameterByName(parameter.getName());
-                INode node = NodeModelUtils.findActualNodeFor(method);
-                int[] lines = comment == null ? null : comment.getLineGlobalOffsets();
-                int line = definition == null ? -1 : definition.getLineNumber();
-                if (node == null || lines == null || line < 0 || line >= lines.length)
-                    return null;
-                int start = node.getTotalOffset() + lines[line] + definition.getNameOffset();
-                String text = node.getRootNode().getText();
-                if (!text.regionMatches(true, start, parameter.getName(), 0, parameter.getName().length()))
+                int start = parameterDescriptionOffset(method, module, parameter.getName());
+                if (start < 0)
                     return null;
                 var place = new BslStructureInsertCommentTypes.PropertySourceTarget(EcoreUtil.getURI(method),
                     start, parameter.getName().length());
@@ -609,6 +600,22 @@ public final class BslEditorHyperlinkHook implements IStartup
         {
             return null;
         }
+    }
+
+    static int parameterDescriptionOffset(com._1c.g5.v8.dt.bsl.model.Method method,
+        com._1c.g5.v8.dt.bsl.model.Module module, String parameterName)
+    {
+        var comment = BslStructureInsertCommentTypes.parseMethodComment(method, module);
+        var definition = comment == null || comment.getParametersSection() == null ? null
+            : comment.getParametersSection().getParameterByName(parameterName);
+        INode node = NodeModelUtils.findActualNodeFor(method);
+        int[] lines = comment == null ? null : comment.getLineGlobalOffsets();
+        int line = definition == null ? -1 : definition.getLineNumber();
+        if (node == null || lines == null || line < 0 || line >= lines.length)
+            return -1;
+        int offset = node.getTotalOffset() + lines[line] + definition.getNameOffset();
+        return node.getRootNode().getText().regionMatches(true, offset, parameterName, 0, parameterName.length())
+            ? offset : -1;
     }
 
     /** Первый переход также запускает общий досчёт; UI-поток не разбирает запрос. */

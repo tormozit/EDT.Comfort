@@ -144,6 +144,8 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
 
     private static final class Session
     {
+        private enum ImplicitConversions { ALLOWED, DISALLOWED }
+
         private final TypesChecker legacy;
         private final TypesComputer types;
         private final DynamicFeatureAccessComputer dynamic;
@@ -352,8 +354,6 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             List<List<TypeItem>> expected = new ArrayList<>();
             for (int i = 0; i < invocation.getParams().size(); i++)
                 expected.add(new ArrayList<>());
-            // Параметр необязателен хотя бы в одной подходящей сигнатуре: Неопределено — его пропуск.
-            boolean[] optional = new boolean[invocation.getParams().size()];
             boolean[] unrestricted = new boolean[invocation.getParams().size()];
             boolean methodFound = false;
             for (FeatureEntry entry : entries(access, envs))
@@ -387,7 +387,6 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                             || resolved.stream().allMatch(item -> "Undefined".equals(McoreUtil.getTypeName(item))); //$NON-NLS-1$
                         if (declared != null)
                             expected.get(i).addAll(declared);
-                        optional[i] |= parameter.getDefaultValue() != null;
                     }
                     continue;
                 }
@@ -414,7 +413,6 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                             || parameterTypes.stream()
                                 .allMatch(item -> "Undefined".equals(McoreUtil.getTypeName(item))); //$NON-NLS-1$
                         expected.get(i).addAll(parameter.getType());
-                        optional[i] |= i >= set.getMinParams();
                     }
                     for (int i = set.getParams().size(); i < count; i++)
                         unrestricted[i] = true;
@@ -432,7 +430,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 if (i == 1 && checkDataLockValue(invocation, envs, expected.get(i)))
                     continue;
                 if (!unrestricted[i])
-                    checkValue(invocation.getParams().get(i), expected.get(i), envs, true, optional[i]);
+                    checkValue(invocation.getParams().get(i), expected.get(i), envs, ImplicitConversions.ALLOWED);
             }
         }
 
@@ -448,7 +446,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             String name = new DefaultStringLiteralTextProvider(literal).getText();
             List<TypeItem> expected = BslQueryResultTypes.queryParameterTypesForCheck(invocation, name);
             Expression value = invocation.getParams().get(1);
-            checkValue(value, expected, envs, true, false);
+            checkValue(value, expected, envs, ImplicitConversions.DISALLOWED);
         }
 
         /** Ограничение значения задаёт поле объекта метаданных, сохранённого в типе элемента блокировки. */
@@ -467,7 +465,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             String name = new DefaultStringLiteralTextProvider(literal).getText();
             List<TypeItem> expected = BslLiteralValues.dataLockFieldTypes(resource, sourceTypes, name, parameterTypes);
             Expression value = invocation.getParams().get(1);
-            checkValue(value, expected, envs, true, false);
+            checkValue(value, expected, envs, ImplicitConversions.ALLOWED);
             return true;
         }
 
@@ -475,7 +473,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
         {
             List<TypeItem> expected = assignmentTypes(access, envs);
             if (expected != null)
-                checkValue(value, expected, envs, false, false);
+                checkValue(value, expected, envs, ImplicitConversions.ALLOWED);
         }
 
         private boolean canRecheckAssignment(EObject source, Environments envs)
@@ -505,9 +503,8 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             return expected;
         }
 
-        /** @param optional необязательный параметр метода платформы: Неопределено совместимо с ним */
-        private void checkValue(Expression value, List<TypeItem> expected, Environments envs, boolean argument,
-            boolean optional)
+        private void checkValue(Expression value, List<TypeItem> expected, Environments envs,
+            ImplicitConversions conversions)
         {
             if (value == null || value instanceof EmptyExpression || expected.isEmpty()
                 || typeIssues.getOrDefault(value, Environments.EMPTY).containsAny(envs))
@@ -535,17 +532,16 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             for (TypeItem item : resolvedExpected)
                 if (!"Undefined".equals(McoreUtil.getTypeName(item))) //$NON-NLS-1$
                     concreteExpected.add(item);
-            // Строковый параметр или свойство допускает любое значение (неявное представление).
-            if (hasType(concreteExpected, "String")) //$NON-NLS-1$
-                return;
             if (hasType(concreteExpected, "Arbitrary")) //$NON-NLS-1$
                 return;
-            // Строковое значение платформа автоматически преобразует в число.
-            if (hasType(concreteExpected, "Number") && hasType(concreteActual, "String")) //$NON-NLS-1$ //$NON-NLS-2$
+            // Неявное строковое представление и преобразование строки в число действуют в BSL.
+            if (conversions == ImplicitConversions.ALLOWED && (hasType(concreteExpected, "String") //$NON-NLS-1$
+                || hasType(concreteExpected, "Number") && hasType(concreteActual, "String"))) //$NON-NLS-1$ //$NON-NLS-2$
                 return;
             if (!concreteExpected.isEmpty() && !concreteActual.isEmpty())
             {
-                boolean compatible = compatibleTypes(concreteExpected, concreteActual, value);
+                boolean compatible = compatibleTypes(concreteExpected, concreteActual, value, conversions,
+                    new IdentityHashMap<>());
                 if (compatible)
                     return;
             }
@@ -654,13 +650,8 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
          * считать совместимыми по общему родителю (CatalogRef, DocumentObject, AnyRef).
          * Составные типы сравниваем попарно: достаточно одной допустимой пары.
          */
-        private static boolean compatibleTypes(List<TypeItem> expected, List<TypeItem> actual, EObject context)
-        {
-            return compatibleTypes(expected, actual, context, new IdentityHashMap<>());
-        }
-
         private static boolean compatibleTypes(List<TypeItem> expected, List<TypeItem> actual, EObject context,
-            Map<TypeItem, Set<TypeItem>> comparing)
+            ImplicitConversions conversions, Map<TypeItem, Set<TypeItem>> comparing)
         {
             expected = withKnownExtensions(expected);
             actual = withKnownExtensions(actual);
@@ -679,7 +670,8 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 && actual.stream().anyMatch(Session::isConcreteMetadataValue);
             boolean matchingCollections = hasType(expected, "Array") && hasType(actual, "Array") //$NON-NLS-1$ //$NON-NLS-2$
                 || hasType(expected, "ValueList") && hasType(actual, "ValueList"); //$NON-NLS-1$ //$NON-NLS-2$
-            if (!dateConversion && !concreteMetadataValues && !matchingCollections)
+            if (conversions == ImplicitConversions.ALLOWED && !dateConversion && !concreteMetadataValues
+                && !matchingCollections)
                 return BslUtil.intersectTypeItem(expected, actual, context);
             Set<String> strict = Set.of("Date", "Number", "Boolean"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             for (TypeItem target : expected)
@@ -690,7 +682,13 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                     if (isValueCollection(targetName) && targetName.equals(valueName)
                         && target instanceof Type targetCollection && value instanceof Type valueCollection)
                     {
-                        if (compatibleCollectionValues(targetCollection, valueCollection, context, comparing))
+                        if (compatibleCollectionValues(targetCollection, valueCollection, context, conversions, comparing))
+                            return true;
+                        continue;
+                    }
+                    if (conversions == ImplicitConversions.DISALLOWED)
+                    {
+                        if (targetName != null && targetName.equals(valueName))
                             return true;
                         continue;
                     }
@@ -792,7 +790,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
 
         /** Неизвестный состав коллекции не доказывает несовместимость. */
         private static boolean compatibleCollectionValues(Type expected, Type actual, EObject context,
-            Map<TypeItem, Set<TypeItem>> comparing)
+            ImplicitConversions conversions, Map<TypeItem, Set<TypeItem>> comparing)
         {
             List<TypeItem> targets = collectionValues(expected, context);
             List<TypeItem> values = collectionValues(actual, context);
@@ -802,7 +800,8 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 return true;
             values.removeIf(type -> "Undefined".equals(McoreUtil.getTypeName(type))); //$NON-NLS-1$
             targets.removeIf(type -> "Undefined".equals(McoreUtil.getTypeName(type))); //$NON-NLS-1$
-            if (values.isEmpty() || hasType(targets, "String") || hasType(targets, "Arbitrary") //$NON-NLS-1$ //$NON-NLS-2$
+            if (values.isEmpty() || conversions == ImplicitConversions.ALLOWED && hasType(targets, "String") //$NON-NLS-1$
+                || hasType(targets, "Arbitrary") //$NON-NLS-1$
                 || hasType(values, "Arbitrary")) //$NON-NLS-1$
                 return true;
             Set<TypeItem> paired = comparing.computeIfAbsent(expected,
@@ -812,7 +811,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 return true;
             try
             {
-                boolean compatible = compatibleTypes(targets, values, context, comparing);
+                boolean compatible = compatibleTypes(targets, values, context, conversions, comparing);
                 return compatible;
             }
             finally

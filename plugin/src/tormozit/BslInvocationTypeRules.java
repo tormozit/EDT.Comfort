@@ -35,9 +35,11 @@ import org.eclipse.xtext.scoping.IScopeProvider;
 import org.eclipse.xtext.util.Pair;
 
 import com._1c.g5.v8.dt.bsl.common.DefaultStringLiteralTextProvider;
+import com._1c.g5.v8.dt.bsl.documentation.comment.LinkPart;
 import com._1c.g5.v8.dt.bsl.model.BinaryExpression;
 import com._1c.g5.v8.dt.bsl.model.BinaryOperation;
 import com._1c.g5.v8.dt.bsl.model.BooleanLiteral;
+import com._1c.g5.v8.dt.bsl.model.BslContextDefMethod;
 import com._1c.g5.v8.dt.bsl.model.BslDerivedPropertySource;
 import com._1c.g5.v8.dt.bsl.model.BslFactory;
 import com._1c.g5.v8.dt.bsl.model.BslPackage;
@@ -58,6 +60,7 @@ import com._1c.g5.v8.dt.bsl.model.Variable;
 import com._1c.g5.v8.dt.bsl.model.VariablesScopeSpec;
 import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
 import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
+import com._1c.g5.v8.dt.bsl.typesystem.ExportMethodTypeProvider;
 import com._1c.g5.v8.dt.bsl.typesystem.IInvocationTypesComputerExtension;
 import com._1c.g5.v8.dt.bsl.typesystem.IInvocationTypesComputerParametersDependent;
 import com._1c.g5.v8.dt.bsl.typesystem.InvocationTypesComputerExtensionRegistry;
@@ -128,7 +131,7 @@ public class BslInvocationTypeRules
     {
         COMMON_MODULE, ATTRIBUTES_VALUES, ATTRIBUTE_VALUE, COPY_RECURSIVE, ROW_TO_STRUCTURE, TABLE_TO_ARRAY,
         PRINT_FORM_TEMPLATE, OBJECT_MANAGER, COLLECTION_ADD, COPY_COLUMNS, UNLOAD_COLUMN, FORM_DATA_TO_VALUE,
-        READ_JSON, STORED_VALUE, READ_JSON_VALUE, STORAGE_CONTENT, SPREADSHEET_TO_VALUE_TABLE
+        READ_JSON, STORED_VALUE, READ_JSON_VALUE, STORAGE_CONTENT, SPREADSHEET_TO_VALUE_TABLE, COMPOSITION_OUTPUT
     }
 
     /** Контекст правила ИР ({@code ТипКонтекста}). */
@@ -184,6 +187,7 @@ public class BslInvocationTypeRules
         rule(Rule.READ_JSON_VALUE, Context.GLOBAL, "ПрочитатьЗначениеJSON", "ReadJSONValue"); //$NON-NLS-1$ //$NON-NLS-2$
         rule(Rule.STORAGE_CONTENT, Context.ANY, "Получить", "Get"); //$NON-NLS-1$ //$NON-NLS-2$
         rule(Rule.SPREADSHEET_TO_VALUE_TABLE, Context.ANY, "ТаблицаЗначенийИзТабличногоДокументаЛкс"); //$NON-NLS-1$
+        rule(Rule.COMPOSITION_OUTPUT, Context.ANY, "Вывести", "Output"); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     /**
@@ -197,6 +201,8 @@ public class BslInvocationTypeRules
     private static final Set<String> PRINT_MANAGEMENT_MODULES = Set.of("управлениепечатью", "printmanagement"); //$NON-NLS-1$ //$NON-NLS-2$
 
     private static final Pattern IDENTIFIER = Pattern.compile("[\\p{L}_][\\p{L}\\p{N}_]*"); //$NON-NLS-1$
+    private static final Pattern QUALIFIED_CONTENT_LINK = Pattern.compile(
+        IDENTIFIER.pattern() + "(?:\\." + IDENTIFIER.pattern() + ")+(?:\\(\\))?"); //$NON-NLS-1$ //$NON-NLS-2$
     private static final Pattern ALIAS = Pattern.compile("(?iu)\\s+(?:как|as)\\s+"); //$NON-NLS-1$
 
     /** Вызовы, для которых сейчас считается штатный тип ({@link #stockTypes}): правило для них молчит. */
@@ -496,6 +502,85 @@ public class BslInvocationTypeRules
         }
     }
 
+    /** Платформа возвращает ту коллекцию, которая передана в УстановитьОбъект. */
+    static List<TypeItem> compositionOutputTypes(Invocation invocation, Function<Expression, List<TypeItem>> typesOf)
+    {
+        if (invocation.eResource() == null || !(invocation.getMethodAccess() instanceof DynamicFeatureAccess access)
+            || !("вывести".equals(Call.lower(access.getName())) || "output".equals(Call.lower(access.getName())))) //$NON-NLS-1$ //$NON-NLS-2$
+            return List.of();
+        Expression target = compositionOutputTarget(invocation, access);
+        List<TypeItem> argumentTypes = target == null ? List.of() : typesOf.apply(target);
+        Set<String> names = new java.util.LinkedHashSet<>();
+        for (TypeItem item : argumentTypes)
+            names.add(Call.typeName(Call.resolveItem(item, invocation)));
+        List<TypeItem> result = new ArrayList<>();
+        if (!names.isEmpty() && names.stream().allMatch(name -> "ValueTree".equals(name) || "ValueTable".equals(name))) //$NON-NLS-1$ //$NON-NLS-2$
+        {
+            Call call = new Call(invocation, access);
+            for (String name : names)
+            {
+                Type type = call.platformType(name);
+                if (type != null)
+                    result.add(type);
+            }
+            if (result.size() != names.size())
+                result.clear();
+        }
+        Global.tempLog("bsl-composition-output-type", "module=" + invocation.eResource().getURI() //$NON-NLS-1$ //$NON-NLS-2$
+            + " offset=" + Call.offsetOf(invocation) + " receiver=" + Call.text(access.getSource()) //$NON-NLS-1$ //$NON-NLS-2$
+            + " targetOffset=" + Call.offsetOf(target) + " targetTypes=" + names //$NON-NLS-1$ //$NON-NLS-2$
+            + " outputTypes=" + result.stream().map(Call::typeName).toList()); //$NON-NLS-1$
+        return result;
+    }
+
+    private static Expression compositionOutputTarget(Invocation invocation, DynamicFeatureAccess access)
+    {
+        if (!(access.getSource() instanceof StaticFeatureAccess receiver) || receiver.getName() == null)
+            return null;
+        String name = receiver.getName();
+        Statement use = EcoreUtil2.getContainerOfType(invocation, Statement.class);
+        if (!(use instanceof SimpleStatement || use instanceof ReturnStatement)
+            || use.eContainer() == null || !use.eContainingFeature().isMany()
+            || !(use.eContainer().eGet(use.eContainingFeature(), false) instanceof List<?> statements)
+            || Call.referencesVariable(use, name, invocation)
+            || invocation.getParams().stream().anyMatch(parameter -> Call.referencesVariable(parameter, name, null)))
+            return null;
+
+        Expression target = null;
+        for (int i = statements.indexOf(use) - 1; i >= 0 && statements.get(i) instanceof SimpleStatement previous; i--)
+        {
+            BslNodeLookup.checkCanceled();
+            if (previous.getLeft() instanceof StaticFeatureAccess assigned && name.equalsIgnoreCase(assigned.getName()))
+            {
+                if (target == null || !(previous.getRight() instanceof OperatorStyleCreator creator)
+                    || !"DataCompositionResultValueCollectionOutputProcessor".equals(Call.typeName(creator.getType()))) //$NON-NLS-1$
+                    return null;
+                Method method = EcoreUtil2.getContainerOfType(use, Method.class);
+                Variable implicit = assigned.getImplicitVariable();
+                boolean local = method != null && (implicit != null
+                    && EcoreUtil2.getContainerOfType(implicit, Method.class) == method
+                    || assigned.getFeatureEntries().stream().anyMatch(entry -> entry.getFeature() instanceof Variable variable
+                        && EcoreUtil2.getContainerOfType(variable, Method.class) == method));
+                return local ? target : null;
+            }
+            if (previous.getRight() == null && previous.getLeft() instanceof Invocation setting
+                && setting.getMethodAccess() instanceof DynamicFeatureAccess setter
+                && setter.getSource() instanceof StaticFeatureAccess source && name.equalsIgnoreCase(source.getName())
+                && ("установитьобъект".equals(Call.lower(setter.getName())) || "setobject".equals(Call.lower(setter.getName()))) //$NON-NLS-1$ //$NON-NLS-2$
+                && setting.getParams().size() == 1 && setting.getParams().get(0) != null)
+            {
+                Expression argument = setting.getParams().get(0);
+                if (Call.referencesVariable(argument, name, null))
+                    return null;
+                if (target == null)
+                    target = argument;
+            }
+            else if (Call.referencesVariable(previous, name, null))
+                return null;
+        }
+        return null;
+    }
+
     /**
      * Интерактивный расчёт уже прочитал сигнатуру метода и результат EDT. Применяем правило ИР
      * к сигнатуре, затем сохраняем из результата EDT расширения только вычисленного элемента.
@@ -583,10 +668,10 @@ public class BslInvocationTypeRules
     }
 
     /** Общий разбор типа содержимого для вычислителя и представления реквизита. */
-    static Type metadataContentType(EObject source, String containerName, EObject context)
+    static List<TypeItem> metadataContentTypes(EObject source, String containerName, EObject context)
     {
         if (!(source instanceof BasicFeature attribute) || attribute.getType() == null)
-            return null;
+            return List.of();
         var description = attribute.getType();
         boolean eligible = description.getTypes().stream().anyMatch(type ->
             containerName.equals(Call.typeName(Call.resolveItem(type, attribute))));
@@ -595,35 +680,152 @@ public class BslInvocationTypeRules
             eligible = false;
         String comment = attribute.getComment();
         if (!eligible || comment == null || comment.isBlank())
-            return null;
+            return List.of();
         EObject scopeContext = context != null && context.eResource() != null ? context : attribute;
+        if (scopeContext.eResource() == null)
+            return List.of();
         var services = IResourceServiceProvider.Registry.INSTANCE
             .getResourceServiceProvider(URI.createURI("comfort.bsl")); //$NON-NLS-1$
+        String[] parts = comment.strip().split("\\s+", 3); //$NON-NLS-1$
+        if ("см.".equalsIgnoreCase(parts[0]) || "see".equalsIgnoreCase(parts[0]) //$NON-NLS-1$ //$NON-NLS-2$
+            || "see.".equalsIgnoreCase(parts[0])) //$NON-NLS-1$
+            return linkedContentTypes(parts.length > 1 ? parts[1] : "", scopeContext, services); //$NON-NLS-1$
         IScope scope = scopeContext instanceof Invocation
             ? services.get(IScopeProvider.class).getScope(scopeContext, McorePackage.Literals.TYPE_DESCRIPTION__TYPES)
             : services.get(IGlobalScopeProvider.class).getScope(scopeContext.eResource(),
                 McorePackage.Literals.TYPE_DESCRIPTION__TYPES, null);
-        String name = comment.strip().split("\\s+", 2)[0]; //$NON-NLS-1$
-        var element = scope.getSingleElement(QualifiedName.create(name.split("\\."))); //$NON-NLS-1$
+        var element = scope.getSingleElement(QualifiedName.create(parts[0].split("\\."))); //$NON-NLS-1$
         if (element == null)
-            return null;
+            return List.of();
         RootTypes cache = ROOT_TYPES.get();
         EObject target = element.getEObjectOrProxy();
         if (target == null || !target.eIsProxy())
-            return target instanceof Type type ? type : null;
+            return target instanceof Type type ? List.of(type) : List.of();
         URI key = cache != null && cache.resource == scopeContext.eResource() ? element.getEObjectURI() : null;
         Type cached = key == null ? null : cache.metadata.get(key);
         if (cached != null)
         {
             cache.hits++;
-            return cached;
+            return List.of(cached);
         }
         EObject resolved = EcoreUtil.resolve(target, scopeContext);
         if (!(resolved instanceof Type type) || type.eIsProxy())
-            return null;
+            return List.of();
         if (key != null)
             cache.metadata.put(key, type);
-        return type;
+        return List.of(type);
+    }
+
+    /** Ссылка из метаданных использует готовый результат функции или её экспортный индекс. */
+    private static List<TypeItem> linkedContentTypes(String reference, EObject context,
+        IResourceServiceProvider services)
+    {
+        if (!QUALIFIED_CONTENT_LINK.matcher(reference).matches())
+            return List.of();
+        String name = reference.endsWith("()") ? reference.substring(0, reference.length() - 2) : reference; //$NON-NLS-1$
+        EObject target = ParamHintHtmlModifier.ParameterSeeLinks.resolveIndexedTarget(
+            new LinkPart(null, 0, 0, name, name), context, services);
+        if (!(target instanceof com._1c.g5.v8.dt.mcore.Method method))
+            return List.of();
+
+        List<TypeItem> ready = method instanceof BslContextDefMethod exported
+            ? localContentReturnTypes(exported, context) : List.of();
+        List<TypeItem> indexed = List.of();
+        boolean plainTable = ready.stream().anyMatch(BslInvocationTypeRules::plainContentTable);
+        if (method.isRetVal() && (ready.isEmpty() || plainTable))
+            indexed = resolveContentReturnTypes(services.get(ExportMethodTypeProvider.class).getMethodType(method),
+                context);
+        if (plainTable && indexed.stream().anyMatch(type -> !contentColumnNames(type).isEmpty()))
+        {
+            List<TypeItem> result = new ArrayList<>(ready);
+            result.removeIf(BslInvocationTypeRules::plainContentTable);
+            indexed.stream().filter(type -> !contentColumnNames(type).isEmpty()).forEach(result::add);
+            return result;
+        }
+        return ready.isEmpty() ? indexed : ready;
+    }
+
+    /** Открытый модуль уже читается в текущем расчёте типов. Чужой редактор здесь не блокируем. */
+    private static List<TypeItem> localContentReturnTypes(BslContextDefMethod exported, EObject context)
+    {
+        URI source = exported.getSourceUri();
+        Resource resource = context.eResource();
+        if (source == null || !source.trimFragment().equals(resource.getURI())
+            || !(BslNodeLookup.rootAst(resource) instanceof Module module))
+            return List.of();
+        for (Method method : module.allMethods())
+        {
+            if (!(method instanceof com._1c.g5.v8.dt.bsl.model.Function function) || !function.isExport()
+                || !exported.getName().equalsIgnoreCase(function.getName())
+                || !function.environments().containsAny(exported.environments()))
+                continue;
+            List<TypeItem> types = resolveContentReturnTypes(BslDocCommentComputedTypes.readyNormalReturnTypes(function),
+                function);
+            if (types.isEmpty() || types.stream().anyMatch(BslInvocationTypeRules::plainContentTable))
+            {
+                List<TypeItem> cached = resolveContentReturnTypes(BslDocCommentComputedTypes.cachedTypesFor(function),
+                    function);
+                if (types.isEmpty() || cached.stream().anyMatch(type -> !contentColumnNames(type).isEmpty()))
+                    return cached;
+            }
+            return types;
+        }
+        return List.of();
+    }
+
+    private static List<TypeItem> resolveContentReturnTypes(List<?> types, EObject context)
+    {
+        if (types == null || types.isEmpty())
+            return List.of();
+        List<TypeItem> resolvedTypes = new ArrayList<>();
+        for (Object candidate : types)
+            if (candidate instanceof TypeItem item)
+            {
+                TypeItem resolved = Call.resolveItem(item, context);
+                if (!resolved.eIsProxy())
+                    resolvedTypes.add(resolved);
+            }
+        if (resolvedTypes.stream().anyMatch(type -> !contentColumnNames(type).isEmpty()))
+            resolvedTypes.removeIf(BslInvocationTypeRules::plainContentTable);
+        return resolvedTypes;
+    }
+
+    private static boolean plainContentTable(TypeItem type)
+    {
+        return "ValueTable".equals(Call.typeName(type)) && contentColumnNames(type).isEmpty(); //$NON-NLS-1$
+    }
+
+    private static List<String> contentColumnNames(TypeItem type)
+    {
+        if (!(type instanceof Type table) || !"ValueTable".equals(Call.typeName(table))) //$NON-NLS-1$
+            return List.of();
+        var columns = ValueTableDynamicContextDefProvider.getColumnCollectionType(table);
+        if (!(columns instanceof TypeContainerDef))
+            return List.of();
+        return columns.allTypes().stream().filter(Type.class::isInstance).map(Type.class::cast)
+            .filter(collection -> !collection.eIsProxy() && collection.getContextDef() != null)
+            .flatMap(collection -> collection.getContextDef().getProperties().stream())
+            .filter(DerivedProperty.class::isInstance).map(Property::getName).distinct().toList();
+    }
+
+    /** Схема из описания содержимого реквизита или адреса хранилища. */
+    static boolean hasDeclaredExternalColumns(Invocation invocation, FeatureAccess access)
+    {
+        Entry entry = RULES.get(Call.lower(access.getName()));
+        if (entry == null || IResourceServiceProvider.Registry.INSTANCE
+            .getResourceServiceProvider(invocation.eResource().getURI()) == null)
+            return false;
+        List<TypeItem> contents = switch (entry.rule())
+        {
+            case STORAGE_CONTENT -> new Call(invocation, access)
+                .annotatedContents(((DynamicFeatureAccess)access).getSource(), "ValueStorage"); //$NON-NLS-1$
+            case STORED_VALUE, READ_JSON_VALUE -> new Call(invocation, access).annotatedContents(
+                invocation.getParams().isEmpty() ? null : invocation.getParams().get(0), "String"); //$NON-NLS-1$
+            default -> List.of();
+        };
+        return !contents.isEmpty() && contents.stream().allMatch(item -> item instanceof Type type
+            && !hasIncompleteUnloadColumns(type)
+            && (hasCompleteUnloadColumns(type) || !contentColumnNames(type).isEmpty()));
     }
 
     /** Сервисы системы типов BSL: одни на всю среду, берутся при первом вызове. */
@@ -724,6 +926,7 @@ public class BslInvocationTypeRules
                 case READ_JSON_VALUE -> readJsonValue();
                 case STORAGE_CONTENT -> storageContent();
                 case SPREADSHEET_TO_VALUE_TABLE -> spreadsheetToValueTable();
+                case COMPOSITION_OUTPUT -> compositionOutputTypes(invocation, this::typesOf);
             };
         }
 
@@ -1362,7 +1565,7 @@ public class BslInvocationTypeRules
             if (!(statement instanceof ReturnStatement || statement instanceof SimpleStatement)
                 || !statement.eContainingFeature().isMany()
                 || !(statement.eContainer().eGet(statement.eContainingFeature(), false) instanceof List<?> statements)
-                || referencesJsonReader(statement, readerName, invocation))
+                || referencesVariable(statement, readerName, invocation))
                 return null;
 
             int index = statements.indexOf(statement);
@@ -1386,19 +1589,21 @@ public class BslInvocationTypeRules
                     && call.getParams().size() == 1)
                 {
                     Expression value = call.getParams().get(0);
-                    if (referencesJsonReader(value, readerName, null))
+                    if (referencesVariable(value, readerName, null))
                         return null;
                     if (text == null)
                         text = value;
                 }
-                else if (referencesJsonReader(previous, readerName, null))
+                else if (referencesVariable(previous, readerName, null))
                     return null;
             }
             return null;
         }
 
-        private static boolean referencesJsonReader(EObject root, String name, Invocation ignored)
+        private static boolean referencesVariable(EObject root, String name, Invocation ignored)
         {
+            if (root == null)
+                return false;
             if (root instanceof StaticFeatureAccess reference && name.equalsIgnoreCase(reference.getName()))
                 return true;
             for (var descendants = root.eAllContents(); descendants.hasNext();)
@@ -1438,7 +1643,7 @@ public class BslInvocationTypeRules
             return annotatedContents(receiver, "ValueStorage"); //$NON-NLS-1$
         }
 
-        /** ИР: первое слово комментария реквизита — имя типа содержимого. */
+        /** Тип содержимого из комментариев реквизитов, от которых получено выражение. */
         List<TypeItem> annotatedContents(Expression expression, String containerName)
         {
             List<TypeItem> result = new ArrayList<>();
@@ -1459,7 +1664,8 @@ public class BslInvocationTypeRules
                     EObject source = feature instanceof DerivedProperty property ? property.getSource() : feature;
                     if (source != null)
                         source = EcoreUtil.resolve(source, invocation);
-                    addDistinct(result, metadataContentType(source, containerName, invocation));
+                    for (TypeItem type : metadataContentTypes(source, containerName, invocation))
+                        addDistinct(result, type);
                 }
             }
             return result;

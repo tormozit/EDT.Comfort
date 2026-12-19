@@ -185,6 +185,7 @@ public final class NavigatorStyledCellLabelWrapper extends StyledCellLabelProvid
     @Override
     public void dispose()
     {
+        super.dispose();
         base.dispose();
     }
 }

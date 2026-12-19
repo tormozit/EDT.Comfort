@@ -20,6 +20,7 @@ import org.eclipse.core.runtime.Status;
 import org.eclipse.core.runtime.jobs.Job;
 import com._1c.g5.v8.dt.bsl.resource.BslResource;
 import com._1c.g5.v8.dt.bsl.typesystem.util.TypeSystemUtil;
+import com._1c.g5.v8.dt.mcore.McorePackage;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
 import org.eclipse.core.commands.ExecutionEvent;
 import org.eclipse.core.commands.ExecutionException;
@@ -137,6 +138,8 @@ import com._1c.g5.v8.dt.mcore.Parameter;
 import com._1c.g5.v8.dt.mcore.Type;
 import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.util.Environments;
+import com._1c.g5.v8.dt.platform.doc.PlatformDocTreeNodeId;
+import com._1c.g5.v8.dt.platform.version.Version;
 
 /**
  * Подсказка параметров метода (CTRL+SHIFT+Space / LinkedMode):
@@ -176,6 +179,7 @@ public final class ParamHintHtmlModifier
     private static final String TYPE_CLASS = "contentassist-type"; //$NON-NLS-1$
     private static final String DESC_CLASS = "contentassist-description"; //$NON-NLS-1$
     private static final String COMFORT_META_MARKER = "comfort-param-meta"; //$NON-NLS-1$
+    private static final String PARAM_DIRECTION_LINK_OPEN = "<span class=\"comfort-param-direction\">"; //$NON-NLS-1$
     private static final java.util.regex.Pattern CONTENT_PARAM_INDEX =
         java.util.regex.Pattern.compile(" data-comfort-param-index=[\"'](-?\\d+)[\"']"); //$NON-NLS-1$
     private static final String INVOCATION_PARAMETERS_HOVER_COMMAND =
@@ -1486,6 +1490,26 @@ public final class ParamHintHtmlModifier
         com._1c.g5.v8.dt.mcore.Property property, Resource contextResource, String language)
     {
         Type owner = EcoreUtil2.getContainerOfType(property, Type.class);
+        if (owner != null && property.getCode() == -1 && "StandardAttributeDescriptions".equals(owner.getName())) //$NON-NLS-1$
+        {
+            // Именованные элементы коллекции не имеют собственных статей. Открываем статью типа элемента.
+            List<Object> pages = new ArrayList<>();
+            Object version = Global.invoke(provider, "getVersion", property); //$NON-NLS-1$
+            for (TypeItem item : property.getTypes())
+            {
+                if (version instanceof Version runtime && item instanceof Type type && type.getCode() > 0
+                    && "StandardAttributeDescription".equals(type.getName())) //$NON-NLS-1$
+                {
+                    var node = PlatformDocTreeNodeId.fromType(runtime, type.getCode());
+                    Object view = Global.invoke(provider, "getPlatformDocumentationPage", node, runtime, language); //$NON-NLS-1$
+                    Object hoverPages = Global.invoke(view, "getHoverPages"); //$NON-NLS-1$
+                    if (hoverPages instanceof List<?> list)
+                        for (Object page : list)
+                            addDocumentationPage(pages, page);
+                }
+            }
+            return pages;
+        }
         ProposalElement column = documentationColumn(property, contextResource);
         if (column != null)
         {
@@ -5927,7 +5951,7 @@ public final class ParamHintHtmlModifier
                 Object value = Global.invoke(paramContent, "getValue"); //$NON-NLS-1$
                 description = resolveParamDescription(value, ctx.method, paramName);
                 // Если в HTML типов нет <a>, пересобрать ссылки из IPageReference
-                if (!typeBase.contains("href")) //$NON-NLS-1$
+                if (!typeBase.contains("<a ")) //$NON-NLS-1$
                 {
                     String linkedTypes = formatParamContentTypesHtml(paramContent);
                     if (linkedTypes != null && !linkedTypes.isEmpty())
@@ -5975,20 +5999,7 @@ public final class ParamHintHtmlModifier
         if (keyType != null)
             typeBase = keyType;
 
-        String directionPrefix = buildDirectionPrefix(isOut);
-        boolean copy = Boolean.TRUE.equals(isOut) && ctx != null && ctx.serverCall;
-        if (copy)
-            directionPrefix = "Вых. (копия) - "; //$NON-NLS-1$
-        if (Boolean.TRUE.equals(isOut) && ctx != null && paramName != null
-            && ctx.assignedParamNames.contains(paramName.toLowerCase(Locale.ROOT)))
-        {
-            RGB color = ThemeAwareColors.toEffectiveRgb(new RGB(198, 40, 40));
-            String cssColor = String.format(Locale.ROOT, "#%02X%02X%02X", //$NON-NLS-1$
-                color.red, color.green, color.blue);
-            directionPrefix = "Вых. (<span class=\"comfort-param-assigned\" style=\"color:" //$NON-NLS-1$
-                + cssColor + "\">присвоение</span>" //$NON-NLS-1$
-                + (copy ? ", копия" : "") + ") - "; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-        }
+        String directionPrefix = buildDirectionPrefix(ctx, paramName, isOut);
         String descriptionHtml = currentParam && !virtualParam && paramName != null
             && description != null && !description.isBlank()
                 ? ParameterSeeLinks.descriptionHtml(ctx, paramName, description) : null;
@@ -6467,19 +6478,30 @@ public final class ParamHintHtmlModifier
                 return null;
             var services = IResourceServiceProvider.Registry.INSTANCE
                 .getResourceServiceProvider(source.eResource().getURI());
+            return resolveTarget(link, source, services, true);
+        }
+
+        static EObject resolveIndexedTarget(LinkPart link, EObject source, IResourceServiceProvider services)
+        {
+            return resolveTarget(link, source, services, false);
+        }
+
+        private static EObject resolveTarget(LinkPart link, EObject source, IResourceServiceProvider services,
+            boolean resolveSource)
+        {
             if (services == null)
                 return null;
             var scope = services.get(IScopeProvider.class);
             var projects = (IV8ProjectManager)Global.getServiceByClass(IV8ProjectManager.class);
             var models = (IBmModelManager)Global.getServiceByClass(IBmModelManager.class);
             var naming = services.get(INamingService.class);
-            var model = models != null ? models.getModel(source.eResource().getURI()) : null;
+            var model = models != null ? models.getModel(source) : null;
             if (scope == null || projects == null || naming == null || model == null)
                 return null;
             if (Global.invoke(model.getEngine(), "getCurrentTransaction") //$NON-NLS-1$
                 instanceof IBmTransaction current)
                 return resolve(link, scope, source, projects,
-                    new BmOperationContext(naming, models, current));
+                    new BmOperationContext(naming, models, current), resolveSource);
             return model.executeReadonlyTask(
                 new AbstractBmTask<EObject>("comfort.paramSeeLink") //$NON-NLS-1$
                 {
@@ -6488,16 +6510,16 @@ public final class ParamHintHtmlModifier
                         IProgressMonitor monitor)
                     {
                         return resolve(link, scope, source, projects,
-                            new BmOperationContext(naming, models, transaction));
+                            new BmOperationContext(naming, models, transaction), resolveSource);
                     }
                 }, true);
         }
 
         private static EObject resolve(LinkPart link, IScopeProvider scope, EObject contextObject,
-            IV8ProjectManager projects, BmOperationContext context)
+            IV8ProjectManager projects, BmOperationContext context, boolean resolveSource)
         {
             EObject resolved = BslCommentUtils.getObjectByLinkPart(link, scope, contextObject, projects, context);
-            var source = sourceMethod(resolved);
+            var source = resolveSource ? sourceMethod(resolved) : null;
             return source != null ? source : resolved;
         }
 
@@ -7036,11 +7058,93 @@ public final class ParamHintHtmlModifier
             + ",\"idxDescAttr\":" + indexOfClassAttribute(html, DESC_CLASS); //$NON-NLS-1$
     }
 
-    private static String buildDirectionPrefix(Boolean isOut)
+    private static String buildDirectionPrefix(HoverContext ctx, String paramName, Boolean isOut)
     {
         if (isOut == null)
             return ""; //$NON-NLS-1$
-        return isOut.booleanValue() ? "Вых. - " : "Вх. - "; //$NON-NLS-1$ //$NON-NLS-2$
+        String label = isOut.booleanValue() ? "Вых." : "Вх."; //$NON-NLS-1$ //$NON-NLS-2$
+        String direction = formalParameterLink(ctx, paramName, label);
+        boolean copy = isOut.booleanValue() && ctx.serverCall;
+        if (isOut.booleanValue() && paramName != null
+            && ctx.assignedParamNames.contains(paramName.toLowerCase(Locale.ROOT)))
+        {
+            RGB color = ThemeAwareColors.toEffectiveRgb(new RGB(198, 40, 40));
+            String cssColor = String.format(Locale.ROOT, "#%02X%02X%02X", //$NON-NLS-1$
+                color.red, color.green, color.blue);
+            return direction + " (<span class=\"comfort-param-assigned\" style=\"color:" //$NON-NLS-1$
+                + cssColor + "\">присвоение</span>" //$NON-NLS-1$
+                + (copy ? ", копия" : "") + ") - "; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        }
+        return direction + (copy ? " (копия) - " : " - "); //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
+    private static String formalParameterLink(HoverContext ctx, String paramName, String label)
+    {
+        EObject method = ctx.documentationMethod != null ? ctx.documentationMethod : ctx.method;
+        URI uri = null;
+        String methodName = null;
+        if (method instanceof com._1c.g5.v8.dt.bsl.model.Method source)
+        {
+            uri = EcoreUtil.getURI(source);
+            methodName = source.getName();
+        }
+        else if (method instanceof BslContextDefMethod exported)
+        {
+            uri = exported.getSourceUri();
+            EObject context = exported instanceof BslContextDefMockMethod mock && mock.getContext() != null
+                ? mock.getContext() : exported;
+            if (uri != null && uri.isRelative() && context.eResource() != null)
+                uri = uri.resolve(context.eResource().getURI());
+            methodName = exported.getName();
+        }
+        if (paramName == null || methodName == null || !ForeignModuleModel.isBslResource(uri) || !uri.hasFragment())
+            return label;
+        URI targetUri = uri;
+        String targetMethodName = methodName;
+        return PARAM_DIRECTION_LINK_OPEN + BslEditorHoverHook.parameterHintLink(label,
+            () -> openFormalParameter(targetUri, targetMethodName, paramName)) + "</span>"; //$NON-NLS-1$
+    }
+
+    private static void openFormalParameter(URI uri, String methodName, String paramName)
+    {
+        try
+        {
+            var editor = GoToDefinition.openBslModuleGranularEditor(ForeignModuleModel.fileOf(uri));
+            if (editor == null || editor.getDocument() == null)
+                return;
+            // Переход запрошен явно. Смещение берём из текущей модели открытого модуля.
+            Point range = editor.getDocument().readOnly(
+                resource -> formalParameterRange(resource, uri, methodName, paramName));
+            if (range != null)
+                editor.selectAndReveal(range.x, range.y);
+        }
+        catch (RuntimeException | LinkageError ignored)
+        {
+        }
+    }
+
+    private static Point formalParameterRange(XtextResource resource, URI uri, String methodName, String paramName)
+    {
+        if (resource == null || !(resource.getEObject(uri.fragment())
+            instanceof com._1c.g5.v8.dt.bsl.model.Method method)
+            || !methodName.equalsIgnoreCase(method.getName()))
+            return null;
+        for (FormalParam parameter : method.getFormalParams())
+        {
+            String name = parameter.getName();
+            if (!paramName.equalsIgnoreCase(name))
+                continue;
+            var module = EcoreUtil2.getContainerOfType(method, com._1c.g5.v8.dt.bsl.model.Module.class);
+            int descriptionOffset = module == null ? -1
+                : BslEditorHyperlinkHook.parameterDescriptionOffset(method, module, name);
+            if (descriptionOffset >= 0)
+                return new Point(descriptionOffset, name.length());
+            for (INode node : NodeModelUtils.findNodesForFeature(parameter, McorePackage.Literals.NAMED_ELEMENT__NAME))
+                if (name.equalsIgnoreCase(node.getText()))
+                    return new Point(node.getOffset(), node.getLength());
+            return null;
+        }
+        return null;
     }
 
     /** {@code descriptionHtml} — готовый HTML описания (со ссылками); {@code null} — просто экранированный текст. */
@@ -7105,6 +7209,13 @@ public final class ParamHintHtmlModifier
         if (typeInnerHtml == null || typeInnerHtml.isEmpty())
             return ""; //$NON-NLS-1$
         String s = typeInnerHtml;
+        if (s.startsWith(PARAM_DIRECTION_LINK_OPEN))
+        {
+            int end = s.indexOf("</span>", PARAM_DIRECTION_LINK_OPEN.length()); //$NON-NLS-1$
+            if (end >= 0)
+                s = stripHtml(s.substring(PARAM_DIRECTION_LINK_OPEN.length(), end))
+                    + s.substring(end + "</span>".length()); //$NON-NLS-1$
+        }
         if (s.startsWith("Вых. (<span class=\"comfort-param-assigned\"")) //$NON-NLS-1$
         {
             int end = s.indexOf(") - "); //$NON-NLS-1$
@@ -7218,7 +7329,9 @@ public final class ParamHintHtmlModifier
                 continue;
             for (Object typeRef : typeList)
             {
-                String name = asString(Global.invoke(typeRef, "toShortString")); //$NON-NLS-1$
+                String collectionHtml = BslStructureInsertCommentTypes.collectionReferenceHtml(typeRef);
+                String name = collectionHtml != null ? stripHtml(collectionHtml)
+                    : asString(Global.invoke(typeRef, "toShortString")); //$NON-NLS-1$
                 if (name == null || name.isEmpty())
                     name = asString(Global.invoke(typeRef, "toFullString")); //$NON-NLS-1$
                 if (name == null || name.isEmpty())
@@ -7264,7 +7377,9 @@ public final class ParamHintHtmlModifier
                 continue;
             for (Object typeRef : typeList)
             {
-                String name = asString(Global.invoke(typeRef, "toShortString")); //$NON-NLS-1$
+                String collectionHtml = BslStructureInsertCommentTypes.collectionReferenceHtml(typeRef);
+                String name = collectionHtml != null ? collectionHtml
+                    : asString(Global.invoke(typeRef, "toShortString")); //$NON-NLS-1$
                 if (name == null || name.isEmpty())
                     name = asString(Global.invoke(typeRef, "toFullString")); //$NON-NLS-1$
                 if (name == null || name.isEmpty())
@@ -7276,6 +7391,14 @@ public final class ParamHintHtmlModifier
                 }
                 if (sb.length() > 0)
                     sb.append(','); //$NON-NLS-1$
+                if (collectionHtml != null)
+                {
+                    sb.append(collectionHtml);
+                    count++;
+                    Global.tempLog("bsl-collection-type-hint", "rendered reference=" //$NON-NLS-1$ //$NON-NLS-2$
+                        + System.identityHashCode(typeRef));
+                    continue;
+                }
                 String href = asString(Global.invoke(typeRef, "getHref")); //$NON-NLS-1$
                 if (href != null && !href.isBlank())
                 {

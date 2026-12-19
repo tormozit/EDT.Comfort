@@ -74,6 +74,7 @@ import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.Module;
 import com._1c.g5.v8.dt.bsl.model.NumberLiteral;
 import com._1c.g5.v8.dt.bsl.model.OperatorStyleCreator;
+import com._1c.g5.v8.dt.bsl.model.ReturnStatement;
 import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.Statement;
@@ -2419,6 +2420,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         final Map<Result, Map<String, Type>> namedColumnCollections = new IdentityHashMap<>();
         final Map<String, BslStructureInsertCommentTypes.PropertySourceTarget> sources = new java.util.HashMap<>();
         final List<SimpleStatement> assignments;
+        private List<Invocation> methodInvocations;
         private Map<SimpleStatement, AssignmentRange> validationAssignmentRanges;
         List<StaticFeatureAccess> staticAccesses;
         final Map<String, Set<String>> nativeProperties = new java.util.HashMap<>();
@@ -2441,11 +2443,19 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
 
         void prepare(Map<Invocation, Shape> shapes)
         {
-            prepare(EcoreUtil2.getAllContentsOfType(method, Invocation.class), shapes);
+            prepare(invocations(), shapes);
+        }
+
+        private List<Invocation> invocations()
+        {
+            if (methodInvocations == null)
+                methodInvocations = EcoreUtil2.getAllContentsOfType(method, Invocation.class);
+            return methodInvocations;
         }
 
         void prepare(List<Invocation> invocations, Map<Invocation, Shape> shapes)
         {
+            methodInvocations = invocations;
             for (Invocation invocation : invocations)
             {
                 if (cancellation.isCanceled())
@@ -2936,9 +2946,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 Expression left = assignment.getLeft();
                 if (queryText)
                 {
-                    if (!(left instanceof DynamicFeatureAccess access)
-                        || !(lower(access.getName()).equals("text") || lower(access.getName()).equals("текст")) //$NON-NLS-1$ //$NON-NLS-2$
-                        || variable(access.getSource()) != target)
+                    if (!isQueryText(left, target))
                         continue;
                     if (!strictQueryText && passesQueryText(assignment, target))
                         continue;
@@ -2969,16 +2977,14 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         {
             if (!(assignment.getRight() instanceof Invocation invocation))
                 return false;
-            for (Expression argument : invocation.getParams())
-            {
-                if (argument instanceof DynamicFeatureAccess access
-                    && (lower(access.getName()).equals("text") || lower(access.getName()).equals("текст")) //$NON-NLS-1$ //$NON-NLS-2$
-                    && variable(access.getSource()) == target)
-                {
-                    return true;
-                }
-            }
-            return false;
+            return invocation.getParams().stream().anyMatch(argument -> isQueryText(argument, target));
+        }
+
+        private boolean isQueryText(Expression expression, Variable target)
+        {
+            return expression instanceof DynamicFeatureAccess access
+                && ("text".equalsIgnoreCase(access.getName()) || "текст".equalsIgnoreCase(access.getName())) //$NON-NLS-1$ //$NON-NLS-2$
+                && variable(access.getSource()) == target;
         }
 
         /** Поздняя запись в теле цикла достигает использования на следующей итерации. */
@@ -3001,9 +3007,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                     Expression left = assignment.getLeft();
                     if (!queryText && variable(left) == target)
                         return true;
-                    if (queryText && left instanceof DynamicFeatureAccess access
-                        && (lower(access.getName()).equals("text") || lower(access.getName()).equals("текст")) //$NON-NLS-1$ //$NON-NLS-2$
-                        && variable(access.getSource()) == target
+                    if (queryText && isQueryText(left, target)
                         && (strictQueryText || !passesQueryText(assignment, target)))
                         return true;
                 }
@@ -3125,9 +3129,9 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         }
 
         /** Присваивание и использование проходят через один список операторов одной ветви. */
-        private boolean dominates(SimpleStatement assignment, EObject use)
+        private boolean dominates(Statement preceding, EObject use)
         {
-            for (EObject statement = assignment; statement.eContainer() != null; statement = statement.eContainer())
+            for (EObject statement = preceding; statement.eContainer() != null; statement = statement.eContainer())
             {
                 if (!(statement instanceof Statement) || !statement.eContainingFeature().isMany())
                     continue;
@@ -3427,7 +3431,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             try
             {
                 StringLiteral literal = queryLiteral(access.getSource(), invocation, true);
-                if (literal == null)
+                if (literal == null || hasQueryTextReplacement(access.getSource(), invocation))
                     return null;
                 QuerySchema schema = literalSchema(literal, cancellation);
                 if (schema != null && schema.eResource() instanceof XtextResource resource
@@ -3444,6 +3448,68 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             {
                 return null;
             }
+        }
+
+        private boolean hasQueryTextReplacement(Expression receiver, Invocation use)
+        {
+            Variable target = variable(receiver);
+            if (target == null)
+                return false;
+            int useStart = start(use);
+            SimpleStatement creation = lastAssignment(target, use, false, -1);
+            int creationEnd = end(creation);
+            List<Invocation> replacements = new ArrayList<>();
+            List<Statement> boundaries = new ArrayList<>();
+            for (Invocation call : invocations())
+            {
+                if (cancellation.isCanceled())
+                    throw new org.eclipse.core.runtime.OperationCanceledException();
+                if (call.getMethodAccess() instanceof DynamicFeatureAccess access && call.getParams().isEmpty()
+                    && BslTempTableSessions.isQueryExecution(access.getName()) && variable(access.getSource()) == target)
+                {
+                    if (start(call) > useStart && executionStatement(call) instanceof SimpleStatement statement)
+                        boundaries.add(statement);
+                }
+                else if (replacesQueryText(call, target) && start(call) >= creationEnd)
+                    replacements.add(call);
+            }
+            if (replacements.isEmpty())
+                return false;
+
+            boundaries.addAll(EcoreUtil2.getAllContentsOfType(method, ReturnStatement.class));
+            for (Invocation replacement : replacements)
+            {
+                int position = start(replacement);
+                // Выполнение или возврат закрывают интервал только на пути к этой замене.
+                boolean pastBoundary = boundaries.stream().anyMatch(boundary -> end(boundary) <= position
+                    && dominates(boundary, replacement));
+                SimpleStatement assignment = position > useStart ? lastAssignment(target, replacement, false, useStart) : null;
+                boolean newQuery = assignment != null && dominates(assignment, replacement)
+                    && assignment.getRight() instanceof OperatorStyleCreator created
+                    && "Query".equals(McoreUtil.getTypeName(created.getType())); //$NON-NLS-1$
+                if (!pastBoundary && !newQuery)
+                    return true;
+            }
+            return false;
+        }
+
+        private boolean replacesQueryText(Invocation call, Variable target)
+        {
+            return !call.getParams().isEmpty() && call.getMethodAccess() != null
+                && lower(call.getMethodAccess().getName()).contains("стрзаменить") //$NON-NLS-1$
+                && isQueryText(call.getParams().get(0), target)
+                || call.eContainer() instanceof SimpleStatement assignment && assignment.getRight() == call
+                    && isQueryText(assignment.getLeft(), target) && passesQueryText(assignment, target);
+        }
+
+        private EObject executionStatement(Invocation call)
+        {
+            Expression expression = call;
+            // Например, Запрос.Выполнить().Выгрузить().
+            while (expression.eContainer() instanceof DynamicFeatureAccess access && access.getSource() == expression
+                && access.eContainer() instanceof Invocation parent && parent.getMethodAccess() == access)
+                expression = parent;
+            return expression.eContainer();
         }
 
         /** Ожидаемые типы значений параметров из EDT. */

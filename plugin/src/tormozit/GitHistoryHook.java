@@ -3213,6 +3213,7 @@ public final class GitHistoryHook implements IStartup
         @Override
         public void dispose()
         {
+            super.dispose();
             dimmedColors.dispose();
             statusColors.dispose();
             if (origProvider != null)

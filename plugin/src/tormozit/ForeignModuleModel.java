@@ -310,7 +310,7 @@ final class ForeignModuleModel
         IFile file = fileOf(dependency);
         if (file == null || !preparationsAllowed())
             return null;
-        return Activator.prepareProjectBslModule(dependency, file, checkCanceled).resource();
+        return Activator.prepareSharedBslModule(dependency, file, checkCanceled).resource();
     }
 
     static void prepareForEditorLiteralCheck(URI consumer, Set<URI> dependencies)
@@ -401,7 +401,10 @@ final class ForeignModuleModel
                         || file.getModificationStamp() != dependency.stamp())
                         return Status.CANCEL_STATUS;
                     Global.tempLog("bsl-module-model-preparation", "prepare shared source=" + uri);
-                    return Activator.prepareBslModule(uri, file, true).resource() != null
+                    return Activator.prepareSharedBslModule(uri, file, () -> {
+                        if (monitor.isCanceled() || file.getModificationStamp() != dependency.stamp())
+                            throw new org.eclipse.core.runtime.OperationCanceledException();
+                    }).resource() != null
                         ? Status.OK_STATUS : Status.CANCEL_STATUS;
                 }
                 catch (RuntimeException | LinkageError error)

@@ -153,6 +153,7 @@ public final class SmartStyledCellLabelWrapper extends StyledCellLabelProvider
     @Override
     public void dispose()
     {
+        super.dispose();
         base.dispose();
     }
 }

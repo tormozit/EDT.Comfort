@@ -5,7 +5,9 @@ import java.lang.instrument.ClassFileTransformer;
 import java.security.ProtectionDomain;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -25,14 +27,16 @@ import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.emf.ecore.resource.ResourceSet;
+import org.eclipse.emf.ecore.resource.impl.ResourceSetImpl;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.swt.widgets.Display;
 import org.eclipse.ui.IStartup;
-import org.eclipse.xtext.resource.XtextResource;
 import org.eclipse.emf.ecore.EStructuralFeature;
+import org.eclipse.xtext.EcoreUtil2;
 import org.eclipse.xtext.nodemodel.ICompositeNode;
 import org.eclipse.xtext.nodemodel.ILeafNode;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
+import org.eclipse.xtext.resource.XtextResource;
 import org.eclipse.xtext.validation.RangeBasedDiagnostic;
 import org.eclipse.xtext.validation.ValidationMessageAcceptor;
 import org.eclipse.xtext.util.Pair;
@@ -88,6 +92,7 @@ import com._1c.g5.v8.dt.metadata.mdclass.InformationRegister;
 import com._1c.g5.v8.dt.metadata.mdtype.BasicRegisterTypes;
 import com._1c.g5.v8.dt.metadata.mdtype.MdRecordKeyType;
 import com._1c.g5.v8.dt.mcore.ContextDef;
+import com._1c.g5.v8.dt.mcore.Environmental;
 import com._1c.g5.v8.dt.mcore.RefContextDelegatingContextDef;
 import com._1c.g5.v8.dt.mcore.McoreFactory;
 import com._1c.g5.v8.dt.mcore.McorePackage;
@@ -346,6 +351,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                     && closedColumnCollection(feature))
                     return Boolean.TRUE;
                 TypesComputer types = typesComputer(feature);
+                if (StandardAttributeCollections.missingInChain(feature, environments, types) != null)
+                    return Boolean.TRUE;
                 if (enabled && types != null && staticallyChecked(feature, environments, types)
                     && staticCoversFeature(feature, environments, types))
                     return Boolean.FALSE;
@@ -460,7 +467,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             for (TypeItem item : computer.computeTypes(source, Environments.ALL))
             {
                 String name = McoreUtil.getTypeName(item);
-                if ("ValueTableColumnCollection".equals(name) || "ValueTreeColumnCollection".equals(name)) //$NON-NLS-1$ //$NON-NLS-2$
+                if (isColumnCollectionName(name))
                     collection = true;
             }
             return collection && BslLiteralValues.columnSetComplete(expression);
@@ -473,6 +480,11 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         {
             COVER_BUSY.remove();
         }
+    }
+
+    private static boolean isColumnCollectionName(String name)
+    {
+        return "ValueTableColumnCollection".equals(name) || "ValueTreeColumnCollection".equals(name); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     /** «ИмяКолонки» не член списка: ни у строки, ни у коллекции колонок. */
@@ -553,6 +565,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 }
                 signature = BslQueryResultTypes.narrowIteration(signature, access);
                 var computed = BslStructureInsertCommentTypes.arrayExpressionTypes(signature, access, null);
+                computed = StandardAttributeCollections.expand(computed, access);
                 if ("Columns".equalsIgnoreCase(access.getName()) || "Колонки".equalsIgnoreCase(access.getName())) //$NON-NLS-1$ //$NON-NLS-2$
                 {
                     // Коллекция с полями запроса вместо платформенной того же вида.
@@ -861,6 +874,9 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             var services = resource.getResourceServiceProvider();
             TypesComputer types = services.get(TypesComputer.class);
             DynamicFeatureAccessComputer members = services.get(DynamicFeatureAccessComputer.class);
+            DynamicFeatureAccess missingAttribute = StandardAttributeCollections.missingInChain(access, environments, types);
+            if (missingAttribute != null)
+                return new Object[] {List.of(), missingAttribute};
             DynamicFeatureAccess missing = null;
             for (DynamicFeatureAccess part = access; part != null; part = precedingMember(part))
             {
@@ -872,7 +888,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 boolean closed = !sourceTypes.isEmpty()
                     && (sourceTypes.stream().allMatch(DynamicFeatureAccessComputerHook::isClosedPropertyOwner)
                         || sourceTypes.stream().anyMatch(BslLiteralValues::isColumnRow)
-                            && BslLiteralValues.columnRowMemberMissing(part, sourceTypes));
+                            && BslLiteralValues.columnRowMemberMissing(part, sourceTypes, environments));
                 if (sourceTypes.stream().anyMatch(type -> "FormDataCollectionItem".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
                     Global.tempLog("form-collection-comment", "property lookup context=" + EcoreUtil.getURI(part) //$NON-NLS-1$ //$NON-NLS-2$
                         + " member=" + part.getName() + " receiver=" + describeMemberTypes(sourceTypes) //$NON-NLS-1$ //$NON-NLS-2$
@@ -923,7 +939,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             List<TypeItem> types = candidates.stream().filter(TypeItem.class::isInstance).map(TypeItem.class::cast).toList();
             if (types.size() != candidates.size() || types.stream().noneMatch(BslLiteralValues::isColumnRow))
                 return null;
-            boolean missing = BslLiteralValues.columnRowMemberMissing(access, types);
+            boolean missing = BslLiteralValues.columnRowMemberMissing(access, types,
+                args[1] instanceof Environments environments ? environments : null);
             Global.tempLog("bsl-column-member-validation", "legacy row warning resource=" + access.eResource().getURI() //$NON-NLS-1$ //$NON-NLS-2$
                 + " member=" + access.getName() + " source=" + access.getSource().eClass().getName() //$NON-NLS-1$ //$NON-NLS-2$
                 + " issued=" + missing + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$ //$NON-NLS-2$
@@ -951,7 +968,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         {
             java.util.List<?> types = unknownMemberReceiverTypes(access, context);
             if (types.stream().anyMatch(candidate -> candidate instanceof TypeItem type
-                && isExternalObjectType(McoreUtil.getTypeName(type))))
+                && hasRuntimeDependentMembers(McoreUtil.getTypeName(type))))
                 return null;
             // Пустой индекс экспортных методов — ещё не «метода нет». Вердикт после подготовки модуля.
             if (UnreadyCommonModule.hold(access, types))
@@ -963,7 +980,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 if (receiverTypes.stream().anyMatch(BslLiteralValues::isColumnRow))
                 {
                     if (receiverTypes.size() != types.size()
-                        || !BslLiteralValues.columnRowMemberMissing(property, receiverTypes))
+                        || !BslLiteralValues.columnRowMemberMissing(property, receiverTypes,
+                            context instanceof Environments environments ? environments : null))
                         return null;
                 }
                 if (receiverTypes.stream().anyMatch(type -> "FormDataCollectionItem".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
@@ -1047,9 +1065,10 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             + message.substring(stockPrefix.length());
     }
 
-    private static boolean isExternalObjectType(String name)
+    private static boolean hasRuntimeDependentMembers(String name)
     {
-        return "AddInObject".equals(name) || "ExternalDataProcessor".equals(name) || "ExternalReport".equals(name)
+        return "CommonModule".equals(name) || "AddInObject".equals(name) || "ExternalDataProcessor".equals(name)
+            || "ExternalReport".equals(name)
             || "ExternalDataProcessorObject".equals(name) || "ExternalReportObject".equals(name)
             || name != null && (name.startsWith("ExternalDataProcessorObject.") || name.startsWith("ExternalReportObject."));
     }
@@ -1057,6 +1076,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
     private static boolean isClosedPropertyOwner(TypeItem type)
     {
         return BslQueryResultTypes.hasCompleteQueryParameters(type)
+            || StandardAttributeCollections.isComplete(type)
             || METADATA_MANAGERS.contains(java.util.Objects.toString(McoreUtil.getTypeName(type), ""))
             || type instanceof PropertyType property && isMetadataCollection(property.getName())
                 && !property.getPropertyName().isEmpty();
@@ -1065,6 +1085,133 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
     private static boolean isMetadataCollection(String name)
     {
         return "MetadataObjectCollection".equals(name) || "MetadataObjectPropertyValueCollection".equals(name);
+    }
+
+    /** Стандартные реквизиты общего ОбъектМетаданных — объединение шаблонов платформы. */
+    private static final class StandardAttributeCollections
+    {
+        private static final String COLLECTION = "StandardAttributeDescriptions"; //$NON-NLS-1$
+        // Только типы платформы из отдельного ResourceSet, без ссылок на модули и проекты.
+        private static final Map<Version, Type> COMPLETE = new ConcurrentHashMap<>();
+
+        static List<TypeItem> expand(List<TypeItem> types, DynamicFeatureAccess access)
+        {
+            if (!isAccess(access) || access.getSource() == null
+                || !(access.eResource() instanceof XtextResource resource)
+                || resource.getResourceServiceProvider() == null)
+                return types;
+
+            try
+            {
+                Environmental scope = EcoreUtil2.getContainerOfType(access, Environmental.class);
+                TypesComputer computer = typesComputer(access);
+                List<TypeItem> owners = scope == null || computer == null ? List.of()
+                    : computer.computeTypes(access.getSource(), scope.environments());
+                boolean generic = owners.stream().anyMatch(type -> "MetadataObject".equals(McoreUtil.getTypeName(type)) //$NON-NLS-1$
+                    && !(type instanceof PropertyType property && !property.getPropertyName().isEmpty()));
+                if (!generic)
+                    return types;
+
+                IRuntimeVersionSupport versions = resource.getResourceServiceProvider().get(IRuntimeVersionSupport.class);
+                if (versions == null)
+                    return types;
+                Version version = versions.getRuntimeVersionOrDefault(resource, Version.LATEST);
+                Type complete = COMPLETE.get(version);
+                if (complete == null)
+                {
+                    complete = load(version);
+                    if (complete == null)
+                        return types;
+                    Type previous = COMPLETE.putIfAbsent(version, complete);
+                    if (previous != null)
+                        complete = previous;
+                }
+                List<TypeItem> result = new ArrayList<>(types);
+                result.removeIf(type -> COLLECTION.equals(McoreUtil.getTypeName(type)));
+                result.add(complete);
+                return result;
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                return types;
+            }
+        }
+
+        private static Type load(Version version)
+        {
+            IEObjectProvider provider = IEObjectProvider.Registry.INSTANCE.get(McorePackage.Literals.TYPE_ITEM, version);
+            URI baseUri = provider == null ? null : provider.getUri(COLLECTION);
+            if (baseUri == null)
+                return null;
+            Set<URI> resources = new LinkedHashSet<>();
+            provider.collectResources(resources);
+            List<URI> templates = resources.stream().filter(uri -> uri.lastSegment() != null
+                && uri.lastSegment().endsWith("$" + COLLECTION + ".type")) //$NON-NLS-1$ //$NON-NLS-2$
+                .sorted(Comparator.comparing(URI::toString)).toList();
+            if (templates.isEmpty())
+                return null;
+
+            ResourceSet platform = new ResourceSetImpl();
+            Type base = (Type)platform.getEObject(baseUri, true);
+            Map<Pair<String, String>, Property> properties = new LinkedHashMap<>();
+            for (URI uri : templates)
+            {
+                if (!(platform.getResource(uri, true).getContents().get(0) instanceof Type template)
+                    || template.getParentType() != base || template.getContextDef() == null)
+                    return null;
+                for (Property property : template.getContextDef().getProperties())
+                    // У планов счетов и журналов документов разные русские имена для Type.
+                    properties.putIfAbsent(Tuples.create(property.getName(), property.getNameRu()), property);
+            }
+            Type complete = EcoreUtil.copy(base);
+            complete.setParentType(base);
+            var context = McoreFactory.eINSTANCE.createContextDefWithRefItem();
+            context.setEnvironments(base.getContextDef().getEnvironments());
+            context.getRefMethods().addAll(base.getContextDef().allMethods());
+            context.getRefProperties().addAll(base.getContextDef().allProperties());
+            context.getRefProperties().addAll(properties.values());
+            complete.setContextDef(context);
+            return complete;
+        }
+
+        static boolean isComplete(TypeItem type)
+        {
+            return type != null && COLLECTION.equals(McoreUtil.getTypeName(type)) && COMPLETE.containsValue(type);
+        }
+
+        private static boolean isAccess(DynamicFeatureAccess access)
+        {
+            String name = access.getName();
+            return ("StandardAttributes".equalsIgnoreCase(name) || "СтандартныеРеквизиты".equalsIgnoreCase(name)) //$NON-NLS-1$ //$NON-NLS-2$
+                && !isMethodAccess(access);
+        }
+
+        /** Статическая проверка может остановиться на вызове, стоящем перед коллекцией. */
+        static DynamicFeatureAccess missingInChain(DynamicFeatureAccess access, Environments environments,
+            TypesComputer computer)
+        {
+            if (computer == null)
+                return null;
+            for (DynamicFeatureAccess part = access; part != null; part = precedingMember(part))
+            {
+                if (!(part.getSource() instanceof DynamicFeatureAccess collection) || !isAccess(collection)
+                    || isMethodAccess(part) || part.getName() == null || part.getName().isEmpty())
+                    continue;
+                List<TypeItem> owners = computer.computeTypes(collection, environments);
+                boolean complete = owners.stream().anyMatch(StandardAttributeCollections::isComplete)
+                    && owners.stream().allMatch(item -> item instanceof Type type
+                        && !type.eIsProxy() && type.getContextDef() != null
+                        && !hasIncompletePropertyComposition(type, collection));
+                String name = part.getName();
+                boolean found = complete && owners.stream().map(Type.class::cast)
+                    .flatMap(type -> type.getContextDef().allProperties().stream())
+                    .anyMatch(property -> name.equalsIgnoreCase(property.getName())
+                        || name.equalsIgnoreCase(property.getNameRu()));
+                if (complete && !found)
+                    return part;
+            }
+            return null;
+        }
     }
 
     /**
@@ -1115,7 +1262,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
     {
         if ("Structure".equals(name) || "FixedStructure".equals(name) || "FormAllItems".equals(name) //$NON-NLS-1$
             || "FormItems".equals(name) || "FormDataCollectionItem".equals(name) //$NON-NLS-1$ //$NON-NLS-2$
-            || isExternalObjectType(name) || PlatformTemplateTypes.isTemplateName(name))
+            || hasRuntimeDependentMembers(name) || PlatformTemplateTypes.isTemplateName(name))
             return true;
         if (isMetadataCollection(name) || METADATA_MANAGERS.contains(name)
             || context == null || !(context.eResource() instanceof XtextResource resource))
@@ -1565,16 +1712,17 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 if (closed)
                     return name + ".comfort-columns-closed"; //$NON-NLS-1$
             }
-            // Состав методов и свойств внешней компоненты, обработки или отчёта зависит от конкретного объекта.
+            // Состав членов анонимного общего модуля и внешнего объекта зависит от фактического получателя.
             if ("Structure".equals(name) && typeNames instanceof java.util.Collection<?> names) //$NON-NLS-1$
             {
-                String externalType = names.stream().filter(String.class::isInstance).map(String.class::cast)
-                    .filter(DynamicFeatureAccessComputerHook::isExternalObjectType).findFirst().orElse(null);
-                Global.tempLog("bsl-external-member", "member=" //$NON-NLS-1$ //$NON-NLS-2$
-                    + (access instanceof FeatureAccess feature ? feature.getName() : null)
-                    + " part=" + index + " receiverTypes=" + names + " externalType=" + externalType); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                if (externalType != null)
-                    return externalType;
+                // Общая ветка именованных коллекций пропускает даже коллекцию с подтверждённым составом.
+                if (!method && !names.isEmpty() && names.stream().allMatch(candidate ->
+                    candidate instanceof String type && isColumnCollectionName(type)))
+                    return columnParentClosed(parts, index, false, receiverTypes) ? name : (String)names.iterator().next();
+                String incompleteType = names.stream().filter(String.class::isInstance).map(String.class::cast)
+                    .filter(DynamicFeatureAccessComputerHook::hasRuntimeDependentMembers).findFirst().orElse(null);
+                if (incompleteType != null)
+                    return incompleteType;
             }
             // Член найден, но EDT считает его неизвестным: isUnknownDFAPart принимает любое DerivedProperty без
             // source за заглушку имени, которую поиск создаёт для неизвестного элемента коллекции. Такое же свойство
@@ -1655,24 +1803,20 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         /** Строка или коллекция колонок, доступных как динамические свойства. */
         private static boolean columnCarrier(String name)
         {
-            return "ValueTableColumnCollection".equals(name) || "ValueTreeColumnCollection".equals(name) //$NON-NLS-1$ //$NON-NLS-2$
-                || BslLiteralValues.isColumnRowName(name);
+            return isColumnCollectionName(name) || BslLiteralValues.isColumnRowName(name);
         }
 
         /** Предупреждение допустимо только при полном составе колонок получателя. */
         private static boolean columnParentClosed(Object parts, Object index, boolean row, Object receiverTypes)
         {
             if (!(parts instanceof java.util.List<?> list) || !(index instanceof Integer position)
-                || position < 0 || position >= list.size()
-                || !(list.get(position) instanceof com._1c.g5.v8.dt.bsl.model.Expression parent))
-                return false;
-            if (!row)
-                return BslLiteralValues.columnSetComplete(parent);
-            if (position == 0 || !(list.get(position - 1) instanceof DynamicFeatureAccess property)
-                || !(receiverTypes instanceof List<?> candidates))
+                || position < 1 || position >= list.size()
+                || !(list.get(position - 1) instanceof DynamicFeatureAccess property)
+                || !(receiverTypes instanceof List<?> candidates) || candidates.isEmpty())
                 return false;
             List<TypeItem> types = candidates.stream().filter(TypeItem.class::isInstance).map(TypeItem.class::cast).toList();
-            return types.size() == candidates.size() && BslLiteralValues.columnRowMemberMissing(property, types);
+            return types.size() == candidates.size() && (row ? BslLiteralValues.columnRowMemberMissing(property, types, null)
+                : BslLiteralValues.columnCollectionMemberMissing(property, types));
         }
 
         /**

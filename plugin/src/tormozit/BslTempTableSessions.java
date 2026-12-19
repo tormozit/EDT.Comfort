@@ -109,6 +109,12 @@ public final class BslTempTableSessions
     private static final Set<String> MANAGER = Set.of("менеджервременныхтаблиц", "temptablesmanager"); //$NON-NLS-1$ //$NON-NLS-2$
     private static final Set<String> EXECUTE = Set.of("выполнить", "execute", "выполнитьпакет", "executebatch", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
         "выполнитьпакетспромежуточнымиданными", "executebatchwithintermediatedata"); //$NON-NLS-1$ //$NON-NLS-2$
+
+    static boolean isQueryExecution(String name)
+    {
+        return EXECUTE.contains(lower(name));
+    }
+
     private static final Set<String> SET_PARAMETER = Set.of("установитьпараметр", "setparameter"); //$NON-NLS-1$ //$NON-NLS-2$
     private static final Set<String> PARAMETERS = Set.of("параметры", "parameters"); //$NON-NLS-1$ //$NON-NLS-2$
     private static final Set<String> INSERT = Set.of("вставить", "insert"); //$NON-NLS-1$ //$NON-NLS-2$
@@ -1018,7 +1024,7 @@ public final class BslTempTableSessions
             int execute = -1;
             for (Invocation invocation : EcoreUtil2.getAllContentsOfType(method, Invocation.class))
                 if (invocation.getMethodAccess() instanceof DynamicFeatureAccess access
-                    && EXECUTE.contains(lower(access.getName())) && query.equals(key(access.getSource()))
+                    && isQueryExecution(access.getName()) && query.equals(key(access.getSource()))
                     && start(invocation) > at && (execute < 0 || start(invocation) < execute))
                     execute = start(invocation);
             return new QueryUse(method, query, execute >= 0 ? execute : at);

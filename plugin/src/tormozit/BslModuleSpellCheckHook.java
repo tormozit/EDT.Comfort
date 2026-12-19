@@ -2357,11 +2357,17 @@ public final class BslModuleSpellCheckHook implements IStartup
     private static void refreshAnnotationHover(ISourceViewer viewer, Annotation annotation,
         Position position, ICompletionProposal[] proposals)
     {
+        refreshAnnotationHover(viewer, annotation, position, proposals, null);
+    }
+
+    private static void refreshAnnotationHover(ISourceViewer viewer, Annotation annotation,
+        Position position, ICompletionProposal[] proposals, Object preparedInput)
+    {
         if (viewer == null || annotation == null || position == null || proposals == null)
             return;
         try
         {
-            HoverControlRef hover = findVisibleHoverControlRef(viewer);
+            HoverControlRef hover = findHoverControlRef(viewer, true, preparedInput);
             if (hover == null || !(hover.control instanceof IInformationControlExtension2 ext2))
             {
                 return;
@@ -2393,7 +2399,9 @@ public final class BslModuleSpellCheckHook implements IStartup
             }
             boolean patched = patchManagerInformation(hover.manager, info);
             String sig = System.identityHashCode(hover.control) + ":" + proposalSignature(proposals); //$NON-NLS-1$
-            if (sig.equals(lastHoverProposalSig))
+            // Один и тот же контрол EDT заново рисует исходный список при каждом открытии.
+            // Фоновый расчёт выполняется один раз для текущего входа, даже если подписи ссылок совпали.
+            if (preparedInput == null && sig.equals(lastHoverProposalSig))
             {
                 return;
             }
@@ -2405,7 +2413,7 @@ public final class BslModuleSpellCheckHook implements IStartup
                 ICompletionProposal[] props = proposals;
                 Display display = Display.getCurrent();
                 if (display != null)
-                    display.asyncExec(() -> refreshAnnotationHover(v, ann, pos, props));
+                    display.asyncExec(() -> refreshAnnotationHover(v, ann, pos, props, preparedInput));
                 return;
             }
             lastHoverProposalSig = sig;
@@ -5178,11 +5186,11 @@ public final class BslModuleSpellCheckHook implements IStartup
                 if (viewer.getDocument() != document || document.getModificationStamp() != stamp
                     || annotation.isMarkedDeleted() || Global.getField(info, "annotation") != annotation) //$NON-NLS-1$
                     return;
-                Global.setFieldForce(info, "proposals", ready); //$NON-NLS-1$
+                boolean stored = Global.setFieldForce(info, "proposals", ready); //$NON-NLS-1$
                 var model = viewer.getAnnotationModel();
                 Position position = model == null ? null : model.getPosition(annotation);
-                if (position != null && !position.isDeleted)
-                    refreshAnnotationHover(viewer, annotation, position, ready);
+                if (stored && position != null && !position.isDeleted)
+                    refreshAnnotationHover(viewer, annotation, position, ready, info);
             });
         }).schedule();
     }
@@ -5326,6 +5334,11 @@ public final class BslModuleSpellCheckHook implements IStartup
      */
     private static HoverControlRef findHoverControlRef(ISourceViewer viewer, boolean requireVisible)
     {
+        return findHoverControlRef(viewer, requireVisible, null);
+    }
+
+    private static HoverControlRef findHoverControlRef(ISourceViewer viewer, boolean requireVisible, Object input)
+    {
         if (viewer == null)
             return null;
         Object[] managers = {
@@ -5341,7 +5354,8 @@ public final class BslModuleSpellCheckHook implements IStartup
             if (replacer == null)
                 continue;
             Object sticky = Global.getField(replacer, "fInformationControl"); //$NON-NLS-1$
-            if (isUsableInfoControl(sticky, requireVisible))
+            if (isUsableInfoControl(sticky, requireVisible)
+                && (input == null || Global.getField(sticky, "fInput") == input)) //$NON-NLS-1$
             {
                 rememberHoverControlBounds(sticky);
                 return new HoverControlRef(sticky, manager);
@@ -5353,7 +5367,8 @@ public final class BslModuleSpellCheckHook implements IStartup
             if (manager == null)
                 continue;
             Object control = Global.getField(manager, "fInformationControl"); //$NON-NLS-1$
-            if (isUsableInfoControl(control, requireVisible))
+            if (isUsableInfoControl(control, requireVisible)
+                && (input == null || Global.getField(control, "fInput") == input)) //$NON-NLS-1$
             {
                 rememberHoverControlBounds(control);
                 return new HoverControlRef(control, manager);

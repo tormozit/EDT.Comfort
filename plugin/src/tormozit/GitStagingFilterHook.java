@@ -2070,6 +2070,7 @@ public final class GitStagingFilterHook implements IStartup
         @Override
         public void dispose()
         {
+            super.dispose();
             markerGeneration++;
             if (edtMarkers != null)
                 edtMarkers.removeListener(edtMarkerListener);

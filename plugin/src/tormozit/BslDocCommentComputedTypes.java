@@ -176,7 +176,11 @@ public final class BslDocCommentComputedTypes
     private static final String TARGET_CREATOR =
         "com._1c.g5.v8.dt.bsl.typesystem.util.CreatorTreeState"; //$NON-NLS-1$
     private static final String REPLACE_METHOD = "isReplaceTypesByDocumentationComment"; //$NON-NLS-1$
-    private static final String AFTER_REPLACE_DESC = "(ZLjava/lang/Object;)Z"; //$NON-NLS-1$
+    private static final String REPLACE_DESC = "(Lorg/eclipse/emf/ecore/EObject;Ljava/util/Collection;)Z"; //$NON-NLS-1$
+    private static final String TYPE_SYSTEM_MODE_DESC =
+        "Lcom/_1c/g5/v8/dt/bsl/model/typesytem/TypeSystemMode;"; //$NON-NLS-1$
+    private static final String AFTER_REPLACE_DESC =
+        "(ZLjava/lang/Object;Ljava/util/Collection;" + TYPE_SYSTEM_MODE_DESC + ")Z"; //$NON-NLS-1$ //$NON-NLS-2$
     /** Разбор бокового комментария: {@code parseTemplateComment(List, boolean)}. */
     private static final String SIDE_PARSE_DESC =
         "(Ljava/util/List;Z)L" + COMMENT_INTERNAL + ";"; //$NON-NLS-1$ //$NON-NLS-2$
@@ -874,7 +878,10 @@ public final class BslDocCommentComputedTypes
                 return comment;
             // Для простого JSON-конструктора достаточно его AST, даже если EDT ещё не заполнила кэш возврата.
             List<?> computed = docReturnTypesFor(methodObject);
-            if ((computed == null || computed.isEmpty()) && mark == MARK_FORCE)
+            boolean noDeclaredReturn = comment instanceof BslDocumentationComment documentation
+                && documentation.getReturnSection() == null;
+            // Ссылка на функцию без секции возврата может встретиться до записи её типа в кэш.
+            if ((computed == null || computed.isEmpty()) && (noDeclaredReturn || mark == MARK_FORCE))
                 computed = readyNormalReturnTypes(methodObject);
             if ((computed == null || computed.isEmpty()) && methodObject instanceof Method bslMethod)
                 computed = BslInvocationTypeRules.jsonReaderReturnTypes(bslMethod);
@@ -1192,14 +1199,25 @@ public final class BslDocCommentComputedTypes
      * @param context объект, к которому относится боковой комментарий
      * @return ответ EDT либо {@code false}, если затребовано объединение
      */
-    public static boolean afterIsReplaceTypes(boolean replace, Object context)
+    public static boolean afterIsReplaceTypes(boolean replace, Object context, Collection<?> documented,
+        TypeSystemMode mode)
     {
         try
         {
             Integer mark = sideCommentMark.get();
-            return context instanceof EObject
+            boolean result = context instanceof EObject
                 ? shouldReplaceSideComment(replace, mark == null ? MARK_NONE : mark.intValue())
                 : replace;
+            if (mode == TypeSystemMode.NORMAL && context instanceof StaticFeatureAccess left
+                && left.eContainer() instanceof SimpleStatement assignment
+                && assignment.getLeft() == left)
+            {
+                if (result && documented != null && !documented.isEmpty())
+                    REPLACED_ASSIGNMENTS.add(assignment);
+                else
+                    REPLACED_ASSIGNMENTS.remove(assignment);
+            }
+            return result;
         }
         catch (Throwable ignored)
         {
@@ -1210,6 +1228,36 @@ public final class BslDocCommentComputedTypes
     private static boolean shouldReplaceSideComment(boolean replace, int mark)
     {
         return mark == MARK_BAN || (replace && mark != MARK_FORCE);
+    }
+
+    /** Решение NORMAL для конкретного оператора. Ключи исчезают вместе с AST. */
+    private static final java.util.Set<SimpleStatement> REPLACED_ASSIGNMENTS =
+        java.util.Collections.synchronizedSet(java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>()));
+
+    /** Читает готовые состояния NORMAL в точке использования переменной. */
+    static List<TypeItem> replacedAssignmentTypes(Expression value, Variable variable, int offset,
+        Environments environments)
+    {
+        if (!(value.eContainer() instanceof SimpleStatement assignment) || !REPLACED_ASSIGNMENTS.contains(assignment))
+            return List.of();
+        var collector = variable.getTypeStateProvider();
+        var provider = collector == null ? null : collector.get(TypeSystemMode.NORMAL);
+        var states = provider == null ? null : provider.getNearestByOffset(environments, offset);
+        List<TypeItem> result = new ArrayList<>();
+        if (states != null)
+            for (VariableTypeState state : states)
+            {
+                if (state instanceof VariableTreeTypeStateWithSubStates withSubStates)
+                {
+                    for (VariableTreeTypeState subState : withSubStates.getSubStates(environments))
+                        for (TypeItem item : subState.getTypes())
+                            result.add(item);
+                }
+                else
+                    for (TypeItem item : state.getTypes())
+                        result.add(item);
+            }
+        return result;
     }
 
     /**
@@ -1324,7 +1372,8 @@ public final class BslDocCommentComputedTypes
                     if (computed instanceof Collection<?> types && !types.isEmpty())
                     {
                         commentTypes = types;
-                        replace = afterIsReplaceTypes(isReplaceTypesByDocumentationComment(resolveProject(ret)), ret);
+                        replace = afterIsReplaceTypes(isReplaceTypesByDocumentationComment(resolveProject(ret)), ret,
+                            commentTypes, null);
                     }
                 }
                 finally
@@ -1424,7 +1473,7 @@ public final class BslDocCommentComputedTypes
                             Integer mark = sideCommentMark.get();
                             if (hasType || mark != null && mark.intValue() == MARK_BAN)
                                 return afterIsReplaceTypes(
-                                    isReplaceTypesByDocumentationComment(resolveProject(only)), only);
+                                    isReplaceTypesByDocumentationComment(resolveProject(only)), only, null, null);
                         }
                         finally
                         {
@@ -4264,9 +4313,9 @@ public final class BslDocCommentComputedTypes
                             super.visitInsn(opcode);
                         }
                     };
-                if (mv == null || !REPLACE_METHOD.equals(name) || !descriptor.endsWith(")Z")) //$NON-NLS-1$
+                if (mv == null || (access & Opcodes.ACC_STATIC) != 0
+                    || !REPLACE_METHOD.equals(name) || !REPLACE_DESC.equals(descriptor))
                     return mv;
-                final int contextSlot = (access & Opcodes.ACC_STATIC) != 0 ? 0 : 1;
                 return new MethodVisitor(Opcodes.ASM9, mv)
                 {
                     @Override
@@ -4274,7 +4323,10 @@ public final class BslDocCommentComputedTypes
                     {
                         if (opcode == Opcodes.IRETURN)
                         {
-                            visitVarInsn(Opcodes.ALOAD, contextSlot);
+                            visitVarInsn(Opcodes.ALOAD, 1);
+                            visitVarInsn(Opcodes.ALOAD, 2);
+                            visitVarInsn(Opcodes.ALOAD, 0);
+                            visitFieldInsn(Opcodes.GETFIELD, creator, "mode", TYPE_SYSTEM_MODE_DESC); //$NON-NLS-1$
                             visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL,
                                 "afterIsReplaceTypes", AFTER_REPLACE_DESC, false); //$NON-NLS-1$
                             touched.set(true);

@@ -85,6 +85,7 @@
     <computers computer="tormozit.BslInvocationTypeRules" name="UnloadColumns" nameRu="ВыгрузитьКолонки"/>
     <computers computer="tormozit.BslInvocationTypeRules" name="Unload" nameRu="Выгрузить"/>
     <computers computer="tormozit.BslInvocationTypeRules" name="UnloadColumn" nameRu="ВыгрузитьКолонку"/>
+    <computers computer="tormozit.BslInvocationTypeRules" name="Output" nameRu="Вывести"/>
     <computers computer="tormozit.BslInvocationTypeRules" name="FormDataToValue" nameRu="ДанныеФормыВЗначение"/>
     <computers computer="tormozit.BslInvocationTypeRules" name="ReadJSON" nameRu="ПрочитатьJSON"/>
     <computers computer="tormozit.BslInvocationTypeRules" name="GetFromTempStorage" nameRu="ПолучитьИзВременногоХранилища"/>

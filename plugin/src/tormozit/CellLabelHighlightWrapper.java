@@ -114,6 +114,7 @@ final class CellLabelHighlightWrapper extends StyledCellLabelProvider
     @Override
     public void dispose()
     {
+        super.dispose();
         base.dispose();
     }
 }

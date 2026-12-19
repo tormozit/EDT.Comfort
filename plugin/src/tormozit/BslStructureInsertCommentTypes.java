@@ -2150,6 +2150,15 @@ public final class BslStructureInsertCommentTypes
             ? collection.getCollectionElementTypes().allTypes() : List.of();
     }
 
+    private static final Map<Object, String> COLLECTION_REFERENCE_HTML =
+        java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    /** HTML, который Комфорт сформировал для этого объекта ссылки. */
+    static String collectionReferenceHtml(Object reference)
+    {
+        return COLLECTION_REFERENCE_HTML.get(reference);
+    }
+
     /** Штатная ссылка показывает только имя коллекции. */
     private static Object collectionTypeReference(Type collection, Object reference, Object provider,
         Resource resource, boolean russian, Object version) throws Exception
@@ -2177,7 +2186,12 @@ public final class BslStructureInsertCommentTypes
             "com._1c.g5.v8.dt.internal.bsl.ui.documentation.page.PlatformReference", //$NON-NLS-1$
             true, reference.getClass().getClassLoader());
         // PageUtil оставляет HTML без внешней ссылки при href=null: ссылки массива и элементов независимы.
-        return referenceClass.getConstructor(String.class, String.class, String.class).newInstance(null, html, null);
+        Object result = referenceClass.getConstructor(String.class, String.class, String.class)
+            .newInstance(null, html, null);
+        COLLECTION_REFERENCE_HTML.put(result, html);
+        Global.tempLog("bsl-collection-type-hint", "created reference=" + System.identityHashCode(result) //$NON-NLS-1$ //$NON-NLS-2$
+            + " elements=" + elements.size()); //$NON-NLS-1$
+        return result;
     }
 
     static String typeReferenceHtml(Object reference) throws Exception
@@ -3153,6 +3167,7 @@ public final class BslStructureInsertCommentTypes
                         if (earlier.contains(property) || !seen.add(property)
                             || !(property.getTypeContainer() instanceof TypeContainerRef ref))
                             continue;
+                        traceColumnTypeWrite("state", context, null, property, ref); //$NON-NLS-1$
                         addMissing(ref.getTypes(), types);
                     }
                     if (!(state.getTypes() instanceof Collection<?> live))
@@ -3442,7 +3457,21 @@ public final class BslStructureInsertCommentTypes
     {
         for (Property property : columnsOf(List.of(item), key, context))
             if (property.getTypeContainer() instanceof TypeContainerRef ref)
+            {
+                traceColumnTypeWrite("copy", context, item, property, ref); //$NON-NLS-1$
                 addMissing(ref.getTypes(), types);
+            }
+    }
+
+    private static void traceColumnTypeWrite(String phase, EObject context, TypeItem copy, Property property,
+        TypeContainerRef types)
+    {
+        Global.tempLog("bsl-column-type-origin", "write phase=" + phase //$NON-NLS-1$ //$NON-NLS-2$
+            + " module=" + (context.eResource() == null ? null : context.eResource().getURI()) //$NON-NLS-1$
+            + " context=" + EcoreUtil.getURI(context) + " copy=" + BslLiteralValues.columnModelIdentity(copy) //$NON-NLS-1$ //$NON-NLS-2$
+            + " property=" + BslLiteralValues.columnModelIdentity(property) //$NON-NLS-1$
+            + " types=" + BslLiteralValues.columnModelIdentity(types) //$NON-NLS-1$
+            + " owned=" + (copy == null ? null : EcoreUtil.isAncestor(copy, property))); //$NON-NLS-1$
     }
 
     private static List<Property> columnsOf(List<TypeItem> types, String key, EObject context)
@@ -6255,6 +6284,19 @@ public final class BslStructureInsertCommentTypes
                 for (Assignment candidate : plan.assignments.getOrDefault(variable, List.of()))
                     if (candidate.end <= offset && (assignment == null || candidate.end > assignment.end))
                         assignment = candidate;
+                if (assignment != null)
+                {
+                    List<TypeItem> replaced = BslDocCommentComputedTypes.replacedAssignmentTypes(
+                        assignment.value, variable, offset, environments);
+                    if (!replaced.isEmpty())
+                    {
+                        List<TypeItem> basis = annotatedProperties(replaced, variable, offset, assignment.end,
+                            environments, plan);
+                        List<TypeItem> result = List.copyOf(localVariableTypes(basis, variable, offset, environments));
+                        variables.put(key, result);
+                        return result;
+                    }
+                }
                 if (moduleVariable)
                 {
                     List<TypeItem> nativeBasis = variableNative(variable, offset, environments, provided);
@@ -6485,6 +6527,10 @@ public final class BslStructureInsertCommentTypes
             List<TypeItem> planned = BslQueryResultTypes.typesOf(call);
             if (!planned.isEmpty())
                 return planned;
+            List<TypeItem> compositionOutput = BslInvocationTypeRules.compositionOutputTypes(call,
+                argument -> expression(argument, environments, null));
+            if (!compositionOutput.isEmpty())
+                return compositionOutput;
             List<FeatureEntry> entries = List.of();
             if (call.getMethodAccess() instanceof StaticFeatureAccess access)
                 entries = access.getFeatureEntries();
