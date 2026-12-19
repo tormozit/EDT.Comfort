@@ -137,7 +137,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             Global.tempLog(VALUE_TYPE_LOG, "end ms=" + (System.nanoTime() - started) / 1_000_000L //$NON-NLS-1$
                 + " resolves=" + session.resolveLoads + " cacheHits=" + session.resolveCacheHits //$NON-NLS-1$ //$NON-NLS-2$
                 + " resolveMs=" + session.resolveNanos / 1_000_000L //$NON-NLS-1$
-                + " module=" + moduleUri + " thread=" + thread); //$NON-NLS-1$ //$NON-NLS-2$
+                + " module=" + moduleUri + " thread=" + thread + " preparedHits=" + session.preparedHits); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             BslQueryResultTypes.endOpenModuleCalculation(queryScopeOwner);
         }
     }
@@ -151,6 +151,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
         private final DynamicFeatureAccessComputer dynamic;
         private final IBslPreferences preferences;
         private final ResultAcceptor acceptor;
+        private final boolean projectValidation;
         private final Set<IssueKey> reported = new HashSet<>();
         private final Map<EObject, Environments> typeIssues = new IdentityHashMap<>();
         /**
@@ -162,6 +163,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
         /** Исходные BSL-методы экспортных методов модулей по URI: разрешение грузит модуль вызываемого метода. */
         private final Map<URI, com._1c.g5.v8.dt.bsl.model.Method> sourceMethods = new HashMap<>();
         private int resolveCacheHits;
+        private int preparedHits;
         private int resolveLoads;
         private long resolveNanos;
 
@@ -173,6 +175,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             dynamic = services.get(DynamicFeatureAccessComputer.class);
             preferences = services.get(IBslPreferences.class);
             this.acceptor = acceptor;
+            projectValidation = BslLiteralValues.isProjectValidation(resource);
         }
 
         void check(Module module, IProgressMonitor monitor)
@@ -297,7 +300,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
         /**
          * Исходный BSL-метод экспортного метода модуля: {@code BslContextDefMethod} не хранит типы
          * параметров, а его {@code sourceUri} указывает на метод в модуле, где есть документирующий
-         * комментарий. Разрешение грузит модуль, поэтому запоминается на одну проверку.
+         * комментарий. Проверка проекта может прочитать метод из уже подготовленной модели.
          */
         private com._1c.g5.v8.dt.bsl.model.Method sourceMethod(BslContextDefMethod exported, EObject context)
         {
@@ -313,20 +316,41 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 return sourceMethods.get(uri);
             }
             com._1c.g5.v8.dt.bsl.model.Method method = null;
-            EObject proxy = EcoreFactory.eINSTANCE.createEObject();
-            ((InternalEObject)proxy).eSetProxyURI(uri);
             ResourceSet set = contextResource == null ? null : contextResource.getResourceSet();
-            boolean loaded = set != null && set.getResource(uri, false) != null;
+            boolean loaded = set != null && set.getResource(uri.trimFragment(), false) != null;
             String thread = Thread.currentThread().getName();
             Global.tempLog(VALUE_TYPE_LOG, "resolve begin uri=" + uri + " loaded=" + loaded //$NON-NLS-1$ //$NON-NLS-2$
                 + " from=" + (contextResource == null ? "" : contextResource.getURI()) //$NON-NLS-1$ //$NON-NLS-2$
                 + " thread=" + thread); //$NON-NLS-1$
             long started = System.nanoTime();
+            boolean prepared = false;
             try
             {
-                if (EcoreUtil.resolve(proxy, context) instanceof com._1c.g5.v8.dt.bsl.model.Method resolved
-                    && !resolved.eIsProxy())
-                    method = resolved;
+                if (projectValidation && !loaded && contextResource != null)
+                {
+                    try
+                    {
+                        method = BslMethodParameterTypes.peekPreparedSourceMethod(uri, contextResource.getURI(),
+                            exported.getName());
+                    }
+                    catch (RuntimeException error)
+                    {
+                        Global.tempLog(VALUE_TYPE_LOG, "prepared lookup failed uri=" + uri + " " + error); //$NON-NLS-1$ //$NON-NLS-2$
+                    }
+                }
+                if (method != null)
+                {
+                    prepared = true;
+                    preparedHits++;
+                }
+                else
+                {
+                    EObject proxy = EcoreFactory.eINSTANCE.createEObject();
+                    ((InternalEObject)proxy).eSetProxyURI(uri);
+                    if (EcoreUtil.resolve(proxy, context) instanceof com._1c.g5.v8.dt.bsl.model.Method resolved
+                        && !resolved.eIsProxy())
+                        method = resolved;
+                }
             }
             catch (RuntimeException error)
             {
@@ -339,7 +363,8 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 resolveLoads++;
                 resolveNanos += nanos;
                 Global.tempLog(VALUE_TYPE_LOG, "resolve end ms=" + nanos / 1_000_000L //$NON-NLS-1$
-                    + " uri=" + uri + " resolved=" + (method != null) + " thread=" + thread); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    + " uri=" + uri + " resolved=" + (method != null) + " thread=" + thread //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    + " prepared=" + prepared); //$NON-NLS-1$
             }
             sourceMethods.put(uri, method);
             return method;

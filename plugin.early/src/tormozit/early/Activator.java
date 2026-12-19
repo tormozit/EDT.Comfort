@@ -6,6 +6,8 @@ import java.net.HttpURLConnection;
 import java.net.URLConnection;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -24,8 +26,10 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
+import org.eclipse.emf.ecore.EObject;
 import org.eclipse.osgi.framework.log.FrameworkLog;
 import org.eclipse.osgi.framework.log.FrameworkLogEntry;
+import org.eclipse.xtext.validation.FeatureBasedDiagnostic;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.ClassWriter;
@@ -67,6 +71,7 @@ public final class Activator
     public void start(BundleContext context)
     {
         WeavingFailures.install();
+        context.registerService(WeavingHook.class, new XdtoValidationDiagnostics(), null);
         LocalModelNetworkGuard.install(context);
         PlatformModelUriWeaving.install(context);
         PlatformDocWeaving.install(context);
@@ -2104,6 +2109,144 @@ public final class Activator
             {
                 WeavingFailures.failed(woven, getClass(), error);
                 System.getProperties().put(PREFIX + "patch." + target, false);
+            }
+        }
+    }
+
+    /** Точка входа из штатной проверки XDTO перед записью её маркеров. */
+    public static void logXdtoValidation(List<?> diagnostics, String project, Object packageObject)
+    {
+        XdtoValidationLog.write(diagnostics, project, packageObject);
+    }
+
+    /** Временная сводка об отсутствующих базовых типах по уже вычисленным диагностикам пакета. */
+    private static final class XdtoValidationDiagnostics implements WeavingHook
+    {
+        private static final String TARGET =
+            "com._1c.g5.v8.dt.internal.xdto.bm.derived.XdtoValidationChecker";
+        private static final String COMPUTE = "(Lcom/_1c/g5/v8/bm/core/IBmObject;"
+            + "Lcom/_1c/g5/v8/derived/context/IPartBasedObjectContext;Lorg/eclipse/core/runtime/IProgressMonitor;)V";
+        private static final String CHAIN = "com/_1c/g5/v8/dt/validation/BmDiagnosticChain";
+
+        @Override public void weave(WovenClass woven)
+        {
+            if (woven.getState() != WovenClass.TRANSFORMING || !TARGET.equals(woven.getClassName()))
+                return;
+            try
+            {
+                var reader = new ClassReader(woven.getBytes());
+                var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                int[] sites = {0};
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override public MethodVisitor visitMethod(int access, String name, String descriptor,
+                        String signature, String[] exceptions)
+                    {
+                        var delegate = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        if (!"compute".equals(name) || !COMPUTE.equals(descriptor))
+                            return delegate;
+                        return new MethodVisitor(Opcodes.ASM9, delegate)
+                        {
+                            @Override public void visitMethodInsn(int opcode, String owner, String method,
+                                String desc, boolean isInterface)
+                            {
+                                if (opcode == Opcodes.INVOKEVIRTUAL && CHAIN.equals(owner)
+                                    && "commit".equals(method) && "()V".equals(desc))
+                                {
+                                    // Слот 4 содержит проект из IResourceLookup; цепочка уже на стеке для commit().
+                                    mv.visitInsn(Opcodes.DUP);
+                                    mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, CHAIN,
+                                        "getDiagnostics", "()Ljava/util/List;", false);
+                                    mv.visitVarInsn(Opcodes.ALOAD, 4);
+                                    mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "org/eclipse/core/resources/IProject",
+                                        "getName", "()Ljava/lang/String;", true);
+                                    mv.visitVarInsn(Opcodes.ALOAD, 1);
+                                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, Type.getInternalName(Activator.class),
+                                        "logXdtoValidation", "(Ljava/util/List;Ljava/lang/String;Ljava/lang/Object;)V",
+                                        false);
+                                    sites[0]++;
+                                }
+                                super.visitMethodInsn(opcode, owner, method, desc, isInterface);
+                            }
+                        };
+                    }
+                }, 0);
+                if (sites[0] == 1)
+                {
+                    woven.getDynamicImports().add("tormozit.early");
+                    woven.setBytes(writer.toByteArray());
+                }
+                else
+                    WeavingFailures.unmatched(woven, getClass());
+            }
+            catch (RuntimeException | LinkageError error)
+            {
+                WeavingFailures.failed(woven, getClass(), error);
+            }
+        }
+    }
+
+    /** Загружается при первом вызове валидатора, когда Xtext уже запущен. */
+    private static final class XdtoValidationLog
+    {
+        private static void write(List<?> diagnostics, String project, Object packageObject)
+        {
+            if (diagnostics.isEmpty())
+                return;
+            try
+            {
+                Map<String, Integer> counts = new LinkedHashMap<>();
+                Map<String, Object> examples = new LinkedHashMap<>();
+                Set<Object> missingImports = new LinkedHashSet<>();
+                for (Object diagnostic : diagnostics)
+                {
+                    if (!(diagnostic instanceof FeatureBasedDiagnostic problem))
+                        continue;
+                    String issue = problem.getIssueCode();
+                    if ("base type is missing_or undefined".equals(issue) || "Undefined base type".equals(issue))
+                    {
+                        // Сообщение EDT содержит имя искомого базового типа.
+                        String message = problem.getMessage();
+                        counts.merge(message, 1, Integer::sum);
+                        examples.computeIfAbsent(message, key -> attribute(problem.getSourceEObject(), "name"));
+                    }
+                    else if ("Undefined import package".equals(issue))
+                        missingImports.add(attribute(problem.getSourceEObject(), "namespace"));
+                }
+                if (!counts.isEmpty() && packageObject instanceof EObject xdtoPackage)
+                {
+                    var resource = xdtoPackage.eResource();
+                    append("project=" + project + " package=" + attribute(xdtoPackage, "name")
+                        + " resource=" + (resource == null ? null : resource.getURI())
+                        + " diagnostics=" + diagnostics.size() + " missingBases=" + counts
+                        + " exampleTypes=" + examples + " missingImports=" + missingImports);
+                }
+            }
+            catch (RuntimeException | LinkageError error)
+            {
+                append("project=" + project + " diagnosticError=" + error);
+            }
+        }
+
+        private static Object attribute(EObject object, String name)
+        {
+            var feature = object.eClass().getEStructuralFeature(name);
+            return feature == null ? null : object.eGet(feature, false);
+        }
+
+        private static synchronized void append(String line)
+        {
+            try
+            {
+                var file = diagnosticPath("xdto-validation.log");
+                java.nio.file.Files.createDirectories(file.getParent());
+                java.nio.file.Files.writeString(file, java.time.OffsetDateTime.now()
+                    + " thread=" + Thread.currentThread().getName() + " " + line + "\r\n",
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+            }
+            catch (IOException | RuntimeException ignored)
+            {
+                // Ошибка записи диагностики не должна прерывать валидацию.
             }
         }
     }
@@ -6051,6 +6194,7 @@ public final class Activator
     {
         private static final String TARGET = "com.e1c.g5.v8.dt.internal.check.CheckScheduler";
         private static final String EXECUTOR = "tormozit.checkScheduler.fullRebuild.executor";
+        private static final String LANGUAGE_FILTER = "tormozit.checkScheduler.fullRebuild.languageFilter";
         private static final String STATUS = EXECUTOR + ".status";
         private static final String METHOD = "scheduleModelScopedFullRebuild";
         private static final String DESCRIPTOR = "(Lorg/eclipse/core/resources/IProject;Ljava/util/Set;"
@@ -6060,6 +6204,8 @@ public final class Activator
         static void install(BundleContext context)
         {
             System.getProperties().put(EXECUTOR, (java.util.concurrent.Executor) Runnable::run);
+            System.getProperties().put(LANGUAGE_FILTER, (java.util.function.BiPredicate<java.util.Set<?>,
+                java.util.Collection<?>>) (checks, requested) -> !requested.isEmpty() && checks.retainAll(requested));
             System.setProperty(STATUS, "installed; waiting for CheckScheduler");
             context.registerService(WeavingHook.class, new CheckSchedulerWeaving(), null);
         }
@@ -6072,16 +6218,65 @@ public final class Activator
             try
             {
                 byte[] bytes = instrument(woven.getBytes());
-                if (bytes != null)
-                    woven.setBytes(bytes);
-                else
+                if (bytes == null)
                     WeavingFailures.unmatched(woven, getClass());
+                byte[] languageScope = preserveAllLanguageChecks(bytes != null ? bytes : woven.getBytes());
+                if (languageScope != null)
+                    woven.setBytes(languageScope);
+                else if (bytes != null)
+                    woven.setBytes(bytes);
             }
             catch (Throwable failure)
             {
                 WeavingFailures.failed(woven, getClass(), failure);
                 System.setProperty(STATUS, "FAILED: " + failure);
             }
+        }
+
+        /**
+         * В полном пересчёте EDT передаёт пустой набор для «всех проверок». В языковой части
+         * безусловный retainAll очищает набор применимых проверок и пропускает обход файлов BSL.
+         * Сохраняем набор только при пустом фильтре; для явно выбранных проверок остаётся пересечение.
+         */
+        private static byte[] preserveAllLanguageChecks(byte[] bytes)
+        {
+            ClassReader reader = new ClassReader(bytes);
+            ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+            int[] calls = {0};
+            reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+            {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
+                    String[] exceptions)
+                {
+                    MethodVisitor original = super.visitMethod(access, name, descriptor, signature, exceptions);
+                    if (!"scheduleScopedFullRebuild".equals(name) || !DESCRIPTOR.equals(descriptor))
+                        return original;
+                    return new MethodVisitor(Opcodes.ASM9, original)
+                    {
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String method, String type,
+                            boolean isInterface)
+                        {
+                            if (opcode == Opcodes.INVOKEINTERFACE && "java/util/Set".equals(owner)
+                                && "retainAll".equals(method) && "(Ljava/util/Collection;)Z".equals(type))
+                            {
+                                calls[0]++;
+                                EarlyWeaving.emitGetProperty(mv, LANGUAGE_FILTER, "java/util/function/BiPredicate");
+                                // Перед аргументами фильтра должен стоять получатель вызова BiPredicate.test.
+                                super.visitInsn(Opcodes.DUP_X2);
+                                super.visitInsn(Opcodes.POP);
+                                super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiPredicate", "test",
+                                    "(Ljava/lang/Object;Ljava/lang/Object;)Z", true);
+                                return;
+                            }
+                            super.visitMethodInsn(opcode, owner, method, type, isInterface);
+                        }
+                    };
+                }
+            }, 0);
+            System.setProperty(LANGUAGE_FILTER + ".status", "retainAll calls=" + calls[0]);
+            return calls[0] == 1 ? writer.toByteArray() : null;
         }
 
         private static byte[] instrument(byte[] bytes)
@@ -6559,7 +6754,9 @@ public final class Activator
                 Object model = args[1];
                 String segment = (String) call(derivedContext, "getSegmentId"); //$NON-NLS-1$
                 Stop stop = stops.get(model);
-                if (stop != null && stop.segments.contains(segment))
+                boolean stopped = stop != null && stop.segments.contains(segment);
+                traceServiceModuleDispatch(derivedContext, segment, stopped);
+                if (stopped)
                 {
                     Object objectId = call(derivedContext, "getObjectId"); //$NON-NLS-1$
                     // Открытое в редакторе считается и при остановке — как в шлюзе MassChanges
@@ -6587,6 +6784,23 @@ public final class Activator
             {
             }
             return Boolean.FALSE;
+        }
+
+        private void traceServiceModuleDispatch(Object context, String segment, boolean stopped)
+        {
+            if (!"L_CHECKS_SEGMENT".equals(segment) && !"CL_CHECKS_SEGMENT".equals(segment)) //$NON-NLS-1$ //$NON-NLS-2$
+                return;
+            try
+            {
+                Object objectId = call(context, "getObjectId"); //$NON-NLS-1$
+                if (ServiceModuleCheckTrace.matches(objectId))
+                    ServiceModuleCheckTrace.write("dispatch module=" + objectId + " segment=" + segment //$NON-NLS-1$ //$NON-NLS-2$
+                        + " segmentStopped=" + stopped); //$NON-NLS-1$
+            }
+            catch (ReflectiveOperationException | RuntimeException error)
+            {
+                ServiceModuleCheckTrace.write("dispatch diagnostic error=" + error); //$NON-NLS-1$
+            }
         }
 
         /** Ручной запуск проекта (шлюз {@code MassChanges}): остановка проекта снимается. */
@@ -11992,6 +12206,33 @@ public final class Activator
         }
     }
 
+    /** Временная трассировка языковых проверок веб- и HTTP-сервисов. */
+    private static final class ServiceModuleCheckTrace
+    {
+        private static final java.nio.file.Path LOG = diagnosticPath("temp-logs/service-module-check.log"); //$NON-NLS-1$
+
+        static boolean matches(Object objectId)
+        {
+            return objectId instanceof String path && path.endsWith(".bsl") //$NON-NLS-1$
+                && (path.contains("/src/WebServices/") || path.contains("/src/HTTPServices/")); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+
+        static synchronized void write(String text)
+        {
+            try
+            {
+                java.nio.file.Files.createDirectories(LOG.getParent());
+                java.nio.file.Files.writeString(LOG, java.time.OffsetDateTime.now() + " [" //$NON-NLS-1$
+                    + Thread.currentThread().getName() + "] " + text + "\r\n", //$NON-NLS-1$ //$NON-NLS-2$
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+            }
+            catch (Exception ignored)
+            {
+                // Запись временного журнала не влияет на проверки.
+            }
+        }
+    }
+
     /** Системный журнал инициаторов полного пересчёта и уведомления; без зависимости от Workbench. */
     private static final class CheckRecomputeNotifications implements WeavingHook
     {
@@ -12008,6 +12249,7 @@ public final class Activator
         private static final String TRANSACTION = "Lcom/_1c/g5/v8/bm/core/IBmTransaction;"; //$NON-NLS-1$
         private static final String MONITOR = "Lorg/eclipse/core/runtime/IProgressMonitor;"; //$NON-NLS-1$
         private static final String REQUEST = PROJECT + "Ljava/util/Set;Ljava/util/Collection;"; //$NON-NLS-1$
+        private static final String LANGUAGE_SCOPE = "language-rebuild-scope"; //$NON-NLS-1$
 
         private final FrameworkLog log;
         private final String bundleId;
@@ -12128,7 +12370,9 @@ public final class Activator
                         String event = event(name, method, descriptor);
                         if (event == null || (access & (Opcodes.ACC_STATIC | Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0)
                             return visitor;
-                        matches[0]++;
+                        // Этот временный замер не обязателен для основных вплетений планировщика.
+                        if (!LANGUAGE_SCOPE.equals(event))
+                            matches[0]++;
                         if (CONTROLLER.equals(name))
                             return new MethodVisitor(Opcodes.ASM9, visitor)
                             {
@@ -12518,6 +12762,10 @@ public final class Activator
                     && descriptor.equals("(" + PROJECT + "Ljava/util/Set;" //$NON-NLS-1$ //$NON-NLS-2$
                         + "Lcom/e1c/g5/v8/dt/check/CheckComplexity;" + TRANSACTION + MONITOR + ")V")) //$NON-NLS-1$ //$NON-NLS-2$
                     return "full-check-scope"; //$NON-NLS-1$
+                if ("updateDerivedDataWithRebuildScope".equals(method) //$NON-NLS-1$
+                    && descriptor.equals("(" + PROJECT //$NON-NLS-1$
+                        + "Lcom/e1c/g5/v8/dt/check/CheckComplexity;Ljava/util/Map;)V")) //$NON-NLS-1$
+                    return LANGUAGE_SCOPE;
             }
             if (METADATA.equals(type) && "scheduleChangedCheckRecomputationIfNecessary".equals(method) //$NON-NLS-1$
                 && "()V".equals(descriptor)) //$NON-NLS-1$
@@ -12536,6 +12784,15 @@ public final class Activator
             try
             {
                 String phase = (String) event[0];
+                if (LANGUAGE_SCOPE.equals(phase))
+                {
+                    Map<?, ?> modules = (Map<?, ?>) event[3];
+                    List<String> services = modules.keySet().stream().map(String::valueOf)
+                        .filter(ServiceModuleCheckTrace::matches).sorted().toList();
+                    ServiceModuleCheckTrace.write("schedule project=" + event[1] + " complexity=" + event[2] //$NON-NLS-1$ //$NON-NLS-2$
+                        + " modules=" + modules.size() + " services=" + services); //$NON-NLS-1$ //$NON-NLS-2$
+                    return;
+                }
                 // Полный пересчёт — новая работа: «Стоп» прежней больше не действует.
                 if (DerivedCheckCancellation.instance != null
                     && ("derived-recompute-all".equals(phase) || "full-check-scope".equals(phase))) //$NON-NLS-1$ //$NON-NLS-2$
@@ -12746,6 +13003,7 @@ public final class Activator
                 try
                 {
                     Object result = decide(args);
+                    traceServiceModule(args, result);
                     // Прошедший контекст основной бандл снимает с постоянного списка отложенных
                     if (Boolean.FALSE.equals(result) && args[4] != null)
                         passed(project(args[4]), args[2]);
@@ -12755,6 +13013,24 @@ public final class Activator
                 {
                     owner.write("check gate failed; cause=" + args[3] + "; error=" + error, null); //$NON-NLS-1$ //$NON-NLS-2$
                     return args[0];
+                }
+            }
+
+            private void traceServiceModule(Object[] args, Object result)
+            {
+                try
+                {
+                    if (args[2] == null || !args[2].getClass().getName().endsWith(".LanguageCheckObjectContext")) //$NON-NLS-1$
+                        return;
+                    Object objectId = call(args[2], "getObjectId"); //$NON-NLS-1$
+                    if (ServiceModuleCheckTrace.matches(objectId))
+                        ServiceModuleCheckTrace.write("collect module=" + objectId //$NON-NLS-1$
+                            + " segment=" + call(args[2], "getSegmentId") + " cause=" + causeName(args[3]) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                            + " stockInactive=" + args[0] + " inactive=" + result); //$NON-NLS-1$ //$NON-NLS-2$
+                }
+                catch (ReflectiveOperationException | RuntimeException error)
+                {
+                    ServiceModuleCheckTrace.write("collect diagnostic error=" + error); //$NON-NLS-1$
                 }
             }
 

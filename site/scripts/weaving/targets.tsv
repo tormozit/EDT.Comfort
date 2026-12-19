@@ -36,7 +36,7 @@ early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.TypesComputer	tormozit.
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.typesystem.NamingCollectionServiceProvider	tormozit.early.Activator$DynamicFeatureWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.typesystem.UnloadRecordSetInvocationTypesComputer	tormozit.early.Activator$TypeComputationWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.typesystem.util.TypeSystemUtil	tormozit.early.Activator$ArrayElementTypesWeaving
-early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.util.BslUtil	tormozit.early.Activator$StructureKeyWeaving
+early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.util.BslUtil	tormozit.early.PlatformDocWeaving$StructureKeyWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.validation.BslCancelableDiagnostician	tormozit.early.Activator$IncrementalEditorValidationWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.validation.BslJavaValidator	tormozit.early.Activator$DeprecatedMethodWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.validation.BslJavaValidator	tormozit.early.Activator$PreprocessorPartRangeWeaving
@@ -70,7 +70,7 @@ early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.bsl.ui.folding.BslFoldingRegionPr
 early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.bsl.ui.internal.contentassist.stringliteral.StringLiteralProposalProviderTypeDescription	tormozit.early.Activator$StringLiteralTypeNamesWeaving
 early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.bsl.ui.quickfix.BslQuickfixProvider	tormozit.early.Activator$QuickFixPresentationWeaving
 early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.bsl.ui.syntaxcoloring.BslHighlightingReconciler	tormozit.early.Activator$EarlyWeaving
-early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.internal.bsl.ui.documentation.BslDocumentationProvider	tormozit.early.Activator$ArrayTypeReferenceWeaving
+early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.internal.bsl.ui.documentation.BslDocumentationProvider	tormozit.early.PlatformDocWeaving$ArrayTypeReferenceWeaving
 early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.internal.bsl.ui.documentation.BslDocumentationProvider	tormozit.early.Activator$FormDataWeaving
 early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.internal.bsl.ui.documentation.page.PageUtil	tormozit.early.Activator$FormDataWeaving
 early	com._1c.g5.v8.dt.compare	com._1c.g5.v8.dt.compare.git.merge.AbstractMergePerformer$MergeCallback	tormozit.early.Activator$EarlyWeaving
@@ -99,13 +99,14 @@ early	com._1c.g5.v8.dt.form.ui	com._1c.g5.v8.dt.form.ui.editor.FormEditorPage	to
 early	com._1c.g5.v8.dt.lifecycle	com._1c.g5.v8.dt.internal.lifecycle.LifecyclePlugin	tormozit.early.Activator$ApplicationResetDiagnostics
 early	com._1c.g5.v8.dt.lifecycle	com._1c.g5.v8.dt.internal.lifecycle.ServicesOrchestrator	tormozit.early.Activator$ApplicationResetDiagnostics
 early	com._1c.g5.v8.dt.lifecycle	com._1c.g5.v8.dt.lifecycle.LifecycleException	tormozit.early.Activator$ApplicationResetDiagnostics
-early	com._1c.g5.v8.dt.mcore	com._1c.g5.v8.dt.mcore.impl.ContextDefImpl	tormozit.early.Activator$StructureKeyWeaving
-early	com._1c.g5.v8.dt.mcore	com._1c.g5.v8.dt.mcore.impl.EnvironmentalExtension	tormozit.early.Activator$SystemEnumEnvironmentWeaving
+early	com._1c.g5.v8.dt.mcore	com._1c.g5.v8.dt.mcore.impl.ContextDefImpl	tormozit.early.PlatformDocWeaving$StructureKeyWeaving
+early	com._1c.g5.v8.dt.mcore	com._1c.g5.v8.dt.mcore.impl.EnvironmentalExtension	tormozit.early.PlatformDocWeaving$SystemEnumEnvironmentWeaving
 early	com._1c.g5.v8.dt.md.ui	com._1c.g5.v8.dt.md.ui.aef.components.AbstractMultilanguageComponent	tormozit.early.Activator$EarlyWeaving
 early	com._1c.g5.v8.dt.md.ui	com._1c.g5.v8.dt.md.ui.aef.components.AbstractSingleLanguageComponent	tormozit.early.Activator$EarlyWeaving
 early	com._1c.g5.v8.dt.md.ui	com._1c.g5.v8.dt.md.ui.editor.base.DtGranularEditor	tormozit.early.Activator$EarlyWeaving
 early	com._1c.g5.v8.dt.md.ui.properties	com._1c.g5.v8.dt.md.ui.properties.MdPropertySheetPage	tormozit.early.Activator$EarlyWeaving
 early	com._1c.g5.v8.dt.md.ui.properties	com._1c.g5.v8.dt.md.ui.properties.MdPropertySheetPage$Monitor	tormozit.early.Activator$EarlyWeaving
+early	com._1c.g5.v8.dt.platform.doc	com._1c.g5.v8.dt.internal.platform.doc.PlatformDocLoader	tormozit.early.PlatformDocWeaving
 early	com._1c.g5.v8.dt.platform.core	com._1c.g5.v8.dt.internal.platform.core.uconverter.UObjectConverterServiceProvider	tormozit.early.Activator$FormDataWeaving
 early	com._1c.g5.v8.dt.platform.services.core	com._1c.g5.v8.dt.internal.platform.services.core.infobases.InfobaseAssociationManager	tormozit.early.Activator$ApplicationResetDiagnostics
 early	com._1c.g5.v8.dt.platform.services.core	com._1c.g5.v8.dt.internal.platform.services.core.infobases.InfobaseProjectSettingsStore	tormozit.early.Activator$ApplicationResetDiagnostics
@@ -116,6 +117,7 @@ early	com._1c.g5.v8.dt.ui	com._1c.g5.v8.dt.ui.editor.DtEditorMatchingStrategy	to
 early	com._1c.g5.v8.dt.ui.validation	com._1c.g5.v8.dt.internal.ui.validation.LocationField	tormozit.early.Activator$LocationCellTextWeaving
 early	com._1c.g5.v8.dt.ui.validation	com._1c.g5.v8.dt.internal.ui.validation.MarkerTreeElementLabelProvider	tormozit.early.Activator$LocationCellTextWeaving
 early	com._1c.g5.v8.dt.validation	com._1c.g5.v8.dt.internal.validation.marker.MarkerManagerV2	tormozit.early.Activator$MarkerCreationDateWeaving
+early	com._1c.g5.v8.dt.xdto	com._1c.g5.v8.dt.internal.xdto.bm.derived.XdtoValidationChecker	tormozit.early.Activator$XdtoValidationDiagnostics
 early	com.e1c.g5.v8.dt.distribution	com.e1c.g5.v8.dt.internal.distribution.index.DistributionSupportIndexProvider	tormozit.early.Activator$ComparisonFailureWeaving
 early	com.e1c.edt.ai	com.e1c.edt.ai.assistent.HttpLog	tormozit.early.Activator$NaparnikWeaving
 early	com.e1c.edt.ai	com.e1c.edt.ai.assistent.SessionCall	tormozit.early.Activator$NaparnikWeaving
@@ -165,6 +167,7 @@ early	org.eclipse.xtext.ui	org.eclipse.xtext.ui.editor.folding.DefaultFoldingStr
 early	org.eclipse.xtext.ui	org.eclipse.xtext.ui.editor.model.XtextDocument	tormozit.early.Activator$EarlyWeaving
 early	org.eclipse.xtext.ui	org.eclipse.xtext.ui.editor.validation.AnnotationIssueProcessor	tormozit.early.Activator$EarlyWeaving
 early	org.eclipse.emf.ecore	org.eclipse.emf.ecore.resource.impl.URIHandlerImpl	tormozit.early.Activator$LocalModelNetworkGuard
+early	org.eclipse.emf.ecore.xmi	org.eclipse.emf.ecore.xmi.impl.XMLResourceImpl	tormozit.early.PlatformDocWeaving
 early	com.e1c.g5.dt.core.legacy	com.e1c.g5.dt.core.legacy.internal.platform.PlatformObjectManager	tormozit.early.Activator$LocalModelNetworkGuard
 early	com.e1c.g5.dt.core.legacy	com.e1c.g5.dt.core.legacy.internal.platform.PlatformObjectManager	tormozit.early.Activator$PlatformModelUriWeaving
 early	com._1c.g5.v8.dt.debug.ui	com._1c.g5.v8.dt.internal.debug.ui.inlinedebug.InlineDebuggerService	tormozit.early.Activator$InlineDebuggerWeaving

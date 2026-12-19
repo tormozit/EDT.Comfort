@@ -110,6 +110,7 @@ public final class MdEditorTabsHook implements IStartup
     private static final String KEY_FOLDER = "tormozit.mdListTabCount.folder"; //$NON-NLS-1$
 
     private static final String KEY_WATCHED = "tormozit.mdListTabCount.watched"; //$NON-NLS-1$
+    private static final String XDTO_PACKAGE_PAGE_ID = "editors.xdtopackage.pages.package"; //$NON-NLS-1$
 
     private static final String KEY_RETRYING = "tormozit.mdListTabCount.retrying"; //$NON-NLS-1$
 
@@ -2431,6 +2432,8 @@ public final class MdEditorTabsHook implements IStartup
         String id = page.getId();
         if (id != null)
         {
+            if (XDTO_PACKAGE_PAGE_ID.equals(id))
+                return false;
             String lower = id.toLowerCase(Locale.ROOT);
             if (lower.endsWith(".main") //$NON-NLS-1$
                 || lower.contains("module") //$NON-NLS-1$

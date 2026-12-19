@@ -1736,6 +1736,12 @@ public class Activator extends AbstractUIPlugin
 
     record PreparedBslModule(XtextResource resource, String source) {}
 
+    static XtextResource peekCachedDiskBslModule(URI uri, org.eclipse.core.resources.IFile file)
+    {
+        PreparedBslModule cached = DocCommentLinks.findCached(uri, file, DocCommentLinks.peekNativeResource(uri), true);
+        return cached != null ? cached.resource() : null;
+    }
+
     /** Фоновая подготовка членов: та же связанная модель, что у ссылок «см.». */
     static PreparedBslModule prepareBslModule(URI uri, org.eclipse.core.resources.IFile file, boolean loadMissing)
     {
@@ -1743,7 +1749,7 @@ public class Activator extends AbstractUIPlugin
         Resource nativeResource = DocCommentLinks.peekNativeResource(uri);
         if (DocCommentLinks.ready(nativeResource))
             return new PreparedBslModule((XtextResource)nativeResource, "edt");
-        PreparedBslModule cached = DocCommentLinks.findCached(uri, file, nativeResource);
+        PreparedBslModule cached = DocCommentLinks.findCached(uri, file, nativeResource, false);
         if (cached != null)
             return cached;
         if (!loadMissing || Display.getCurrent() != null || isPreparingBslModule())
@@ -1811,7 +1817,8 @@ public class Activator extends AbstractUIPlugin
                     // Берём ключ из ресурса: слабый ключ живёт как минимум столько же, сколько модель.
                     if (resource != null && eldest.getKey().equals(resource.getURI()))
                         EVICTED_MODELS.put(resource.getURI(),
-                            new CachedModel(cached.stamp(), cached.projectModel(), new WeakReference<>(resource)));
+                            new CachedModel(cached.stamp(), cached.projectModel(), new WeakReference<>(resource),
+                                cached.fromDisk()));
                     return true;
                 }
             });
@@ -1820,10 +1827,12 @@ public class Activator extends AbstractUIPlugin
         private static final ThreadLocal<Boolean> PREPARING = new ThreadLocal<>();
         private static long modelsRevision;
 
-        private record Model(long stamp, long revision, IBmModel projectModel, XtextResource resource) {}
+        private record Model(long stamp, long revision, IBmModel projectModel, XtextResource resource,
+            boolean fromDisk) {}
 
         // Штамп файла переживает закрытие проекта, ссылки связанного AST принадлежат конкретной модели БМ.
-        private record CachedModel(long stamp, WeakReference<IBmModel> projectModel, Reference<XtextResource> resource) {}
+        private record CachedModel(long stamp, WeakReference<IBmModel> projectModel, Reference<XtextResource> resource,
+            boolean fromDisk) {}
 
         private record SharedLoad(long stamp, long revision, IBmModel projectModel, PreparedBslModule prepared) {}
 
@@ -1965,25 +1974,26 @@ public class Activator extends AbstractUIPlugin
                     return false;
                 EVICTED_MODELS.remove(uri);
                 MODELS.put(uri, new CachedModel(model.stamp(), new WeakReference<>(model.projectModel()),
-                    new java.lang.ref.SoftReference<>(model.resource())));
+                    new java.lang.ref.SoftReference<>(model.resource()), model.fromDisk()));
                 return true;
             }
         }
 
         private static PreparedBslModule findCached(URI uri, org.eclipse.core.resources.IFile file,
-            Resource nativeResource)
+            Resource nativeResource, boolean diskOnly)
         {
-            XtextResource cached = cachedResource(uri, file, nativeResource);
+            XtextResource cached = cachedResource(uri, file, nativeResource, diskOnly);
             if (cached != null)
                 return new PreparedBslModule(cached, "cache");
-            XtextResource evicted = evictedResource(uri, file, nativeResource);
+            XtextResource evicted = evictedResource(uri, file, nativeResource, diskOnly);
             return evicted == null ? null : new PreparedBslModule(evicted, "evicted-cache");
         }
 
-        private static XtextResource cachedResource(URI uri, org.eclipse.core.resources.IFile file, Resource nativeResource)
+        private static XtextResource cachedResource(URI uri, org.eclipse.core.resources.IFile file,
+            Resource nativeResource, boolean diskOnly)
         {
             CachedModel cached = MODELS.get(uri);
-            if (cached == null)
+            if (cached == null || diskOnly && !cached.fromDisk())
                 return null;
             XtextResource resource = cached.resource().get();
             IBmModel projectModel = cached.projectModel().get();
@@ -1997,7 +2007,7 @@ public class Activator extends AbstractUIPlugin
         }
 
         private static XtextResource evictedResource(URI uri, org.eclipse.core.resources.IFile file,
-            Resource nativeResource)
+            Resource nativeResource, boolean diskOnly)
         {
             CachedModel cached;
             long revision;
@@ -2006,7 +2016,7 @@ public class Activator extends AbstractUIPlugin
                 cached = EVICTED_MODELS.get(uri);
                 revision = modelsRevision;
             }
-            if (cached == null)
+            if (cached == null || diskOnly && !cached.fromDisk())
                 return null;
             XtextResource resource = cached.resource().get();
             IBmModel projectModel = cached.projectModel().get();
@@ -2021,7 +2031,8 @@ public class Activator extends AbstractUIPlugin
                 return null;
             }
             return sameSource(nativeResource, resource)
-                && rememberModel(uri, file, new Model(cached.stamp(), revision, projectModel, resource)) ? resource : null;
+                && rememberModel(uri, file, new Model(cached.stamp(), revision, projectModel, resource, cached.fromDisk()))
+                ? resource : null;
         }
 
         static void start()
@@ -2482,7 +2493,7 @@ public class Activator extends AbstractUIPlugin
                 var file = ForeignModuleModel.fileOf(uri.trimFragment());
                 if (file == null)
                     return null;
-                PreparedBslModule cached = findCached(uri.trimFragment(), file, nativeResource);
+                PreparedBslModule cached = findCached(uri.trimFragment(), file, nativeResource, false);
                 if (cached != null)
                 {
                     result = findMethod(cached.resource(), name);
@@ -2641,7 +2652,7 @@ public class Activator extends AbstractUIPlugin
                     return null;
                 long publishStarted = System.nanoTime();
                 publishReturnTypes(resource);
-                Model model = new Model(stamp, revision, projectModel, resource);
+                Model model = new Model(stamp, revision, projectModel, resource, true);
                 boolean remembered = rememberModel(resourceUri, file, model);
                 Global.tempLog("bsl-dependency-timing", "published=" + resourceUri + " cached=" + remembered //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                     + " us=" + (System.nanoTime() - publishStarted) / 1_000L); //$NON-NLS-1$
@@ -2692,7 +2703,7 @@ public class Activator extends AbstractUIPlugin
                                         return null;
                                     XtextResource linked = (XtextResource)resource;
                                     publishReturnTypes(linked);
-                                    return new Model(file.getModificationStamp(), revision, projectModel, linked);
+                                    return new Model(file.getModificationStamp(), revision, projectModel, linked, false);
                                 });
                                 Model model = prepared.value();
                                 if (model != null

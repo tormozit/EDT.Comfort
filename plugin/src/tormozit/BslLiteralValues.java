@@ -24,6 +24,7 @@ import java.util.regex.Pattern;
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.EStructuralFeature;
+import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.emf.ecore.resource.URIConverter;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.emf.ecore.util.InternalEList;
@@ -233,12 +234,16 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
     /** Область анализа строковых литералов на один проход фоновой проверки. */
     public static ValidationPass validationPass(Module module, BooleanSupplier canceled)
     {
-        var holder = module.eResource() instanceof BslResource bsl ? bsl.getContextHolder() : null;
+        return new ValidationPass(module, canceled, isProjectValidation(module.eResource()));
+    }
+
+    public static boolean isProjectValidation(Resource resource)
+    {
+        var holder = resource instanceof BslResource bsl ? bsl.getContextHolder() : null;
         // BslDeepAnalisysService проверяет в однопоточном режиме с контекстом LanguageCheckDerivedDataComputer.
         // Редактор тоже может добавить LANGUAGE_VALIDATION_CONTEXT, но без этого режима.
-        boolean projectValidation = holder != null && BslResource.isSingleThreadMode()
+        return holder != null && BslResource.isSingleThreadMode()
             && holder.getContext().containsKey("LANGUAGE_VALIDATION_CONTEXT"); //$NON-NLS-1$
-        return new ValidationPass(module, canceled, projectValidation);
     }
 
     public static final class ValidationPass implements AutoCloseable

@@ -16,6 +16,7 @@ import com.e1c.g5.dt.core.api.platform.BmOperationContext;
 import java.util.ArrayList;
 import java.util.List;
 import org.eclipse.core.runtime.IProgressMonitor;
+import org.eclipse.emf.common.util.URI;
 import org.eclipse.xtext.naming.IQualifiedNameConverter;
 import org.eclipse.xtext.resource.XtextResource;
 import org.eclipse.xtext.scoping.IScopeProvider;
@@ -24,6 +25,23 @@ import org.eclipse.xtext.scoping.IScopeProvider;
 public final class BslMethodParameterTypes
 {
     private BslMethodParameterTypes() {}
+
+    /** Читает точный фрагмент готовой модели того же проекта для проверки аргументов. */
+    public static Method peekPreparedSourceMethod(URI source, URI caller, String name)
+    {
+        if (!ForeignModuleModel.isBslResource(source) || !source.hasFragment()
+            || caller == null || !caller.isPlatformResource()
+            || !source.segment(1).equals(caller.segment(1)) || name == null)
+            return null;
+
+        URI module = source.trimFragment();
+        var file = ForeignModuleModel.fileOf(module);
+        XtextResource cached = file != null ? Activator.peekCachedDiskBslModule(module, file) : null;
+        if (cached != null && cached.getEObject(source.fragment()) instanceof Method method
+            && !method.eIsProxy() && method.eResource() == cached && name.equalsIgnoreCase(method.getName()))
+            return method;
+        return null;
+    }
 
     /** Возвращает null, если описание параметра или контекст его вычисления отсутствуют. */
     public static List<TypeItem> fromComment(Method method, FormalParam parameter)

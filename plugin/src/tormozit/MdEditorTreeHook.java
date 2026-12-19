@@ -281,6 +281,10 @@ public final class MdEditorTreeHook
     private static final String DT_TREE_VIEW_INTERNAL =
         "com/_1c/g5/v8/dt/ui/aef/swt/views/DtTreeView"; //$NON-NLS-1$
 
+    private static final String TREE_REFRESH_CALLBACK =
+        "(Lorg/eclipse/swt/widgets/Composite;Lcom/_1c/g5/aef2/standard/viewModels/TreeViewModel;" //$NON-NLS-1$
+        + "Lcom/_1c/g5/v8/dt/ui/aef/events/TreeRefreshEvent;)V"; //$NON-NLS-1$
+
     private static final String DT_TABLE_VIEW_CLASS =
         "com._1c.g5.v8.dt.ui.aef.swt.views.DtTableView"; //$NON-NLS-1$
 
@@ -333,6 +337,47 @@ public final class MdEditorTreeHook
         BundleContext context = bundle != null ? bundle.getBundleContext() : null;
         if (context != null)
             context.registerService(WeavingHook.class, new TreeStyleWeavingHook(), null);
+    }
+
+    /** Вызов из обработчика полного обновления DtTreeView. */
+    public static void refreshDtTree(TreeViewer viewer)
+    {
+        if (XdtoTreeRefresh.isPackageTree(viewer))
+            XdtoTreeRefresh.schedule(viewer);
+        else
+            viewer.refresh();
+    }
+
+    private static final class XdtoTreeRefresh
+    {
+        private static final String KEY = "tormozit.xdtoTreeRefresh.pending"; //$NON-NLS-1$
+        private static final String PACKAGE_PROVIDER =
+            "com._1c.g5.v8.dt.xdto.ui.aef.models.PackageTreeContentProvider"; //$NON-NLS-1$
+        private static final int DELAY_MS = 250;
+
+        private static boolean isPackageTree(TreeViewer viewer)
+        {
+            // DtTreeViewProvider оборачивает AefTreeContentProvider с исходным провайдером страницы.
+            Object aef = Global.getField(viewer.getContentProvider(), "contentProvider"); //$NON-NLS-1$
+            Object source = Global.getField(aef, "sourceContentProvider"); //$NON-NLS-1$
+            return source != null && PACKAGE_PROVIDER.equals(source.getClass().getName());
+        }
+
+        private static void schedule(TreeViewer viewer)
+        {
+            Tree tree = viewer.getTree();
+            if (tree.isDisposed() || tree.getData(KEY) != null)
+                return;
+            tree.setData(KEY, Boolean.TRUE);
+            tree.getDisplay().timerExec(DELAY_MS, () ->
+            {
+                if (tree.isDisposed())
+                    return;
+                tree.setData(KEY, null);
+                if (isPackageTree(viewer))
+                    viewer.refresh();
+            });
+        }
     }
 
     /** Вызывается непосредственно перед возвратом результата штатного {@code copyAndAttach}. */
@@ -3428,6 +3473,7 @@ public final class MdEditorTreeHook
             }
         };
         AtomicBoolean touched = new AtomicBoolean();
+        AtomicBoolean refreshTouched = new AtomicBoolean();
         reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
         {
             @Override
@@ -3435,6 +3481,23 @@ public final class MdEditorTreeHook
                 String signature, String[] exceptions)
             {
                 MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                if (name.startsWith("lambda$") && TREE_REFRESH_CALLBACK.equals(descriptor)) //$NON-NLS-1$
+                    return new MethodVisitor(Opcodes.ASM9, mv)
+                    {
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String method, String desc, boolean itf)
+                        {
+                            if (opcode == Opcodes.INVOKEVIRTUAL && "org/eclipse/jface/viewers/TreeViewer".equals(owner) //$NON-NLS-1$
+                                && "refresh".equals(method) && "()V".equals(desc)) //$NON-NLS-1$ //$NON-NLS-2$
+                            {
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC, "tormozit/MdEditorTreeHook", //$NON-NLS-1$
+                                    "refreshDtTree", "(Lorg/eclipse/jface/viewers/TreeViewer;)V", false); //$NON-NLS-1$ //$NON-NLS-2$
+                                refreshTouched.set(true);
+                                return;
+                            }
+                            super.visitMethodInsn(opcode, owner, method, desc, itf);
+                        }
+                    };
                 if (!"creareTreeViewer".equals(name) //$NON-NLS-1$
                     || !"(Lorg/eclipse/swt/widgets/Composite;)Lorg/eclipse/jface/viewers/TreeViewer;".equals(descriptor)) //$NON-NLS-1$
                     return mv;
@@ -3468,6 +3531,6 @@ public final class MdEditorTreeHook
                 };
             }
         }, ClassReader.EXPAND_FRAMES);
-        return touched.get() ? writer.toByteArray() : null;
+        return touched.get() || refreshTouched.get() ? writer.toByteArray() : null;
     }
 }
