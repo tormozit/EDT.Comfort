@@ -1116,7 +1116,7 @@ public final class BslDocCommentTypeMerge
             out.add(item);
             return;
         }
-        if (item instanceof TypeSet typeSet)
+        if (item instanceof TypeSet typeSet && !BslReferenceObjectType.NAME.equals(typeSet.getName()))
         {
             List<?> base = typeSet.getBaseTypes();
             if (base != null && !base.isEmpty())

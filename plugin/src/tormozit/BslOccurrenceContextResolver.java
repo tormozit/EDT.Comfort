@@ -1,5 +1,6 @@
 package tormozit;
 
+import java.util.ArrayDeque;
 import java.util.List;
 import java.util.LinkedHashSet;
 import java.util.HashMap;
@@ -399,7 +400,7 @@ public final class BslOccurrenceContextResolver
      * Текст выражения слева от точки, непосредственно предшествующей вхождению
      * ({@code Объект.Реквизит} → {@code Объект}).
      *
-     * @return {@code ""}, если точки перед вхождением нет
+     * @return {@code ""}, если выражение перед точкой не найдено
      */
     static String parentText(String content, int offset)
     {
@@ -407,9 +408,68 @@ public final class BslOccurrenceContextResolver
         if (dot < 0)
             return ""; //$NON-NLS-1$
         int start = dot;
-        while (start > 0 && isReceiverChar(content.charAt(start - 1)))
+        while (start > 0 && isInlineSpace(content.charAt(start - 1)))
             start--;
+        while (start > 0)
+        {
+            char c = content.charAt(start - 1);
+            if (isReceiverChar(c))
+                start--;
+            else if (c == ']' || c == ')')
+            {
+                start = receiverGroupStart(content, start - 1);
+                if (start < 0)
+                    return ""; //$NON-NLS-1$
+            }
+            else
+                break;
+        }
         return start < dot ? content.substring(start, dot).trim() : ""; //$NON-NLS-1$
+    }
+
+    /** Начало индекса, списка аргументов или выражения в скобках. */
+    private static int receiverGroupStart(String content, int closing)
+    {
+        ArrayDeque<Character> openings = new ArrayDeque<>();
+        for (int i = closing; i >= 0; i--)
+        {
+            char c = content.charAt(i);
+            switch (c)
+            {
+                case ']' -> openings.push('[');
+                case ')' -> openings.push('(');
+                case '[', '(' ->
+                {
+                    if (openings.pop() != c)
+                        return -1;
+                    if (openings.isEmpty())
+                        return i;
+                }
+                case '"', '\'' -> i = receiverLiteralStart(content, i);
+                case ';' ->
+                {
+                    return -1;
+                }
+                default ->
+                {
+                }
+            }
+        }
+        return -1;
+    }
+
+    private static int receiverLiteralStart(String content, int closing)
+    {
+        char quote = content.charAt(closing);
+        for (int i = closing - 1; i >= 0; i--)
+        {
+            if (content.charAt(i) != quote)
+                continue;
+            if (i == 0 || content.charAt(i - 1) != quote)
+                return i;
+            i--;
+        }
+        return -1;
     }
 
     /**
@@ -1306,10 +1366,10 @@ public final class BslOccurrenceContextResolver
         return c == ' ' || c == '\t';
     }
 
-    /** Символ выражения-приёмника: имя, точка, закрывающая скобка индекса или вызова. */
+    /** Символ имени или точка между звеньями выражения-приёмника. */
     private static boolean isReceiverChar(char c)
     {
-        return Character.isLetterOrDigit(c) || c == '_' || c == '.' || c == ']' || c == ')';
+        return Character.isLetterOrDigit(c) || c == '_' || c == '.';
     }
 
     private static String typeKey(IFile file, long stamp, int offset)
@@ -1335,7 +1395,7 @@ public final class BslOccurrenceContextResolver
      */
     private enum SoughtKind
     {
-        OBJECT, ATTRIBUTE, TABULAR_SECTION, TS_ATTRIBUTE, FORM_LIKE, OTHER
+        OBJECT, ATTRIBUTE, TABULAR_SECTION, TS_ATTRIBUTE, FORM_LIKE, PLATFORM_MEMBER, OTHER
     }
 
     private static final Set<String> SUIT_FAM_OBJECT = Set.of("Ссылка", "Объект", "Менеджер", "Список", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
@@ -1368,6 +1428,16 @@ public final class BslOccurrenceContextResolver
             this.kind = kind;
             this.tabularSection = tabularSection;
         }
+
+        boolean isPlatformMember()
+        {
+            return kind == SoughtKind.PLATFORM_MEMBER;
+        }
+    }
+
+    static Sought platformMemberSought(String receiverType)
+    {
+        return new Sought(receiverType, null, SoughtKind.PLATFORM_MEMBER, null);
     }
 
     /**
@@ -1489,7 +1559,7 @@ public final class BslOccurrenceContextResolver
      */
     static String suitabilityByLiteralParent(Sought sought, String parentText, String occurrenceName)
     {
-        if (sought == null || sought.kind == SoughtKind.OTHER)
+        if (sought == null || sought.kind == SoughtKind.OTHER || sought.isPlatformMember())
             return SUITABLE_NA;
         String path = parentText == null ? "" : parentText.trim(); //$NON-NLS-1$
         if (!path.isEmpty() && occurrenceName != null && !occurrenceName.isBlank())
@@ -1524,6 +1594,12 @@ public final class BslOccurrenceContextResolver
     private static boolean suitMatches(Sought sought, String type)
     {
         int dot = type.indexOf('.');
+        if (sought.isPlatformMember())
+        {
+            // EDT дописывает имя объекта метаданных после точки у производных платформенных типов.
+            String platformType = dot > 0 ? type.substring(0, dot) : type;
+            return platformType.equalsIgnoreCase(sought.baseRu);
+        }
         if (dot <= 0 || dot == type.length() - 1)
             return false;
         String head = type.substring(0, dot);

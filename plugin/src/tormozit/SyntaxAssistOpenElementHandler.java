@@ -12,7 +12,6 @@ import org.eclipse.core.commands.AbstractHandler;
 import org.eclipse.core.commands.ExecutionEvent;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.jface.text.BadLocationException;
-import org.eclipse.jface.text.IRegion;
 import org.eclipse.jface.text.source.ISourceViewer;
 import org.eclipse.swt.graphics.Point;
 import org.eclipse.swt.widgets.Display;
@@ -30,7 +29,7 @@ import com._1c.g5.v8.dt.bsl.model.OperatorStyleCreator;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.StringLiteral;
 import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
-import com._1c.g5.v8.dt.mcore.Type;
+import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
 
 /**
@@ -131,7 +130,10 @@ public final class SyntaxAssistOpenElementHandler extends AbstractHandler
         }
         // Гарантированное имя типа: EDT описывает такой литерал статьёй «Строковый литерал», а не
         // типом. Статью типа ищем по имени — тем же путём, что ссылки типов в подсказках EDT.
-        String typeName = typeNameAt(element);
+        String typeName = firstMeaningful(BslSyntaxAssist.virtualTypeInComment(document, offset), typeNameAt(element));
+        if (element == null && BslSyntaxAssist.virtualTypeName(typeName) != null)
+            element = ContentAssistSessionReloader.readOnlyPeekAst(document,
+                resource -> resource == null ? null : BslNodeLookup.rootAst(resource));
         List<?> typePages = BslSyntaxAssist.typeNamePages(typeName, element);
         if (hasErrorPage(typePages))
             typePages = List.of();
@@ -147,7 +149,7 @@ public final class SyntaxAssistOpenElementHandler extends AbstractHandler
         List<?> pages = !typePages.isEmpty() ? typePages
             : recoveredPages.isEmpty() ? filteredPages : recoveredPages;
         String query = firstMeaningful(typeName, selected, BslSyntaxAssist.searchQueryOf(group),
-            wordAt(document, offset));
+            BslSyntaxAssist.wordAt(document, offset));
         if (display.isDisposed())
             return;
         display.asyncExec(() -> show(pages, query));
@@ -234,8 +236,8 @@ public final class SyntaxAssistOpenElementHandler extends AbstractHandler
                 || container instanceof FunctionStyleCreator creator && creator.getTypeNameExpression() == literal;
             return typeName ? literalTypeName(literal) : null;
         }
-        Type type = element instanceof OperatorStyleCreator creator ? creator.getType()
-            : element instanceof Type found ? found : null;
+        TypeItem type = element instanceof OperatorStyleCreator creator ? creator.getType()
+            : element instanceof TypeItem found ? found : null;
         if (type == null)
             return null;
         String name = McoreUtil.getTypeNameRu(type);
@@ -266,30 +268,4 @@ public final class SyntaxAssistOpenElementHandler extends AbstractHandler
         return null;
     }
 
-    /** Слово под кареткой — запасной запрос для поиска, когда своего у группы нет. */
-    private static String wordAt(IXtextDocument document, int offset)
-    {
-        try
-        {
-            IRegion line = document.getLineInformationOfOffset(offset);
-            String text = document.get(line.getOffset(), line.getLength());
-            int position = Math.max(0, Math.min(offset - line.getOffset(), text.length()));
-            int start = position;
-            int end = position;
-            while (start > 0 && isWordChar(text.charAt(start - 1)))
-                start--;
-            while (end < text.length() && isWordChar(text.charAt(end)))
-                end++;
-            return start < end ? text.substring(start, end) : null;
-        }
-        catch (BadLocationException e)
-        {
-            return null;
-        }
-    }
-
-    private static boolean isWordChar(char symbol)
-    {
-        return Character.isLetterOrDigit(symbol) || symbol == '_';
-    }
 }

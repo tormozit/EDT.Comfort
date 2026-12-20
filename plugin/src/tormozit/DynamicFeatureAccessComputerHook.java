@@ -1055,7 +1055,9 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
 
     private static boolean hasOpenMembers(String name)
     {
-        return name == null || "Arbitrary".equals(name) || hasRuntimeDependentMembers(name); //$NON-NLS-1$
+        // Набор СсылочныйОбъект берёт конкретные типы из индекса, который может быть ещё неполным.
+        return name == null || "Arbitrary".equals(name) || BslReferenceObjectType.NAME.equals(name) //$NON-NLS-1$
+            || hasRuntimeDependentMembers(name);
     }
 
     private static java.util.List<?> unknownMemberReceiverTypes(FeatureAccess access, Object context)

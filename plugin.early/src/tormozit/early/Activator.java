@@ -68,7 +68,7 @@ public final class Activator
     private static final String BSL_UI_2026_1_3 = "23.0.1.v202609041212";
     private static final String BSL_UI_2026_2_2 = "24.0.0.v202610211527";
 
-    private static java.nio.file.Path diagnosticPath(String relativePath)
+    static java.nio.file.Path diagnosticPath(String relativePath)
     {
         Object auditRoot = System.getProperties().get("tormozit.weaving.auditLogRoot");
         var root = auditRoot instanceof java.nio.file.Path path ? path : java.nio.file.Path.of("C:/VC/EDT.Comfort/.tmp");

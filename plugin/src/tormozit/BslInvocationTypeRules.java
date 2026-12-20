@@ -79,6 +79,7 @@ import com._1c.g5.v8.dt.mcore.TypeContainer;
 import com._1c.g5.v8.dt.mcore.TypeContainerDef;
 import com._1c.g5.v8.dt.mcore.TypeContainerRef;
 import com._1c.g5.v8.dt.mcore.TypeItem;
+import com._1c.g5.v8.dt.mcore.TypeSet;
 import com._1c.g5.v8.dt.mcore.util.Environments;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
 import com._1c.g5.v8.dt.md.resource.MdTypeUtil;
@@ -132,7 +133,8 @@ public class BslInvocationTypeRules
     {
         COMMON_MODULE, ATTRIBUTES_VALUES, ATTRIBUTE_VALUE, COPY_RECURSIVE, ROW_TO_STRUCTURE, TABLE_TO_ARRAY,
         PRINT_FORM_TEMPLATE, OBJECT_MANAGER, COLLECTION_ADD, COPY_COLUMNS, UNLOAD_COLUMN, FORM_DATA_TO_VALUE,
-        READ_JSON, STORED_VALUE, READ_JSON_VALUE, STORAGE_CONTENT, SPREADSHEET_TO_VALUE_TABLE, COMPOSITION_OUTPUT
+        READ_JSON, STORED_VALUE, READ_JSON_VALUE, STORAGE_CONTENT, SPREADSHEET_TO_VALUE_TABLE, COMPOSITION_OUTPUT,
+        REFERENCE_OBJECT
     }
 
     /** Контекст правила ИР ({@code ТипКонтекста}). */
@@ -187,6 +189,7 @@ public class BslInvocationTypeRules
             "ЗначениеИзСтрокиВнутр", "ValueFromStringInternal"); //$NON-NLS-1$ //$NON-NLS-2$
         rule(Rule.READ_JSON_VALUE, Context.GLOBAL, "ПрочитатьЗначениеJSON", "ReadJSONValue"); //$NON-NLS-1$ //$NON-NLS-2$
         rule(Rule.STORAGE_CONTENT, Context.ANY, "Получить", "Get"); //$NON-NLS-1$ //$NON-NLS-2$
+        rule(Rule.REFERENCE_OBJECT, Context.ANY, "ПолучитьОбъект", "GetObject"); //$NON-NLS-1$ //$NON-NLS-2$
         rule(Rule.SPREADSHEET_TO_VALUE_TABLE, Context.ANY, "ТаблицаЗначенийИзТабличногоДокументаЛкс"); //$NON-NLS-1$
         rule(Rule.COMPOSITION_OUTPUT, Context.ANY, "Вывести", "Output"); //$NON-NLS-1$ //$NON-NLS-2$
     }
@@ -976,10 +979,37 @@ public class BslInvocationTypeRules
                 case STORAGE_CONTENT -> storageContent();
                 case SPREADSHEET_TO_VALUE_TABLE -> spreadsheetToValueTable();
                 case COMPOSITION_OUTPUT -> compositionOutputTypes(invocation, this::typesOf);
+                case REFERENCE_OBJECT -> referenceObject();
             };
         }
 
         // ---- правила ----
+
+        /** Тип конкретной ссылки сохраняется. В результате ЛюбаяСсылка.ПолучитьОбъект() сохраняем Неопределено. */
+        List<TypeItem> referenceObject()
+        {
+            if (!(access instanceof DynamicFeatureAccess) || !invocation.getParams().isEmpty())
+                return null;
+            if (!BslReferenceObjectType.isAnyRefReceiver(receiverTypes().stream().map(Call::typeName).toList()))
+                return null;
+
+            var scope = services.scopes().getScope(invocation, McorePackage.Literals.TYPE_DESCRIPTION__TYPES);
+            var description = scope.getSingleElement(QualifiedName.create(BslReferenceObjectType.NAME));
+            List<TypeItem> stock = stockTypes();
+            EObject resolved = description == null ? null : EcoreUtil.resolve(description.getEObjectOrProxy(), invocation);
+            Global.tempLog(BslReferenceObjectType.LOG, "GetObject scope=" //$NON-NLS-1$
+                + (description == null ? null : description.getEObjectURI()) //$NON-NLS-1$
+                + " resolved=" + (resolved != null && !resolved.eIsProxy()) //$NON-NLS-1$
+                + " stock=" + stock.stream().map(Call::typeName).toList()); //$NON-NLS-1$
+            if (stock.isEmpty() || !(resolved instanceof TypeSet type) || type.eIsProxy())
+                return null;
+            List<TypeItem> result = new ArrayList<>();
+            result.add(type);
+            for (TypeItem item : stock)
+                if (!BslReferenceObjectType.isObjectCategory(typeName(item)))
+                    addDistinct(result, item);
+            return result;
+        }
 
         /** {@code ВычислитьОбщийМодуль}. */
         List<TypeItem> commonModule()

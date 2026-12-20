@@ -101,6 +101,28 @@ final class SuppressionReferencesSearch
         return result != null && result.getQuery() instanceof Query;
     }
 
+    /**
+     * Reset и первый показ могут занять очередь раньше Added. При завершении запроса
+     * перечитываем заполненный результат на той странице, где он ещё открыт.
+     */
+    static void refreshCompletedResult(ISearchResultViewPart view, ISearchResult result)
+    {
+        Display display = Display.getDefault();
+        if (display.isDisposed())
+            return;
+        display.syncExec(() ->
+        {
+            if (view == null)
+                return;
+            ISearchResultPage page = view.getActivePage();
+            if (page == null || Global.invoke(page, "getInput") != result //$NON-NLS-1$
+                || page.getControl() == null || page.getControl().isDisposed())
+                return;
+            Job.getJobManager().cancel(page);
+            page.setInput(result, null);
+        });
+    }
+
     static String propertyText(Object match)
     {
         Target target = TARGETS.get(match);
@@ -169,7 +191,7 @@ final class SuppressionReferencesSearch
             finally
             {
                 Global.invokeVoid(result, "finish"); //$NON-NLS-1$
-                refreshCompletedResult();
+                refreshCompletedResult(resultView, result);
             }
         }
 
@@ -233,29 +255,6 @@ final class SuppressionReferencesSearch
                     }
                 }
             }
-        }
-
-        /**
-         * SearchViewUpdateManager не ставит ChangeElementsJob, если у страницы уже есть две задачи.
-         * Reset и первый показ занимают эту очередь раньше быстрого Added. По завершении запроса
-         * убираем отложенные задачи этой страницы и штатно перечитываем заполненный результат в UI.
-         */
-        private void refreshCompletedResult()
-        {
-            Display display = Display.getDefault();
-            if (display.isDisposed())
-                return;
-            display.syncExec(() ->
-            {
-                if (resultView == null)
-                    return;
-                ISearchResultPage page = resultView.getActivePage();
-                if (page == null || Global.invoke(page, "getInput") != result //$NON-NLS-1$
-                    || page.getControl() == null || page.getControl().isDisposed())
-                    return;
-                Job.getJobManager().cancel(page);
-                page.setInput(result, null);
-            });
         }
 
         private List<TextSearchModelMatch> collect(IBmModel model, IBmTransaction transaction, IProgressMonitor monitor)

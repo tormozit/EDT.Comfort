@@ -9,6 +9,10 @@ import org.eclipse.core.resources.IProject;
 import org.eclipse.core.runtime.Platform;
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
+import org.eclipse.jface.internal.text.html.HTMLPrinter;
+import org.eclipse.jface.text.BadLocationException;
+import org.eclipse.jface.text.IDocument;
+import org.eclipse.jface.text.IInformationControlCreator;
 import org.eclipse.ui.IWorkbenchPage;
 import org.eclipse.ui.IWorkbenchWindow;
 import org.eclipse.ui.PlatformUI;
@@ -16,6 +20,7 @@ import org.eclipse.xtext.resource.IResourceServiceProvider;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import org.osgi.framework.Bundle;
 
+import com._1c.g5.v8.dt.bsl.ui.hover.BslEObjectHoverProvider;
 import com._1c.g5.v8.dt.platform.version.IRuntimeVersionSupport;
 import com.google.inject.Injector;
 
@@ -56,6 +61,7 @@ public final class BslSyntaxAssist
         "com._1c.g5.v8.dt.internal.bsl.ui.syntaxassist.SyntaxAssistViewUtil"; //$NON-NLS-1$
     private static final String DOC_UTIL =
         "com._1c.g5.v8.dt.internal.bsl.ui.documentation.BslDocumentationUtil"; //$NON-NLS-1$
+    private static final String VIRTUAL_TYPE_DOCS = "SyntaxHelperContext/objects/comfort/"; //$NON-NLS-1$
 
     /** Идентификатор вида панели «Синтакс-помощник». */
     public static final String VIEW_ID = "com._1c.g5.v8.dt.bsl.ui.view.BslInfoView"; //$NON-NLS-1$
@@ -206,11 +212,17 @@ public final class BslSyntaxAssist
             if (provider == null)
                 return List.of();
             Object version = Global.invoke(provider, "getVersion", context); //$NON-NLS-1$
-            Object reference = Global.invoke(provider, "getReferenceByTypeName", typeName, //$NON-NLS-1$
-                context.eResource(), Boolean.TRUE, version, Boolean.FALSE);
-            Object href = Global.invoke(reference, "getHref"); //$NON-NLS-1$
-            Object pair = href instanceof String link && !link.isBlank()
-                ? Global.invoke(bslUiClass(DOC_UTIL), "linkToPlatformDocPathAndVersion", link) //$NON-NLS-1$
+            String href = virtualTypeHref(typeName, version);
+            if (href == null)
+            {
+                Object reference = Global.invoke(provider, "getReferenceByTypeName", typeName, //$NON-NLS-1$
+                    context.eResource(), Boolean.TRUE, version, Boolean.FALSE);
+                Object nativeHref = Global.invoke(reference, "getHref"); //$NON-NLS-1$
+                if (nativeHref instanceof String link)
+                    href = link;
+            }
+            Object pair = href != null && !href.isBlank()
+                ? Global.invoke(bslUiClass(DOC_UTIL), "linkToPlatformDocPathAndVersion", href) //$NON-NLS-1$
                 : null;
             Object path = Global.invoke(pair, "getFirst"); //$NON-NLS-1$
             Object pageVersion = Global.invoke(pair, "getSecond"); //$NON-NLS-1$
@@ -224,6 +236,120 @@ public final class BslSyntaxAssist
         {
             return List.of();
         }
+    }
+
+    static String virtualTypeName(String name)
+    {
+        if (name == null)
+            return null;
+        return switch (name.toLowerCase(java.util.Locale.ROOT))
+        {
+            case "anyref", "любаяссылка" -> "AnyRef"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            case "anyobject", "ссылочныйобъект" -> "AnyObject"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            case "domnode", "узелdom" -> "DOMNode"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            case "htmlnode", "узелhtml" -> "HTMLNode"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            case "metadataobject", "объектметаданных" -> "MetadataObject"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            default -> null;
+        };
+    }
+
+    private static String virtualTypeHref(String name, Object version)
+    {
+        String type = virtualTypeName(name);
+        if (type == null || version == null)
+            return null;
+        Object href = Global.invoke(bslUiClass(DOC_UTIL), "constructPlatformLink", //$NON-NLS-1$
+            VIRTUAL_TYPE_DOCS + type + ".html", version); //$NON-NLS-1$
+        return href instanceof String link && !link.isBlank() ? link : null;
+    }
+
+    /** Штатная ссылка BSL. Для её создания достаточно версии готовой модели, статью читаем при открытии. */
+    static String virtualTypeLink(String name, EObject context)
+    {
+        String href = virtualTypeHref(name, context == null ? null
+            : Global.invoke(documentationProvider(), "getVersion", context)); //$NON-NLS-1$
+        return href == null ? null : "<a href=\"" + HTMLPrinter.convertToHTMLContent(href) + "\">" //$NON-NLS-1$ //$NON-NLS-2$
+            + HTMLPrinter.convertToHTMLContent(name) + "</a>"; //$NON-NLS-1$
+    }
+
+    static IInformationControlCreator virtualTypeHoverCreator(boolean presenter)
+    {
+        Object service = injected(BslEObjectHoverProvider.class.getName());
+        IInformationControlCreator creator = service instanceof BslEObjectHoverProvider hover
+            ? presenter ? hover.getInformationPresenterControlCreator() : hover.getHoverControlCreator()
+            : null;
+        Global.tempLog("virtual-type-hover-control", "presenter=" + presenter //$NON-NLS-1$ //$NON-NLS-2$
+            + " creator=" + (creator == null ? null : creator.getClass().getName())); //$NON-NLS-1$
+        return creator;
+    }
+
+    /** Одно описание EDT для наведения на имя типа в комментарии и для строки автодополнения. */
+    static Object virtualTypeHover(String name, IDocument document)
+    {
+        if (virtualTypeName(name) == null || !(document instanceof IXtextDocument xtext))
+            return null;
+        Object provider = documentationProvider();
+        if (provider == null)
+            return null;
+        Object version = ContentAssistSessionReloader.readOnlyPeekAst(xtext, resource -> {
+            EObject root = resource == null ? null : BslNodeLookup.rootAst(resource);
+            return root == null ? null : Global.invoke(provider, "getVersion", root); //$NON-NLS-1$
+        });
+        String href = virtualTypeHref(name, version);
+        Object group = href == null ? null : Global.invoke(provider, "getHoverDocumentationPages", href, language()); //$NON-NLS-1$
+        List<?> pages = pagesOf(group);
+        Global.tempLog("virtual-type-documentation", "doc hover name=" + name + " version=" + version //$NON-NLS-1$ //$NON-NLS-2$
+            + " pages=" + pages.size()); //$NON-NLS-1$
+        if (pages.isEmpty() || pages.get(0).getClass().getName().endsWith(".ErrorBslDocumentationPage")) //$NON-NLS-1$
+            return null;
+        try
+        {
+            var input = bslUiClass("com._1c.g5.v8.dt.bsl.ui.hover.BslHoverBrowserInput"); //$NON-NLS-1$
+            var groupType = bslUiClass("com._1c.g5.v8.dt.internal.bsl.ui.documentation.page.BslDocumentationPageGroup"); //$NON-NLS-1$
+            return input == null || groupType == null ? null
+                : input.getConstructor(input, groupType, int.class).newInstance(null, group, 0);
+        }
+        catch (ReflectiveOperationException | LinkageError failure)
+        {
+            Global.tempLogException("virtual-type-documentation", "doc hover name=" + name, failure); //$NON-NLS-1$
+            return null;
+        }
+    }
+
+    static String virtualTypeInComment(IDocument document, int offset)
+    {
+        if (!SmartContentAssistProcessor.isCommentAssistContext(document, offset))
+            return null;
+        String word = wordAt(document, offset);
+        return virtualTypeName(word) == null ? null : word;
+    }
+
+    static String wordAt(IDocument document, int offset)
+    {
+        if (document == null)
+            return null;
+        try
+        {
+            var line = document.getLineInformationOfOffset(offset);
+            String text = document.get(line.getOffset(), line.getLength());
+            int position = Math.max(0, Math.min(offset - line.getOffset(), text.length()));
+            int start = position;
+            int end = position;
+            while (start > 0 && isWordChar(text.charAt(start - 1)))
+                start--;
+            while (end < text.length() && isWordChar(text.charAt(end)))
+                end++;
+            return start < end ? text.substring(start, end) : null;
+        }
+        catch (BadLocationException e)
+        {
+            return null;
+        }
+    }
+
+    private static boolean isWordChar(char symbol)
+    {
+        return Character.isLetterOrDigit(symbol) || symbol == '_';
     }
 
     /** Статьи QL берутся только из раздела языка запросов, а не из документации строки BSL. */

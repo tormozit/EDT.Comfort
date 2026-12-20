@@ -49,6 +49,7 @@ import com._1c.g5.v8.dt.md.ui.editor.base.DtGranularEditor;
 import com._1c.g5.v8.dt.md.ui.editor.base.DtGranularEditorXtextEditorPage;
 import org.eclipse.jface.text.IInformationControlExtension5;
 import org.eclipse.jface.text.IRegion;
+import org.eclipse.jface.text.Region;
 import org.eclipse.jface.text.ITextHoverExtension;
 import org.eclipse.jface.text.ITextHoverExtension2;
 import org.eclipse.jface.text.ITextViewer;
@@ -367,7 +368,7 @@ public final class BslEditorHoverHook implements IStartup
                 }
                 BslXtextEditor editor = SmartContentAssistProcessor.resolveEditorForLiteralAudit(textViewer);
                 ContentHover queryHover =
-                    contentHover(editor, textViewer, subject.getOffset());
+                    contentHover(editor, textViewer, subject.getOffset(), true);
                 if (queryHover != null)
                 {
                     lastQueryHover = queryHover;
@@ -585,8 +586,17 @@ public final class BslEditorHoverHook implements IStartup
     /** Описание содержимого редактора и его штатный контрол. */
     record ContentHover(Object info, org.eclipse.jface.text.IInformationControlCreator creator) {}
 
-    private static ContentHover contentHover(BslXtextEditor editor, ITextViewer viewer, int offset)
+    private static ContentHover contentHover(BslXtextEditor editor, ITextViewer viewer, int offset, boolean presenter)
     {
+        var document = viewer.getDocument();
+        String typeName = BslSyntaxAssist.virtualTypeInComment(document, offset);
+        if (typeName != null)
+        {
+            var creator = BslSyntaxAssist.virtualTypeHoverCreator(presenter);
+            Object info = creator == null ? null : BslSyntaxAssist.virtualTypeHover(typeName, document);
+            if (info != null)
+                return new ContentHover(info, creator);
+        }
         ContentHover group = CommonModuleAssistGroups.groupHover(viewer, offset);
         if (group != null)
             return group;
@@ -619,6 +629,8 @@ public final class BslEditorHoverHook implements IStartup
 
     private static IRegion contentHoverRegion(ITextViewer viewer, int offset)
     {
+        if (BslSyntaxAssist.virtualTypeInComment(viewer.getDocument(), offset) != null)
+            return new Region(offset, 1);
         IRegion group = CommonModuleAssistGroups.groupHoverRegion(viewer, offset);
         if (group != null)
             return group;
@@ -1077,6 +1089,7 @@ public final class BslEditorHoverHook implements IStartup
         private volatile long lastProblemInfoReadyNanos;
         /** Функция конфигурации под указателем — её тип в заголовке ({@link FunctionReturnTypes}). */
         private volatile FunctionReturnTypes.Target lastFunctionTarget;
+        private BslReferenceObjectType.CallPresentation lastReferenceObject;
         /** Штатная подсказка последнего наведения — основа перерисовки после расчёта типа функции. */
         private volatile Object lastHoverBaseInput;
         private volatile int lastHoverOffset = -1;
@@ -1185,6 +1198,7 @@ public final class BslEditorHoverHook implements IStartup
             lastProblemInfoReadyNanos = 0L;
             lastQueryHover = null;
             lastFunctionTarget = null;
+            lastReferenceObject = null;
             lastCommonFormProperty = false;
             lastHoverBaseInput = null;
             lastHoverOffset = -1;
@@ -1192,7 +1206,7 @@ public final class BslEditorHoverHook implements IStartup
             if (hoverRegion != null && !problemHover)
             {
                 ContentHover queryHover =
-                    contentHover(editor, textViewer, hoverRegion.getOffset());
+                    contentHover(editor, textViewer, hoverRegion.getOffset(), false);
                 if (queryHover != null)
                 {
                     cancelIrEnrichment();
@@ -1551,6 +1565,8 @@ public final class BslEditorHoverHook implements IStartup
          */
         private String injectFunctionType(String html)
         {
+            if (lastReferenceObject != null)
+                return FunctionReturnTypes.referenceObjectCallHtml(lastReferenceObject, editor.getInternalSourceViewer());
             FunctionReturnTypes.Target target = lastFunctionTarget;
             if (target == null || html == null)
                 return html;
@@ -1660,12 +1676,21 @@ public final class BslEditorHoverHook implements IStartup
         private void resolveMemberTargets(IRegion region)
         {
             lastFunctionTarget = null;
+            lastReferenceObject = null;
             lastMethodDescriptionLinks = Map.of();
             IXtextDocument document = editor.getDocument();
             if (document == null)
                 return;
             ContentAssistSessionReloader.readOnlyPeekAst(document, (IUnitOfWork<Void, XtextResource>) resource -> {
                 var access = memberNameAt(resource, region);
+                if (access instanceof com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess dynamic
+                    && BslReferenceObjectType.isGetObject(dynamic.getName())
+                    && dynamic.eContainer() instanceof com._1c.g5.v8.dt.bsl.model.Invocation invocation
+                    && invocation.getMethodAccess() == dynamic && invocation.getParams().isEmpty()
+                    && dynamic.getSource() != null)
+                    lastReferenceObject = BslReferenceObjectType.callPresentation(dynamic.getName(),
+                        dynamic.getSource().getTypes().stream()
+                            .map(com._1c.g5.v8.dt.mcore.util.McoreUtil::getTypeName).toList());
                 if (!lastCommonFormProperty && access != null)
                     lastCommonFormProperty = BslFormDynamicNames.isCommon(access);
                 List<com._1c.g5.v8.dt.bsl.model.FeatureEntry> entries =

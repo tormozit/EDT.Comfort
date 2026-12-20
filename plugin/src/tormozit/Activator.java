@@ -199,6 +199,7 @@ public class Activator extends AbstractUIPlugin
         BslDocCommentComputedTypes.installWeavingHook();
         BslDocCommentDescriptionFix.installWeavingHook();
         BslDocCommentTypeMerge.installWeavingHook();
+        BslReferenceObjectType.install();
         BslTemplateTypes.installWeavingHook();
         BslQueryLiteralSupport.installCheckWeavingHook();
         BslOccurrenceMarkerHook.installLiteralCallbacks();

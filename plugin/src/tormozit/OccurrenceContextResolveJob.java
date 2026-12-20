@@ -993,7 +993,13 @@ final class OccurrenceContextResolveJob
 
     private List<Target> visibleTargets()
     {
-        List<Target> result = new ArrayList<>();
+        return visibleRows(table, Target.class);
+    }
+
+    /** Строки в текущей области просмотра таблицы SWT. Вызывать из потока UI. */
+    static <T> List<T> visibleRows(Table table, Class<T> rowType)
+    {
+        List<T> result = new ArrayList<>();
         if (table.isDisposed())
             return result;
         int top = table.getTopIndex();
@@ -1001,8 +1007,9 @@ final class OccurrenceContextResolveJob
         int visible = table.getClientArea().height / itemHeight + 2;
         for (int i = top; i < Math.min(top + visible, table.getItemCount()); i++)
         {
-            if (table.getItem(i).getData() instanceof Target target)
-                result.add(target);
+            Object row = table.getItem(i).getData();
+            if (rowType.isInstance(row))
+                result.add(rowType.cast(row));
         }
         return result;
     }

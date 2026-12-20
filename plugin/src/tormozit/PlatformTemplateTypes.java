@@ -51,7 +51,8 @@ public final class PlatformTemplateTypes
         int index = 0;
         for (Object raw : types)
         {
-            List<Type> templates = raw instanceof TypeSet set && isMdTypeSet(set) ? templatesOfEmpty(set, context) : null;
+            List<Type> templates = raw instanceof TypeSet set && isMdTypeSet(set)
+                && !BslReferenceObjectType.NAME.equals(McoreUtil.getTypeName(set)) ? templatesOfEmpty(set, context) : null;
             if (templates != null && result == null)
                 result = new ArrayList<>(new ArrayList<>(types).subList(0, index));
             if (result != null)
@@ -120,6 +121,9 @@ public final class PlatformTemplateTypes
     {
         if (typeName == null)
             return null;
+        if (BslReferenceObjectType.NAME.equalsIgnoreCase(typeName)
+            || BslReferenceObjectType.NAME_RU.equalsIgnoreCase(typeName))
+            return "Объединение типов ссылочных объектов конфигурации."; //$NON-NLS-1$
         String name = typeName.toLowerCase(Locale.ROOT);
         Model current = model();
         return current.templates.contains(name) ? "Анонимный (базовый) тип. Содержит только свои члены." //$NON-NLS-1$
@@ -145,7 +149,7 @@ public final class PlatformTemplateTypes
         EObject object = element instanceof EObject eObject ? eObject
             : info instanceof XtextBrowserInformationControlInput input ? input.getElement() : null;
         // Строка списка держит тип прокси; McoreUtil читает имя и у прокси.
-        String typeName = object instanceof Type type ? McoreUtil.getTypeName(type)
+        String typeName = object instanceof TypeItem type ? McoreUtil.getTypeName(type)
             : object == null ? pageTypeName(info, rowName) : null;
         String text = noteText(typeName);
         if (text == null)

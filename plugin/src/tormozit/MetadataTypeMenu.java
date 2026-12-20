@@ -354,6 +354,13 @@ final class MetadataTypeMenu
             {
                 result.append(HTMLPrinter.convertToHTMLContent(parent.substring(tail, names.start())));
                 String name = names.group();
+                if (BslSyntaxAssist.virtualTypeName(name) != null)
+                {
+                    String link = BslSyntaxAssist.virtualTypeLink(name, BslNodeLookup.rootAst(resource));
+                    result.append(link == null ? HTMLPrinter.convertToHTMLContent(name) : link);
+                    tail = names.end();
+                    continue;
+                }
                 MdObject target = null;
                 if (configuration != null && (name.startsWith("ОбщийМодуль.") || name.startsWith("CommonModule."))) //$NON-NLS-1$ //$NON-NLS-2$
                     for (var module : configuration.getCommonModules())
@@ -609,7 +616,8 @@ final class MetadataTypeMenu
     private static void openTypeDocumentation(Request request, Browser browser)
     {
         var source = request.source;
-        if (!(source.getDocument() instanceof IXtextDocument document))
+        IXtextDocument document = source.getDocument();
+        if (document == null)
             return;
         var services = IResourceServiceProvider.Registry.INSTANCE.getResourceServiceProvider(document.getResourceURI());
         var hover = services == null ? null : services.get(IEObjectHoverProvider.class);

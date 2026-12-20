@@ -2134,10 +2134,7 @@ final class FunctionReturnTypes
         if (html == null)
             return info;
         // При асинхронной смене строки браузер ещё может содержать описание предыдущей функции.
-        int title = html.indexOf("<span class=\"title\">");
-        int titleEnd = title >= 0 ? html.indexOf("</span>", title) : -1;
-        if (titleEnd < 0 || !html.substring(title, titleEnd).replaceAll("<[^>]*>", "")
-            .toLowerCase(java.util.Locale.ROOT).startsWith(target.name().toLowerCase(java.util.Locale.ROOT) + "("))
+        if (!hasFunctionTitle(html, target.name()))
             return info;
         BslXtextEditor editor = SmartContentAssistProcessor.resolveEditorForLiteralAudit(viewer);
         State current = state(target);
@@ -2145,6 +2142,34 @@ final class FunctionReturnTypes
         if (browserInput)
             FUNCTION_HINTS.put(info, new FunctionHint(target, new java.lang.ref.WeakReference<>(viewer), current));
         return result.equals(html) ? info : browserInput ? IrBslHoverHtml.withHtml(info, result) : result;
+    }
+
+    /** Общая сигнатура ПолучитьОбъект() для составного получателя ЛюбаяСсылка. */
+    static String referenceObjectCallHtml(BslReferenceObjectType.CallPresentation call, ITextViewer viewer)
+    {
+        BslXtextEditor editor = viewer == null ? null : SmartContentAssistProcessor.resolveEditorForLiteralAudit(viewer);
+        String parent = MetadataTypeMenu.parentTypesHtml(call.parent(), viewer, editor);
+        String type = linkedFunctionTypes(unwrapAngles(call.returnType()), viewer, editor);
+        boolean english = "AnyRef".equals(call.parent()); //$NON-NLS-1$
+        String functionLabel = english ? "Function" : "Функция"; //$NON-NLS-1$ //$NON-NLS-2$
+        String parentLabel = english ? "Parent" : "Родитель"; //$NON-NLS-1$ //$NON-NLS-2$
+        String description = english ? "Returns the object identified by the reference."
+            : "Возвращает объект, на который указывает ссылка."; //$NON-NLS-1$
+        String content = "<div><b>" + parentLabel + "</b>: " + parent + "</div>" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            + "<div class=\"infocontrol-heading\">" + functionLabel + " &lt;" + type //$NON-NLS-1$ //$NON-NLS-2$
+            + "&gt; <span class=\"title\">" + HTMLPrinter.convertToHTMLContent(call.method()) + "()</span></div>" //$NON-NLS-1$ //$NON-NLS-2$
+            + "<div class=\"hover-content\">" + description + "</div>"; //$NON-NLS-1$ //$NON-NLS-2$
+        Global.tempLog("reference-object-call-hint", "method=" + call.method() + " parentLink=" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            + parent.contains("<a ") + " returnLink=" + type.contains("<a ")); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        return MetadataTypeMenu.style(IrBslHoverHtml.wrapForAssistBrowser(content));
+    }
+
+    private static boolean hasFunctionTitle(String html, String method)
+    {
+        int title = html.indexOf("<span class=\"title\">"); //$NON-NLS-1$
+        int titleEnd = title >= 0 ? html.indexOf("</span>", title) : -1; //$NON-NLS-1$
+        return titleEnd >= 0 && html.substring(title, titleEnd).replaceAll("<[^>]*>", "") //$NON-NLS-1$ //$NON-NLS-2$
+            .toLowerCase(java.util.Locale.ROOT).startsWith(method.toLowerCase(java.util.Locale.ROOT) + "("); //$NON-NLS-1$
     }
 
     /** Повторное оформление только при смене типа; вызывается из setInput и публикации расчёта. */
@@ -2230,6 +2255,17 @@ final class FunctionReturnTypes
         for (String part : names.split("\\|")) //$NON-NLS-1$
         {
             String name = part.trim();
+            if (BslSyntaxAssist.virtualTypeName(name) != null && viewer != null
+                && viewer.getDocument() instanceof IXtextDocument document)
+            {
+                String link = ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
+                    BslSyntaxAssist.virtualTypeLink(name, resource == null ? null : BslNodeLookup.rootAst(resource)));
+                if (link != null)
+                {
+                    parts.add(link);
+                    continue;
+                }
+            }
             var type = MetadataTypeMenu.resolveType(viewer, name);
             parts.add(type != null ? MetadataTypeMenu.link(type, name, editor)
                 : HTMLPrinter.convertToHTMLContent(name));

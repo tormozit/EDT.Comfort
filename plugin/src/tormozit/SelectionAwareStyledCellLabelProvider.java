@@ -1,6 +1,7 @@
 package tormozit;
 
 import java.util.Arrays;
+import java.util.function.BooleanSupplier;
 
 import org.eclipse.jface.viewers.DelegatingStyledCellLabelProvider.IStyledLabelProvider;
 import org.eclipse.jface.viewers.IBaseLabelProvider;
@@ -23,11 +24,18 @@ import org.eclipse.swt.graphics.Image;
 final class SelectionAwareStyledCellLabelProvider extends StyledCellLabelProvider
 {
     private final IStyledLabelProvider styledLabelProvider;
+    private final BooleanSupplier redrawCell;
 
     SelectionAwareStyledCellLabelProvider(IStyledLabelProvider styledLabelProvider)
     {
+        this(styledLabelProvider, () -> true);
+    }
+
+    SelectionAwareStyledCellLabelProvider(IStyledLabelProvider styledLabelProvider, BooleanSupplier redrawCell)
+    {
         super(COLORS_ON_SELECTION);
         this.styledLabelProvider = styledLabelProvider;
+        this.redrawCell = redrawCell;
     }
 
     @Override
@@ -47,7 +55,8 @@ final class SelectionAwareStyledCellLabelProvider extends StyledCellLabelProvide
         }
         cell.setText(newText);
         cell.setImage(styledLabelProvider.getImage(element));
-        super.update(cell);
+        if (redrawCell.getAsBoolean())
+            super.update(cell);
     }
 
     /** Плоский текст ячейки для копирования ({@link FormTableInteraction}). */

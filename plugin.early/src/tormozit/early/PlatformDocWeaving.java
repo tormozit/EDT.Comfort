@@ -4,8 +4,13 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
+import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.regex.Matcher;
@@ -14,6 +19,7 @@ import java.util.regex.Pattern;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Label;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 import org.osgi.framework.BundleContext;
@@ -27,7 +33,15 @@ public final class PlatformDocWeaving implements WeavingHook
 {
     private static final String MODEL = "org.eclipse.emf.ecore.xmi.impl.XMLResourceImpl";
     private static final String DOCUMENTATION = "com._1c.g5.v8.dt.internal.platform.doc.PlatformDocLoader";
+    private static final String BSL_DOCUMENTATION = "com._1c.g5.v8.dt.internal.bsl.ui.documentation.BslDocumentationProvider";
+    private static final String BRIDGE = "tormozit/early/PlatformDocWeaving";
     private static final String STREAM = "Ljava/io/InputStream;";
+    private static final String PLATFORM_MODEL_PREFIX = "platform:/plugin/com._1c.g5.v8.dt.platform_";
+    private static final String POINT_IN_TIME_REF_PAGE = "/PointInTime/properties/Ref1023.html";
+    private static final Pattern POINT_IN_TIME_REF_TYPES = Pattern.compile(
+        "(<properties\\s[^>]*\\bname=\"Ref\"[^>]*\\bcode=\"1023\"[^>]*>\\s*<typeContainer\\s[^>]*\\btypes=\")[^\"]+(\")");
+    private static final Pattern POINT_IN_TIME_REF_DOC_TYPES = Pattern.compile(
+        "(<div class=\"types\">[^<]*<span id=\"type-0\">).*?(</div>)", Pattern.DOTALL);
     private static final Map<String, String> DATA_PARAMETERS = Map.of(
         "RecordChanges1831.html", "1731",
         "DeleteChangeRecords1832.html", "1733");
@@ -56,6 +70,7 @@ public final class PlatformDocWeaving implements WeavingHook
     static void install(BundleContext context)
     {
         context.registerService(WeavingHook.class, new PlatformDocWeaving(), null);
+        context.registerService(WeavingHook.class, new ReferenceObjectWeaving(), null);
     }
 
     static void installTypeReferences(BundleContext context)
@@ -74,7 +89,8 @@ public final class PlatformDocWeaving implements WeavingHook
     public void weave(WovenClass woven)
     {
         String name = woven.getClassName();
-        if (woven.getState() != WovenClass.TRANSFORMING || (!MODEL.equals(name) && !DOCUMENTATION.equals(name)))
+        if (woven.getState() != WovenClass.TRANSFORMING
+            || (!MODEL.equals(name) && !DOCUMENTATION.equals(name) && !BSL_DOCUMENTATION.equals(name)))
             return;
 
         try
@@ -97,9 +113,11 @@ public final class PlatformDocWeaving implements WeavingHook
     static byte[] transform(String className, byte[] bytes)
     {
         boolean model = MODEL.equals(className);
+        boolean bsl = BSL_DOCUMENTATION.equals(className);
         String owner = className.replace('.', '/');
-        String methodName = model ? "doLoad" : "getInputStream";
+        String methodName = model ? "doLoad" : bsl ? "getTypeItemCode" : "getInputStream";
         String descriptor = model ? "(" + STREAM + "Ljava/util/Map;)V"
+            : bsl ? "(Lcom/_1c/g5/v8/dt/mcore/TypeItem;Lorg/eclipse/emf/ecore/resource/Resource;)I"
             : "(Lcom/_1c/g5/v8/dt/platform/version/Version;Ljava/lang/String;)" + STREAM;
         ClassReader reader = new ClassReader(bytes);
         ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
@@ -132,12 +150,22 @@ public final class PlatformDocWeaving implements WeavingHook
                             mv.visitVarInsn(Opcodes.ASTORE, 1);
                             changed.set(true);
                         }
+                        else if (bsl)
+                        {
+                            emitVirtualTypeCode(mv);
+                            changed.set(true);
+                        }
+                        else
+                        {
+                            emitVirtualTypePage(mv);
+                            changed.set(true);
+                        }
                     }
 
                     @Override
                     public void visitInsn(int opcode)
                     {
-                        if (!model && opcode == Opcodes.ARETURN)
+                        if (!model && !bsl && opcode == Opcodes.ARETURN)
                         {
                             mv.visitVarInsn(Opcodes.ALOAD, 2);
                             emitCorrection(mv);
@@ -157,21 +185,64 @@ public final class PlatformDocWeaving implements WeavingHook
             "(" + STREAM + "Ljava/lang/String;)" + STREAM, false);
     }
 
+    private static void emitVirtualTypeCode(MethodVisitor mv)
+    {
+        Label stock = new Label();
+        Label missing = new Label();
+        mv.visitVarInsn(Opcodes.ALOAD, 1);
+        mv.visitTypeInsn(Opcodes.INSTANCEOF, "com/_1c/g5/v8/dt/mcore/TypeSet");
+        mv.visitJumpInsn(Opcodes.IFEQ, stock);
+        mv.visitVarInsn(Opcodes.ALOAD, 1);
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, "com/_1c/g5/v8/dt/mcore/util/McoreUtil",
+            "getTypeName", "(Lcom/_1c/g5/v8/dt/mcore/TypeItem;)Ljava/lang/String;", false);
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE, "virtualTypeDocCode", "(Ljava/lang/String;)I", false);
+        mv.visitInsn(Opcodes.DUP);
+        mv.visitJumpInsn(Opcodes.IFEQ, missing);
+        mv.visitInsn(Opcodes.IRETURN);
+        mv.visitLabel(missing);
+        mv.visitFrame(Opcodes.F_SAME1, 0, null, 1, new Object[] { Opcodes.INTEGER });
+        mv.visitInsn(Opcodes.POP);
+        mv.visitLabel(stock);
+        mv.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+    }
+
+    private static void emitVirtualTypePage(MethodVisitor mv)
+    {
+        Label stock = new Label();
+        mv.visitVarInsn(Opcodes.ALOAD, 2);
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE, "virtualTypeDocStream",
+            "(Ljava/lang/String;)" + STREAM, false);
+        mv.visitInsn(Opcodes.DUP);
+        mv.visitJumpInsn(Opcodes.IFNULL, stock);
+        mv.visitInsn(Opcodes.ARETURN);
+        mv.visitLabel(stock);
+        mv.visitFrame(Opcodes.F_SAME1, 0, null, 1, new Object[] { "java/io/InputStream" });
+        mv.visitInsn(Opcodes.POP);
+    }
+
     public static InputStream correctPlatformParameterTypes(InputStream stream, String resource) throws IOException
     {
+        if ("satree.xml".equals(resource) && stream != null)
+            return VirtualTypeDocumentation.addToTree(stream);
         boolean selection = resource.endsWith("/DataSelection.type");
-        boolean model = (selection || resource.endsWith("/ExchangePlansManager.type"))
-            && resource.startsWith("platform:/plugin/com._1c.g5.v8.dt.platform_v");
+        boolean pointInTimeModel = resource.endsWith("/PointInTime.type");
+        boolean model = (pointInTimeModel || selection || resource.endsWith("/ExchangePlansManager.type"))
+            && resource.startsWith(PLATFORM_MODEL_PREFIX + "v");
         boolean russian = resource.startsWith("nl/ru/html/");
         String code = null;
+        boolean pointInTime = pointInTimeModel && model;
         if (!model)
         {
             if (!russian && !resource.startsWith("nl/en/html/"))
                 return stream;
-            String file = resource.substring(resource.lastIndexOf('/') + 1);
-            code = DATA_PARAMETERS.get(file);
-            if (code == null || !resource.endsWith("/ExchangePlansManager/methods/" + file))
-                return stream;
+            pointInTime = resource.endsWith(POINT_IN_TIME_REF_PAGE);
+            if (!pointInTime)
+            {
+                String file = resource.substring(resource.lastIndexOf('/') + 1);
+                code = DATA_PARAMETERS.get(file);
+                if (code == null || !resource.endsWith("/ExchangePlansManager/methods/" + file))
+                    return stream;
+            }
         }
         if (stream == null)
             return null;
@@ -191,8 +262,235 @@ public final class PlatformDocWeaving implements WeavingHook
         }
         var utf8 = StandardCharsets.UTF_8;
         String content = new String(original, utf8);
-        String corrected = model ? correctModel(content, selection) : correctDocumentation(content, code, russian);
+        String corrected;
+        if (pointInTime)
+        {
+            corrected = correctPointInTimeRef(content, resource, model, russian);
+            logPointInTimeCorrection(resource, !content.equals(corrected));
+        }
+        else
+            corrected = model ? correctModel(content, selection) : correctDocumentation(content, code, russian);
         return new ByteArrayInputStream(content.equals(corrected) ? original : corrected.getBytes(utf8));
+    }
+
+    public static int virtualTypeDocCode(String name)
+    {
+        var page = VirtualTypeDocumentation.byName(name);
+        return page != null ? page.code() : 0;
+    }
+
+    public static InputStream virtualTypeDocStream(String resource)
+    {
+        if (resource == null)
+            return null;
+        boolean russian = resource.startsWith("nl/ru/html/");
+        String prefix = russian ? "nl/ru/html/" : "nl/en/html/";
+        if (!resource.startsWith(prefix + VirtualTypeDocumentation.DIRECTORY))
+            return null;
+        String path = resource.substring(prefix.length() + VirtualTypeDocumentation.DIRECTORY.length());
+        var page = path.endsWith(".html") ? VirtualTypeDocumentation.byName(path.substring(0, path.length() - 5)) : null;
+        VirtualTypeDocumentation.log("page=" + resource + " found=" + (page != null));
+        return page != null ? page.stream(russian) : null;
+    }
+
+    private record VirtualTypeDocumentation(int code, String en, String ru, String descriptionEn, String descriptionRu)
+    {
+        private static final String DIRECTORY = "SyntaxHelperContext/objects/comfort/";
+        private static final String DOM_NODE_ITEM = "../catalog63/catalog1055/DOMNodeList/methods/Item2486.html";
+        private static final String HTML_NODE_ITEM = "../catalog63/catalog1781/HTMLNodeList/methods/Item3771.html";
+        private static final String FIND_METADATA_BY_FULL_NAME =
+            "../catalog63/catalog272/ConfigurationMetadataObject/methods/FindByFullName2374.html";
+        private static final String CATALOG_METADATA = "../catalog63/catalog272/catalog1506/object1542.html";
+        private static final String DOCUMENT_METADATA = "../catalog63/catalog272/catalog1506/object1510.html";
+        private static final VirtualTypeDocumentation REFERENCE = new VirtualTypeDocumentation(
+            99001, "AnyRef", "ЛюбаяСсылка",
+            "<p>A composite type for references in the configuration, including references to catalog items, "
+                + "documents, and enumeration values. The set of concrete reference types depends on the configuration.</p>"
+                + "<p>Use AnyRef in a documentation comment when a value can be a reference of an unspecified kind. "
+                + "For reference types that support <code>GetObject()</code>, the result is "
+                + "<a href=\"AnyObject.html\">AnyObject</a> or Undefined. Enumeration references do not provide "
+                + "<code>GetObject()</code>.</p>",
+            "<p>Составной тип ссылок конфигурации, включая ссылки на элементы справочников, документы и значения "
+                + "перечислений. Состав конкретных типов ссылок зависит от конфигурации.</p>"
+                + "<p>Используйте ЛюбаяСсылка в документирующем комментарии, если значение может быть ссылкой "
+                + "неизвестного вида. Если тип ссылки поддерживает <code>ПолучитьОбъект()</code>, "
+                + "результат имеет тип <a href=\"AnyObject.html\">СсылочныйОбъект</a> или Неопределено. "
+                + "У ссылок на значения перечислений метода <code>ПолучитьОбъект()</code> нет.</p>");
+        private static final VirtualTypeDocumentation OBJECT = new VirtualTypeDocumentation(
+            99002, "AnyObject", "СсылочныйОбъект",
+            "<p>A virtual type provided by Comfort for BSL code analysis. It combines the object types of catalogs, "
+                + "documents, exchange plans, charts of characteristic types, charts of accounts, charts of "
+                + "calculation types, business processes, and tasks in the configuration.</p>"
+                + "<p>Use AnyObject in a documentation comment for a value that can be an object of any of those kinds. "
+                + "The available properties and methods depend on the concrete object type. "
+                + "<code>GetObject()</code> on <a href=\"AnyRef.html\">AnyRef</a> has the inferred return type "
+                + "AnyObject or Undefined.</p>",
+            "<p>Виртуальный тип Комфорта для анализа BSL. Объединяет объектные типы справочников, документов, "
+                + "планов обмена, планов видов характеристик, планов счетов, планов видов расчёта, "
+                + "бизнес-процессов и задач конфигурации.</p>"
+                + "<p>Используйте СсылочныйОбъект в документирующем комментарии, если значение может быть объектом "
+                + "любого из этих видов. Свойства и методы зависят от конкретного типа объекта. "
+                + "Для <code>ПолучитьОбъект()</code> у <a href=\"AnyRef.html\">ЛюбаяСсылка</a> "
+                + "Комфорт определяет тип результата СсылочныйОбъект или Неопределено.</p>");
+        // Коды DOMNode и HTMLNode из модели платформы. EDT использует их в ссылках на типы.
+        private static final VirtualTypeDocumentation DOM_NODE = new VirtualTypeDocumentation(
+            1056, "DOMNode", "УзелDOM",
+            "<p>A generic node in a DOM tree, such as a document, an element, text, or a comment. "
+                + "For example, <a href=\"" + DOM_NODE_ITEM + "\">DOMNodeList.Item()</a> "
+                + "returns a <a href=\"DOMNode.html\">DOMNode</a>. Use the <code>NodeType</code> property "
+                + "to determine the kind of node.</p>"
+                + "<p>Use DOMNode in a documentation comment when the concrete node kind is unknown. "
+                + "Comfort includes members of the possible node kinds in completion. "
+                + "The available members at runtime depend on the concrete node kind. "
+                + "For a node of an HTML document, see <a href=\"HTMLNode.html\">HTMLNode</a>.</p>",
+            "<p>Общий тип узла дерева DOM. Узлом может быть, например, документ, элемент, текст или комментарий. "
+                + "Метод <a href=\"" + DOM_NODE_ITEM + "\">СписокУзловDOM.Элемент()</a> "
+                + "возвращает <a href=\"DOMNode.html\">УзелDOM</a>. Вид узла можно узнать по свойству "
+                + "<code>ТипУзла</code>.</p>"
+                + "<p>Указывайте УзелDOM в документирующем комментарии, если конкретный вид узла неизвестен. "
+                + "Комфорт предлагает в автодополнении свойства и методы возможных видов узлов. "
+                + "При выполнении доступные члены зависят от вида узла. "
+                + "Для узлов HTML-документа см. <a href=\"HTMLNode.html\">УзелHTML</a>.</p>");
+        private static final VirtualTypeDocumentation HTML_NODE = new VirtualTypeDocumentation(
+            1763, "HTMLNode", "УзелHTML",
+            "<p>A generic node in an HTML document tree, such as an element, text, or a comment. "
+                + "For example, <a href=\"" + HTML_NODE_ITEM + "\">HTMLNodeList.Item()</a> "
+                + "returns an <a href=\"HTMLNode.html\">HTMLNode</a>. Use the <code>NodeType</code> property "
+                + "to determine the kind of node.</p>"
+                + "<p>Use HTMLNode in a documentation comment when the concrete node kind is unknown. "
+                + "Comfort includes members of the possible node kinds in completion. "
+                + "The available members at runtime depend on the concrete node kind. "
+                + "For a node of a DOM tree, see <a href=\"DOMNode.html\">DOMNode</a>.</p>",
+            "<p>Общий тип узла дерева HTML-документа. Узлом может быть, например, элемент, текст или комментарий. "
+                + "Метод <a href=\"" + HTML_NODE_ITEM + "\">СписокУзловHTML.Элемент()</a> "
+                + "возвращает <a href=\"HTMLNode.html\">УзелHTML</a>. Вид узла можно узнать по свойству "
+                + "<code>ТипУзла</code>.</p>"
+                + "<p>Указывайте УзелHTML в документирующем комментарии, если конкретный вид узла неизвестен. "
+                + "Комфорт предлагает в автодополнении свойства и методы возможных видов узлов. "
+                + "При выполнении доступные члены зависят от вида узла. "
+                + "Для узлов дерева DOM см. <a href=\"DOMNode.html\">УзелDOM</a>.</p>");
+        private static final VirtualTypeDocumentation METADATA_OBJECT = new VirtualTypeDocumentation(
+            194, "MetadataObject", "ОбъектМетаданных",
+            "<p>A common type for configuration metadata objects, such as a "
+                + "<a href=\"" + CATALOG_METADATA + "\">catalog metadata object</a> or a "
+                + "<a href=\"" + DOCUMENT_METADATA + "\">document metadata object</a>. "
+                + "For example, <a href=\"" + FIND_METADATA_BY_FULL_NAME + "\">Metadata.FindByFullName()</a> "
+                + "returns a <a href=\"MetadataObject.html\">MetadataObject</a>.</p>"
+                + "<p>Use MetadataObject in a documentation comment when the concrete kind is unknown. "
+                + "Comfort offers properties and methods of possible metadata types in completion. "
+                + "At runtime, the available members depend on the kind of metadata object.</p>",
+            "<p>Общий тип объектов метаданных конфигурации, например "
+                + "<a href=\"" + CATALOG_METADATA + "\">метаданных справочника</a> или "
+                + "<a href=\"" + DOCUMENT_METADATA + "\">метаданных документа</a>. "
+                + "Метод <a href=\"" + FIND_METADATA_BY_FULL_NAME + "\">Метаданные.НайтиПоПолномуИмени()</a> "
+                + "возвращает <a href=\"MetadataObject.html\">ОбъектМетаданных</a>.</p>"
+                + "<p>Указывайте ОбъектМетаданных в документирующем комментарии, если конкретный вид метаданных "
+                + "неизвестен. Комфорт предлагает в автодополнении свойства и методы возможных типов метаданных. "
+                + "При выполнении доступные члены зависят от вида объекта метаданных.</p>");
+        private static final List<VirtualTypeDocumentation> PAGES =
+            List.of(REFERENCE, OBJECT, DOM_NODE, HTML_NODE, METADATA_OBJECT);
+
+        private static VirtualTypeDocumentation byName(String name)
+        {
+            for (var page : PAGES)
+                if (page.en().equals(name))
+                    return page;
+            return null;
+        }
+
+        private String path()
+        {
+            return DIRECTORY + en + ".html";
+        }
+
+        private String treeNode(String pathAttribute)
+        {
+            return "<node id=\"00057O" + String.format(Locale.ROOT, "%05d", code) + "\" ru-name=\"" + ru + "\" en-name=\"" + en
+                + "\" ru-element=\"" + ru + "\" en-element=\"" + en + "\" "
+                + pathAttribute + "=\"" + path() + "\" catalog=\"false\"/>";
+        }
+
+        private InputStream stream(boolean russian)
+        {
+            String first = russian ? ru : en;
+            String second = russian ? en : ru;
+            String title = first + " (" + second + ")";
+            String page = "<!DOCTYPE html><html lang=\"" + (russian ? "ru" : "en")
+                + "\"><head><meta charset=\"utf-8\"><title>" + title + "</title></head><body>"
+                + "<div class=\"pagetitle\">" + title + "</div><div id=\"title\" class=\"title\">"
+                + "<span id=\"title:1\">" + first + "</span> (<span id=\"title:2\">" + second + "</span>)</div>"
+                + "<div id=\"content\" class=\"content\" data-type=\"type\"><div class=\"chapter\">"
+                + "<div class=\"chapter-title\">" + (russian ? "Описание:" : "Description:") + "</div>"
+                + "<div id=\"description\" class=\"chapter-content\">"
+                + (russian ? descriptionRu : descriptionEn) + "</div></div></div></body></html>";
+            return new ByteArrayInputStream(page.getBytes(StandardCharsets.UTF_8));
+        }
+
+        private static InputStream addToTree(InputStream stream) throws IOException
+        {
+            byte[] original;
+            try (stream)
+            {
+                original = stream.readAllBytes();
+            }
+            String content = new String(original, StandardCharsets.UTF_8);
+            int closing = content.lastIndexOf("</root>");
+            boolean added = closing >= 0 && !content.contains(DIRECTORY);
+            // EDT 2026.1 читает href. Прежние версии читают v8uri.
+            String pathAttribute = content.contains(" v8uri=\"") ? "v8uri" : "href";
+            log("satree.xml added=" + added + " pathAttribute=" + pathAttribute);
+            if (!added)
+                return new ByteArrayInputStream(original);
+            var nodes = new StringBuilder("<node ru-name=\"Типы Комфорта\" en-name=\"Comfort types\">");
+            for (var page : PAGES)
+                nodes.append(page.treeNode(pathAttribute));
+            nodes.append("</node>");
+            return new ByteArrayInputStream((content.substring(0, closing) + nodes + content.substring(closing))
+                .getBytes(StandardCharsets.UTF_8));
+        }
+
+        private static synchronized void log(String message)
+        {
+            try
+            {
+                var file = Activator.diagnosticPath("reference-object-documentation.log");
+                Files.createDirectories(file.getParent());
+                Files.writeString(file, OffsetDateTime.now() + " " + message + System.lineSeparator(),
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            }
+            catch (IOException | RuntimeException ignored)
+            {
+                // Ошибка записи диагностики не должна прерывать загрузку справки.
+            }
+        }
+    }
+
+    private static String correctPointInTimeRef(String content, String resource, boolean model, boolean russian)
+    {
+        if (model)
+        {
+            int versionStart = PLATFORM_MODEL_PREFIX.length();
+            String version = resource.substring(versionStart, resource.indexOf('/', versionStart));
+            return POINT_IN_TIME_REF_TYPES.matcher(content).replaceFirst("$1core:TypeSet v8:/TypeSets/AnyRef/"
+                + Matcher.quoteReplacement(version) + "#/AnyRef$2");
+        }
+        return POINT_IN_TIME_REF_DOC_TYPES.matcher(content).replaceFirst("$1" + (russian ? "ЛюбаяСсылка" : "AnyRef")
+            + "</span>.$2");
+    }
+
+    private static synchronized void logPointInTimeCorrection(String resource, boolean changed)
+    {
+        try
+        {
+            var file = Activator.diagnosticPath("platform-type-corrections.log");
+            Files.createDirectories(file.getParent());
+            Files.writeString(file, OffsetDateTime.now() + " resource=" + resource + " changed=" + changed + "\r\n",
+                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        }
+        catch (IOException | RuntimeException ignored)
+        {
+            // Ошибка записи диагностики не должна прерывать загрузку платформы.
+        }
     }
 
     private static String correctModel(String content, boolean selection)
@@ -229,6 +527,178 @@ public final class PlatformDocWeaving implements WeavingHook
         String type = "<span id=\"parameter-1-type-0\">";
         return content.replace(type + (russian ? "Метаданные" : "Metadata") + "</span>",
             type + (russian ? "ОбъектМетаданных" : "MetadataObject") + "</span>");
+    }
+
+    /** Модель СсылочныйОбъект загружается штатным XMI, а её состав берётся из индекса типов проекта. */
+    private static final class ReferenceObjectWeaving implements WeavingHook
+    {
+        private static final String RESOURCE = "com._1c.g5.v8.dt.platform.resource.PlatformElementResource";
+        private static final String FILTER = "com._1c.g5.v8.dt.md.MdTypeSetTypesProvider$FilterByCategory";
+        private static final String SCOPE_PROVIDER = "com._1c.g5.v8.dt.bsl.scoping.BslGlobalScopeProvider";
+        private static final String SCOPE_TYPE = "org/eclipse/xtext/scoping/IScope";
+        private static final String BRIDGE = "tormozit/early/PlatformDocWeaving";
+        private static final String TYPE_SCOPE = "tormozit.referenceObject.scope";
+        private static final String SETS_PREFIX = "v8:/TypeSets/Md/";
+        private static final String TYPE = "AnyObject";
+        private static final Set<String> CATEGORIES = Set.of("CatalogObject", "DocumentObject", "ExchangePlanObject",
+            "ChartOfCharacteristicTypesObject", "ChartOfAccountsObject", "ChartOfCalculationTypesObject",
+            "BusinessProcessObject", "TaskObject");
+        private static final Pattern TYPE_SET = Pattern.compile(
+            "<core:TypeSet\\s+name=\"([^\"]+)\"[^>]*?\\bbaseTypes=\"([^\"]+)\"[^>]*>");
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            String target = woven.getClassName();
+            if (woven.getState() != WovenClass.TRANSFORMING
+                || (!RESOURCE.equals(target) && !FILTER.equals(target) && !SCOPE_PROVIDER.equals(target)))
+                return;
+            try
+            {
+                byte[] result = transform(target, woven.getBytes());
+                log("weave class=" + target + " matched=" + (result != null));
+                if (result == null)
+                {
+                    WeavingFailures.unmatched(woven, getClass());
+                    return;
+                }
+                woven.getDynamicImports().add("tormozit.early");
+                woven.setBytes(result);
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                WeavingFailures.failed(woven, getClass(), failure);
+            }
+        }
+
+        private static byte[] transform(String target, byte[] bytes)
+        {
+            boolean resource = RESOURCE.equals(target);
+            boolean filter = FILTER.equals(target);
+            String method = resource ? "getInputStream" : filter ? "test" : "getScope";
+            String descriptor = resource ? "()" + STREAM : filter
+                ? "(Lorg/eclipse/xtext/resource/IEObjectDescription;)Z"
+                : "(Lorg/eclipse/emf/ecore/resource/Resource;Lorg/eclipse/emf/ecore/EReference;"
+                    + "Lcom/google/common/base/Predicate;)L" + SCOPE_TYPE + ";";
+            ClassReader reader = new ClassReader(bytes);
+            ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+            AtomicBoolean changed = new AtomicBoolean();
+            reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+            {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String desc, String signature,
+                    String[] exceptions)
+                {
+                    MethodVisitor mv = super.visitMethod(access, name, desc, signature, exceptions);
+                    if (!method.equals(name) || !descriptor.equals(desc))
+                        return mv;
+
+                    return new MethodVisitor(Opcodes.ASM9, mv)
+                    {
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String called, String desc,
+                            boolean isInterface)
+                        {
+                            if (filter && opcode == Opcodes.INVOKEVIRTUAL && "java/lang/String".equals(owner)
+                                && "equals".equals(called) && "(Ljava/lang/Object;)Z".equals(desc))
+                            {
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE, "matchesReferenceObjectCategory",
+                                    "(Ljava/lang/String;Ljava/lang/Object;)Z", false);
+                                changed.set(true);
+                                return;
+                            }
+                            super.visitMethodInsn(opcode, owner, called, desc, isInterface);
+                        }
+
+                        @Override
+                        public void visitInsn(int opcode)
+                        {
+                            if (opcode == Opcodes.ARETURN && !filter)
+                            {
+                                if (resource)
+                                {
+                                    mv.visitVarInsn(Opcodes.ALOAD, 0);
+                                    mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, RESOURCE.replace('.', '/'), "getURI",
+                                        "()Lorg/eclipse/emf/common/util/URI;", false);
+                                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/String", "valueOf",
+                                        "(Ljava/lang/Object;)Ljava/lang/String;", false);
+                                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE, "addReferenceObjectType",
+                                        "(" + STREAM + "Ljava/lang/String;)" + STREAM, false);
+                                }
+                                else
+                                {
+                                    mv.visitVarInsn(Opcodes.ALOAD, 2);
+                                    mv.visitVarInsn(Opcodes.ALOAD, 3);
+                                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE, "addReferenceObjectScope",
+                                        "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", false);
+                                    mv.visitTypeInsn(Opcodes.CHECKCAST, SCOPE_TYPE);
+                                }
+                                changed.set(true);
+                            }
+                            super.visitInsn(opcode);
+                        }
+                    };
+                }
+            }, 0);
+            return changed.get() ? writer.toByteArray() : null;
+        }
+
+        private static synchronized void log(String message)
+        {
+            try
+            {
+                var file = Activator.diagnosticPath("reference-object-weaving.log");
+                Files.createDirectories(file.getParent());
+                Files.writeString(file, OffsetDateTime.now() + " " + message + System.lineSeparator(),
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            }
+            catch (IOException | RuntimeException ignored)
+            {
+                // Ошибка записи диагностики не должна прерывать загрузку платформы.
+            }
+        }
+    }
+
+    public static InputStream addReferenceObjectType(InputStream stream, String resource) throws IOException
+    {
+        if (stream == null || !resource.startsWith(ReferenceObjectWeaving.SETS_PREFIX))
+            return stream;
+        byte[] original;
+        try (stream)
+        {
+            original = stream.readAllBytes();
+        }
+        String content = new String(original, StandardCharsets.UTF_8);
+        var typeSets = ReferenceObjectWeaving.TYPE_SET.matcher(content);
+        var bases = new java.util.LinkedHashMap<String, String>();
+        while (typeSets.find())
+            if (ReferenceObjectWeaving.CATEGORIES.contains(typeSets.group(1)))
+                bases.put(typeSets.group(1), typeSets.group(2));
+        int closing = content.lastIndexOf("</xmi:XMI>");
+        boolean added = closing >= 0 && bases.keySet().containsAll(ReferenceObjectWeaving.CATEGORIES)
+            && !content.contains("name=\"" + ReferenceObjectWeaving.TYPE + "\"");
+        ReferenceObjectWeaving.log("resource=" + resource + " categories=" + bases.keySet() + " added=" + added);
+        if (!added)
+            return new ByteArrayInputStream(original);
+        String row = "  <core:TypeSet name=\"" + ReferenceObjectWeaving.TYPE
+            + "\" nameRu=\"СсылочныйОбъект\" baseTypes=\"" + String.join(" ", bases.values()) + "\"/>\r\n";
+        String corrected = content.substring(0, closing) + row + content.substring(closing);
+        return new ByteArrayInputStream(corrected.getBytes(StandardCharsets.UTF_8));
+    }
+
+    public static boolean matchesReferenceObjectCategory(String category, Object actual)
+    {
+        return ReferenceObjectWeaving.TYPE.equals(category)
+            ? actual instanceof String name && ReferenceObjectWeaving.CATEGORIES.contains(name)
+            : category.equals(actual);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static Object addReferenceObjectScope(Object result, Object reference, Object filter)
+    {
+        Object callback = System.getProperties().get(ReferenceObjectWeaving.TYPE_SCOPE);
+        return callback instanceof Function<?, ?> function
+            ? ((Function<Object[], Object>)function).apply(new Object[] { result, reference, filter }) : result;
     }
 
     /** Полный тип массива в штатных ссылках документации — общий для наведения и автодополнения. */

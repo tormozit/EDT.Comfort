@@ -8,6 +8,7 @@ import java.lang.reflect.Proxy;
 import java.security.ProtectionDomain;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -40,7 +41,11 @@ import org.eclipse.emf.ecore.EClass;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.jface.dialogs.IDialogConstants;
 import org.eclipse.jface.dialogs.IDialogSettings;
+import org.eclipse.jface.dialogs.DialogSettings;
+import org.eclipse.jface.databinding.swt.DisplayRealm;
 import org.eclipse.jface.databinding.swt.ISWTObservableValue;
+import org.eclipse.search.ui.ISearchQuery;
+import org.eclipse.search.ui.NewSearchUI;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.custom.CTabFolder;
 import org.eclipse.swt.custom.CTabItem;
@@ -93,10 +98,13 @@ import com._1c.g5.v8.dt.search.core.SearchIn;
 import com._1c.g5.v8.dt.search.core.TextSearchScopeSettings;
 import com._1c.g5.v8.dt.search.core.text.TextSearchFileMatch;
 import com._1c.g5.v8.dt.search.core.text.TextSearchModelMatch;
+import com.google.inject.Injector;
 
 public class ConfigSearchDialogHook implements IStartup
 {
     private static final String SETTINGS_SECTION = "TormozitConfigurationSearchSettings";
+    private static final Map<ISearchQuery, BslOccurrenceContextResolver.Sought> PLATFORM_MEMBER_QUERIES =
+        Collections.synchronizedMap(new WeakHashMap<>());
     private static final String KEY_WHOLE_WORD = "wholeWord";
     private static final String KEY_REGULAR_EXPRESSION = "regularExpression";
     private static final String KEY_SHELL_WIDTH = "shell.width";
@@ -1827,6 +1835,88 @@ public class ConfigSearchDialogHook implements IStartup
         }
     }
 
+    /** Штатный запрос по всем проектам со своим состоянием диалога. */
+    static void searchAllProjects(String text, boolean wholeWord) throws Exception
+    {
+        startConfigurationSearch(text, wholeWord, null, null);
+    }
+
+    static void searchPlatformMember(String member, String qualifiedName, String receiverType)
+        throws Exception
+    {
+        startConfigurationSearch(member, true, "Ссылки на \"" + qualifiedName + "\"", //$NON-NLS-1$ //$NON-NLS-2$
+            BslOccurrenceContextResolver.platformMemberSought(receiverType));
+    }
+
+    static BslOccurrenceContextResolver.Sought platformMemberTarget(ISearchQuery query)
+    {
+        return PLATFORM_MEMBER_QUERIES.get(query);
+    }
+
+    private static void startConfigurationSearch(String text, boolean wholeWord, String resultLabel,
+        BslOccurrenceContextResolver.Sought target) throws Exception
+    {
+        String base = "com._1c.g5.v8.dt.internal.search.ui."; //$NON-NLS-1$
+        Bundle bundle = org.eclipse.core.runtime.Platform.getBundle("com._1c.g5.v8.dt.search.ui"); //$NON-NLS-1$
+        if (bundle == null)
+            throw new IllegalStateException("Поиск по конфигурации недоступен.");
+        Class<?> pluginClass = bundle.loadClass(base + "SearchUIPlugin"); //$NON-NLS-1$
+        Object plugin = pluginClass.getMethod("getDefault").invoke(null); //$NON-NLS-1$
+        Injector injector = (Injector)pluginClass.getMethod("getInjector").invoke(plugin); //$NON-NLS-1$
+        Class<?> storeClass = bundle.loadClass(base + "dialog.ConfigurationSearchDialogStore"); //$NON-NLS-1$
+        DataBindingContext context = new DataBindingContext(DisplayRealm.getRealm(Display.getCurrent()));
+        Object input;
+        try
+        {
+            Object store = storeClass.getConstructor(DataBindingContext.class, IDialogSettings.class,
+                IV8ProjectManager.class).newInstance(context, new DialogSettings(SETTINGS_SECTION),
+                    injector.getInstance(IV8ProjectManager.class));
+            setSearchValue(store, "getSearchText", text); //$NON-NLS-1$
+            Object nativeWholeWord = Global.invoke(store, "getWholeWordValue"); //$NON-NLS-1$
+            if (nativeWholeWord != null && !Global.invokeVoid(nativeWholeWord, "setValue", wholeWord)) //$NON-NLS-1$
+                throw new IllegalStateException("Не удалось задать режим «Слово целиком».");
+            enableSearchCategories(store, "getSearchFor", SearchFor.values(), null); //$NON-NLS-1$
+            enableSearchCategories(store, "getSearchIn", SearchIn.values(), target != null ? SearchIn.MODULES : null); //$NON-NLS-1$
+            if (!Global.invokeVoid(store, "setAllSearchTypeScope", true) //$NON-NLS-1$
+                || !Global.invokeVoid(store, "setAllSearchProjectScope", true)) //$NON-NLS-1$
+                throw new IllegalStateException("Не удалось задать область поиска.");
+            Class<?> inputClass = bundle.loadClass(base + "text.TextSearchInput"); //$NON-NLS-1$
+            input = inputClass.getConstructor(storeClass).newInstance(store);
+        }
+        finally
+        {
+            context.dispose();
+        }
+
+        Object executor = injector.getInstance(bundle.loadClass(base + "text.TextSearchQueryExecutor")); //$NON-NLS-1$
+        Class<?> queryClass = bundle.loadClass(base + "SearchQuery"); //$NON-NLS-1$
+        Class<?> inputInterface = bundle.loadClass(base + "ISearchInput"); //$NON-NLS-1$
+        ISearchQuery query = (ISearchQuery)injector.getInstance(queryClass);
+        Object displayInput = resultLabel == null ? input
+            : Proxy.newProxyInstance(inputInterface.getClassLoader(), new Class<?>[] {inputInterface},
+                (proxy, method, args) -> "getLabel".equals(method.getName()) ? resultLabel : method.invoke(input, args)); //$NON-NLS-1$
+        queryClass.getMethod("init", inputInterface, //$NON-NLS-1$
+            bundle.loadClass(base + "ISearchQueryExecutor")) //$NON-NLS-1$
+            .invoke(query, displayInput, wrapExecutor(executor, false, wholeWord, null, target != null ? input : null));
+        if (target != null)
+            PLATFORM_MEMBER_QUERIES.put(query, target);
+        NewSearchUI.runQueryInBackground(query);
+    }
+
+    private static void setSearchValue(Object store, String getter, Object value)
+    {
+        if (!Global.invokeVoid(Global.invoke(store, getter), "setValue", value)) //$NON-NLS-1$
+            throw new IllegalStateException("Не удалось задать текст поиска.");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Enum<T>> void enableSearchCategories(Object store, String getter, T[] categories, T only)
+    {
+        Map<T, Boolean> options = (Map<T, Boolean>)Global.invoke(store, getter);
+        for (T category : categories)
+            options.put(category, only == null || category == only);
+    }
+
     private static void patchExecutor(Object page)
     {
         Object origExecProvider = Global.getField(page, "searchExecutorProvider");
@@ -1873,19 +1963,18 @@ public class ConfigSearchDialogHook implements IStartup
                     Object executor = method.invoke(origExecProvider, args);
                     if (executor == null)
                         return null;
-                    return wrapExecutor(executor);
+                    return wrapExecutor(executor, getDialogSettings().getBoolean(KEY_REGULAR_EXPRESSION),
+                        getDialogSettings().getBoolean(KEY_WHOLE_WORD), SearchScopeGroup.refs(), null);
                 }
                 return method.invoke(origExecProvider, args);
             });
     }
 
-    private static Object wrapExecutor(Object executor) throws Exception
+    private static Object wrapExecutor(Object executor, boolean regularExpression, boolean legacyWholeWord,
+        Map<String, List<String>> scopeRefs, Object searchInput)
     {
         // Провайдер вызывается при создании запроса в UI: повторный поиск сохраняет его режим,
         // даже если в другом окне пользователь уже изменил флажки.
-        final boolean regularExpression = getDialogSettings().getBoolean(KEY_REGULAR_EXPRESSION);
-        final boolean legacyWholeWord = getDialogSettings().getBoolean(KEY_WHOLE_WORD);
-        final Map<String, List<String>> scopeRefs = SearchScopeGroup.refs();
         ClassLoader cl = executor.getClass().getClassLoader();
         final ClassLoader executorCL = cl != null ? cl
             : ConfigSearchDialogHook.class.getClassLoader();
@@ -1897,6 +1986,8 @@ public class ConfigSearchDialogHook implements IStartup
             {
                 if ("run".equals(method.getName()) && args != null && args.length == 3)
                 {
+                    if (searchInput != null)
+                        args[0] = searchInput;
                     Object input = args[0];
                     boolean wholeWord = !(Global.invoke(input, "isWholeWord") instanceof Boolean) && legacyWholeWord;
                     NStrCategory nstr = NStrCategory.forInput(input);

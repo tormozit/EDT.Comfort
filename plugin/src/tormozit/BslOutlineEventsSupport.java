@@ -450,9 +450,10 @@ public final class BslOutlineEventsSupport
             var snapshot = info == null ? null : info.getSnapshot();
             var range = info == null ? null : info.getFullRange();
             int offset = range == null ? -1 : range.getOffset();
-            boolean marked = snapshot != null && hasRegionSkipCheck(snapshot.getContents(), offset);
+            String source = snapshot == null ? null : snapshot.getContents();
+            boolean marked = hasRegionSkipCheck(source, offset);
             Global.tempLog("bsl-outline-skip-check", "region=" + region.getRegionName() + " offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " snapshot=" + (snapshot != null) + " marked=" + marked); //$NON-NLS-1$ //$NON-NLS-2$
+                + " snapshot=" + (snapshot != null) + " source=" + (source != null) + " marked=" + marked); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             return marked;
         }
         catch (CoreException e)
@@ -465,7 +466,7 @@ public final class BslOutlineEventsSupport
     /** Читает комментарий на строке открытия области и прилегающий к ней блок комментариев. */
     private static boolean hasRegionSkipCheck(String source, int openingOffset)
     {
-        if (openingOffset < 0 || openingOffset >= source.length() || source.charAt(openingOffset) != '#')
+        if (source == null || openingOffset < 0 || openingOffset >= source.length() || source.charAt(openingOffset) != '#')
             return false;
         int end = openingOffset;
         while (end < source.length() && !isLineBreak(source.charAt(end)))

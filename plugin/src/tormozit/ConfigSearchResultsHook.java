@@ -12,6 +12,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
@@ -57,6 +59,7 @@ import org.eclipse.jface.viewers.ITreeContentProvider;
 import org.eclipse.jface.viewers.LabelProvider;
 import org.eclipse.jface.viewers.StructuredSelection;
 import org.eclipse.jface.viewers.StyledString;
+import org.eclipse.jface.viewers.StyledString.Styler;
 import org.eclipse.jface.viewers.TableViewer;
 import org.eclipse.jface.viewers.TableViewerColumn;
 import org.eclipse.jface.viewers.TreeViewer;
@@ -67,6 +70,7 @@ import org.eclipse.search.ui.ISearchResult;
 import org.eclipse.search.ui.ISearchResultPage;
 import org.eclipse.search.ui.ISearchResultViewPart;
 import org.eclipse.search.ui.NewSearchUI;
+import org.eclipse.swt.graphics.TextStyle;
 import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
 import com._1c.g5.v8.dt.common.Functions;
 import com._1c.g5.v8.dt.common.localization.LocalizationManager;
@@ -544,7 +548,6 @@ public final class ConfigSearchResultsHook implements IStartup
             return;
         FormTableInteraction interaction = cachedMatchTableInteraction;
         Table table = viewer.getTable();
-        IStructuredSelection selection = viewer.getStructuredSelection();
         int active = interaction.activeColumn();
         String activeKey = active >= 0 && active < table.getColumnCount()
             ? matchColumnKey(table.getColumn(active)) : null;
@@ -560,6 +563,10 @@ public final class ConfigSearchResultsHook implements IStartup
         table.setRedraw(false);
         try
         {
+            // SWT обновляет все строки при удалении каждой колонки. Строки всё равно
+            // будут заменены вызывающим кодом, поэтому сначала очищаем вход viewer.
+            if (table.getItemCount() > 0)
+                viewer.setInput(Collections.emptyList());
             interaction.clearAllFilters();
             for (TableColumn column : table.getColumns())
                 column.dispose();
@@ -577,8 +584,6 @@ public final class ConfigSearchResultsHook implements IStartup
                 if (column >= 0)
                     interaction.applyColumnFilterValue(column, filter.getValue());
             }
-            viewer.refresh();
-            viewer.setSelection(selection, true);
             interaction.restoreActiveColumn(matchColumnIndex(activeKey));
         }
         finally
@@ -789,11 +794,10 @@ public final class ConfigSearchResultsHook implements IStartup
                         int relEnd = relOff + row.directHlLen;
                         if (relEnd <= text.length())
                         {
-                            Control ctx = cachedMatchTableViewer != null ? cachedMatchTableViewer.getTable() : null;
                             StyledString s = new StyledString();
                             if (relOff > 0)
                                 s.append(text.substring(0, relOff), SmartMatchHighlight.plainStyler());
-                            s.append(text.substring(relOff, relEnd), SmartMatchHighlight.textOnlyStyler(ctx));
+                            s.append(text.substring(relOff, relEnd), MATCH_TEXT_STYLER);
                             if (relEnd < text.length())
                                 s.append(text.substring(relEnd), SmartMatchHighlight.plainStyler());
                             return s;
@@ -816,7 +820,7 @@ public final class ConfigSearchResultsHook implements IStartup
 
                 @Override
                 public void removeListener(ILabelProviderListener listener) {}
-            }));
+            }, () -> !matchTableBulkUpdate));
         }
         cachedMatchPathColumn = pathCol != null ? pathCol.getColumn() : null;
         cachedMatchPropertyColumn = propertyCol != null ? propertyCol.getColumn() : null;
@@ -860,7 +864,7 @@ public final class ConfigSearchResultsHook implements IStartup
             return;
         FormTableInteraction.ColumnState state = RESULT_COLUMN_STATES.get(resultColumnType(input) + ":" + matchColumnMask); //$NON-NLS-1$
         if (state != null)
-            interaction.restoreColumnState(state, false);
+            updateMatchTableInBulk(viewer, () -> interaction.restoreColumnState(state, false));
         else
         {
             IDialogSettings settings = dialogSettings();
@@ -1043,6 +1047,8 @@ public final class ConfigSearchResultsHook implements IStartup
      * ({@link #refreshMatchTable}); сверка с ними — в {@link #onTreeRefreshed}. Только UI-поток.
      */
     private static List<Object> lastSyncedTableItems;
+    private static Object lastSyncedSearchResult;
+    private static List<Object> lastSyncedTreeSelection;
     /** Синхронизация таблицы вхождений по обновлению дерева уже запланирована. Только UI-поток. */
     private static boolean treeRefreshSyncPending;
     private static TableColumn cachedMatchPathColumn;
@@ -1102,6 +1108,70 @@ public final class ConfigSearchResultsHook implements IStartup
      * полное имя объекта метаданных; тогда колонка «Подходит» скрыта.
      */
     private static volatile BslOccurrenceContextResolver.Sought cachedSought;
+
+    private static boolean matchTableBulkUpdate;
+    private static Color matchTableBulkTextColor;
+    private static final Styler MATCH_TEXT_STYLER = new Styler()
+    {
+        @Override
+        public void applyStyles(TextStyle textStyle)
+        {
+            Color color = matchTableBulkTextColor;
+            if (color == null || color.isDisposed())
+            {
+                TableViewer viewer = cachedMatchTableViewer;
+                color = SmartMatchHighlight.textOnlyForeground(viewer != null ? viewer.getTable() : null);
+                if (matchTableBulkUpdate)
+                    matchTableBulkTextColor = color;
+            }
+            textStyle.foreground = color;
+        }
+    };
+
+    private static void updateMatchTableInBulk(TableViewer viewer, Runnable update)
+    {
+        if (matchTableBulkUpdate)
+        {
+            update.run();
+            return;
+        }
+        Table table = viewer.getTable();
+        // TableItem.setText сам запрашивает границы каждой ячейки, даже если наш
+        // провайдер не вызывает redraw. JFace при setInput выключает рисование,
+        // а при refresh(false) — нет. SWT восстанавливает его и обновляет таблицу целиком.
+        table.setRedraw(false);
+        matchTableBulkUpdate = true;
+        try
+        {
+            update.run();
+        }
+        finally
+        {
+            matchTableBulkUpdate = false;
+            matchTableBulkTextColor = null;
+            if (!table.isDisposed())
+                table.setRedraw(true);
+        }
+    }
+
+    private record ModuleMatchLocation(String path, String segment)
+    {
+    }
+
+    private static final class MatchTableViewer extends TableViewer
+    {
+        MatchTableViewer(Composite parent)
+        {
+            super(parent, SWT.MULTI | SWT.FULL_SELECTION | SWT.V_SCROLL | SWT.H_SCROLL | SWT.BORDER);
+            setUseHashlookup(true);
+        }
+
+        void updateMethodCell(MatchRow row, int column)
+        {
+            if (findItem(row) instanceof TableItem item && item.getData() == row)
+                item.setText(column, matchPropertyDisplayText(row));
+        }
+    }
 
     private static final class MatchRow implements OccurrenceContextResolveJob.Target
     {
@@ -1340,8 +1410,7 @@ public final class ConfigSearchResultsHook implements IStartup
         Composite matchTableStack = new Composite(outer, SWT.NONE);
         matchTableStack.setLayout(null);
 
-        TableViewer matchViewer = new TableViewer(matchTableStack,
-            SWT.MULTI | SWT.FULL_SELECTION | SWT.V_SCROLL | SWT.H_SCROLL | SWT.BORDER);
+        TableViewer matchViewer = new MatchTableViewer(matchTableStack);
         Table matchTable = matchViewer.getTable();
         matchTable.setHeaderVisible(true);
         ThemeAwareColors.applyGridLines(matchTable);
@@ -1439,6 +1508,8 @@ public final class ConfigSearchResultsHook implements IStartup
                 scheduleVisibleDeferredCalculations(matchViewer);
                 scheduleVisibleLiteralIrTypes(matchViewer);
             });
+        // Перерисовка покрывает и программную прокрутку, и изменение порядка строк.
+        matchTable.addListener(SWT.Paint, e -> updateMatchContextViewport(matchViewer));
 
         cachedMatchTableViewer = matchViewer;
         cachedMatchTableInteraction = interaction;
@@ -1451,6 +1522,8 @@ public final class ConfigSearchResultsHook implements IStartup
                 BslOccurrenceContextResolver.clearCaches();
                 cachedMatchTableViewer = null;
                 lastSyncedTableItems = null;
+                lastSyncedSearchResult = null;
+                lastSyncedTreeSelection = null;
                 cachedMatchFragmentColumn = null;
                 cachedMatchTextColumn = null;
                 cachedMatchPathColumn = null;
@@ -1651,25 +1724,44 @@ public final class ConfigSearchResultsHook implements IStartup
     /** @return число собранных вхождений (для {@link #scheduleFinalAggregationReapplyAttempt}), -1 если таблица недоступна. */
     private static int syncMatchTableToTree(TreeViewer treeViewer)
     {
+        return syncMatchTableToTree(treeViewer, false);
+    }
+
+    private static int syncMatchTableToTree(TreeViewer treeViewer, boolean onlyChanged)
+    {
         TableViewer matchViewer = cachedMatchTableViewer;
-        return matchViewer != null ? refreshMatchTable(treeViewer, matchViewer) : -1;
+        return matchViewer != null ? refreshMatchTable(treeViewer, matchViewer, onlyChanged) : -1;
     }
 
     private static int refreshMatchTable(TreeViewer treeViewer, TableViewer matchViewer)
     {
+        return refreshMatchTable(treeViewer, matchViewer, false);
+    }
+
+    private static int refreshMatchTable(TreeViewer treeViewer, TableViewer matchViewer, boolean onlyChanged)
+    {
         if (matchViewer.getTable() == null || matchViewer.getTable().isDisposed())
             return -1;
         cachedSearchedObjectSimpleName = extractSearchedObjectSimpleName(treeViewer);
-        cachedSought = BslOccurrenceContextResolver.parseSought(extractSearchedObjectQualifiedName(treeViewer));
+        cachedSought = platformMemberTarget(treeViewer);
+        if (cachedSought == null)
+            cachedSought = BslOccurrenceContextResolver.parseSought(extractSearchedObjectQualifiedName(treeViewer));
         List<Object> selectedNodes = treeViewer.getStructuredSelection().toList();
         List<Object> tableItems = new ArrayList<>();
         for (Object node : selectedNodes)
             collectTableItemsRecursively(node, tableItems);
-        lastSyncedTableItems = tableItems;
-
         boolean referenceSearch = isReferenceSearchResult(treeViewer);
         Object searchResult = treeViewer.getInput();
-        List<MatchRow> rows = new ArrayList<>();
+        if (onlyChanged && searchResult == lastSyncedSearchResult && selectedNodes.equals(lastSyncedTreeSelection)
+            && lastSyncedTableItems != null && sameElements(lastSyncedTableItems, tableItems))
+            return tableItems.size();
+        lastSyncedSearchResult = searchResult;
+        lastSyncedTreeSelection = selectedNodes;
+        lastSyncedTableItems = tableItems;
+        boolean platformSearch = cachedSought != null && cachedSought.isPlatformMember();
+
+        Map<IFile, ModuleMatchLocation> locations = new LinkedHashMap<>();
+        List<MatchRow> rows = new ArrayList<>(tableItems.size());
         for (Object tableItem : tableItems)
         {
             Object match = Global.invoke(tableItem, "getData"); //$NON-NLS-1$
@@ -1691,7 +1783,11 @@ public final class ConfigSearchResultsHook implements IStartup
                 if (calculatedLine != null)
                     lineNumber = calculatedLine;
             }
-            String path = formatPathForTableItem(tableItem, null);
+            ModuleMatchLocation location = platformSearch && match instanceof TextSearchFileMatch fm
+                ? locations.computeIfAbsent(fm.getFile(),
+                    module -> new ModuleMatchLocation(formatPathForTableItem(tableItem, null), moduleKindSegment(tableItem, module)))
+                : new ModuleMatchLocation(formatPathForTableItem(tableItem, null), moduleKindSegment(tableItem, file));
+            String path = location.path();
             // BslReferenceMatch: у Match нет файла, и formatPathForTableItem падает на BM-топ
             // (Обработка.ЗагрузкаКурсовВалют вместо …Форма.ПодборВалютИзКлассификатора). Файл ссылки
             // известен — берём путь модуля по нему, но только когда он уточняет вложенный объект
@@ -1702,7 +1798,7 @@ public final class ConfigSearchResultsHook implements IStartup
                 if (fromFile != null && !fromFile.isEmpty() && preferFileFullName(fromFile, path))
                     path = fromFile;
             }
-            String segment = moduleKindSegment(tableItem, file);
+            String segment = location.segment();
             URI sourceUri = null;
             EReference sourceReference = null;
             int sourceIndexInList = -1;
@@ -1742,10 +1838,18 @@ public final class ConfigSearchResultsHook implements IStartup
             }
             rows.add(row);
         }
-        ensureMatchColumns(matchViewer, referenceSearch, cachedSought != null,
-            !isTerminalTreeSelection(selectedNodes), ConfigSearchReplace.hasReplaced(searchResult),
-            hasDynamicSearchPattern(searchResult), rows);
-        matchViewer.setInput(rows);
+        // Смена входа дерева сбрасывает выделение. До выбора следующего узла
+        // пустое выделение не определяет, нужна ли колонка «Путь».
+        boolean showPath = selectedNodes.isEmpty() ? (matchColumnMask & 1) != 0 : !isTerminalTreeSelection(selectedNodes);
+        ensureMatchColumns(matchViewer, referenceSearch, cachedSought != null, showPath,
+            ConfigSearchReplace.hasReplaced(searchResult), hasDynamicSearchPattern(searchResult), rows);
+        // Если корень уже выбран, сортировку и ширины можно применить на пустой таблице,
+        // до первой отрисовки большого результата.
+        boolean layoutBeforeRows = resultColumnsPending && showPath && !rows.isEmpty()
+            && matchViewer.getTable().getItemCount() == 0;
+        if (layoutBeforeRows)
+            restoreResultColumns(searchResult);
+        updateMatchTableInBulk(matchViewer, () -> matchViewer.setInput(rows));
         scheduleMatchMethodResolution(matchViewer, rows);
         scheduleMatchContextResolution(matchViewer, rows);
         // «Найти ссылки» видит только индексированные ссылки — литералы/комментарии мимо. Догоняем
@@ -1766,6 +1870,8 @@ public final class ConfigSearchResultsHook implements IStartup
      */
     private static boolean isReferenceSearchResult(TreeViewer treeViewer)
     {
+        if (platformMemberTarget(treeViewer) != null)
+            return true;
         Object searchResult = treeViewer.getInput();
         if (searchResult == null)
             return false;
@@ -1775,6 +1881,12 @@ public final class ConfigSearchResultsHook implements IStartup
         Object searchInput = Global.getField(query, "searchInput"); //$NON-NLS-1$
         return searchInput != null
             && "FindReferencesSearchInput".equals(searchInput.getClass().getSimpleName()); //$NON-NLS-1$
+    }
+
+    private static BslOccurrenceContextResolver.Sought platformMemberTarget(TreeViewer treeViewer)
+    {
+        return treeViewer.getInput() instanceof ISearchResult result
+            ? ConfigSearchDialogHook.platformMemberTarget(result.getQuery()) : null;
     }
 
     /**
@@ -2213,23 +2325,9 @@ public final class ConfigSearchResultsHook implements IStartup
     private static List<IFile> orderModulesVisibleFirst(TableViewer matchViewer, Set<IFile> files)
     {
         LinkedHashSet<IFile> ordered = new LinkedHashSet<>();
-        Table table = matchViewer.getTable();
-        if (table != null && !table.isDisposed())
-        {
-            int itemHeight = table.getItemHeight();
-            int itemCount = table.getItemCount();
-            if (itemHeight > 0 && itemCount > 0)
-            {
-                int top = table.getTopIndex();
-                int last = Math.min(itemCount - 1, top + table.getClientArea().height / itemHeight + 2);
-                for (int i = top; i <= last; i++)
-                {
-                    Object data = table.getItem(i).getData();
-                    if (data instanceof MatchRow row && row.file != null && files.contains(row.file))
-                        ordered.add(row.file);
-                }
-            }
-        }
+        for (MatchRow row : OccurrenceContextResolveJob.visibleRows(matchViewer.getTable(), MatchRow.class))
+            if (row.file != null && files.contains(row.file))
+                ordered.add(row.file);
         ordered.addAll(files);
         return new ArrayList<>(ordered);
     }
@@ -2237,6 +2335,7 @@ public final class ConfigSearchResultsHook implements IStartup
     private static Job startMatchMethodResolveJob(TableViewer matchViewer,
             Map<IFile, List<MatchRow>> byFile, List<IFile> ordered, long generation)
     {
+        MethodCellUpdates updates = new MethodCellUpdates((MatchTableViewer) matchViewer, generation);
         Job job = new Job("Комфорт: имена методов для колонки «Свойство»") //$NON-NLS-1$
         {
             @Override
@@ -2267,13 +2366,9 @@ public final class ConfigSearchResultsHook implements IStartup
                     for (MatchRow row : fileRows)
                         row.methodProperty = formatMethodProperty(perLine.get((int) row.lineNumber),
                             row.moduleKindSegment);
-                    List<MatchRow> updated = new ArrayList<>(fileRows);
-                    runOnUi(() -> applyMethodResolveBatch(matchViewer, updated, generation));
+                    updates.add(fileRows);
                 }
-                runOnUi(() -> {
-                    if (isCurrentMethodResolveGeneration(generation))
-                        resortMatchTable(matchViewer);
-                });
+                updates.finish();
                 return Status.OK_STATUS;
             }
         };
@@ -2289,21 +2384,69 @@ public final class ConfigSearchResultsHook implements IStartup
             display.asyncExec(runnable);
     }
 
-    private static void applyMethodResolveBatch(TableViewer matchViewer, List<MatchRow> updated, long generation)
+    private static final class MethodCellUpdates
     {
-        if (!isCurrentMethodResolveGeneration(generation) || updated.isEmpty())
-            return;
-        Table table = matchViewer.getTable();
-        if (table == null || table.isDisposed())
-            return;
-        // Во время потокового поиска список и так пересобирается каждые ~100 мс (syncMatchTableToTree),
-        // и заново созданные строки берут уже готовое имя метода из кэша резолвера — точечный update()
-        // здесь только добавил бы мигание/перескок строк при активной сортировке по этой колонке.
-        if (searchQueryRunning)
-            return;
-        // update(null-properties) перерисовывает ячейки и, если сортировка идёт по этой колонке,
-        // переставляет только затронутые строки — без полного refresh() таблицы.
-        matchViewer.update(updated.toArray(), null);
+        private static final long UI_BUDGET_NS = 8_000_000L;
+        private final MatchTableViewer viewer;
+        private final long generation;
+        private final ConcurrentLinkedQueue<MatchRow> pending = new ConcurrentLinkedQueue<>();
+        private final AtomicBoolean scheduled = new AtomicBoolean();
+        private volatile boolean finished;
+
+        MethodCellUpdates(MatchTableViewer viewer, long generation)
+        {
+            this.viewer = viewer;
+            this.generation = generation;
+        }
+
+        void add(List<MatchRow> rows)
+        {
+            pending.addAll(rows);
+            schedule();
+        }
+
+        void finish()
+        {
+            finished = true;
+            schedule();
+        }
+
+        private void schedule()
+        {
+            if (scheduled.compareAndSet(false, true))
+                runOnUi(this::publish);
+        }
+
+        private void publish()
+        {
+            Table table = viewer.getTable();
+            if (!isCurrentMethodResolveGeneration(generation) || table.isDisposed())
+                return;
+            TableColumn propertyColumn = cachedMatchPropertyColumn;
+            int column = propertyColumn != null && !propertyColumn.isDisposed() ? table.indexOf(propertyColumn) : -1;
+            long started = System.nanoTime();
+            for (MatchRow row; (row = pending.poll()) != null;)
+            {
+                if (column >= 0)
+                    viewer.updateMethodCell(row, column);
+                if (System.nanoTime() - started >= UI_BUDGET_NS)
+                    break;
+            }
+            if (finished && pending.isEmpty())
+            {
+                resortMatchTable(viewer);
+                return;
+            }
+            if (!pending.isEmpty())
+            {
+                table.getDisplay().timerExec(1, this::publish);
+                return;
+            }
+            scheduled.set(false);
+            // Фоновый поток мог добавить последнюю порцию, пока публикация была помечена активной.
+            if (finished || !pending.isEmpty())
+                schedule();
+        }
     }
 
     // =====================================================================================
@@ -2314,7 +2457,7 @@ public final class ConfigSearchResultsHook implements IStartup
     // Разбор — {@link BslOccurrenceContextResolver}: «Родитель» и «Категория» лексические,
     // «Тип родителя» поднимает модель BSL. У {@code BslReferenceMatch} смещения вхождения в элементе
     // таблицы нет — оно берётся из URI источника ссылки ({@code MatchRow.sourceUri}). Всё вычисляется
-    // одним фоновым Job (модель нужна уже для смещения), модули из видимой области — первыми.
+    // одним фоновым Job (модель нужна уже для смещения). Строки видимой области считаются первыми.
     // Прогресс виден счётчиком в заголовке колонки «Тип родителя».
 
     /** Через сколько посчитанных строк обновлять счётчик в заголовке колонки «Тип родителя». */
@@ -2322,6 +2465,7 @@ public final class ConfigSearchResultsHook implements IStartup
 
     private static final Object CONTEXT_RESOLVE_LOCK = new Object();
     private static Job contextResolveJob;
+    private static volatile MatchContextQueue contextResolveQueue;
     /**
      * Проход «Тип родителя через ИР» — общий движок с мастером рефакторинга
      * (см. {@link #matchIrEngine(TableViewer)}), своей очереди у панели нет.
@@ -2349,6 +2493,7 @@ public final class ConfigSearchResultsHook implements IStartup
                 contextResolveJob.cancel();
                 contextResolveJob = null;
             }
+            contextResolveQueue = null;
             if (matchIrEngine != null)
                 matchIrEngine.cancel();
         }
@@ -2645,7 +2790,7 @@ public final class ConfigSearchResultsHook implements IStartup
     private static void applyFullTextAugmentation(TreeViewer treeViewer, TableViewer matchViewer,
         List<MatchRow> rows)
     {
-        if (searchQueryRunning || !isReferenceSearchResult(treeViewer))
+        if (searchQueryRunning || platformMemberTarget(treeViewer) != null || !isReferenceSearchResult(treeViewer))
             return;
         String qualifiedName = extractSearchedObjectQualifiedName(treeViewer);
         if (qualifiedName == null || qualifiedName.isBlank())
@@ -3088,23 +3233,55 @@ public final class ConfigSearchResultsHook implements IStartup
             updateMatchParentTypeProgress(0, 0);
             return;
         }
-        int total = 0;
-        for (List<MatchRow> fileRows : byFile.values())
-            total += fileRows.size();
-        List<IFile> ordered = orderModulesVisibleFirst(matchViewer, byFile.keySet());
+        MatchContextQueue queue = new MatchContextQueue(byFile.values(),
+            OccurrenceContextResolveJob.visibleRows(matchViewer.getTable(), MatchRow.class));
         synchronized (CONTEXT_RESOLVE_LOCK)
         {
             contextResolveGeneration++;
             long generation = contextResolveGeneration;
             if (contextResolveJob != null)
                 contextResolveJob.cancel();
-            contextResolveJob = startMatchContextResolveJob(matchViewer, byFile, ordered, total, generation);
+            contextResolveQueue = queue;
+            contextResolveJob = startMatchContextResolveJob(matchViewer, queue, generation);
         }
     }
 
-    private static Job startMatchContextResolveJob(TableViewer matchViewer,
-            Map<IFile, List<MatchRow>> byFile, List<IFile> ordered, int total, long generation)
+    private static void updateMatchContextViewport(TableViewer matchViewer)
     {
+        MatchContextQueue queue = contextResolveQueue;
+        if (queue != null && matchViewer == cachedMatchTableViewer)
+            queue.visible = OccurrenceContextResolveJob.visibleRows(matchViewer.getTable(), MatchRow.class);
+    }
+
+    private static final class MatchContextQueue
+    {
+        private final LinkedHashSet<MatchRow> pending = new LinkedHashSet<>();
+        private volatile List<MatchRow> visible;
+
+        MatchContextQueue(java.util.Collection<List<MatchRow>> byFile, List<MatchRow> visible)
+        {
+            byFile.forEach(pending::addAll);
+            this.visible = visible;
+        }
+
+        MatchRow poll()
+        {
+            for (MatchRow row : visible)
+                if (pending.remove(row))
+                    return row;
+            var remaining = pending.iterator();
+            if (!remaining.hasNext())
+                return null;
+            MatchRow row = remaining.next();
+            remaining.remove();
+            return row;
+        }
+    }
+
+    private static Job startMatchContextResolveJob(TableViewer matchViewer, MatchContextQueue queue, long generation)
+    {
+        int total = queue.pending.size();
+        BslOccurrenceContextResolver.Sought sought = cachedSought;
         Job job = new Job("Комфорт: контекст вхождений для колонки «Тип родителя»") //$NON-NLS-1$
         {
             @Override
@@ -3114,30 +3291,32 @@ public final class ConfigSearchResultsHook implements IStartup
                 runOnUi(() -> updateMatchParentTypeProgress(0, total));
                 try
                 {
-                    for (IFile file : ordered)
+                    IFile file = null;
+                    String content = null;
+                    List<MatchRow> updated = new ArrayList<>();
+                    for (MatchRow row = queue.poll(); row != null;)
                     {
                         if (monitor.isCanceled() || !isCurrentContextResolveGeneration(generation))
                             return Status.CANCEL_STATUS;
-                        List<MatchRow> fileRows = byFile.get(file);
-                        if (fileRows == null || fileRows.isEmpty())
-                            continue;
-                        String content = BslModuleMethodResolver.moduleText(file);
-                        List<MatchRow> updated = new ArrayList<>();
-                        for (MatchRow row : fileRows)
+                        if (!row.file.equals(file))
                         {
-                            if (monitor.isCanceled() || !isCurrentContextResolveGeneration(generation))
-                                return Status.CANCEL_STATUS;
-                            resolveMatchContextRow(row, content);
-                            updated.add(row);
-                            done++;
-                            // Счётчик в заголовке колонки — по строкам, а не по модулям: в одном
-                            // модуле вхождений бывает десятки, и «0/28» висело до конца прохода.
-                            int doneNow = done;
-                            if (doneNow % PARENT_TYPE_PROGRESS_STEP == 0)
-                                runOnUi(() -> updateMatchParentTypeProgress(doneNow, total));
+                            file = row.file;
+                            content = BslModuleMethodResolver.moduleText(file);
                         }
-                        int doneNow = done;
-                        runOnUi(() -> applyMatchContextBatch(matchViewer, updated, doneNow, total, generation));
+                        resolveMatchContextRow(row, content, sought);
+                        updated.add(row);
+                        int doneNow = ++done;
+                        MatchRow next = queue.poll();
+                        List<MatchRow> visible = queue.visible;
+                        if (next == null || !file.equals(next.file) || visible.contains(row) && !visible.contains(next))
+                        {
+                            List<MatchRow> batch = List.copyOf(updated);
+                            updated.clear();
+                            runOnUi(() -> applyMatchContextBatch(matchViewer, batch, doneNow, total, generation));
+                        }
+                        else if (doneNow % PARENT_TYPE_PROGRESS_STEP == 0)
+                            runOnUi(() -> updateMatchParentTypeProgress(doneNow, total));
+                        row = next;
                     }
                     return Status.OK_STATUS;
                 }
@@ -3146,7 +3325,17 @@ public final class ConfigSearchResultsHook implements IStartup
                     // Проход завершился (или его прервали) — счётчик в заголовке не оставляем висеть.
                     // Если проход вытеснен новым, заголовком распоряжается уже он.
                     if (isCurrentContextResolveGeneration(generation))
-                        runOnUi(() -> updateMatchParentTypeProgress(total, total));
+                        runOnUi(() -> {
+                            synchronized (CONTEXT_RESOLVE_LOCK)
+                            {
+                                if (generation == contextResolveGeneration)
+                                {
+                                    contextResolveQueue = null;
+                                    contextResolveJob = null;
+                                    updateMatchParentTypeProgress(total, total);
+                                }
+                            }
+                        });
                 }
             }
         };
@@ -3155,7 +3344,7 @@ public final class ConfigSearchResultsHook implements IStartup
         return job;
     }
 
-    private static void resolveMatchContextRow(MatchRow row, String content)
+    private static void resolveMatchContextRow(MatchRow row, String content, BslOccurrenceContextResolver.Sought sought)
     {
         int[] region = row.directOffset >= 0
             ? new int[] {row.directOffset, row.directLength}
@@ -3192,7 +3381,7 @@ public final class ConfigSearchResultsHook implements IStartup
                 String occName = offset >= 0 && offset + Math.max(length, 0) <= content.length()
                     ? content.substring(offset, offset + Math.max(length, 0)) : ""; //$NON-NLS-1$
                 row.suitable = BslOccurrenceContextResolver.suitabilityByLiteralParent(
-                    cachedSought, row.parent, occName);
+                    sought, row.parent, occName);
             }
             else
             {
@@ -3201,7 +3390,7 @@ public final class ConfigSearchResultsHook implements IStartup
             return;
         }
         row.parentType = BslOccurrenceContextResolver.parentType(row.file, content, offset);
-        row.suitable = BslOccurrenceContextResolver.suitabilityByType(cachedSought, row.parentType);
+        row.suitable = BslOccurrenceContextResolver.suitabilityByType(sought, row.parentType);
     }
 
     private static void applyMatchContextBatch(TableViewer matchViewer, List<MatchRow> updated, int done,
@@ -3231,7 +3420,7 @@ public final class ConfigSearchResultsHook implements IStartup
             return;
         Table table = matchViewer.getTable();
         if (table != null && !table.isDisposed())
-            matchViewer.refresh();
+            updateMatchTableInBulk(matchViewer, () -> matchViewer.refresh(false));
     }
 
     /** Счётчик обработанных вхождений в заголовке колонки «Тип родителя» (окно поиска не модальное, но
@@ -6502,18 +6691,29 @@ public final class ConfigSearchResultsHook implements IStartup
             startFirstRootWatch(0);
             // Полнотекстовый проход нужен и при нуле штатных совпадений: в пустом дереве
             // сторож первого узла не вызовет обновление таблицы.
-            if (viewers != null)
-                syncMatchTableToTree(viewers.tree);
-            // Во время поиска расчёт контекста был отложен (модель ради каждой пересборки строк не
-            // поднимаем) — запускаем его теперь по накопленным строкам.
-            TableViewer matchViewer = cachedMatchTableViewer;
-            if (matchViewer != null && !matchViewer.getTable().isDisposed()
-                && matchViewer.getInput() instanceof List<?> input)
+            if (viewers == null)
+                return;
+            if (platformMemberTarget(viewers.tree) == null)
             {
-                @SuppressWarnings("unchecked")
-                List<MatchRow> matchRows = (List<MatchRow>) input;
-                scheduleMatchContextResolution(matchViewer, matchRows);
+                syncMatchTableToTree(viewers.tree);
+                return;
             }
+            TableViewer matchViewer = cachedMatchTableViewer;
+            Object previousRows = matchViewer != null ? matchViewer.getInput() : null;
+            syncMatchTableToTree(viewers.tree, true);
+            if (matchViewer == null || matchViewer.getTable().isDisposed() || matchViewer.getInput() != previousRows
+                || !(previousRows instanceof List<?> rows))
+                return;
+            synchronized (CONTEXT_RESOLVE_LOCK)
+            {
+                if (contextResolveJob != null)
+                    return;
+            }
+            // Состав строк уже актуален. После завершения поиска остаётся запустить
+            // расчёт контекста, который был отложен во время поступления результатов.
+            @SuppressWarnings("unchecked")
+            List<MatchRow> matchRows = (List<MatchRow>) rows;
+            scheduleMatchContextResolution(matchViewer, matchRows);
         });
     }
 
@@ -6610,7 +6810,7 @@ public final class ConfigSearchResultsHook implements IStartup
             }
             applyAggregationIfNeeded(viewers.tree, viewers.table,
                 Collections.singletonList(firstRoot), Collections.emptyList(), "watchLoop"); //$NON-NLS-1$
-            syncMatchTableToTree(viewers.tree);
+            syncMatchTableToTree(viewers.tree, true);
             if (resultColumnsPending)
                 restoreResultColumns(viewers.tree.getInput());
 
@@ -6690,7 +6890,7 @@ public final class ConfigSearchResultsHook implements IStartup
                 return; // пользователь уже кликнул на что-то другое — не мешаем
             applyAggregationIfNeeded(treeViewer, tableViewer,
                 Collections.singletonList(node), copySavedSelection(tableViewer), "finalReapply"); //$NON-NLS-1$
-            int count = syncMatchTableToTree(treeViewer);
+            int count = syncMatchTableToTree(treeViewer, true);
             if (attempt < 10 && count <= 0)
                 scheduleFinalAggregationReapplyAttempt(treeViewer, tableViewer, node, attempt + 1);
         });
@@ -8720,15 +8920,13 @@ public final class ConfigSearchResultsHook implements IStartup
         relOff = Math.max(0, Math.min(relOff, line.length()));
         relEnd = Math.max(relOff, Math.min(relEnd, line.length()));
 
-        TableViewer matchViewer = cachedMatchTableViewer;
-        Control styleContext = matchViewer != null ? matchViewer.getTable() : null;
         StyledString ss = new StyledString();
         // plainStyler(), а не без стиля вообще — иначе у "голого" куска текста нет ни одного
         // StyleRange (см. SmartMatchHighlight.plainStyler()).
         if (relOff > 0)
             ss.append(line.substring(0, relOff), SmartMatchHighlight.plainStyler());
         if (relEnd > relOff)
-            ss.append(line.substring(relOff, relEnd), SmartMatchHighlight.textOnlyStyler(styleContext));
+            ss.append(line.substring(relOff, relEnd), MATCH_TEXT_STYLER);
         if (relEnd < line.length())
             ss.append(line.substring(relEnd), SmartMatchHighlight.plainStyler());
         return ss;
@@ -8764,8 +8962,6 @@ public final class ConfigSearchResultsHook implements IStartup
         String name = cachedSearchedObjectSimpleName;
         if (name == null || name.isEmpty())
             return new StyledString(text);
-        TableViewer matchViewer = cachedMatchTableViewer;
-        Control styleContext = matchViewer != null ? matchViewer.getTable() : null;
         StyledString ss = new StyledString();
         int pos = 0;
         int idx;
@@ -8773,7 +8969,7 @@ public final class ConfigSearchResultsHook implements IStartup
         {
             if (idx > pos)
                 ss.append(text.substring(pos, idx), SmartMatchHighlight.plainStyler());
-            ss.append(text.substring(idx, idx + name.length()), SmartMatchHighlight.textOnlyStyler(styleContext));
+            ss.append(text.substring(idx, idx + name.length()), MATCH_TEXT_STYLER);
             pos = idx + name.length();
         }
         if (pos < text.length())

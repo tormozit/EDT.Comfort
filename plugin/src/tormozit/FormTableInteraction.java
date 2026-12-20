@@ -1403,7 +1403,9 @@ final class FormTableInteraction implements ColumnValuesDialog.Owner, ColumnFilt
             return;
         suppressTableToViewerSync++;
         multiSelectViewer.setSelection(selection);
-        syncTableFromViewer();
+        // TableViewer уже передал выделение своему SWT Table.
+        if (multiSelectViewer.getTable() != table)
+            syncTableFromViewer();
         table.getDisplay().asyncExec(() ->
         {
             if (table.isDisposed())

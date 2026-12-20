@@ -1,33 +1,85 @@
 package tormozit;
 
+import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import javax.swing.text.MutableAttributeSet;
+import javax.swing.text.html.HTML;
+import javax.swing.text.html.HTMLEditorKit;
+import javax.swing.text.html.parser.ParserDelegator;
 
 import org.eclipse.core.runtime.IProgressMonitor;
-import org.eclipse.core.runtime.IStatus;
+import org.eclipse.core.runtime.OperationCanceledException;
 import org.eclipse.core.runtime.Status;
 import org.eclipse.core.runtime.jobs.Job;
+import org.eclipse.jface.action.ActionContributionItem;
+import org.eclipse.jface.action.IAction;
+import org.eclipse.jface.action.IMenuCreator;
+import org.eclipse.jface.dialogs.Dialog;
+import org.eclipse.jface.dialogs.IDialogSettings;
+import org.eclipse.jface.dialogs.InputDialog;
+import org.eclipse.jface.layout.TableColumnLayout;
+import org.eclipse.jface.viewers.ArrayContentProvider;
+import org.eclipse.jface.viewers.ColumnPixelData;
+import org.eclipse.jface.viewers.DelegatingStyledCellLabelProvider.IStyledLabelProvider;
 import org.eclipse.jface.viewers.IBaseLabelProvider;
 import org.eclipse.jface.viewers.ILabelProvider;
 import org.eclipse.jface.viewers.ITreeContentProvider;
+import org.eclipse.jface.viewers.LabelProvider;
+import org.eclipse.jface.viewers.StyledString;
+import org.eclipse.jface.viewers.TableViewer;
+import org.eclipse.jface.viewers.TableViewerColumn;
 import org.eclipse.jface.viewers.TreeViewer;
 import org.eclipse.jface.viewers.Viewer;
 import org.eclipse.jface.viewers.ViewerFilter;
+import org.eclipse.jface.window.Window;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.custom.CTabFolder;
+import org.eclipse.swt.custom.StyledText;
+import org.eclipse.swt.graphics.Point;
+import org.eclipse.swt.graphics.Rectangle;
+import org.eclipse.swt.layout.FillLayout;
+import org.eclipse.swt.layout.GridData;
+import org.eclipse.swt.layout.GridLayout;
+import org.eclipse.swt.program.Program;
+import org.eclipse.swt.widgets.Composite;
 import org.eclipse.swt.widgets.Control;
 import org.eclipse.swt.widgets.Display;
 import org.eclipse.swt.widgets.Event;
+import org.eclipse.swt.widgets.Listener;
+import org.eclipse.swt.widgets.Menu;
+import org.eclipse.swt.widgets.MenuItem;
+import org.eclipse.swt.widgets.Shell;
+import org.eclipse.swt.widgets.Table;
+import org.eclipse.swt.widgets.TableColumn;
+import org.eclipse.swt.widgets.ToolBar;
+import org.eclipse.swt.widgets.ToolItem;
 import org.eclipse.swt.widgets.Tree;
 import org.eclipse.swt.widgets.TreeItem;
 import org.eclipse.ui.IPartListener2;
@@ -42,6 +94,16 @@ import org.eclipse.ui.IWorkbenchWindow;
 import org.eclipse.ui.PlatformUI;
 
 import com._1c.g5.v8.dt.common.ui.controls.search.SearchBox;
+import com._1c.g5.v8.dt.platform.doc.PlatformDocTree;
+import com._1c.g5.v8.dt.platform.doc.PlatformDocTreeNode;
+import com._1c.g5.v8.dt.platform.doc.PlatformDocTreeNodeId;
+import com._1c.g5.v8.dt.platform.doc.PlatformDocTreeNodeShortId;
+import com._1c.g5.v8.dt.platform.services.core.runtimes.IRuntimeInstallationManager;
+import com._1c.g5.v8.dt.platform.services.model.RuntimeInstallation;
+import com._1c.g5.v8.dt.platform.version.Version;
+import com._1c.g5.wiring.ServiceAccess;
+import com._1c.g5.wiring.ServiceProperties;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 /**
  * Доработки панели «Синтакс-помощник» ({@code SyntaxAssistView} бандла
@@ -118,6 +180,7 @@ public final class SyntaxAssistHook implements IStartup
         Display display = Display.getDefault();
         if (display == null || display.isDisposed())
             return;
+        NavigationState.loadFromWorkspace();
         display.asyncExec(() ->
         {
             IWorkbench workbench = PlatformUI.getWorkbench();
@@ -152,7 +215,11 @@ public final class SyntaxAssistHook implements IStartup
             @Override public void partVisible(IWorkbenchPartReference ref)    { patchFromRef(ref); }
             @Override public void partActivated(IWorkbenchPartReference ref)  { patchFromRef(ref); }
             @Override public void partBroughtToTop(IWorkbenchPartReference r) {}
-            @Override public void partClosed(IWorkbenchPartReference r)       {}
+            @Override public void partClosed(IWorkbenchPartReference ref)
+            {
+                if (VIEW_ID.equals(ref.getId()))
+                    NavigationState.close(ref.getPart(false));
+            }
             @Override public void partDeactivated(IWorkbenchPartReference r)  {}
             @Override public void partHidden(IWorkbenchPartReference r)       {}
             @Override public void partInputChanged(IWorkbenchPartReference r) {}
@@ -185,12 +252,14 @@ public final class SyntaxAssistHook implements IStartup
 
         Runnable task = () ->
         {
-            if (tryPatch(view))
+            boolean ready = NavigationState.install(view);
+            if (tryPatch(view) && ready)
             {
                 // Панель описания/поиска и их браузер/поле создаются в том же
                 // createPartControl, но не зависят от дерева содержания — свои retry-циклы.
                 LinkStyle.scheduleInstall(view, 0);
                 SearchHistory.scheduleInstall(view, 0);
+                BrowserMenu.scheduleInstall(view, 0);
                 return;
             }
             scheduleTryPatch(view, attempt + 1);
@@ -317,10 +386,1159 @@ public final class SyntaxAssistHook implements IStartup
         }
     }
 
-    /**
-     * Дебаунс набора: через паузу запускается пересчёт, промежуточные вызовы гасятся
-     * номером поколения.
-     */
+    /** Меню переходов вокруг сохранённой позиции в порядке журнала EDT. */
+    private static final class HistoryMenu implements IMenuCreator
+    {
+        private static final String DIALOG_CLASS =
+            "com._1c.g5.v8.dt.internal.bsl.ui.syntaxassist.description.HistoryDialog"; //$NON-NLS-1$
+        private static final int MAX_ENTRIES = 9;
+
+        private final IMenuCreator delegate;
+        private final Object browser;
+        private final Object languageProvider;
+        private final int direction;
+
+        private HistoryMenu(IMenuCreator delegate, Object browser, int direction)
+        {
+            this.delegate = delegate;
+            this.browser = browser;
+            this.direction = direction;
+            languageProvider = Global.getField(delegate, "languageProvider"); //$NON-NLS-1$
+        }
+
+        static void install(Object description, Object browser, ToolBar bar)
+        {
+            Object back = Global.getField(description, "previousPageActionWithDropDown"); //$NON-NLS-1$
+            Object forward = Global.getField(description, "nextPageActionWithDropDown"); //$NON-NLS-1$
+            if (!(back instanceof IAction previous) || !(forward instanceof IAction next)
+                || previous.getMenuCreator() == null || next.getMenuCreator() == null)
+                return;
+
+            HistoryMenu backMenu = new HistoryMenu(previous.getMenuCreator(), browser, -1);
+            HistoryMenu forwardMenu = new HistoryMenu(next.getMenuCreator(), browser, 1);
+            previous.setMenuCreator(backMenu);
+            next.setMenuCreator(forwardMenu);
+            backMenu.installButton(bar, previous);
+            forwardMenu.installButton(bar, next);
+
+            Display display = bar.getDisplay();
+            Runnable update = () ->
+            {
+                if (!display.isDisposed())
+                    display.asyncExec(() ->
+                    {
+                        if (bar.isDisposed())
+                            return;
+                        JournalPosition position = JournalPosition.capture(browser);
+                        previous.setEnabled(!position.neighbors(-1, 1).isEmpty());
+                        next.setEnabled(!position.neighbors(1, 1).isEmpty());
+                    });
+            };
+            String listenerType =
+                "com._1c.g5.v8.dt.internal.bsl.ui.syntaxassist.browser.ISyntaxAssistBrowserListener"; //$NON-NLS-1$
+            Global.addGenericListener(browser, "addHistoryNodeChangedListener", listenerType, update); //$NON-NLS-1$
+            Global.addGenericListener(browser, "addShowedPageChangedListener", listenerType, update); //$NON-NLS-1$
+            update.run();
+        }
+
+        private void installButton(ToolBar bar, IAction action)
+        {
+            for (ToolItem button : bar.getItems())
+            {
+                if (!(button.getData() instanceof ActionContributionItem contribution)
+                    || contribution.getAction() != action)
+                    continue;
+                Listener[] stock = button.getListeners(SWT.Selection);
+                for (Listener listener : stock)
+                    button.removeListener(SWT.Selection, listener);
+                button.addListener(SWT.Selection, event ->
+                {
+                    if (event.detail == SWT.ARROW)
+                    {
+                        for (Listener listener : stock)
+                            listener.handleEvent(event);
+                        return;
+                    }
+
+                    JournalPosition position = JournalPosition.capture(browser);
+                    List<Object> targets = position.neighbors(direction, 1);
+                    if (!targets.isEmpty())
+                        openEntry(targets.get(0));
+                });
+                return;
+            }
+        }
+
+        @Override
+        public Menu getMenu(Control parent)
+        {
+            return prepareMenu(delegate.getMenu(parent));
+        }
+
+        @Override
+        public Menu getMenu(Menu parent)
+        {
+            return prepareMenu(delegate.getMenu(parent));
+        }
+
+        @Override
+        public void dispose()
+        {
+            delegate.dispose();
+        }
+
+        private Menu prepareMenu(Menu menu)
+        {
+            if (menu == null)
+                return null;
+
+            MenuItem[] nativeItems = menu.getItems();
+            JournalPosition position = JournalPosition.capture(browser);
+            if (position.index() >= 0 && Global.invoke(languageProvider, "getLanguage") instanceof String language) //$NON-NLS-1$
+            {
+                for (MenuItem item : nativeItems)
+                    if (item.getData() != null)
+                        item.dispose();
+                addEntries(menu, position, language);
+            }
+            if (nativeItems.length > 0)
+                installJournalCommand(nativeItems[nativeItems.length - 1]);
+            return menu;
+        }
+
+        private void addEntries(Menu menu, JournalPosition position, String language)
+        {
+            List<Object> targets = position.neighbors(direction, MAX_ENTRIES);
+            int added = 0;
+            for (Object node : targets)
+            {
+                Object descriptor = Global.invoke(node, "getPageDescriptor"); //$NON-NLS-1$
+                Object title = Global.invoke(descriptor, "getTitle", language); //$NON-NLS-1$
+                MenuItem item = new MenuItem(menu, SWT.PUSH, added++);
+                item.setData(node);
+                item.setText(title instanceof String label ? displayTitle(label) : ""); //$NON-NLS-1$
+                Listener select = event -> openEntry(node);
+                item.addListener(SWT.Selection, select);
+                item.addListener(SWT.DefaultSelection, select);
+            }
+        }
+
+        private void openEntry(Object node)
+        {
+            Global.invokeVoid(browser, "openHistoryNode", node); //$NON-NLS-1$
+        }
+
+        private void installJournalCommand(MenuItem original)
+        {
+            Menu menu = original.getParent();
+            String title = original.getText();
+            Listener[] stockSelection = original.getListeners(SWT.Selection);
+            original.dispose();
+            MenuItem journal = new MenuItem(menu, SWT.PUSH);
+            journal.setText(title);
+            Listener open = event ->
+            {
+                if (!openJournal())
+                    for (Listener listener : stockSelection)
+                        listener.handleEvent(event);
+            };
+            journal.addListener(SWT.Selection, open);
+            journal.addListener(SWT.DefaultSelection, open);
+        }
+
+        private boolean openJournal()
+        {
+            if (!(Global.invoke(browser, "getControl") instanceof Control control) || control.isDisposed()) //$NON-NLS-1$
+                return true;
+            Class<?> type = BslSyntaxAssist.bslUiClass(DIALOG_CLASS);
+            if (!(Global.newInstance(type, control.getShell(), browser, languageProvider) instanceof Dialog dialog))
+                return false;
+            dialog.create();
+            if (Global.getField(dialog, "treeViewer") instanceof TreeViewer viewer) //$NON-NLS-1$
+                for (TreeItem item : viewer.getTree().getItems())
+                {
+                    String title = item.getText();
+                    String label = displayTitle(title);
+                    if (!title.equals(label))
+                        item.setText(label);
+                }
+            dialog.open();
+            return true;
+        }
+
+        private static String displayTitle(String title)
+        {
+            return title.replace("&lt;", "<").replace("&gt;", ">"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+        }
+
+        private record JournalPosition(List<Object> nodes, int index)
+        {
+            List<Object> neighbors(int direction, int limit)
+            {
+                if (index < 0)
+                    return List.of();
+
+                Set<Object> articles = new HashSet<>();
+                articles.add(articleKey(nodes.get(index)));
+                List<Object> targets = new ArrayList<>();
+                for (int i = index + direction; i >= 0 && i < nodes.size() && targets.size() < limit; i += direction)
+                {
+                    Object node = nodes.get(i);
+                    if (articles.add(articleKey(node)))
+                        targets.add(node);
+                }
+                return targets;
+            }
+
+            private static Object articleKey(Object node)
+            {
+                Object descriptor = Global.invoke(node, "getPageDescriptor"); //$NON-NLS-1$
+                Object link = Global.invoke(descriptor, "getLink"); //$NON-NLS-1$
+                return link instanceof String url && !url.isBlank() ? url : Objects.requireNonNullElse(descriptor, node);
+            }
+
+            static JournalPosition capture(Object browser)
+            {
+                Object current = Global.invoke(browser, "getHistoryNode"); //$NON-NLS-1$
+                if (current == null)
+                    return new JournalPosition(List.of(), -1);
+                Object root = current;
+                Object parent;
+                while ((parent = Global.invoke(root, "getPrevious")) != null) //$NON-NLS-1$
+                    root = parent;
+
+                // Тот же порядок обхода, что в журнале. Повторы нужны, чтобы найти именно текущий переход.
+                List<Object> nodes = new ArrayList<>();
+                Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+                Deque<Object> pending = new ArrayDeque<>();
+                pending.push(root);
+                int index = -1;
+                while (!pending.isEmpty())
+                {
+                    Object node = pending.pop();
+                    // EDT повторно добавляет тот же узел к родителю после успешного перехода.
+                    if (!visited.add(node))
+                        continue;
+                    if (node == current)
+                        index = nodes.size();
+                    nodes.add(node);
+                    if (Global.invoke(node, "getNexts") instanceof List<?> children) //$NON-NLS-1$
+                        for (int i = children.size() - 1; i >= 0; i--)
+                            pending.push(children.get(i));
+                }
+                return new JournalPosition(nodes, index);
+            }
+        }
+    }
+
+    private static final class BrowserMenu
+    {
+        private static final String KEY = "tormozit.syntaxAssistBrowserMenu"; //$NON-NLS-1$
+        private static final String LOG = "syntax-assist-browser-menu"; //$NON-NLS-1$
+        private static final String FIND_IN_PLATFORM = "Найти в платформе"; //$NON-NLS-1$
+
+        static Version selectedVersion(IViewPart view)
+        {
+            Object store = Global.getField(view, "contentsStore"); //$NON-NLS-1$
+            Object value = Global.invoke(store, "getVersion"); //$NON-NLS-1$
+            return value instanceof Version version ? version : null;
+        }
+
+        static void scheduleInstall(IViewPart view, int attempt)
+        {
+            if (!install(view) && attempt + 1 < MAX_ATTEMPTS)
+                Display.getCurrent().timerExec(RETRY_MS, () -> scheduleInstall(view, attempt + 1));
+        }
+
+        private static boolean install(IViewPart view)
+        {
+            Object description = Global.invoke(view, "getDescriptionPanel"); //$NON-NLS-1$
+            Object browser = Global.invoke(description, "getBrowser"); //$NON-NLS-1$
+            Object toolbar = Global.getField(description, "toolBar"); //$NON-NLS-1$
+            if (!(toolbar instanceof ToolBar bar) || bar.isDisposed() || browser == null)
+            {
+                Global.tempLog(LOG, "install toolbar=" + toolbar + " browser=" + browser); //$NON-NLS-1$ //$NON-NLS-2$
+                return toolbar instanceof ToolBar closedBar && closedBar.isDisposed();
+            }
+            if (bar.getData(KEY) != null)
+                return true;
+
+            HistoryMenu.install(description, browser, bar);
+
+            ToolItem button = new ToolItem(bar, SWT.DROP_DOWN);
+            button.setImage(Global.comfortIcon());
+            button.setToolTipText(TooltipText.wrap(bar,
+                "Команды синтакс-помощника" + Global.pluginSignForTooltip())); //$NON-NLS-1$
+
+            Menu menu = new Menu(bar.getShell(), SWT.POP_UP);
+            menu.setData(ComfortSubmenuHelper.SUBMENU_MARKER, Boolean.TRUE);
+            MenuItem changes = ComfortSubmenuHelper.createSortedMenuItem(menu, SWT.PUSH, PlatformChanges.TITLE);
+            ComfortSubmenuHelper.setMenuItemTooltip(changes,
+                "История изменений платформы по версиям до текущей (из файла \\docs\\ru\\V8Update.htm)"); //$NON-NLS-1$
+            changes.addListener(SWT.Selection, e -> PlatformChanges.open(view, bar.getShell()));
+            MenuItem modules = ComfortSubmenuHelper.createSortedMenuItem(menu, SWT.PUSH, ModuleSearch.TITLE);
+            bindSearch(modules, bar, view, browser, "по конфигурациям всех проектов", //$NON-NLS-1$
+                ModuleSearch::start);
+            MenuItem find = ComfortSubmenuHelper.createSortedMenuItem(menu, SWT.PUSH, FIND_IN_PLATFORM);
+            bindSearch(find, bar, view, browser, "в статьях синтакс-помощника", //$NON-NLS-1$
+                fragment -> findInPlatform(view, fragment.text()));
+            button.addListener(SWT.Selection, e ->
+            {
+                Rectangle bounds = button.getBounds();
+                Point point = bar.toDisplay(bounds.x, bounds.y + bounds.height);
+                menu.setLocation(point);
+                menu.setVisible(true);
+            });
+            bar.addDisposeListener(e -> menu.dispose());
+            bar.setData(KEY, button);
+            bar.getParent().layout(true);
+            Global.tempLog(LOG, "installed " + browser.getClass().getName()); //$NON-NLS-1$
+            return true;
+        }
+
+        private static void bindSearch(MenuItem item, ToolBar bar, IViewPart view, Object browser, String scope,
+            Consumer<SearchFragment> search)
+        {
+            ComfortSubmenuHelper.setMenuItemTooltip(item, "Найти выделенный текст или имя элемента открытой статьи " + scope); //$NON-NLS-1$
+            String title = item.getText();
+            item.addListener(SWT.Selection, e -> bar.getDisplay().asyncExec(() ->
+            {
+                if (bar.isDisposed())
+                    return;
+                SearchFragment fragment = searchFragment(view, bar.getShell(), browser, title);
+                if (fragment != null)
+                {
+                    Global.tempLog(LOG, "search command=" + title + " length=" + fragment.text().length() //$NON-NLS-1$ //$NON-NLS-2$
+                        + " article=" + fragment.article() + " template=" + fragment.template()); //$NON-NLS-1$ //$NON-NLS-2$
+                    search.accept(fragment);
+                }
+            }));
+        }
+
+        private static SearchFragment searchFragment(IViewPart view, Shell shell, Object browser, String title)
+        {
+            Object clipboard = Global.invoke(browser, "getClipboardManager"); //$NON-NLS-1$
+            Object selection = Global.invoke(clipboard, "getSelectionText"); //$NON-NLS-1$
+            if (selection instanceof String text && !text.isBlank())
+                return SearchFragment.literal(text);
+            SearchFragment article = currentArticleFragment(view, browser);
+            if (article != null)
+                return article;
+            InputDialog dialog = new InputDialog(shell, Global.withPluginWindowTitle(title),
+                "Введите слово или фразу для поиска.", "", //$NON-NLS-1$ //$NON-NLS-2$
+                value -> value.isBlank() ? "Введите текст поиска." : null); //$NON-NLS-1$
+            return dialog.open() == Window.OK ? SearchFragment.literal(dialog.getValue().strip()) : null;
+        }
+
+        private static SearchFragment currentArticleFragment(IViewPart view, Object browser)
+        {
+            String language = BslSyntaxAssist.language();
+            Object descriptor = Global.invoke(browser, "getPageDescriptor"); //$NON-NLS-1$
+            Object id = Global.invoke(descriptor, "getNodeId"); //$NON-NLS-1$
+            Object store = Global.getField(view, "contentsStore"); //$NON-NLS-1$
+            Object documentation = Global.invoke(store, "getDocumentationTree"); //$NON-NLS-1$
+            if (id instanceof PlatformDocTreeNodeId article && documentation instanceof PlatformDocTree tree)
+            {
+                PlatformDocTreeNode node = tree.getNode(article.toShortId());
+                if (node != null)
+                {
+                    ArticleNames names = ArticleNames.from(node);
+                    String name = names.inLanguage(language);
+                    if (name != null && !name.isBlank())
+                    {
+                        ArticleNames receiverType = null;
+                        if (isTypeMember(article))
+                        {
+                            PlatformDocTreeNode owner = tree.getNode(PlatformDocTreeNodeShortId.fromType(article.getObjectCode()));
+                            if (owner != null)
+                                receiverType = ArticleNames.from(owner);
+                        }
+                        return new SearchFragment(name.strip(), article, names.template(), receiverType);
+                    }
+                }
+            }
+            Object title = Global.invoke(descriptor, "getTitle", language); //$NON-NLS-1$
+            if (!(title instanceof String text) || text.isBlank())
+                return null;
+            String base = ArticleNames.templateBase(text);
+            return new SearchFragment((base != null ? base : text).strip(), null, base != null, null);
+        }
+
+        private static void findInPlatform(IViewPart view, String query)
+        {
+            // Штатная команда также раскрывает панель навигации, если был показан только браузер.
+            BslSyntaxAssist.showSearch(query);
+            Object navigation = Global.invoke(view, "getNavigationPanel"); //$NON-NLS-1$
+            Object searchPanel = Global.invoke(navigation, "getSearchPanel"); //$NON-NLS-1$
+            Object searchBox = Global.getField(searchPanel, "fullTextSearchBox"); //$NON-NLS-1$
+            boolean searched = Integer.valueOf(1).equals(Global.invoke(navigation, "getSelectedTab")) //$NON-NLS-1$
+                && searchBox instanceof SearchBox box && query.equals(box.getText());
+            Global.tempLog(LOG, "find in platform searchFieldSet=" + searched); //$NON-NLS-1$
+            if (!searched)
+                ToastNotification.show(FIND_IN_PLATFORM, "Не удалось запустить поиск в синтакс-помощнике.", 8000); //$NON-NLS-1$
+        }
+
+    }
+
+    private static boolean isTypeMember(PlatformDocTreeNodeId article)
+    {
+        return article != null && article.getObjectType() == PlatformDocTreeNodeId.OBJECT
+            && (article.getSubObjectType() == PlatformDocTreeNodeId.METHOD
+                || article.getSubObjectType() == PlatformDocTreeNodeId.ATTRIBUTE);
+    }
+
+    private record SearchFragment(String text, PlatformDocTreeNodeId article, boolean template, ArticleNames receiverType)
+    {
+        static SearchFragment literal(String text)
+        {
+            return new SearchFragment(text, null, false, null);
+        }
+    }
+
+    private record ArticleNames(String russian, String english, boolean template)
+    {
+        private static final Pattern TEMPLATE_TITLE = Pattern.compile("^(.+?)\\.<[^<>]+>$"); //$NON-NLS-1$
+
+        static String templateBase(String title)
+        {
+            if (title == null)
+                return null;
+            Matcher template = TEMPLATE_TITLE.matcher(title);
+            return template.matches() ? template.group(1) : null;
+        }
+
+        static ArticleNames from(PlatformDocTreeNode node)
+        {
+            String ruTitle = node.getName("ru"); //$NON-NLS-1$
+            String enTitle = node.getName("en"); //$NON-NLS-1$
+            String ru = templateBase(ruTitle);
+            String en = templateBase(enTitle);
+            if (ru != null || en != null)
+                return new ArticleNames(ru, en, true);
+            if (node.getId().getObjectType() == PlatformDocTreeNodeId.SHLANG)
+                return new ArticleNames(ruTitle, enTitle, false);
+            return new ArticleNames(node.getElementName(true), node.getElementName(false), false);
+        }
+
+        String inLanguage(String language)
+        {
+            boolean russianPreferred = "ru".equals(language); //$NON-NLS-1$
+            String name = russianPreferred ? russian : english;
+            return name != null && !name.isBlank() ? name : russianPreferred ? english : russian;
+        }
+    }
+
+    /** Перенос списка изменений из ирСинтаксПомощник на основе локального V8Update.htm. */
+    private static final class PlatformChanges extends HTMLEditorKit.ParserCallback
+    {
+        private static final String TITLE = "История изменений"; //$NON-NLS-1$
+        private static final String LOG = "syntax-assist-platform-changes"; //$NON-NLS-1$
+        private static final String ENTERPRISE_PLATFORM =
+            "com._1c.g5.v8.dt.platform.services.core.runtimeType.EnterprisePlatform"; //$NON-NLS-1$
+        private static final Pattern VERSION_IN_TITLE = Pattern.compile("\\b\\d+(?:\\.\\d+){2,3}\\b"); //$NON-NLS-1$
+
+        private final List<Change> changes = new ArrayList<>();
+        private final List<String> cells = new ArrayList<>();
+        private final List<String> links = new ArrayList<>();
+        private String section = ""; //$NON-NLS-1$
+        private String heading = ""; //$NON-NLS-1$
+        private String anchor;
+        private String version;
+        private StringBuilder headingText;
+        private StringBuilder cellText;
+        private boolean headerRow;
+        private int columnCount;
+        private int tableDepth;
+        private Change previous;
+
+        static void open(IViewPart view, Shell parent)
+        {
+            Version version = BrowserMenu.selectedVersion(view);
+            Global.tempLog(LOG, "selected version=" + version); //$NON-NLS-1$
+            if (version == null)
+            {
+                ToastNotification.show(TITLE, "Выберите версию платформы в синтакс-помощнике.", 8000); //$NON-NLS-1$
+                return;
+            }
+            Display display = parent.getDisplay();
+            Job.create(TITLE, monitor ->
+            {
+                try
+                {
+                    ReleaseNotes source = findReleaseNotes(version);
+                    if (source == null)
+                        throw new IOException("Файл V8Update.htm для версии " + version + " не найден."); //$NON-NLS-1$ //$NON-NLS-2$
+                    PlatformChanges parser = new PlatformChanges();
+                    try (var reader = Files.newBufferedReader(source.file(), StandardCharsets.UTF_8))
+                    {
+                        new ParserDelegator().parse(reader, parser, true);
+                    }
+                    Global.tempLog(LOG, "file=" + source.file() + " rows=" + parser.changes.size()); //$NON-NLS-1$ //$NON-NLS-2$
+                    if (parser.changes.isEmpty())
+                        throw new IOException("В файле V8Update.htm не найдены таблицы изменений."); //$NON-NLS-1$
+                    List<ChangeRow> rows = parser.changes.stream().map(change -> toRow(source, change)).toList();
+                    display.asyncExec(() ->
+                    {
+                        if (!parent.isDisposed())
+                            new ChangesWindow(parent, source.build(), rows).open();
+                    });
+                    return Status.OK_STATUS;
+                }
+                catch (IOException | RuntimeException | LinkageError error)
+                {
+                    Global.tempLogException(LOG, "load " + version, error); //$NON-NLS-1$
+                    display.asyncExec(() ->
+                    {
+                        if (!parent.isDisposed())
+                            ToastNotification.show(TITLE, error.getMessage(), 8000);
+                    });
+                    return Status.OK_STATUS;
+                }
+            }).schedule();
+        }
+
+        private record ReleaseNotes(Path file, String build)
+        {
+            String webUrl()
+            {
+                String release = build.replace('.', '_');
+                return "https://dl03.1c.ru/content/Platform/" + release + "/1cv8upd_" + release + ".htm"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            }
+        }
+
+        private static ReleaseNotes findReleaseNotes(Version version)
+        {
+            IRuntimeInstallationManager manager = ServiceAccess.get(IRuntimeInstallationManager.class,
+                ServiceProperties.named(ENTERPRISE_PLATFORM));
+            if (manager == null)
+                return null;
+            for (RuntimeInstallation installation : manager.getAllRegistered().stream()
+                .filter(item -> version.equals(item.getVersion()))
+                .sorted(Comparator.comparingInt(RuntimeInstallation::getBuild).reversed().thenComparing(RuntimeInstallation::getName))
+                .toList())
+            {
+                java.net.URI location = installation.getLocation();
+                if (location == null || !"file".equalsIgnoreCase(location.getScheme())) //$NON-NLS-1$
+                    continue;
+                Path root = Path.of(location);
+                if (root.getFileName() != null && "bin".equalsIgnoreCase(root.getFileName().toString())) //$NON-NLS-1$
+                    root = root.getParent();
+                Path file = root.resolve("docs/ru/V8Update.htm"); //$NON-NLS-1$
+                Global.tempLog(LOG, "installation=" + installation.getVersionWithBuild() + " file=" + file); //$NON-NLS-1$ //$NON-NLS-2$
+                if (Files.isRegularFile(file))
+                    return new ReleaseNotes(file, installation.getVersionWithBuild());
+            }
+            return null;
+        }
+
+        @Override
+        public void handleStartTag(HTML.Tag tag, MutableAttributeSet attributes, int position)
+        {
+            if (tag == HTML.Tag.TABLE)
+            {
+                if (tableDepth++ == 0)
+                {
+                    section = heading;
+                    columnCount = 0;
+                    previous = null;
+                }
+                return;
+            }
+            if (tableDepth == 0 && isHeading(tag))
+                headingText = new StringBuilder();
+            if (tableDepth != 1)
+                return;
+            if (tag == HTML.Tag.TR)
+            {
+                cells.clear();
+                links.clear();
+                anchor = null;
+                headerRow = false;
+                Object title = attributes.getAttribute(HTML.Attribute.TITLE);
+                Matcher matcher = VERSION_IN_TITLE.matcher(title == null ? "" : title.toString()); //$NON-NLS-1$
+                version = matcher.find() ? matcher.group() : ""; //$NON-NLS-1$
+            }
+            if (tag == HTML.Tag.TH || tag == HTML.Tag.TD)
+            {
+                headerRow |= tag == HTML.Tag.TH;
+                cellText = new StringBuilder();
+            }
+            if (tag == HTML.Tag.A && cellText != null)
+            {
+                Object name = attributes.getAttribute(HTML.Attribute.NAME);
+                Object href = attributes.getAttribute(HTML.Attribute.HREF);
+                if (cells.isEmpty() && anchor == null && name != null)
+                    anchor = name.toString();
+                if (href != null)
+                    links.add(href.toString());
+            }
+        }
+
+        @Override
+        public void handleEndTag(HTML.Tag tag, int position)
+        {
+            if (tag == HTML.Tag.TABLE)
+            {
+                tableDepth--;
+                return;
+            }
+            if (tableDepth == 0 && headingText != null && isHeading(tag))
+            {
+                String text = headingText.toString().strip();
+                if (!text.isEmpty())
+                    heading = text;
+                headingText = null;
+            }
+            if (tableDepth != 1)
+                return;
+            if (tag == HTML.Tag.P && cellText != null)
+                cellText.append(' ');
+            if ((tag == HTML.Tag.TH || tag == HTML.Tag.TD) && cellText != null)
+            {
+                cells.add(cellText.toString().strip());
+                cellText = null;
+            }
+            if (tag == HTML.Tag.TR)
+                finishRow();
+        }
+
+        @Override
+        public void handleSimpleTag(HTML.Tag tag, MutableAttributeSet attributes, int position)
+        {
+            if (tag == HTML.Tag.BR && cellText != null)
+                cellText.append(' ');
+        }
+
+        @Override
+        public void handleText(char[] text, int position)
+        {
+            StringBuilder output = tableDepth == 0 ? headingText : cellText;
+            if (output != null)
+                output.append(text);
+        }
+
+        private static boolean isHeading(HTML.Tag tag)
+        {
+            return tag == HTML.Tag.H1 || tag == HTML.Tag.H2 || tag == HTML.Tag.H3 || tag == HTML.Tag.H4
+                || tag == HTML.Tag.H5 || tag == HTML.Tag.H6 || tag == HTML.Tag.P;
+        }
+
+        private void finishRow()
+        {
+            if (headerRow)
+            {
+                columnCount = cells.size();
+                previous = null;
+            }
+            else if (cells.size() == columnCount && columnCount == 4)
+            {
+                previous = new Change(section, cells.get(0), version, anchor, cells.get(1), cells.get(2), cells.get(3));
+                changes.add(previous);
+            }
+            else if (cells.size() == columnCount && columnCount == 3)
+            {
+                previous = new Change(section, section, version, null, cells.get(2), cells.get(1), cells.get(0));
+                changes.add(previous);
+            }
+            else if (previous != null && !cells.isEmpty())
+            {
+                previous.notes.add(String.join(" ", cells).strip()); //$NON-NLS-1$
+                previous.links.addAll(links);
+            }
+        }
+
+        private static final class Change
+        {
+            final String section;
+            final String feature;
+            final String version;
+            final String anchor;
+            final String after;
+            final String before;
+            final String effect;
+            final List<String> notes = new ArrayList<>();
+            final List<String> links = new ArrayList<>();
+
+            Change(String section, String feature, String version, String anchor, String after, String before, String effect)
+            {
+                this.section = section;
+                this.feature = feature;
+                this.version = version;
+                this.anchor = anchor;
+                this.after = after;
+                this.before = before;
+                this.effect = effect;
+            }
+        }
+
+        private enum ChangeColumn
+        {
+            SECTION("Раздел", "sectionCompact", 80, true), //$NON-NLS-1$ //$NON-NLS-2$
+            FEATURE("Функциональность", "featureCompact", 95, true), //$NON-NLS-1$ //$NON-NLS-2$
+            VERSION("Версия", "versionCompact", 45, true), //$NON-NLS-1$ //$NON-NLS-2$
+            LOCAL_LINK("Ссылка локальная", "localLink", 82, true), //$NON-NLS-1$ //$NON-NLS-2$
+            WEB_LINK("Ссылка веб", "webLink", 75, true), //$NON-NLS-1$ //$NON-NLS-2$
+            AFTER("Как стало", "after", 235, false), //$NON-NLS-1$ //$NON-NLS-2$
+            BEFORE("Как было", "before", 190, false), //$NON-NLS-1$ //$NON-NLS-2$
+            EFFECT("Результат изменения", "effect", 185, false), //$NON-NLS-1$ //$NON-NLS-2$
+            NOTES("Примечание", "notesCompact", 80, true), //$NON-NLS-1$ //$NON-NLS-2$
+            DOCUMENTATION_LINKS("Ссылки", "linksCompact", 65, true); //$NON-NLS-1$ //$NON-NLS-2$
+
+            final String header;
+            final String widthKey;
+            final int defaultWidth;
+            final boolean compact;
+
+            ChangeColumn(String header, String widthKey, int defaultWidth, boolean compact)
+            {
+                this.header = header;
+                this.widthKey = widthKey;
+                this.defaultWidth = defaultWidth;
+                this.compact = compact;
+            }
+
+            boolean containsLinks()
+            {
+                return this == LOCAL_LINK || this == WEB_LINK || this == DOCUMENTATION_LINKS;
+            }
+        }
+
+        private record ChangeRow(List<String> cells, String filterText) {}
+
+        private static ChangeRow toRow(ReleaseNotes source, Change change)
+        {
+            String localLink = ""; //$NON-NLS-1$
+            String webLink = ""; //$NON-NLS-1$
+            if (change.anchor != null && !change.anchor.isBlank())
+            {
+                String fragment = "#" + java.net.URLEncoder.encode(change.anchor, StandardCharsets.UTF_8) //$NON-NLS-1$
+                    .replace("+", "%20"); //$NON-NLS-1$ //$NON-NLS-2$
+                localLink = source.file().toUri().toASCIIString() + fragment;
+                webLink = source.webUrl() + fragment;
+            }
+            List<String> documentationLinks = new ArrayList<>();
+            java.net.URI base = java.net.URI.create(source.webUrl());
+            for (String link : change.links)
+            {
+                try
+                {
+                    java.net.URI target = base.resolve(link);
+                    if ("https".equalsIgnoreCase(target.getScheme()) || "http".equalsIgnoreCase(target.getScheme())) //$NON-NLS-1$ //$NON-NLS-2$
+                        documentationLinks.add(target.toASCIIString());
+                }
+                catch (IllegalArgumentException error)
+                {
+                    Global.tempLog(LOG, "invalid reference=" + link); //$NON-NLS-1$
+                }
+            }
+            List<String> cells = List.of(change.section, change.feature, change.version, localLink, webLink,
+                change.after, change.before, change.effect, String.join("\n", change.notes), //$NON-NLS-1$
+                String.join("\n", documentationLinks)); //$NON-NLS-1$
+            return new ChangeRow(cells, String.join("\n", cells)); //$NON-NLS-1$
+        }
+
+        private static final class ChangesWindow extends Window
+        {
+            private static final String SETTINGS = "platformChanges"; //$NON-NLS-1$
+            private static final String ORDER = "columnOrderWithSourceLinks"; //$NON-NLS-1$
+            private static final ChangeColumn[] COLUMNS = ChangeColumn.values();
+            private static final String[] WIDTH_KEYS = java.util.Arrays.stream(COLUMNS)
+                .map(column -> column.widthKey).toArray(String[]::new);
+
+            private final String build;
+            private final List<ChangeRow> rows;
+            private final IDialogSettings settings;
+            private FilterInputBox filter;
+            private TableViewer viewer;
+            private Table table;
+            private StyledText details;
+            private FormTableInteraction interaction;
+            private ChangeRow rememberedRow;
+            private boolean applyingFilter;
+            private int sortColumn = -1;
+            private boolean ascending = true;
+            private int filterGeneration;
+            private Job filterJob;
+            private FilterRequest requested;
+            private VisibleChanges visible = new VisibleChanges(new VisibleChange[0], Map.of());
+
+            private record FilterRequest(String text, int column, boolean ascending) {}
+
+            private record VisibleChange(ChangeRow row, List<List<SmartMatcher.HighlightRange>> highlights)
+            {
+                List<SmartMatcher.HighlightRange> highlights(int column)
+                {
+                    return highlights.isEmpty() ? List.of() : highlights.get(column);
+                }
+            }
+
+            private record VisibleChanges(VisibleChange[] rows, Map<ChangeRow, Integer> indices) {}
+
+            ChangesWindow(Shell parent, String build, List<ChangeRow> rows)
+            {
+                super(parent);
+                setShellStyle(SWT.SHELL_TRIM);
+                this.build = build;
+                this.rows = rows;
+                IDialogSettings root = Activator.getDefault().getDialogSettings();
+                IDialogSettings existing = root.getSection(SETTINGS);
+                settings = existing != null ? existing : root.addNewSection(SETTINGS);
+            }
+
+            @Override
+            protected void configureShell(Shell shell)
+            {
+                super.configureShell(shell);
+                shell.setText(Global.withPluginWindowTitle(TITLE + " " + build)); //$NON-NLS-1$
+            }
+
+            @Override
+            protected FillLayout getLayout()
+            {
+                return new FillLayout();
+            }
+
+            @Override
+            protected Point getInitialSize()
+            {
+                Rectangle area = getShell().getMonitor().getClientArea();
+                return new Point(area.width * 4 / 5, area.height * 4 / 5);
+            }
+
+            @Override
+            protected Control createContents(Composite parent)
+            {
+                Composite content = new Composite(parent, SWT.NONE);
+                content.setLayout(new GridLayout());
+                FilterInputBox.Options options = new FilterInputBox.Options();
+                options.scope = FilterInputBox.Scope.PLATFORM_CHANGES;
+                filter = FilterInputBox.create(content, options, this::scheduleFilter);
+                SearchBox searchBox = filter.widget();
+                searchBox.setRunSearchOnTextChange(false);
+                searchBox.addModifyListener(e -> scheduleFilter());
+
+                Composite tableStack = new Composite(content, SWT.NONE);
+                tableStack.setLayoutData(new GridData(SWT.FILL, SWT.FILL, true, true));
+                Composite columnHost = new Composite(tableStack, SWT.NONE);
+                TableColumnLayout layout = new TableColumnLayout();
+                columnHost.setLayout(layout);
+                viewer = new TableViewer(columnHost, SWT.BORDER | SWT.FULL_SELECTION | SWT.SINGLE
+                    | SWT.H_SCROLL | SWT.V_SCROLL | SWT.VIRTUAL);
+                table = viewer.getTable();
+                table.setHeaderVisible(true);
+                ThemeAwareColors.applyGridLines(table);
+
+                for (int i = 0; i < COLUMNS.length; i++)
+                {
+                    int index = i;
+                    ChangeColumn definition = COLUMNS[i];
+                    TableViewerColumn viewerColumn = new TableViewerColumn(viewer, SWT.NONE);
+                    TableColumn column = viewerColumn.getColumn();
+                    column.setText(definition.header);
+                    int width = FormTableColumnState.readWidth(settings, definition.widthKey, definition.defaultWidth, 45);
+                    layout.setColumnData(column, new ColumnPixelData(width, true, true));
+                    viewerColumn.setLabelProvider(new SelectionAwareStyledCellLabelProvider(new ChangeLabel(i)));
+                    column.addListener(SWT.Selection, e ->
+                    {
+                        ascending = sortColumn != index || !ascending;
+                        sortColumn = index;
+                        table.setSortColumn(column);
+                        table.setSortDirection(ascending ? SWT.UP : SWT.DOWN);
+                        scheduleFilter();
+                    });
+                }
+                viewer.setContentProvider(ArrayContentProvider.getInstance());
+
+                interaction = new FormTableInteraction(table, viewer, (item, index) ->
+                    item.getData() instanceof VisibleChange row ? row.row().cells().get(index) : ""); //$NON-NLS-1$
+                TableColumn[] columns = table.getColumns();
+                FormTableColumnState.loadOrder(settings, ORDER, table);
+                interaction.setFixedWidthColumns(index -> COLUMNS[index].compact);
+                interaction.setOwnerDrawColumns(columns);
+                boolean savedWidths = java.util.Arrays.stream(WIDTH_KEYS).anyMatch(key -> settings.get(key) != null);
+                interaction.install(savedWidths);
+                for (ChangeColumn definition : COLUMNS)
+                    if (definition.containsLinks())
+                        interaction.setHeaderTooltipExtra(columns[definition.ordinal()],
+                            "Открыть ссылку двойным щелчком или клавишей Enter"); //$NON-NLS-1$
+
+                details = new StyledText(content, SWT.BORDER | SWT.READ_ONLY | SWT.MULTI | SWT.WRAP | SWT.V_SCROLL);
+                GridData detailLayout = new GridData(SWT.FILL, SWT.FILL, true, false);
+                detailLayout.heightHint = details.getLineHeight() * 4;
+                details.setLayoutData(detailLayout);
+                viewer.addSelectionChangedListener(e ->
+                {
+                    if (!applyingFilter && e.getStructuredSelection().getFirstElement() instanceof VisibleChange row)
+                        rememberedRow = row.row();
+                    updateDetails();
+                });
+                table.addListener(SWT.MouseDown, e -> updateDetails());
+                table.addListener(SWT.KeyDown, e -> updateDetails());
+                table.addListener(SWT.DefaultSelection, e -> openLinks());
+                table.addDisposeListener(e ->
+                {
+                    if (filterJob != null)
+                        filterJob.cancel();
+                });
+                FilterInputBoxListNavigation.installTableNavigation(filter.inputControl(), table, null, true);
+                scheduleFilter();
+                filter.scheduleFocusWhenReady();
+                getShell().addListener(SWT.Show, e -> table.getDisplay().asyncExec(() ->
+                {
+                    if (table.isDisposed())
+                        return;
+                    String geometry = "build=" + build + " shell=" + getShell().getClientArea() //$NON-NLS-1$ //$NON-NLS-2$
+                        + " content=" + content.getBounds() + " stack=" + tableStack.getBounds() //$NON-NLS-1$ //$NON-NLS-2$
+                        + " table=" + table.getBounds() + " restoredWidths=" + savedWidths //$NON-NLS-1$ //$NON-NLS-2$
+                        + " widths=" + columnWidths(); //$NON-NLS-1$
+                    CompletableFuture.runAsync(() -> Global.tempLog(LOG, geometry));
+                }));
+                return content;
+            }
+
+            @Override
+            public boolean close()
+            {
+                if (table != null && !table.isDisposed())
+                {
+                    FormTableColumnState.saveOrderAndWidths(settings, ORDER, WIDTH_KEYS, table.getColumns(), table);
+                    String widths = columnWidths();
+                    CompletableFuture.runAsync(() -> Global.tempLog(LOG, "saved column widths=" + widths)); //$NON-NLS-1$
+                }
+                return super.close();
+            }
+
+            private String columnWidths()
+            {
+                return java.util.Arrays.toString(java.util.Arrays.stream(table.getColumns()).mapToInt(TableColumn::getWidth).toArray());
+            }
+
+            private void scheduleFilter()
+            {
+                if (table == null || table.isDisposed())
+                    return;
+                FilterRequest request = new FilterRequest(filter.getText().strip(), sortColumn, ascending);
+                if (request.equals(requested))
+                    return;
+                boolean opening = requested == null;
+                requested = request;
+                int generation = ++filterGeneration;
+                if (filterJob != null)
+                    filterJob.cancel();
+                Display display = table.getDisplay();
+                filterJob = Job.create(TITLE, monitor ->
+                {
+                    long started = System.nanoTime();
+                    VisibleChanges result = computeVisible(rows, request, monitor);
+                    if (monitor.isCanceled())
+                        return Status.CANCEL_STATUS;
+                    Global.tempLog(LOG, "filter generation=" + generation + " rows=" + result.rows().length //$NON-NLS-1$ //$NON-NLS-2$
+                        + " column=" + request.column() + " us=" + (System.nanoTime() - started) / 1_000L); //$NON-NLS-1$ //$NON-NLS-2$
+                    display.asyncExec(() -> showFiltered(result, generation));
+                    return Status.OK_STATUS;
+                });
+                filterJob.setSystem(true);
+                filterJob.schedule(opening ? 0 : SEARCH_DEBOUNCE_MS);
+            }
+
+            /**
+             * Модель для виртуальной таблицы. Отбор, сортировка, диапазоны подсветки
+             * и индекс восстановления выделения считаются одним фоновым заданием.
+             */
+            private static VisibleChanges computeVisible(List<ChangeRow> rows, FilterRequest request, IProgressMonitor monitor)
+            {
+                SmartMatcher matcher = new SmartMatcher(request.text());
+                List<VisibleChange> filtered = new ArrayList<>();
+                for (ChangeRow row : rows)
+                {
+                    checkCanceled(monitor);
+                    if (!matcher.matches(row.filterText()))
+                        continue;
+                    List<List<SmartMatcher.HighlightRange>> highlights = matcher.isEmpty ? List.of()
+                        : row.cells().stream().map(matcher::getHighlightRanges).toList();
+                    filtered.add(new VisibleChange(row, highlights));
+                }
+                if (request.column() >= 0)
+                    filtered.sort((left, right) ->
+                    {
+                        checkCanceled(monitor);
+                        int column = request.column();
+                        String first = left.row().cells().get(column);
+                        String second = right.row().cells().get(column);
+                        return request.ascending() ? first.compareToIgnoreCase(second) : second.compareToIgnoreCase(first);
+                    });
+                Map<ChangeRow, Integer> indices = new IdentityHashMap<>();
+                for (int i = 0; i < filtered.size(); i++)
+                {
+                    checkCanceled(monitor);
+                    indices.put(filtered.get(i).row(), i);
+                }
+                return new VisibleChanges(filtered.toArray(VisibleChange[]::new), indices);
+            }
+
+            private static void checkCanceled(IProgressMonitor monitor)
+            {
+                if (monitor.isCanceled())
+                    throw new OperationCanceledException();
+            }
+
+            private void showFiltered(VisibleChanges result, int generation)
+            {
+                if (table.isDisposed() || generation != filterGeneration)
+                    return;
+                long started = System.nanoTime();
+                filterJob = null;
+                visible = result;
+                applyingFilter = true;
+                try
+                {
+                    table.deselectAll();
+                    viewer.setInput(result.rows());
+                    Integer index = result.indices().get(rememberedRow);
+                    if (index != null)
+                    {
+                        interaction.selectCell(table.getItem(index), Math.max(0, interaction.activeColumn()));
+                        table.showSelection();
+                    }
+                }
+                finally
+                {
+                    applyingFilter = false;
+                }
+                updateDetails();
+                long elapsed = (System.nanoTime() - started) / 1_000L;
+                CompletableFuture.runAsync(() -> Global.tempLog(LOG,
+                    "publish generation=" + generation + " rows=" + result.rows().length + " uiUs=" + elapsed)); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            }
+
+            private void updateDetails()
+            {
+                int index = table.getSelectionIndex();
+                int column = interaction.activeColumn();
+                StyledString styled = index >= 0 && index < visible.rows().length && column >= 0
+                    ? styled(visible.rows()[index], column, details) : new StyledString();
+                if (!styled.getString().equals(details.getText()))
+                    details.setText(styled.getString());
+                details.setStyleRanges(styled.getStyleRanges());
+            }
+
+            private void openLinks()
+            {
+                int index = table.getSelectionIndex();
+                int column = interaction.activeColumn();
+                if (column < 0 || !COLUMNS[column].containsLinks() || index < 0 || index >= visible.rows().length)
+                    return;
+                List<String> links = visible.rows()[index].row().cells().get(column).lines().toList();
+                if (links.isEmpty())
+                    return;
+                if (links.size() == 1)
+                {
+                    openLink(links.get(0));
+                    return;
+                }
+                Menu menu = new Menu(getShell(), SWT.POP_UP);
+                for (String link : links)
+                {
+                    MenuItem item = new MenuItem(menu, SWT.PUSH);
+                    item.setText(link);
+                    item.addListener(SWT.Selection, e -> openLink(link));
+                }
+                menu.addListener(SWT.Hide, e -> table.getDisplay().asyncExec(() ->
+                {
+                    if (!menu.isDisposed())
+                        menu.dispose();
+                }));
+                menu.setLocation(table.getDisplay().getCursorLocation());
+                menu.setVisible(true);
+            }
+
+            private void openLink(String url)
+            {
+                if (!"win32".equals(SWT.getPlatform()) || !url.startsWith("file:")) //$NON-NLS-1$ //$NON-NLS-2$
+                {
+                    Program.launch(url);
+                    return;
+                }
+
+                // Program.launch отдаёт file: в ShellExecuteEx. Ассоциация файла при таком запуске
+                // может потерять #якорь. Program.execute передаёт целый URL командой обработчика HTM.
+                Shell shell = getShell();
+                Display display = shell.getDisplay();
+                CompletableFuture.runAsync(() ->
+                {
+                    boolean opened = false;
+                    try
+                    {
+                        Program browser = Program.findProgram(".htm"); //$NON-NLS-1$
+                        opened = browser != null && browser.execute(url);
+                        Global.tempLog(LOG, "local link=" + url + " handler=" //$NON-NLS-1$ //$NON-NLS-2$
+                            + (browser != null ? browser.getName() : null) + " executed=" + opened); //$NON-NLS-1$
+                    }
+                    catch (RuntimeException | LinkageError error)
+                    {
+                        Global.tempLogException(LOG, "local link=" + url, error); //$NON-NLS-1$
+                    }
+                    if (!opened && !display.isDisposed())
+                        display.asyncExec(() ->
+                        {
+                            if (!shell.isDisposed())
+                                ToastNotification.show(TITLE, "Не удалось открыть локальную ссылку в браузере.", 8000); //$NON-NLS-1$
+                        });
+                });
+            }
+
+            private static StyledString styled(VisibleChange row, int column, Control control)
+            {
+                StyledString text = new StyledString(row.row().cells().get(column));
+                SmartMatchHighlight.applyRanges(text, row.highlights(column), control);
+                return text;
+            }
+
+            private final class ChangeLabel extends LabelProvider implements IStyledLabelProvider
+            {
+                private final int index;
+
+                ChangeLabel(int index)
+                {
+                    this.index = index;
+                }
+
+                @Override
+                public StyledString getStyledText(Object element)
+                {
+                    return styled((VisibleChange)element, index, table);
+                }
+            }
+        }
+    }
+
+    private static final class ModuleSearch
+    {
+        private static final String TITLE = "Найти в модулях"; //$NON-NLS-1$
+
+        static void start(SearchFragment fragment)
+        {
+            try
+            {
+                if (isTypeMember(fragment.article()))
+                {
+                    ArticleNames type = fragment.receiverType();
+                    String typeName = type != null ? type.inLanguage(BslSyntaxAssist.language()) : null;
+                    if (typeName == null || typeName.isBlank())
+                        throw new IllegalStateException("Не удалось определить тип для «" + fragment.text() + "».");
+                    String qualifiedName = typeName + "." + fragment.text(); //$NON-NLS-1$
+                    ConfigSearchDialogHook.searchPlatformMember(fragment.text(), qualifiedName, type.inLanguage("ru")); //$NON-NLS-1$
+                }
+                else
+                    ConfigSearchDialogHook.searchAllProjects(fragment.text(), fragment.article() != null || fragment.template());
+            }
+            catch (Exception | LinkageError error)
+            {
+                ToastNotification.show(TITLE, "Не удалось запустить поиск в модулях.", 8000); //$NON-NLS-1$
+            }
+        }
+    }
+
     private static void scheduleApply(SearchBox searchBox, TreeViewer viewer, ContentsFilter filter,
         SmartOutlineLabelProvider smartLp, Object expandManager, int[] applyGeneration,
         AtomicReference<Job> runningJob)
@@ -815,141 +2033,438 @@ public final class SyntaxAssistHook implements IStartup
     private static final class NavigationState
     {
         private static final String KEY = "tormozit.syntaxAssistNavigationState"; //$NON-NLS-1$
+        private static final String LOG = "syntax-assist-navigation"; //$NON-NLS-1$
+        private static final String BROWSER_PACKAGE = "com._1c.g5.v8.dt.internal.bsl.ui.syntaxassist.browser."; //$NON-NLS-1$
         private static final Map<IWorkbenchWindow, NavigationState> SAVED = new IdentityHashMap<>();
+        private static final ObjectMapper JSON = new ObjectMapper();
+        private static volatile StoredState workspaceState;
+        private static StoredState writtenState;
+        private static Map<StoredPage, Object> loadedPages = Map.of();
 
-        private Object version;
-        private int tab;
-        private NodePosition selection;
-        private NodePosition top;
-        private final List<NodePosition> expanded = new ArrayList<>();
+        private TreePosition tree;
+        private Integer tab;
         private String query;
         private BrowserHistory descriptionHistory;
         private BrowserHistory searchHistory;
 
-        static void install(IViewPart view)
+        private static final class ClosingSnapshot
+        {
+            private final Control root;
+            private final Display display;
+            private final Runnable capture;
+            private final AtomicBoolean queued = new AtomicBoolean();
+            private boolean saved;
+
+            ClosingSnapshot(Control root, Runnable capture)
+            {
+                this.root = root;
+                display = root.getDisplay();
+                this.capture = capture;
+            }
+
+            void changed()
+            {
+                // Уведомления браузера могут приходить из JavaFX.
+                if (display.isDisposed() || !queued.compareAndSet(false, true))
+                    return;
+                display.asyncExec(() ->
+                {
+                    queued.set(false);
+                    if (!saved && !root.isDisposed())
+                    {
+                        display.timerExec(-1, capture);
+                        display.timerExec(250, capture);
+                    }
+                });
+            }
+
+            void save()
+            {
+                if (!saved)
+                {
+                    display.timerExec(-1, capture);
+                    capture.run();
+                    saved = true;
+                }
+            }
+        }
+
+        private static Path workspaceFile()
+        {
+            return Activator.getDefault().getStateLocation().append("syntax-assist-navigation.json").toFile().toPath(); //$NON-NLS-1$
+        }
+
+        static void loadFromWorkspace()
         {
             try
             {
+                Path file = workspaceFile();
+                boolean exists = Files.isRegularFile(file);
+                Global.tempLog(LOG, "startup workspace state file=" + file + " exists=" + exists); //$NON-NLS-1$ //$NON-NLS-2$
+                if (exists)
+                {
+                    StoredState state = JSON.readValue(file.toFile(), StoredState.class);
+                    Map<StoredPage, Object> pages = new IdentityHashMap<>();
+                    state.description().loadDocumentation(pages);
+                    state.search().loadDocumentation(pages);
+                    loadedPages = pages;
+                    writtenState = workspaceState = state;
+                }
+            }
+            catch (IOException | RuntimeException | LinkageError error)
+            {
+                Global.tempLogException(LOG, "read workspace navigation state", error); //$NON-NLS-1$
+            }
+        }
+
+        private static synchronized void writeWorkspaceState()
+        {
+            StoredState state = workspaceState;
+            if (state == writtenState)
+                return;
+            try
+            {
+                Path file = workspaceFile();
+                Path pending = file.resolveSibling("syntax-assist-navigation.json.new"); //$NON-NLS-1$
+                Files.createDirectories(file.getParent());
+                JSON.writeValue(pending.toFile(), state);
+                try
+                {
+                    Files.move(pending, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                }
+                catch (AtomicMoveNotSupportedException e)
+                {
+                    Files.move(pending, file, StandardCopyOption.REPLACE_EXISTING);
+                }
+                writtenState = state;
+                Global.tempLog(LOG, "wrote workspace navigation state " + file); //$NON-NLS-1$
+            }
+            catch (IOException | RuntimeException | LinkageError error)
+            {
+                Global.tempLogException(LOG, "write workspace navigation state", error); //$NON-NLS-1$
+            }
+        }
+
+        static void close(IWorkbenchPart view)
+        {
+            Object rootObject = Global.getField(view, "sashForm"); //$NON-NLS-1$
+            if (rootObject instanceof Control root && !root.isDisposed()
+                && root.getData(KEY) instanceof ClosingSnapshot snapshot)
+            {
+                Global.tempLog(LOG, "partClosed: capture before SWT disposal"); //$NON-NLS-1$
+                snapshot.save();
+            }
+        }
+
+        static boolean install(IViewPart view)
+        {
+            try
+            {
+                Object rootObject = Global.getField(view, "sashForm"); //$NON-NLS-1$
+                if (rootObject instanceof Control root && (root.isDisposed() || root.getData(KEY) != null))
+                    return true;
                 Object navigation = Global.invoke(view, "getNavigationPanel"); //$NON-NLS-1$
                 Object contents = Global.invoke(navigation, "getContentsPanel"); //$NON-NLS-1$
                 Object search = Global.invoke(navigation, "getSearchPanel"); //$NON-NLS-1$
                 Object description = Global.invoke(view, "getDescriptionPanel"); //$NON-NLS-1$
                 Object browser = Global.invoke(description, "getBrowser"); //$NON-NLS-1$
                 Object searchBrowser = Global.invoke(search, "getSearchResultsBrowser"); //$NON-NLS-1$
-                Object rootObject = Global.getField(view, "sashForm"); //$NON-NLS-1$
                 Object viewerObject = Global.getField(contents, "viewer"); //$NON-NLS-1$
                 if (!(rootObject instanceof Control root) || root.isDisposed()
-                    || !(viewerObject instanceof TreeViewer viewer) || browser == null || searchBrowser == null
-                    || Boolean.TRUE.equals(root.getData(KEY)))
-                    return;
+                    || !(viewerObject instanceof TreeViewer viewer) || viewer.getTree().isDisposed()
+                    || browser == null || searchBrowser == null)
+                {
+                    Global.tempLog(LOG, "install pending root=" + rootObject + " viewer=" + viewerObject //$NON-NLS-1$ //$NON-NLS-2$
+                        + " descriptionBrowser=" + (browser != null) + " searchBrowser=" + (searchBrowser != null)); //$NON-NLS-1$ //$NON-NLS-2$
+                    return false;
+                }
 
                 IWorkbenchWindow window = view.getViewSite().getWorkbenchWindow();
-                root.setData(KEY, Boolean.TRUE);
-                // Dispose родителя приходит до уничтожения дочерних дерева и браузеров.
-                root.addDisposeListener(e ->
+                ClosingSnapshot snapshot = new ClosingSnapshot(root, () ->
                 {
-                    try
+                    NavigationState state = capture(navigation, contents, search, browser, searchBrowser, viewer,
+                        SAVED.get(window));
+                    SAVED.put(window, state);
+                    restorePart("checkpoint", () -> //$NON-NLS-1$
                     {
-                        NavigationState state = capture(navigation, contents, search, browser, searchBrowser, viewer);
-                        SAVED.put(window, state);
-                    }
-                    catch (Exception ex)
-                    {
-                        // Состояние не сохранено — панель откроется с начала.
-                    }
+                        workspaceState = StoredState.capture(state);
+                        CompletableFuture.runAsync(NavigationState::writeWorkspaceState);
+                    });
                 });
+                root.setData(KEY, snapshot);
+                // Eclipse посылает partClosed до SWT.Dispose. Снимок на SWT.Dispose также покрывает
+                // уничтожение виджета без partClosed.
+                root.addDisposeListener(e -> snapshot.save());
                 NavigationState state = SAVED.get(window);
+                Global.tempLog(LOG, "install saved=" + (state != null) + " workspace=" + (workspaceState != null) //$NON-NLS-1$ //$NON-NLS-2$
+                    + " window=" + System.identityHashCode(window)); //$NON-NLS-1$
+                if (state == null && workspaceState != null)
+                    state = workspaceState.restore(contents);
                 if (state != null)
+                {
+                    SAVED.put(window, state);
                     state.restore(navigation, contents, search, browser, searchBrowser, viewer);
+                }
+                watchChanges(snapshot, navigation, search, browser, searchBrowser, viewer);
+                return true;
             }
-            catch (Exception e)
+            catch (RuntimeException | LinkageError error)
             {
-                // Панель остаётся штатной.
+                Global.tempLogException(LOG, "install", error); //$NON-NLS-1$
+                return false;
             }
+        }
+
+        private static void watchChanges(ClosingSnapshot snapshot, Object navigation, Object search,
+            Object browser, Object searchBrowser, TreeViewer viewer)
+        {
+            String listenerType = BROWSER_PACKAGE + "ISyntaxAssistBrowserListener"; //$NON-NLS-1$
+            for (Object observed : List.of(browser, searchBrowser))
+            {
+                boolean history = Global.addGenericListener(observed, "addHistoryNodeChangedListener", //$NON-NLS-1$
+                    listenerType, snapshot::changed);
+                boolean page = Global.addGenericListener(observed, "addShowedPageChangedListener", //$NON-NLS-1$
+                    listenerType, snapshot::changed);
+                Global.tempLog(LOG, "checkpoint listeners history=" + history + " page=" + page); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+            Tree tree = viewer.getTree();
+            for (int type : new int[] {SWT.Selection, SWT.Expand, SWT.Collapse, SWT.MouseWheel, SWT.KeyUp})
+                tree.addListener(type, event -> snapshot.changed());
+            if (tree.getVerticalBar() != null)
+                tree.getVerticalBar().addListener(SWT.Selection, event -> snapshot.changed());
+            searchBox(search).addModifyListener(event -> snapshot.changed());
+            CTabFolder folder = (CTabFolder)Global.getField(navigation, "tabFolder"); //$NON-NLS-1$
+            folder.addListener(SWT.Selection, event -> snapshot.changed());
+            Object store = Global.invoke(Global.invoke(navigation, "getContentsPanel"), "getContentsStore"); //$NON-NLS-1$ //$NON-NLS-2$
+            Runnable versionListener = snapshot::changed;
+            boolean version = Global.invokeVoid(store, "addVersionListener", versionListener); //$NON-NLS-1$
+            Global.tempLog(LOG, "checkpoint version listener=" + version); //$NON-NLS-1$
+            if (version)
+                tree.addDisposeListener(event -> Global.invokeVoid(store, "removeVersionListener", versionListener)); //$NON-NLS-1$
         }
 
         private static NavigationState capture(Object navigation, Object contents, Object search,
-            Object browser, Object searchBrowser, TreeViewer viewer)
+            Object browser, Object searchBrowser, TreeViewer viewer, NavigationState previous)
         {
             NavigationState state = new NavigationState();
-            Object store = Global.invoke(contents, "getContentsStore"); //$NON-NLS-1$
-            state.version = Global.invoke(store, "getVersion"); //$NON-NLS-1$
-            state.tab = (Integer)Global.invoke(navigation, "getSelectedTab"); //$NON-NLS-1$
-            state.selection = NodePosition.capture(viewer.getStructuredSelection().getFirstElement());
-            TreeItem topItem = viewer.getTree().getTopItem();
-            state.top = NodePosition.capture(topItem != null ? topItem.getData() : null);
-            for (Object node : viewer.getExpandedElements())
-                state.expanded.add(NodePosition.capture(node));
-            SearchBox box = (SearchBox)Global.getField(search, "fullTextSearchBox"); //$NON-NLS-1$
-            state.query = box.getText();
-            state.descriptionHistory = BrowserHistory.capture(browser);
-            state.searchHistory = BrowserHistory.capture(searchBrowser);
+            state.tree = capturePart("tree", () -> TreePosition.capture(contents, viewer), //$NON-NLS-1$
+                previous != null ? previous.tree : null);
+            state.tab = capturePart("tab", () -> (Integer)Global.invoke(navigation, "getSelectedTab"), //$NON-NLS-1$ //$NON-NLS-2$
+                previous != null ? previous.tab : null);
+            state.query = capturePart("query", () -> searchBox(search).getText(), previous != null ? previous.query : null); //$NON-NLS-1$
+            state.descriptionHistory = capturePart("description", () -> BrowserHistory.capture(browser), //$NON-NLS-1$
+                previous != null ? previous.descriptionHistory : null);
+            state.searchHistory = capturePart("search", () -> BrowserHistory.capture(searchBrowser), //$NON-NLS-1$
+                previous != null ? previous.searchHistory : null);
+            Global.tempLog(LOG, "saved tab=" + state.tab + " tree=" + (state.tree != null) //$NON-NLS-1$ //$NON-NLS-2$
+                + " descriptionPages=" + pageCount(state.descriptionHistory) + " searchPages=" + pageCount(state.searchHistory)); //$NON-NLS-1$ //$NON-NLS-2$
             return state;
         }
 
-        private void restore(Object navigation, Object contents, Object search, Object browser,
-            Object searchBrowser, TreeViewer viewer) throws ReflectiveOperationException
+        private static <T> T capturePart(String name, Supplier<T> capture, T previous)
         {
-            Object store = Global.invoke(contents, "getContentsStore"); //$NON-NLS-1$
-            if (version != null && !version.equals(Global.invoke(store, "getVersion"))) //$NON-NLS-1$
-                Global.invokeVoid(store, "setVersion", version); //$NON-NLS-1$
-            Object docTree = Global.invoke(store, "getDocumentationTree"); //$NON-NLS-1$
-            List<Object> nodes = new ArrayList<>();
-            for (NodePosition position : expanded)
+            try
             {
-                Object node = position.resolve(docTree, viewer.getInput());
-                if (node != null)
-                    nodes.add(node);
+                return capture.get();
             }
-            viewer.setExpandedElements(nodes.toArray());
-            Object selected = selection.resolve(docTree, viewer.getInput());
-            if (selected != null)
-                Global.invokeVoid(contents, "setSelection", selected); //$NON-NLS-1$
-            Object topNode = top.resolve(docTree, viewer.getInput());
-            Deque<TreeItem> items = new ArrayDeque<>();
-            Collections.addAll(items, viewer.getTree().getItems());
-            while (topNode != null && !items.isEmpty())
+            catch (RuntimeException | LinkageError error)
             {
-                TreeItem item = items.removeFirst();
-                if (item.getData() == topNode)
-                {
-                    viewer.getTree().setTopItem(item);
-                    break;
-                }
-                Collections.addAll(items, item.getItems());
+                Global.tempLogException(LOG, "capture " + name, error); //$NON-NLS-1$
+                return previous;
             }
-            SearchBox box = (SearchBox)Global.getField(search, "fullTextSearchBox"); //$NON-NLS-1$
+        }
+
+        private static int pageCount(BrowserHistory history)
+        {
+            return history != null ? history.pages().size() : 0;
+        }
+
+        private static SearchBox searchBox(Object search)
+        {
+            return (SearchBox)Global.getField(search, "fullTextSearchBox"); //$NON-NLS-1$
+        }
+
+        private void restore(Object navigation, Object contents, Object search, Object browser,
+            Object searchBrowser, TreeViewer viewer)
+        {
+            Object highlighters = Global.getField(search, "highlightersStore"); //$NON-NLS-1$
+            restorePart("tree", () -> //$NON-NLS-1$
+            {
+                if (tree != null)
+                    tree.restore(contents, viewer);
+            });
+            restorePart("query", () -> //$NON-NLS-1$
+            {
+                if (query != null && !query.isEmpty() && Global.invoke(searchBrowser, "getHistoryNode") == null) //$NON-NLS-1$
+                    restoreQuery(searchBox(search), query);
+            });
+            restoreBrowser("description", descriptionHistory, browser, browser, highlighters); //$NON-NLS-1$
+            restoreBrowser("search", searchHistory, searchBrowser, browser, highlighters); //$NON-NLS-1$
+            restorePart("tab", () -> //$NON-NLS-1$
+            {
+                if (tab == null)
+                    return;
+                Global.invokeVoid(navigation, "setSelectedTab", tab); //$NON-NLS-1$
+                // Штатный обработчик Selection включает подсветку и обновляет previousTab.
+                CTabFolder folder = (CTabFolder)Global.getField(navigation, "tabFolder"); //$NON-NLS-1$
+                Event event = new Event();
+                event.item = folder.getSelection();
+                folder.notifyListeners(SWT.Selection, event);
+            });
+            Global.tempLog(LOG, "restore completed tab=" + tab + " treeSnapshot=" + (tree != null)); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+
+        private static void restorePart(String name, Runnable restore)
+        {
+            try
+            {
+                restore.run();
+            }
+            catch (RuntimeException | LinkageError error)
+            {
+                Global.tempLogException(LOG, "restore " + name, error); //$NON-NLS-1$
+            }
+        }
+
+        private static void restoreBrowser(String name, BrowserHistory history, Object browser,
+            Object targetBrowser, Object highlighters)
+        {
+            boolean hasPage = Global.invoke(browser, "getHistoryNode") != null; //$NON-NLS-1$
+            Global.tempLog(LOG, "restore " + name + " pages=" + pageCount(history) + " alreadyOpened=" + hasPage); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            if (history == null || hasPage)
+                return;
+            try
+            {
+                history.restore(browser, targetBrowser, highlighters);
+            }
+            catch (ReflectiveOperationException | RuntimeException | LinkageError error)
+            {
+                Global.tempLogException(LOG, "restore " + name, error); //$NON-NLS-1$
+            }
+        }
+
+        private static void restoreQuery(SearchBox box, String query)
+        {
             boolean runOnChange = Boolean.TRUE.equals(Global.getField(box, "runSearchOnTextChange")); //$NON-NLS-1$
             box.setRunSearchOnTextChange(false);
             // SearchBox.setText запускает поиск даже при runSearchOnTextChange=false
             // (флаг settingText). Возвращаем текст через API StyledText без этого флага.
             try
             {
-                if (!query.isEmpty())
-                {
-                    Global.invokeVoid(box, "hideMessage"); //$NON-NLS-1$
-                    box.replaceTextRange(0, box.getCharCount(), query);
-                }
+                Global.invokeVoid(box, "hideMessage"); //$NON-NLS-1$
+                box.replaceTextRange(0, box.getCharCount(), query);
             }
             finally { box.setRunSearchOnTextChange(runOnChange); }
-            Object highlighters = Global.getField(search, "highlightersStore"); //$NON-NLS-1$
-            descriptionHistory.restore(browser, browser, highlighters);
-            searchHistory.restore(searchBrowser, browser, highlighters);
-            Global.invokeVoid(navigation, "setSelectedTab", tab); //$NON-NLS-1$
-            // setSelectedTab сам не вызывает Selection: штатный слушатель включает
-            // подсветку поиска и обновляет previousTab только по этому событию.
-            CTabFolder folder = (CTabFolder)Global.getField(navigation, "tabFolder"); //$NON-NLS-1$
-            Event event = new Event();
-            event.item = folder.getSelection();
-            folder.notifyListeners(SWT.Selection, event);
+        }
+
+        private record TreePosition(String version, NodePosition selection, NodePosition top, List<NodePosition> expanded)
+        {
+            static TreePosition capture(Object contents, TreeViewer viewer)
+            {
+                Object store = Global.invoke(contents, "getContentsStore"); //$NON-NLS-1$
+                TreeItem topItem = viewer.getTree().getTopItem();
+                List<NodePosition> expanded = new ArrayList<>();
+                for (Object node : viewer.getExpandedElements())
+                    expanded.add(NodePosition.capture(node));
+                return new TreePosition(versionText(Global.invoke(store, "getVersion")), //$NON-NLS-1$
+                    NodePosition.capture(viewer.getStructuredSelection().getFirstElement()),
+                    NodePosition.capture(topItem != null ? topItem.getData() : null), expanded);
+            }
+
+            void restore(Object contents, TreeViewer viewer)
+            {
+                Object store = Global.invoke(contents, "getContentsStore"); //$NON-NLS-1$
+                Version savedVersion = parseVersion(version);
+                if (savedVersion != null && !savedVersion.equals(Global.invoke(store, "getVersion"))) //$NON-NLS-1$
+                    Global.invokeVoid(store, "setVersion", savedVersion); //$NON-NLS-1$
+                Object docTree = Global.invoke(store, "getDocumentationTree"); //$NON-NLS-1$
+                Object root = viewer.getInput();
+                List<Object> nodes = new ArrayList<>();
+                for (NodePosition position : expanded)
+                {
+                    Object node = position.resolve(docTree, root);
+                    if (node != null)
+                        nodes.add(node);
+                }
+                viewer.setExpandedElements(nodes.toArray());
+                Object selected = selection.resolve(docTree, root);
+                if (selected != null)
+                    Global.invokeVoid(contents, "setSelection", selected); //$NON-NLS-1$
+                Object topNode = top.resolve(docTree, root);
+                Global.tempLog(LOG, "tree expanded=" + nodes.size() + " selected=" + (selected != null) //$NON-NLS-1$ //$NON-NLS-2$
+                    + " top=" + (topNode != null)); //$NON-NLS-1$
+                if (topNode != null)
+                    restoreTop(viewer.getTree(), root, topNode);
+            }
+
+            private static void restoreTop(Tree tree, Object root, Object topNode)
+            {
+                Deque<Object> path = new ArrayDeque<>();
+                for (Object node = topNode; node != null && node != root; node = Global.invoke(node, "getParent")) //$NON-NLS-1$
+                    path.addFirst(node);
+                TreeItem[] items = tree.getItems();
+                TreeItem topItem = null;
+                for (Object node : path)
+                {
+                    topItem = null;
+                    for (TreeItem item : items)
+                        if (item.getData() == node)
+                        {
+                            topItem = item;
+                            break;
+                        }
+                    if (topItem == null)
+                        return;
+                    items = topItem.getItems();
+                }
+                if (topItem == null)
+                    return;
+                TreeItem target = topItem;
+                if (tree.getClientArea().height > tree.getHeaderHeight())
+                    setTopItem(tree, target);
+                else
+                {
+                    tree.addListener(SWT.Resize, new Listener()
+                    {
+                        @Override public void handleEvent(Event event)
+                        {
+                            if (tree.getClientArea().height <= tree.getHeaderHeight())
+                                return;
+                            tree.removeListener(SWT.Resize, this);
+                            if (!target.isDisposed())
+                                setTopItem(tree, target);
+                        }
+                    });
+                }
+            }
+
+            private static void setTopItem(Tree tree, TreeItem target)
+            {
+                tree.setTopItem(target);
+                Global.tempLog(LOG, "tree top applied=" + (tree.getTopItem() == target)); //$NON-NLS-1$
+            }
         }
 
         /** Идентификатор для статей; маршрут от корня — для групп без идентификатора. */
-        private record NodePosition(Object id, int[] route)
+        private record NodePosition(String id, int[] route)
         {
             static NodePosition capture(Object node)
             {
-                Object id = Global.invoke(Global.invoke(node, "getId"), "toShortId"); //$NON-NLS-1$ //$NON-NLS-2$
+                Object fullId = Global.invoke(node, "getId"); //$NON-NLS-1$
+                if (fullId instanceof PlatformDocTreeNodeId id)
+                {
+                    String encoded = id.toString();
+                    try
+                    {
+                        if (id.equals(new PlatformDocTreeNodeId(encoded)))
+                            return new NodePosition(encoded, null);
+                    }
+                    catch (IllegalArgumentException error)
+                    {
+                        Global.tempLogException(LOG, "encode tree id " + encoded, error); //$NON-NLS-1$
+                    }
+                    Global.tempLog(LOG, "tree id did not round-trip: " + encoded); //$NON-NLS-1$
+                }
                 List<Integer> reverse = new ArrayList<>();
                 Object current = node;
                 while (current != null)
@@ -959,10 +2474,10 @@ public final class SyntaxAssistHook implements IStartup
                         break;
                     Object children = Global.invoke(parent, "getChildren"); //$NON-NLS-1$
                     if (!(children instanceof Collection<?> collection))
-                        return new NodePosition(id, null);
+                        return new NodePosition(null, null);
                     int index = new ArrayList<>(collection).indexOf(current);
                     if (index < 0)
-                        return new NodePosition(id, null);
+                        return new NodePosition(null, null);
                     reverse.add(index);
                     current = parent;
                 }
@@ -970,24 +2485,210 @@ public final class SyntaxAssistHook implements IStartup
                 if (route != null)
                     for (int i = 0; i < route.length; i++)
                         route[i] = reverse.get(route.length - 1 - i);
-                return new NodePosition(id, route);
+                return new NodePosition(null, route);
             }
 
             Object resolve(Object tree, Object root)
             {
                 if (id != null)
-                    return Global.invoke(tree, "getNode", id); //$NON-NLS-1$
+                    return Global.invoke(tree, "getNode", new PlatformDocTreeNodeId(id).toShortId()); //$NON-NLS-1$
                 if (route == null)
                     return null;
                 Object node = root;
                 for (int index : route)
                 {
                     Object children = Global.invoke(node, "getChildren"); //$NON-NLS-1$
-                    if (!(children instanceof Collection<?> collection) || index >= collection.size())
+                    if (!(children instanceof Collection<?> collection) || index < 0 || index >= collection.size())
                         return null;
                     node = new ArrayList<>(collection).get(index);
                 }
                 return node;
+            }
+        }
+
+        private static String versionText(Object version)
+        {
+            return version != null ? version.toString() : null;
+        }
+
+        private static Version parseVersion(String version)
+        {
+            return version != null ? Version.parseVersion(version) : null;
+        }
+
+        private record StoredState(TreePosition tree, Integer tab, String query, StoredHistory description,
+            StoredHistory search)
+        {
+            static StoredState capture(NavigationState state)
+            {
+                return new StoredState(state.tree, state.tab, state.query, StoredHistory.capture(state.descriptionHistory),
+                    StoredHistory.capture(state.searchHistory));
+            }
+
+            NavigationState restore(Object contents)
+            {
+                NavigationState state = new NavigationState();
+                state.tree = tree;
+                state.tab = tab;
+                state.query = query;
+                Object store = Global.invoke(contents, "getContentsStore"); //$NON-NLS-1$
+                Object platform = Global.invoke(store, "getDocProvider"); //$NON-NLS-1$
+                state.descriptionHistory = capturePart("decode description", () -> description.restore(platform), null); //$NON-NLS-1$
+                state.searchHistory = capturePart("decode search", () -> search.restore(platform), null); //$NON-NLS-1$
+                return state;
+            }
+        }
+
+        private record StoredHistory(List<StoredPage> pages, int[] parents, int[] next, int current)
+        {
+            static StoredHistory capture(BrowserHistory history)
+            {
+                if (history == null)
+                    return new StoredHistory(List.of(), new int[0], new int[0], -1);
+                List<StoredPage> pages = new ArrayList<>();
+                for (SavedPage page : history.pages())
+                    pages.add(capturePart("encode history page", () -> StoredPage.capture(page), null)); //$NON-NLS-1$
+                return new StoredHistory(pages, history.parents(), history.next(), history.current());
+            }
+
+            void loadDocumentation(Map<StoredPage, Object> loaded)
+            {
+                for (StoredPage page : pages)
+                    if (page != null && (page.group() != null || page.link() != null))
+                        restorePart("load documentation page", () -> loaded.put(page, page.loadDocumentation())); //$NON-NLS-1$
+            }
+
+            BrowserHistory restore(Object platform)
+            {
+                if (current < 0)
+                    return null;
+                Class<?> nodeClass = BslSyntaxAssist.bslUiClass(BROWSER_PACKAGE + "SyntaxAssistBrowserHistoryNode"); //$NON-NLS-1$
+                Object provider = BslSyntaxAssist.documentationProvider();
+                Global.tempLog(LOG, "decode history pages=" + pages.size() + " browserNode=" + (nodeClass != null) //$NON-NLS-1$ //$NON-NLS-2$
+                    + " provider=" + (provider != null) + " platformProvider=" + (platform != null)); //$NON-NLS-1$ //$NON-NLS-2$
+                if (nodeClass == null || provider == null)
+                    return null;
+
+                int[] indexes = new int[pages.size()];
+                int[] restoredParents = new int[pages.size()];
+                int[] restoredNext = new int[pages.size()];
+                Arrays.fill(restoredNext, -1);
+                List<SavedPage> restored = new ArrayList<>();
+                for (int i = 0; i < pages.size(); i++)
+                {
+                    StoredPage page = pages.get(i);
+                    SavedPage decoded = page == null ? null
+                        : capturePart("decode history page", () -> page.restore(provider, platform), null); //$NON-NLS-1$
+                    int parent = parents[i] >= 0 ? indexes[parents[i]] : -1;
+                    if (decoded == null)
+                    {
+                        indexes[i] = parent;
+                        continue;
+                    }
+                    indexes[i] = restored.size();
+                    restoredParents[restored.size()] = parent >= 0 || restored.isEmpty() ? parent : 0;
+                    restored.add(decoded);
+                }
+                for (int i = 0; i < pages.size(); i++)
+                {
+                    int target = next[i];
+                    while (target > i && indexes[target] == indexes[i])
+                        target = next[target];
+                    if (target >= 0 && indexes[i] >= 0 && indexes[target] >= 0
+                        && restoredParents[indexes[target]] == indexes[i])
+                        restoredNext[indexes[i]] = indexes[target];
+                }
+                if (restored.isEmpty())
+                    return null;
+                return new BrowserHistory(nodeClass, restored, restoredParents, restoredNext, Math.max(0, indexes[current]));
+            }
+        }
+
+        private record StoredPage(String link, List<String> group, String query, String language,
+            String version, int number, int size, String blankPageTitle)
+        {
+            static StoredPage capture(SavedPage saved)
+            {
+                if (saved.searchClass() != null)
+                {
+                    Object[] args = saved.arguments();
+                    return new StoredPage(null, null, (String)args[0], (String)args[7], versionText(args[8]),
+                        (Integer)args[1], (Integer)args[2], null);
+                }
+                Object descriptor = saved.descriptor();
+                if ("DocumentationPageGroupDescriptor".equals(descriptor.getClass().getSimpleName())) //$NON-NLS-1$
+                {
+                    List<String> links = new ArrayList<>();
+                    for (Object page : (List<?>)Global.getField(descriptor, "pages")) //$NON-NLS-1$
+                        if (Global.invoke(page, "getLink") instanceof String link) //$NON-NLS-1$
+                            links.add(link);
+                    return new StoredPage(null, links, (String)Global.getField(descriptor, "searchQuery"), //$NON-NLS-1$
+                        BslSyntaxAssist.language(), null, 0, 0, null);
+                }
+                if (Global.invoke(descriptor, "getLink") instanceof String link && !link.isBlank()) //$NON-NLS-1$
+                    return new StoredPage(link, null, null, BslSyntaxAssist.language(),
+                        versionText(Global.getField(descriptor, "rawVersion")), 0, 0, null); //$NON-NLS-1$
+                if ("SimplePageDescriptor".equals(descriptor.getClass().getSimpleName()) //$NON-NLS-1$
+                    && "".equals(Global.getField(descriptor, "html")) //$NON-NLS-1$ //$NON-NLS-2$
+                    && Global.getField(descriptor, "title") instanceof String title) //$NON-NLS-1$
+                    return new StoredPage(null, null, null, null, null, 0, 0, title);
+                return null;
+            }
+
+            Object loadDocumentation()
+            {
+                Object provider = BslSyntaxAssist.documentationProvider();
+                if (link != null)
+                {
+                    Object page = version == null
+                        ? Global.invoke(provider, "getViewDocumentationPage", link, language) //$NON-NLS-1$
+                        : Global.invoke(provider, "getAnotherVersionPage", link, parseVersion(version), language); //$NON-NLS-1$
+                    Object descriptor = BslSyntaxAssist.pageDescriptor(page);
+                    Global.tempLog(LOG, "loaded article descriptor=" + (descriptor != null) + " link=" + link); //$NON-NLS-1$ //$NON-NLS-2$
+                    return descriptor;
+                }
+                List<Object> docs = new ArrayList<>();
+                for (String item : group)
+                {
+                    Object page = Global.invoke(provider, "getViewDocumentationPage", item, language); //$NON-NLS-1$
+                    if (page != null)
+                        docs.add(page);
+                }
+                Global.tempLog(LOG, "loaded documentation group pages=" + docs.size() + "/" + group.size()); //$NON-NLS-1$ //$NON-NLS-2$
+                return BslSyntaxAssist.pageGroupDescriptor(docs, query);
+            }
+
+            SavedPage restore(Object provider, Object platform)
+            {
+                String prefix = "com._1c.g5.v8.dt.internal.bsl.ui.syntaxassist."; //$NON-NLS-1$
+                Object loaded = loadedPages.get(this);
+                if (loaded != null)
+                    return new SavedPage(loaded, null, null);
+                if (group != null)
+                    return null;
+                if (blankPageTitle != null)
+                {
+                    Class<?> type = BslSyntaxAssist.bslUiClass(BROWSER_PACKAGE + "SimplePageDescriptor"); //$NON-NLS-1$
+                    Object descriptor = Global.newInstance(type, "", blankPageTitle); //$NON-NLS-1$
+                    if (descriptor == null)
+                        throw new IllegalStateException("Не удалось создать дескриптор пустой страницы поиска");
+                    return new SavedPage(descriptor, null, null);
+                }
+                if (link != null)
+                {
+                    Class<?> type = BslSyntaxAssist.bslUiClass(prefix + "description.DocumentationPageDescriptor"); //$NON-NLS-1$
+                    Object descriptor = Global.newInstance(type, link, provider);
+                    if (descriptor == null)
+                        throw new IllegalStateException("Не удалось создать дескриптор сохранённой статьи");
+                    if (version != null)
+                        Global.invokeVoid(descriptor, "tryClearToReload", parseVersion(version)); //$NON-NLS-1$
+                    return new SavedPage(descriptor, null, null);
+                }
+                Class<?> type = BslSyntaxAssist.bslUiClass(prefix + "navigation.search.SearchResultsPageDescriptor"); //$NON-NLS-1$
+                if (type == null || platform == null)
+                    throw new IllegalStateException("Не удалось создать дескриптор сохранённого поиска");
+                return new SavedPage(null, type, new Object[] {query, number, size, null, provider, null,
+                    platform, language, parseVersion(version)});
             }
         }
 
@@ -1051,13 +2752,14 @@ public final class SyntaxAssistHook implements IStartup
                     Object parent = parents[i] >= 0 ? nodes.get(parents[i]) : null;
                     Object node = constructor.newInstance(pages.get(i).restore(targetBrowser, highlighters), parent);
                     nodes.add(node);
-                    if (parent != null)
-                        Global.invokeVoid(parent, "add", node); //$NON-NLS-1$
+                    if (parent != null && !Global.invokeVoid(parent, "add", node)) //$NON-NLS-1$
+                        throw new IllegalStateException("Не удалось восстановить дочернюю страницу истории");
                 }
                 for (int i = 0; i < nodes.size(); i++)
                     if (next[i] >= 0 && !Global.setFieldForce(nodes.get(i), "lastVisitedNext", nodes.get(next[i]))) //$NON-NLS-1$
                         throw new IllegalStateException("Не удалось восстановить ветвь истории");
-                Global.invokeVoid(browser, "openHistoryNode", nodes.get(current)); //$NON-NLS-1$
+                if (!Global.invokeVoid(browser, "openHistoryNode", nodes.get(current))) //$NON-NLS-1$
+                    throw new IllegalStateException("Не удалось открыть сохранённую страницу");
             }
         }
 

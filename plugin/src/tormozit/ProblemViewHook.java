@@ -2238,11 +2238,13 @@ public final class ProblemViewHook implements IStartup
             provider = new TypeRenameLabelProvider(styled, viewer, column.getColumn());
             installIconPaintProbe(viewer, viewer.getTree());
         }
-        column.setLabelProvider(provider);
         TreeColumn widget = column.getColumn();
-        Global.tempLog(ICON_LOG_TOPIC, "column.install tree=" + identity(widget.getParent()) //$NON-NLS-1$
+        String context = " tree=" + identity(widget.getParent()) //$NON-NLS-1$
             + " column=" + widget.getParent().indexOf(widget) + " original=" + identity(original) //$NON-NLS-1$ //$NON-NLS-2$
-            + " provider=" + identity(provider) + " ownerDrawProvider=" + (provider instanceof OwnerDrawLabelProvider)); //$NON-NLS-1$ //$NON-NLS-2$
+            + " provider=" + identity(provider) + " ownerDrawProvider=" + (provider instanceof OwnerDrawLabelProvider); //$NON-NLS-1$ //$NON-NLS-2$
+        Global.tempLog(ICON_LOG_TOPIC, "column.install.begin" + context); //$NON-NLS-1$
+        column.setLabelProvider(provider);
+        Global.tempLog(ICON_LOG_TOPIC, "column.install" + context); //$NON-NLS-1$
     }
 
     private static void installIconPaintProbe(TreeViewer viewer, Tree tree)
@@ -2250,21 +2252,31 @@ public final class ProblemViewHook implements IStartup
         if (tree.getData(ICON_PAINT_PROBE_KEY) != null)
             return;
         Display display = tree.getDisplay();
-        // Фильтр наблюдает уже отправленные PaintItem. Слушатель на самом дереве включает owner-draw в SWT.
+        // Не читать текст и изображения: GTK может вызвать SetData внутри отрисовки.
         Listener filter = event ->
         {
             if (event.widget != tree || !(event.item instanceof TreeItem item))
                 return;
-            CellLabelProvider provider = viewer.getLabelProvider(event.index);
-            Image image = item.getImage(event.index);
-            Global.tempLog(ICON_LOG_TOPIC, "cell.paint tree=" + identity(tree) + " root=" + identity(viewer.getInput()) //$NON-NLS-1$ //$NON-NLS-2$
-                + " column=" + event.index + " item=" + identity(item) + " element=" + identity(item.getData()) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " provider=" + identity(provider) + " ownerDrawProvider=" + (provider instanceof OwnerDrawLabelProvider) //$NON-NLS-1$ //$NON-NLS-2$
-                + " foreground=" + ((event.detail & SWT.FOREGROUND) != 0) + " image=" + identity(image)); //$NON-NLS-1$ //$NON-NLS-2$
+            String context = " tree=" + identity(tree) + " root=" + identity(viewer.getInput()) //$NON-NLS-1$ //$NON-NLS-2$
+                + " item=" + identity(item) + " element=" + identity(item.isDisposed() ? null : item.getData()); //$NON-NLS-1$ //$NON-NLS-2$
+            if (event.type == SWT.SetData)
+            {
+                Global.tempLog(ICON_LOG_TOPIC, "row.setData" + context + " row=" + event.index); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+            else
+            {
+                Global.tempLog(ICON_LOG_TOPIC, "cell.paint" + context + " column=" + event.index //$NON-NLS-1$ //$NON-NLS-2$
+                    + " foreground=" + ((event.detail & SWT.FOREGROUND) != 0)); //$NON-NLS-1$
+            }
         };
         display.addFilter(SWT.PaintItem, filter);
+        display.addFilter(SWT.SetData, filter);
         tree.setData(ICON_PAINT_PROBE_KEY, Boolean.TRUE);
-        tree.addDisposeListener(event -> display.removeFilter(SWT.PaintItem, filter));
+        tree.addDisposeListener(event ->
+        {
+            display.removeFilter(SWT.PaintItem, filter);
+            display.removeFilter(SWT.SetData, filter);
+        });
         Global.tempLog(ICON_LOG_TOPIC, "paint.install tree=" + identity(tree) //$NON-NLS-1$
             + " paintListeners=" + tree.getListeners(SWT.PaintItem).length); //$NON-NLS-1$
     }
@@ -2437,6 +2449,8 @@ public final class ProblemViewHook implements IStartup
             boolean traceIcon = description || "com._1c.g5.v8.dt.internal.ui.validation.SeverityField".equals(field); //$NON-NLS-1$
             try
             {
+                if (traceIcon)
+                    Global.tempLog(ICON_LOG_TOPIC, "cell.update.begin" + cellContext(cell)); //$NON-NLS-1$
                 super.update(cell);
                 if (traceIcon)
                     Global.tempLog(ICON_LOG_TOPIC, "cell.update" + cellContext(cell) //$NON-NLS-1$
@@ -2469,7 +2483,13 @@ public final class ProblemViewHook implements IStartup
             String text = styled.getString();
             String rewritten = rewrite(element, text);
             if (isDescription(field))
+            {
                 rewritten = rewritten.replace("\r\n", " ").replace('\r', ' ').replace('\n', ' '); //$NON-NLS-1$ //$NON-NLS-2$
+                Global.tempLog(ICON_LOG_TOPIC, "cell.description tree=" + identity(viewer.getTree()) //$NON-NLS-1$
+                    + " provider=" + identity(this) + " element=" + identity(element) //$NON-NLS-1$ //$NON-NLS-2$
+                    + " edtLength=" + text.length() + " edtHash=" + Integer.toHexString(text.hashCode()) //$NON-NLS-1$ //$NON-NLS-2$
+                    + " finalLength=" + rewritten.length() + " finalHash=" + Integer.toHexString(rewritten.hashCode())); //$NON-NLS-1$ //$NON-NLS-2$
+            }
             return text.equals(rewritten) ? styled : new StyledString(rewritten);
         }
 

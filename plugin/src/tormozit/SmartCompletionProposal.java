@@ -168,6 +168,7 @@ public class SmartCompletionProposal implements
             Object info = Global.getField(configurable, "additionalProposalInfo"); //$NON-NLS-1$
             localized = decorateDeclaredOwner(localized, info);
         }
+        localized = decorateReferenceObjectCall(localized);
         // Подпись совпадения с ИР несёт тип ИР — его досчитывает активация ИР.
         if (overlapDisplay == null)
             FunctionReturnTypes.rowShown(this);
@@ -701,8 +702,38 @@ public class SmartCompletionProposal implements
             Object info = Global.getField(configurable, "additionalProposalInfo"); //$NON-NLS-1$
             display = decorateDeclaredOwner(BslFormDataTypes.decorateProposal(display, info), info);
         }
-        return display;
+        return decorateReferenceObjectCall(display);
 
+    }
+
+    private BslReferenceObjectType.CallPresentation referenceObjectPresentation(String display)
+    {
+        if (!(delegate instanceof ConfigurableCompletionProposal proposal) || display == null)
+            return null;
+        String method = SmartContentAssistProcessor.parseProposalListName(display);
+        if (!BslReferenceObjectType.isGetObject(method))
+            return null;
+        int open = signatureOpen(display);
+        if (open < 0 || signatureClose(display, open) != open + 1)
+            return null;
+        var viewer = ContentAssistSessionReloader.getActiveViewer();
+        int offset = proposal.getReplacementOffset();
+        var types = viewer == null ? null : BslExpectedTypePremiums.parentTypeNamesAt(viewer.getDocument(), offset);
+        var presentation = BslReferenceObjectType.callPresentation(method, types);
+        Global.tempLog(BslReferenceObjectType.LOG, "assist method=" + method + " offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$
+            + " receiver=" + types + " compact=" + (presentation != null)); //$NON-NLS-1$ //$NON-NLS-2$
+        return presentation;
+    }
+
+    private String decorateReferenceObjectCall(String display)
+    {
+        var presentation = referenceObjectPresentation(display);
+        if (presentation == null)
+            return display;
+        int close = signatureClose(display, signatureOpen(display));
+        int parent = display.indexOf(" ~ ", close + 1); //$NON-NLS-1$
+        return display.substring(0, close + 1) + " : " + presentation.returnType() //$NON-NLS-1$
+            + (parent >= 0 ? " ~ " + presentation.parent() : ""); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     /** Подпись владельца для подсчёта разных владельцев в списке, включая ещё не обёрнутые строки. */
@@ -1545,6 +1576,10 @@ public class SmartCompletionProposal implements
     {
         if (delegate instanceof IrCompletionProposal ir)
             return resolveIrAdditionalProposalInfo(ir);
+        var referenceObject = referenceObjectPresentation(delegate.getDisplayString());
+        if (referenceObject != null)
+            return objectToSideHintString(referenceObjectSideHint(readDelegateEdtAdditionalInfo(new NullProgressMonitor()),
+                referenceObject));
         Object baseInfo = readDelegateEdtAdditionalInfo(new NullProgressMonitor());
         return objectToSideHintString(withComputedFunctionType(
             BslExpectedTypePremiums.withReceiverType(resolveEdtAssistSideHint(baseInfo))));
@@ -1565,6 +1600,12 @@ public class SmartCompletionProposal implements
     @Override
     public IInformationControlCreator getInformationControlCreator()
     {
+        if (BslSyntaxAssist.virtualTypeName(delegate.getDisplayString()) != null)
+        {
+            var creator = BslSyntaxAssist.virtualTypeHoverCreator(false);
+            if (creator != null)
+                return IrBslHoverHtml.wrapCreator(creator);
+        }
         ContentAssistant assistant = ContentAssistSessionReloader.getActiveAssistant();
         if (delegate instanceof IrCompletionProposal)
             return IrBslHoverHtml.wrapCreator(BslCompletionSideHintResolver.resolveAssistBrowserCreatorForProposal(
@@ -1689,15 +1730,33 @@ public class SmartCompletionProposal implements
     {
         if (delegate instanceof IrCompletionProposal ir)
             return resolveIrAdditionalProposalInfo(ir);
+        String name = delegate.getDisplayString();
+        if (BslSyntaxAssist.virtualTypeName(name) != null && BslSyntaxAssist.virtualTypeHoverCreator(false) != null)
+        {
+            var viewer = ContentAssistSessionReloader.getActiveViewer();
+            Object typeInfo = BslSyntaxAssist.virtualTypeHover(name, viewer == null ? null : viewer.getDocument());
+            if (typeInfo != null)
+                return typeInfo;
+        }
         Object baseInfo = readDelegateEdtAdditionalInfo(monitor);
+        var referenceObject = referenceObjectPresentation(name);
+        if (referenceObject != null)
+            return referenceObjectSideHint(baseInfo, referenceObject);
         // Строка типа штатного списка без обработчика подсказки: сам тип — в additionalProposalInfo.
         Object element = SmartContentAssistProcessor.unwrapProposal(delegate) instanceof ConfigurableCompletionProposal configurable
             ? Global.getField(configurable, "additionalProposalInfo") : null; //$NON-NLS-1$
         // Замечание о типе — до «Приемник»: та строка всегда первая.
-        Object described = PlatformTemplateTypes.withNote(withParentLine(resolveEdtAssistSideHint(baseInfo)), element,
+        Object hint = resolveEdtAssistSideHint(baseInfo);
+        Object described = PlatformTemplateTypes.withNote(withParentLine(hint), element,
             SmartContentAssistProcessor.filterMatchName(delegate));
         return withComputedFunctionType(BslExpectedTypePremiums.withReceiverType(described));
 
+    }
+
+    private static Object referenceObjectSideHint(Object baseInfo, BslReferenceObjectType.CallPresentation call)
+    {
+        String html = FunctionReturnTypes.referenceObjectCallHtml(call, ContentAssistSessionReloader.getActiveViewer());
+        return BslExpectedTypePremiums.withReceiverType(IrBslHoverHtml.withHtml(baseInfo, html));
     }
 
     private Object withComputedFunctionType(Object info)
