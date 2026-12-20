@@ -1,6 +1,12 @@
 package tormozit;
 
+import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
+import java.io.IOException;
 import java.io.StringReader;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
@@ -14,8 +20,26 @@ import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BiFunction;
+import java.util.function.DoublePredicate;
+import java.util.function.Function;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
+import org.apache.lucene.analysis.standard.StandardAnalyzer;
+import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.StoredFields;
+import org.apache.lucene.index.Term;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.DoubleValues;
+import org.apache.lucene.search.DoubleValuesSource;
+import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.MatchAllDocsQuery;
+import org.apache.lucene.search.Query;
+import org.apache.lucene.search.WildcardQuery;
+import org.apache.lucene.util.BytesRef;
 import org.eclipse.core.commands.Command;
 import org.eclipse.core.commands.ExecutionEvent;
 import org.eclipse.core.commands.ExecutionException;
@@ -46,6 +70,7 @@ import org.eclipse.jface.preference.IPreferenceStore;
 import org.eclipse.jface.preference.PreferenceDialog;
 import org.eclipse.jface.viewers.CellLabelProvider;
 import org.eclipse.jface.viewers.DelegatingStyledCellLabelProvider;
+import org.eclipse.jface.viewers.ILabelProviderListener;
 import org.eclipse.jface.viewers.ISelection;
 import org.eclipse.jface.viewers.IOpenListener;
 import org.eclipse.jface.viewers.IStructuredSelection;
@@ -257,7 +282,259 @@ public final class ProblemViewHook implements IStartup
     /** Регистрируется до загрузки панели: поле создаётся до первого layout и кадра. */
     public static void installWeavingHook()
     {
+        ProblemSearch.install();
         CheckSelectorCreation.install();
+    }
+
+    /** Штатные отборы Lucene пересекаются с проверкой исходного текста сохранённого маркера. */
+    private static final class ProblemSearch
+    {
+        private static final String QUERY_CALLBACK = "tormozit.problemView.searchQuery"; //$NON-NLS-1$
+        private static final String QUERY_STATUS = QUERY_CALLBACK
+            + ".status.com._1c.g5.v8.dt.internal.validation.marker.QueryBuilder"; //$NON-NLS-1$
+        private static final String VIEW_STATUS = QUERY_CALLBACK
+            + ".status.com._1c.g5.v8.dt.internal.ui.validation.lazytree.LazyProblemView"; //$NON-NLS-1$
+        private static final String SEARCH_KEY = "tormozit.problemView.descriptionSearch"; //$NON-NLS-1$
+        private static final String PREFIX = "\u0001"; //$NON-NLS-1$
+        private static final String TEXT_FIELD = "_text"; //$NON-NLS-1$
+        private static final String DATA_FIELD = "_data"; //$NON-NLS-1$
+        private static final String WORD_CHAR = "[\\p{L}\\p{M}\\p{N}\\p{Pc}]"; //$NON-NLS-1$
+        private static final Pattern INDEX_LITERAL = Pattern.compile("[a-zа-яё0-9]+"); //$NON-NLS-1$
+        // StandardAnalyzer разрезает длинное слово: искомый фрагмент может пересечь границу токенов.
+        private static final Query LONG_TOKEN = new WildcardQuery(
+            new Term(TEXT_FIELD, "?".repeat(StandardAnalyzer.DEFAULT_MAX_TOKEN_LENGTH))); //$NON-NLS-1$
+        private static final DoublePredicate MATCH = score -> score == 1;
+        private static final Function<String, IProject> PROJECT =
+            name -> ResourcesPlugin.getWorkspace().getRoot().getProject(name);
+        private final String raw;
+        private final List<Fragment> fragments;
+
+        private record Fragment(String literal, Pattern expression) {}
+
+        private ProblemSearch(String pattern)
+        {
+            raw = pattern;
+            fragments = SmartMatcher.parseFlat(pattern).stream().map(ProblemSearch::fragment).toList();
+        }
+
+        static void install()
+        {
+            System.getProperties().put(QUERY_CALLBACK,
+                (BiFunction<String, MethodHandles.Lookup, Query>) ProblemSearch::createQuery);
+            System.getProperties().put("tormozit.problemView.searchPattern", //$NON-NLS-1$
+                (Function<String, String>) ProblemViewHook::problemSearchPattern);
+        }
+
+        static boolean available()
+        {
+            return queryAvailable() && "applied".equals(System.getProperty(VIEW_STATUS)); //$NON-NLS-1$
+        }
+
+        static boolean queryAvailable()
+        {
+            return "applied".equals(System.getProperty(QUERY_STATUS)); //$NON-NLS-1$
+        }
+
+        private static Fragment fragment(SmartMatcher.Frag part)
+        {
+            String text = part.text();
+            boolean leadingStar = text.length() > 1 && text.startsWith("*"); //$NON-NLS-1$
+            boolean trailingStar = text.length() > (leadingStar ? 2 : 1) && text.endsWith("*"); //$NON-NLS-1$
+            int start = leadingStar ? 1 : 0;
+            int end = text.length() - (trailingStar ? 1 : 0);
+            String literal = lower(text.substring(start, end));
+            String expression = Pattern.quote(literal);
+            if (part.anchored())
+                expression = "\\A" + expression; //$NON-NLS-1$
+            if (leadingStar && !trailingStar)
+                expression += "(?!" + WORD_CHAR + ")"; //$NON-NLS-1$ //$NON-NLS-2$
+            if (trailingStar && !leadingStar)
+                expression = "(?<!" + WORD_CHAR + ")" + expression; //$NON-NLS-1$ //$NON-NLS-2$
+            return new Fragment(literal, Pattern.compile(expression));
+        }
+
+        private static String lower(String text)
+        {
+            // StandardAnalyzer приводит к нижнему регистру по кодовым точкам.
+            StringBuilder result = new StringBuilder(text.length());
+            text.codePoints().map(Character::toLowerCase).forEach(result::appendCodePoint);
+            return result.toString();
+        }
+
+        private boolean matches(String description)
+        {
+            if (description == null)
+                return false;
+            String text = lower(descriptionText(description));
+            return fragments.stream().allMatch(fragment -> fragment.expression().matcher(text).find());
+        }
+
+        private static Query createQuery(String pattern, MethodHandles.Lookup lookup)
+        {
+            if (pattern == null || !pattern.startsWith(PREFIX))
+                return null;
+            ProblemSearch search = new ProblemSearch(pattern.substring(PREFIX.length()));
+            try
+            {
+                if (search.fragments.isEmpty())
+                    return new MatchAllDocsQuery();
+                Class<?> encoder = lookup.findClass(
+                    "com._1c.g5.v8.dt.internal.validation.marker.MarkerEncoder"); //$NON-NLS-1$
+                MethodHandle decode = lookup.findStatic(encoder, "decode", //$NON-NLS-1$
+                    MethodType.methodType(Marker.class, DataInputStream.class, Function.class));
+                // Тип из бандла Lucene Queries разрешается в том же wiring, что и у QueryBuilder.
+                Class<?> functionQuery = lookup.findClass("org.apache.lucene.queries.function.FunctionMatchQuery"); //$NON-NLS-1$
+                MethodHandle constructor = lookup.findConstructor(functionQuery,
+                    MethodType.methodType(void.class, DoubleValuesSource.class, DoublePredicate.class));
+                Query exact = (Query)constructor.invoke(new DescriptionMatches(search, decode), MATCH);
+                BooleanQuery.Builder query = new BooleanQuery.Builder();
+                int minTermLength = Integer.getInteger("e1c.dt.marker.minTermLength", 3); //$NON-NLS-1$
+                var candidates = search.fragments.stream().map(Fragment::literal).distinct()
+                    .filter(word -> word.length() >= minTermLength && INDEX_LITERAL.matcher(word).matches()).toList();
+                if (!candidates.isEmpty() && minTermLength <= StandardAnalyzer.DEFAULT_MAX_TOKEN_LENGTH)
+                {
+                    BooleanQuery.Builder indexed = new BooleanQuery.Builder();
+                    for (String word : candidates)
+                        indexed.add(new WildcardQuery(new Term(TEXT_FIELD, "*" + word + "*")), //$NON-NLS-1$ //$NON-NLS-2$
+                            BooleanClause.Occur.FILTER);
+                    Query possible = new BooleanQuery.Builder().add(indexed.build(), BooleanClause.Occur.SHOULD)
+                        .add(LONG_TOKEN, BooleanClause.Occur.SHOULD).build();
+                    query.add(possible, BooleanClause.Occur.FILTER);
+                }
+                query.add(exact, BooleanClause.Occur.FILTER);
+                return query.build();
+            }
+            catch (Throwable error)
+            {
+                if (error instanceof Error fatal && !(error instanceof LinkageError))
+                    throw fatal;
+                return null;
+            }
+        }
+
+        private static final class DescriptionMatches extends DoubleValuesSource
+        {
+            private final ProblemSearch search;
+            private final MethodHandle decode;
+
+            DescriptionMatches(ProblemSearch search, MethodHandle decode)
+            {
+                this.search = search;
+                this.decode = decode;
+            }
+
+            @Override
+            public DoubleValues getValues(LeafReaderContext leaf, DoubleValues scores) throws IOException
+            {
+                StoredFields fields = leaf.reader().storedFields();
+                return new DoubleValues()
+                {
+                    @Override
+                    public boolean advanceExact(int doc) throws IOException
+                    {
+                        BytesRef data = fields.document(doc, Set.of(DATA_FIELD)).getBinaryValue(DATA_FIELD);
+                        if (data == null)
+                            return false;
+                        try (var input = new DataInputStream(new ByteArrayInputStream(data.bytes, data.offset, data.length)))
+                        {
+                            Marker marker = (Marker)decode.invokeExact(input, PROJECT);
+                            return search.matches(marker.getMessage());
+                        }
+                        catch (Error error)
+                        {
+                            throw error;
+                        }
+                        catch (Throwable error)
+                        {
+                            throw new IOException(error);
+                        }
+                    }
+
+                    @Override
+                    public double doubleValue()
+                    {
+                        return 1;
+                    }
+                };
+            }
+
+            @Override
+            public boolean needsScores()
+            {
+                return false;
+            }
+
+            @Override
+            public boolean isCacheable(LeafReaderContext context)
+            {
+                return false;
+            }
+
+            @Override
+            public DoubleValuesSource rewrite(IndexSearcher searcher)
+            {
+                return this;
+            }
+
+            @Override
+            public boolean equals(Object other)
+            {
+                return this == other;
+            }
+
+            @Override
+            public int hashCode()
+            {
+                return System.identityHashCode(this);
+            }
+
+            @Override
+            public String toString()
+            {
+                return "Problem description"; //$NON-NLS-1$
+            }
+        }
+
+        private static String descriptionText(String text)
+        {
+            return text.replace("\r\n", " ").replace('\r', ' ').replace('\n', ' '); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+
+        private void highlight(StyledString styled, Tree tree)
+        {
+            String text = lower(styled.getString());
+            StyledString.Styler styler = SmartMatchHighlight.styler(tree);
+            for (Fragment fragment : fragments)
+            {
+                Matcher match = fragment.expression().matcher(text);
+                while (match.find())
+                    if (match.end() > match.start())
+                        styled.setStyle(match.start(), match.end() - match.start(), styler);
+            }
+        }
+
+        static void configureField(SearchBox search)
+        {
+            boolean enabled = available() && ComfortSettings.isReplaceListFiltersEnabled();
+            search.setMinimumSearchTextLength(enabled ? 1 : Integer.getInteger("e1c.dt.marker.ui.minSearchLength", 3)); //$NON-NLS-1$
+            String tooltip = enabled
+                ? "Поиск в описании. Введите части слов через пробел. Все фрагменты должны встретиться в любом порядке.\n" //$NON-NLS-1$
+                    + "DOM найдёт «ЭлементDOM» и «ЭлементDOMApi». *DOM ищет конец слова, DOM* — начало.\n" //$NON-NLS-1$
+                    + "Пример. «свойство *DOM» найдёт описание со словом, оканчивающимся на DOM, и фрагментом «свойство».\n" //$NON-NLS-1$
+                    + "Двойные кавычки группируют фразу. Enter — поиск, Ctrl+↓ — история запросов." //$NON-NLS-1$
+                : "Введите начало слова. Например, «Элемент» найдёт «ЭлементDOM».\n" //$NON-NLS-1$
+                    + "Несколько начал слов вводите через пробел в том же порядке, что и в описании."; //$NON-NLS-1$
+            search.setToolTipText(TooltipText.wrap(search, tooltip + Global.pluginSignForTooltip()));
+        }
+    }
+
+    /** Один текстовый отбор для панели и счётчика мастера общего модуля. */
+    static String problemSearchPattern(String text)
+    {
+        if (text == null || text.isBlank())
+            return text;
+        boolean enabled = ProblemSearch.queryAvailable() && ComfortSettings.isReplaceListFiltersEnabled();
+        return enabled ? ProblemSearch.PREFIX + text : text;
     }
 
     private static final class CheckSelectorCreation implements WeavingHook
@@ -542,7 +819,17 @@ public final class ProblemViewHook implements IStartup
                             UpdateWaitIndicator.apply(view, status);
                             applyStatsTooltip(status);
                             if (view.getAdapter(TreeViewer.class) instanceof TreeViewer viewer)
+                            {
+                                SearchBox search = UpdateWaitIndicator.findProblemSearchBox(viewer.getTree().getParent());
+                                if (search != null)
+                                {
+                                    ProblemSearch.configureField(search);
+                                    if (!search.getText().isBlank() && Global.getField(view, "updateListener") //$NON-NLS-1$
+                                        instanceof DelayedMarkerUpdateListener listener)
+                                        listener.scheduleUpdateJob(true);
+                                }
                                 viewer.refresh();
+                            }
                         }
                     }
                 }
@@ -2358,16 +2645,18 @@ public final class ProblemViewHook implements IStartup
      * в колонке «Создано» у строки группы — {@link GroupCreationDate}.
      * JFace ведёт жизненный цикл провайдера и рисует ячейки штатным owner-draw.
      */
-    private static final class TypeRenameLabelProvider extends DelegatingStyledCellLabelProvider
+    private static final class TypeRenameLabelProvider extends SelectionAwareStyledCellLabelProvider
     {
         private final ClassLoader loader;
         private final TreeViewer viewer;
         private final TreeColumn column;
+        private final DelegatingStyledCellLabelProvider original;
 
         private TypeRenameLabelProvider(DelegatingStyledCellLabelProvider original, TreeViewer viewer, TreeColumn column)
         {
             super(original.getStyledStringProvider());
-            this.loader = getStyledStringProvider().getClass().getClassLoader();
+            this.original = original;
+            this.loader = original.getStyledStringProvider().getClass().getClassLoader();
             this.viewer = viewer;
             this.column = column;
         }
@@ -2378,6 +2667,10 @@ public final class ProblemViewHook implements IStartup
             try
             {
                 super.update(cell);
+                Object element = cell.getElement();
+                cell.setFont(original.getFont(element));
+                cell.setForeground(original.getForeground(element));
+                cell.setBackground(original.getBackground(element));
             }
             catch (RuntimeException | LinkageError error)
             {
@@ -2405,8 +2698,27 @@ public final class ProblemViewHook implements IStartup
             String text = styled.getString();
             String rewritten = rewrite(element, text);
             if (isDescription(field))
-                rewritten = rewritten.replace("\r\n", " ").replace('\r', ' ').replace('\n', ' '); //$NON-NLS-1$ //$NON-NLS-2$
-            return text.equals(rewritten) ? styled : new StyledString(rewritten);
+                rewritten = ProblemSearch.descriptionText(rewritten);
+            StyledString result = text.equals(rewritten) ? styled : new StyledString(rewritten);
+            Tree tree = viewer.getTree();
+            if (isDescription(field) && ComfortSettings.isReplaceListFiltersEnabled()
+                && Global.getField(viewer.getInput(), "treeFilter") instanceof MarkerFilter filter //$NON-NLS-1$
+                && filter.getSearchPattern() != null && filter.getSearchPattern().startsWith(ProblemSearch.PREFIX)
+                && Global.invoke(element, "getMarker") instanceof Marker) //$NON-NLS-1$
+            {
+                String raw = filter.getSearchPattern().substring(ProblemSearch.PREFIX.length());
+                ProblemSearch search;
+                if (tree.getData(ProblemSearch.SEARCH_KEY) instanceof ProblemSearch cached && cached.raw.equals(raw))
+                    search = cached;
+                else
+                {
+                    search = new ProblemSearch(raw);
+                    tree.setData(ProblemSearch.SEARCH_KEY, search);
+                }
+                result = new StyledString().append(result);
+                search.highlight(result, tree);
+            }
+            return result;
         }
 
         private String fieldName()
@@ -2424,8 +2736,28 @@ public final class ProblemViewHook implements IStartup
         @Override
         public String getToolTipText(Object element)
         {
-            String tip = super.getToolTipText(element);
+            String tip = original.getToolTipText(element);
             return AnchorLocation.FIELD_CLASS.equals(fieldName()) ? tip : rewrite(element, tip);
+        }
+
+        @Override
+        public void addListener(ILabelProviderListener listener)
+        {
+            super.addListener(listener);
+            original.getStyledStringProvider().addListener(listener);
+        }
+
+        @Override
+        public void removeListener(ILabelProviderListener listener)
+        {
+            super.removeListener(listener);
+            original.getStyledStringProvider().removeListener(listener);
+        }
+
+        @Override
+        public boolean isLabelProperty(Object element, String property)
+        {
+            return original.isLabelProperty(element, property);
         }
 
         private String rewrite(Object element, String text)
@@ -5421,11 +5753,9 @@ public final class ProblemViewHook implements IStartup
             SearchBox search = findProblemSearchBox(viewer.getTree().getParent());
             if (search == null || !(search.getParent().getLayout() instanceof GridLayout layout))
                 return;
-            search.setToolTipText(TooltipText.wrap(search,
-                "Введите начало слова. Регистр букв не важен.\n" //$NON-NLS-1$
-                    + "Например, «Элемент» найдёт «ЭлементDOM». Чтобы найти «ПостроительDOM», введите «Построитель».\n" //$NON-NLS-1$
-                    + "Для поиска по нескольким словам введите их начала через пробел в том же порядке, что и в описании.\n" //$NON-NLS-1$
-                    + "Символы * и ? пропускаются." + Global.pluginSignForTooltip())); //$NON-NLS-1$
+            FilterInputBox.attachHistory(search, FilterInputBox.Scope.PROBLEMS);
+            ProblemSearch.configureField(search);
+
             Composite header = search.getParent();
             Label status = statusLabel(view);
             if (status == null || status.getParent() != header)

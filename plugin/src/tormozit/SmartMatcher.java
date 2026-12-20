@@ -15,7 +15,7 @@ public class SmartMatcher {
     public static final char ANCHOR_START = '\\';
 
     /** Фрагмент фильтра: искомый текст (без спецсимвола) и признак привязки к началу текста. */
-    private record Frag(String text, boolean anchored) {
+    record Frag(String text, boolean anchored) {
         /** {@code lowerText} — уже в нижнем регистре. */
         boolean foundIn(String lowerText) {
             return anchored ? lowerText.startsWith(text) : lowerText.contains(text);
@@ -43,13 +43,19 @@ public class SmartMatcher {
             // ("их вал" — один фрагмент с пробелом внутри), а точка НЕ разделитель — она часть
             // слова («объект.контрагент» ищется как есть). Точка режет только секции
             // (иерархический фильтр, matchesTree*).
-            List<Frag> flat = new ArrayList<>();
-            for (List<Frag> section : parse(this.fullPattern, false))
-                flat.addAll(section);
+            List<Frag> flat = parseFlat(this.fullPattern);
             this.fragments = flat.toArray(new Frag[0]);
             this.premiumPattern = hasAnchored(flat) ? String.join(" ", texts(flat)) : this.fullPattern; //$NON-NLS-1$
             this.isEmpty = false;
         }
+    }
+
+    static List<Frag> parseFlat(String pattern)
+    {
+        List<Frag> flat = new ArrayList<>();
+        for (List<Frag> section : parse(pattern, false))
+            flat.addAll(section);
+        return flat;
     }
 
     private static boolean hasAnchored(List<Frag> frags) {

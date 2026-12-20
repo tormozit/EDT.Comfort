@@ -150,6 +150,7 @@ public final class Activator
         QueryLiteralTypeWeaving.install(context);
         SuppressionRangesWeaving.install(context);
         LocationCellTextWeaving.install(context);
+        ProblemSearchWeaving.install(context);
         P2InstallOperationWeaving.install(context);
         PortalLoginFacadeWeaving.install(context);
         DebugValueEditorDialogWeaving.install(context);
@@ -4485,6 +4486,138 @@ public final class Activator
             (BiFunction<Object, Object, Object>) (module, ranges) -> ranges);
         System.getProperties().put(LocationCellTextWeaving.CALLBACK,
             (BiFunction<Object, Object, Object>) (marker, text) -> text);
+    }
+
+    /** Перехватывает текстовый отбор до загрузки индекса и панели проблем. */
+    private static final class ProblemSearchWeaving implements WeavingHook
+    {
+        private static final String QUERY = "com._1c.g5.v8.dt.internal.validation.marker.QueryBuilder"; //$NON-NLS-1$
+        private static final String VIEW =
+            "com._1c.g5.v8.dt.internal.ui.validation.lazytree.LazyProblemView"; //$NON-NLS-1$
+        private static final String FILTER = "com/_1c/g5/v8/dt/validation/marker/MarkerFilter"; //$NON-NLS-1$
+        private static final String QUERY_CALLBACK = "tormozit.problemView.searchQuery"; //$NON-NLS-1$
+        private static final String PATTERN_CALLBACK = "tormozit.problemView.searchPattern"; //$NON-NLS-1$
+        private static final String STATUS = QUERY_CALLBACK + ".status."; //$NON-NLS-1$
+
+        static void install(BundleContext context)
+        {
+            System.getProperties().put(QUERY_CALLBACK, (BiFunction<Object, Object, Object>) (pattern, lookup) -> null);
+            System.getProperties().put(PATTERN_CALLBACK, Function.<String>identity());
+            context.registerService(WeavingHook.class, new ProblemSearchWeaving(), null);
+        }
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            String name = woven.getClassName();
+            if (woven.getState() != WovenClass.TRANSFORMING || !(QUERY.equals(name) || VIEW.equals(name)))
+                return;
+            try
+            {
+                byte[] result = transform(woven.getBytes(), QUERY.equals(name));
+                if (result != null)
+                    woven.setBytes(result);
+                System.getProperties().setProperty(STATUS + name, result == null ? "method missing" : "applied");
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                System.getProperties().setProperty(STATUS + name, failure.toString());
+            }
+        }
+
+        private static byte[] transform(byte[] original, boolean queryBuilder)
+        {
+            ClassReader reader = new ClassReader(original);
+            ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+            int[] sites = { 0 };
+            reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+            {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor,
+                    String signature, String[] exceptions)
+                {
+                    MethodVisitor method = super.visitMethod(access, name, descriptor, signature, exceptions);
+                    if (queryBuilder && "createSearchPatternQuery".equals(name) //$NON-NLS-1$
+                        && "(Ljava/lang/String;)Lorg/apache/lucene/search/Query;".equals(descriptor)) //$NON-NLS-1$
+                    {
+                        sites[0]++;
+                        return new MethodVisitor(Opcodes.ASM9, method)
+                        {
+                            @Override
+                            public void visitCode()
+                            {
+                                super.visitCode();
+                                Label stock = new Label();
+                                visitVarInsn(Opcodes.ALOAD, 1);
+                                visitJumpInsn(Opcodes.IFNULL, stock);
+                                visitVarInsn(Opcodes.ALOAD, 1);
+                                visitLdcInsn("\u0001"); //$NON-NLS-1$
+                                visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/String", "startsWith", //$NON-NLS-1$ //$NON-NLS-2$
+                                    "(Ljava/lang/String;)Z", false); //$NON-NLS-1$
+                                visitJumpInsn(Opcodes.IFEQ, stock);
+                                callback(this, QUERY_CALLBACK, "java/util/function/BiFunction"); //$NON-NLS-1$
+                                visitVarInsn(Opcodes.ALOAD, 1);
+                                visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/invoke/MethodHandles", "lookup", //$NON-NLS-1$ //$NON-NLS-2$
+                                    "()Ljava/lang/invoke/MethodHandles$Lookup;", false); //$NON-NLS-1$
+                                visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiFunction", "apply", //$NON-NLS-1$ //$NON-NLS-2$
+                                    "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", true); //$NON-NLS-1$
+                                Label fallback = new Label();
+                                visitInsn(Opcodes.DUP);
+                                visitJumpInsn(Opcodes.IFNULL, fallback);
+                                visitTypeInsn(Opcodes.CHECKCAST, "org/apache/lucene/search/Query"); //$NON-NLS-1$
+                                visitInsn(Opcodes.ARETURN);
+                                visitLabel(fallback);
+                                visitFrame(Opcodes.F_SAME1, 0, null, 1, new Object[] { "java/lang/Object" }); //$NON-NLS-1$
+                                visitInsn(Opcodes.POP);
+                                // При недоступном адаптере остаётся исходный запрос без служебной метки.
+                                visitVarInsn(Opcodes.ALOAD, 1);
+                                visitInsn(Opcodes.ICONST_1);
+                                visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/String", "substring", //$NON-NLS-1$ //$NON-NLS-2$
+                                    "(I)Ljava/lang/String;", false); //$NON-NLS-1$
+                                visitVarInsn(Opcodes.ASTORE, 1);
+                                visitLabel(stock);
+                                visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+                            }
+                        };
+                    }
+                    if (!queryBuilder && "buildTreeFilter".equals(name) && ("()L" + FILTER + ";").equals(descriptor)) //$NON-NLS-1$
+                    {
+                        return new MethodVisitor(Opcodes.ASM9, method)
+                        {
+                            @Override
+                            public void visitMethodInsn(int opcode, String owner, String name, String descriptor,
+                                boolean isInterface)
+                            {
+                                if (opcode == Opcodes.INVOKEVIRTUAL && FILTER.equals(owner)
+                                    && "setSearchPattern".equals(name) //$NON-NLS-1$
+                                    && ("(Ljava/lang/String;)L" + FILTER + ";").equals(descriptor)) //$NON-NLS-1$
+                                {
+                                    callback(this, PATTERN_CALLBACK, "java/util/function/Function"); //$NON-NLS-1$
+                                    visitInsn(Opcodes.SWAP);
+                                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Function", "apply", //$NON-NLS-1$ //$NON-NLS-2$
+                                        "(Ljava/lang/Object;)Ljava/lang/Object;", true); //$NON-NLS-1$
+                                    visitTypeInsn(Opcodes.CHECKCAST, "java/lang/String"); //$NON-NLS-1$
+                                    sites[0]++;
+                                }
+                                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                            }
+                        };
+                    }
+                    return method;
+                }
+            }, 0);
+            return sites[0] == 1 ? writer.toByteArray() : null;
+        }
+
+        private static void callback(MethodVisitor method, String key, String type)
+        {
+            method.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "getProperties", //$NON-NLS-1$ //$NON-NLS-2$
+                "()Ljava/util/Properties;", false); //$NON-NLS-1$
+            method.visitLdcInsn(key);
+            method.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/Properties", "get", //$NON-NLS-1$ //$NON-NLS-2$
+                "(Ljava/lang/Object;)Ljava/lang/Object;", false); //$NON-NLS-1$
+            method.visitTypeInsn(Opcodes.CHECKCAST, type);
+        }
     }
 
     /**

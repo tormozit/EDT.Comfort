@@ -21,7 +21,7 @@ import org.eclipse.swt.graphics.Image;
  * подсветка вхождения результата поиска (панели "Результаты поиска") пропадала именно на активной
  * строке, независимо от фона выделения.
  */
-final class SelectionAwareStyledCellLabelProvider extends StyledCellLabelProvider
+class SelectionAwareStyledCellLabelProvider extends StyledCellLabelProvider
 {
     private final IStyledLabelProvider styledLabelProvider;
     private final BooleanSupplier redrawCell;
@@ -42,7 +42,7 @@ final class SelectionAwareStyledCellLabelProvider extends StyledCellLabelProvide
     public void update(ViewerCell cell)
     {
         Object element = cell.getElement();
-        StyledString styledString = styledLabelProvider.getStyledText(element);
+        StyledString styledString = getStyledText(element);
         String newText = styledString.toString();
 
         StyleRange[] oldStyleRanges = cell.getStyleRanges();
@@ -59,12 +59,17 @@ final class SelectionAwareStyledCellLabelProvider extends StyledCellLabelProvide
             super.update(cell);
     }
 
+    protected StyledString getStyledText(Object element)
+    {
+        return styledLabelProvider.getStyledText(element);
+    }
+
     /** Плоский текст ячейки для копирования ({@link FormTableInteraction}). */
     String textForCopy(Object element)
     {
         if (element == null)
             return ""; //$NON-NLS-1$
-        StyledString styled = styledLabelProvider.getStyledText(element);
+        StyledString styled = getStyledText(element);
         if (styled == null)
             return ""; //$NON-NLS-1$
         String s = styled.getString();

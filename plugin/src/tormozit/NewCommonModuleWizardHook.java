@@ -208,7 +208,7 @@ public final class NewCommonModuleWizardHook implements IStartup
             code = uid.getCheckId();
         MarkerFilter filter = MarkerFilter.createProjectFilter(project);
         filter.addValue(MarkerIndex.CHECK_ID, code);
-        filter.setSearchPattern(moduleName);
+        filter.setSearchPattern(ProblemViewHook.problemSearchPattern(moduleName));
         int count = 0;
         try (Stream<Marker> stream = markers.createReader(project).markers(filter))
         {

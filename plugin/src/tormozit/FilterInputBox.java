@@ -121,6 +121,9 @@ final class FilterInputBox
         STACKTRACES(
             "comfort.stacktracesList.filter.history.count", //$NON-NLS-1$
             "comfort.stacktracesList.filter.history."), //$NON-NLS-1$
+        PROBLEMS(
+            "comfort.problemView.filter.history.count", //$NON-NLS-1$
+            "comfort.problemView.filter.history."), //$NON-NLS-1$
         PROFILING_RESULTS(
             "comfort.profilingResults.filter.history.count", //$NON-NLS-1$
             "comfort.profilingResults.filter.history."), //$NON-NLS-1$
@@ -579,6 +582,7 @@ final class FilterInputBox
             case COMPARE_STRUCTURE -> forCompareStructure(parent, onSearch);
             case VALIDATION_CHECKS -> throw new IllegalStateException("VALIDATION_CHECKS: use attachHistory(SearchBox, Scope.VALIDATION_CHECKS)"); //$NON-NLS-1$
             case STACKTRACES -> forStacktraces(parent, onSearch);
+            case PROBLEMS -> throw new IllegalStateException("PROBLEMS: use attachHistory(SearchBox, Scope.PROBLEMS)"); //$NON-NLS-1$
             case PROFILING_RESULTS -> throw new IllegalStateException("PROFILING_RESULTS: use attachHistoryKeepLayout(SearchBox, Scope.PROFILING_RESULTS)"); //$NON-NLS-1$
             case COLUMN_VALUES -> forColumnValues(parent, onSearch);
             case PROJECT_STRUCTURE -> forProjectStructure(parent, onSearch);
