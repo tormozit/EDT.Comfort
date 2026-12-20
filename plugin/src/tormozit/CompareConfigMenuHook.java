@@ -2779,8 +2779,6 @@ public class CompareConfigMenuHook implements IStartup
                 try
                 {
                     IComparisonSession session = manager.getComparisonSession(entry.getKey());
-                    Global.tempLog(ComparisonRefresh.LOG, "verify import handle=" + entry.getKey().hashCode()
-                        + " status=" + (session == null ? null : session.getStatus()) + " refresh=" + (reconnect != null));
                     if (session == null || session.getStatus() != ComparisonProcessStatus.COMPARISON_PROCESS_FINISHED)
                         continue;
                     IMergeSettingsModel model = entry.getValue();
@@ -2791,13 +2789,10 @@ public class CompareConfigMenuHook implements IStartup
                         // Передаём их штатному восстановителю, пока дерево отвязано от модели.
                         try
                         {
-                            boolean invoked = Global.invokeVoid(session, "applyRestoredMergeSettings", result.unapplied(), model);
-                            Global.tempLog(ComparisonRefresh.LOG, "retry import session=" + session.getId()
-                                + " nodes=" + result.unapplied() + " invoked=" + invoked);
+                            Global.invokeVoid(session, "applyRestoredMergeSettings", result.unapplied(), model);
                         }
                         catch (RuntimeException e)
                         {
-                            Global.tempLogException(ComparisonRefresh.LOG, "retry import session=" + session.getId(), e);
                         }
                         result = inspectImport(session, model);
                     }
@@ -2810,12 +2805,9 @@ public class CompareConfigMenuHook implements IStartup
                             try
                             {
                                 session.setMustBeMerged(nodeId, true, false);
-                                Global.tempLog(ComparisonRefresh.LOG, "retry mark session=" + session.getId() + " node=" + nodeId);
                             }
                             catch (RuntimeException e)
                             {
-                                Global.tempLogException(ComparisonRefresh.LOG, "retry mark session=" + session.getId()
-                                    + " node=" + nodeId, e);
                             }
                         }
                         result = inspectImport(session, model);
@@ -2825,7 +2817,6 @@ public class CompareConfigMenuHook implements IStartup
                 }
                 catch (RuntimeException e)
                 {
-                    Global.tempLogException(ComparisonRefresh.LOG, "verify import handle=" + entry.getKey().hashCode(), e);
                 }
             }
             if (count > 0 || reconnect != null)
@@ -2855,16 +2846,12 @@ public class CompareConfigMenuHook implements IStartup
 
         private record ImportResult(int unmatched, List<Long> unapplied, List<Long> uncheckedLeaves, Set<String> objects) {}
 
-        private record ArchivedRule(String path, String owner) {}
-
         private static ImportResult inspectImport(IComparisonSession session, IMergeSettingsModel model)
         {
-            Map<SerializableMergeSettings, ArchivedRule> pending = new LinkedHashMap<>();
-            collectImportedRules(Global.getField(model, "root"), pending, "", "", null);
-            int total = pending.size();
+            Map<SerializableMergeSettings, String> pending = new LinkedHashMap<>();
+            collectImportedRules(Global.getField(model, "root"), pending, "", null);
             List<Long> unapplied = new ArrayList<>();
             List<Long> uncheckedLeaves = new ArrayList<>();
-            List<String> details = new ArrayList<>();
             Set<String> objects = new LinkedHashSet<>();
             Boolean compared = session.runComparisonTreeReadonlyTask(new AbstractBmTask<Boolean>("Проверка пометок объединения")
             {
@@ -2872,36 +2859,27 @@ public class CompareConfigMenuHook implements IStartup
                 public Boolean execute(IBmTransaction transaction, IProgressMonitor monitor)
                 {
                     if (!pending.isEmpty())
-                        inspectRules(session.getRootNode(), session, model, pending, unapplied, uncheckedLeaves,
-                            objects, details, null);
+                        inspectRules(session.getRootNode(), session, model, pending, unapplied, uncheckedLeaves, objects, null);
                     return Boolean.TRUE;
                 }
             });
             if (!Boolean.TRUE.equals(compared))
                 throw new IllegalStateException("Unable to read comparison tree for import notification");
-            pending.forEach((settings, rule) ->
-            {
-                if (rule.owner() != null)
-                    objects.add(rule.owner());
-                details.add("unmatched path=" + rule.path() + " expected=" + settings.getMergeRule());
-            });
-            Global.tempLog(ComparisonRefresh.LOG, "import result session=" + session.getId() + " total=" + total
-                + " unmatched=" + pending.size() + " unapplied=" + unapplied.size() + " details=" + details);
+            pending.values().stream().filter(java.util.Objects::nonNull).forEach(objects::add);
             return new ImportResult(pending.size(), unapplied, uncheckedLeaves, objects);
         }
 
-        private static void collectImportedRules(Object archiveNode, Map<SerializableMergeSettings, ArchivedRule> pending,
-            String archiveKey, String archivePath, String objectName)
+        private static void collectImportedRules(Object archiveNode, Map<SerializableMergeSettings, String> pending,
+            String archiveKey, String objectName)
         {
             if (archiveNode == null || !(Global.invoke(archiveNode, "getChildren") instanceof Set<?> children))
                 throw new IllegalStateException("EDT merge settings tree is unavailable");
             if (Global.invoke(archiveNode, "getMergeSettingsContainer") instanceof SerializableMergeSettings settings
                 && settings.hasMergeRule())
-                pending.put(settings, new ArchivedRule(archivePath, objectName));
+                pending.put(settings, objectName);
             for (Object child : children)
                 if (child instanceof Map.Entry<?, ?> entry && entry.getKey() instanceof String key)
-                    collectImportedRules(entry.getValue(), pending, key, archivePath + '/' + key,
-                        archivedObjectName(archiveKey, key, objectName));
+                    collectImportedRules(entry.getValue(), pending, key, archivedObjectName(archiveKey, key, objectName));
         }
 
         private static String archivedObjectName(String parentKey, String key, String owner)
@@ -2923,8 +2901,8 @@ public class CompareConfigMenuHook implements IStartup
         }
 
         private static void inspectRules(ComparisonNode node, IComparisonSession session, IMergeSettingsModel model,
-            Map<SerializableMergeSettings, ArchivedRule> pending, List<Long> unapplied, List<Long> uncheckedLeaves,
-            Set<String> objects, List<String> details, String owner)
+            Map<SerializableMergeSettings, String> pending, List<Long> unapplied, List<Long> uncheckedLeaves,
+            Set<String> objects, String owner)
         {
             if (node == null || pending.isEmpty() || !model.hasSettingsUnderTree(node, session))
                 return;
@@ -2945,9 +2923,9 @@ public class CompareConfigMenuHook implements IStartup
                 }
             }
             SerializableMergeSettings saved = model.getMergeSettingContainer(node, session);
-            ArchivedRule archived = pending.remove(saved);
-            if (archived != null)
+            if (pending.containsKey(saved))
             {
+                String archivedName = pending.remove(saved);
                 MergeSettings actual = node.getMergeSettings();
                 MergeRule expected = saved.getMergeRule();
                 if (actual == null || actual.getMergeRule() != expected
@@ -2958,17 +2936,13 @@ public class CompareConfigMenuHook implements IStartup
                     boolean canBeMerged = actual != null && actual.isCanBeMerged();
                     if (leaf && canBeMerged && actual.getMergeRule() == expected && expected != MergeRule.DO_NOT_MERGE)
                         uncheckedLeaves.add(node.bmGetId());
-                    details.add("unapplied path=" + archived.path() + " node=" + node.bmGetId()
-                        + " expected=" + expected + " actual=" + (actual == null ? null : actual.getMergeRule())
-                        + " marked=" + (actual != null && actual.isMustBeMerged()) + " leaf=" + leaf
-                        + " canBeMerged=" + canBeMerged);
-                    String name = owner != null ? owner : archived.owner();
+                    String name = owner != null ? owner : archivedName;
                     if (name != null)
                         objects.add(name);
                 }
             }
             for (ComparisonNode child : node.getChildren())
-                inspectRules(child, session, model, pending, unapplied, uncheckedLeaves, objects, details, owner);
+                inspectRules(child, session, model, pending, unapplied, uncheckedLeaves, objects, owner);
         }
     }
 
@@ -2978,7 +2952,6 @@ public class CompareConfigMenuHook implements IStartup
     {
         private static final String KEY = "tormozit.compare.refresh"; //$NON-NLS-1$
         private static final String WAIT_KEY = KEY + ".wait"; //$NON-NLS-1$
-        private static final String LOG = "compare-config-987"; //$NON-NLS-1$
         private static final String TITLE = "Обновление сравнения конфигураций";
         private final IEditorPart editor;
         private final CheckboxTreeViewer viewer;
@@ -3565,8 +3538,6 @@ public class CompareConfigMenuHook implements IStartup
             subsystemFilterOpen = true;
             try
             {
-                Global.tempLog(LOG, "subsystem filter opened editor=" + System.identityHashCode(editor)
-                    + " updating=" + updating + " sessions=" + sessions().stream().map(IComparisonSession::getId).toList());
                 action.run();
             }
             finally
@@ -3574,8 +3545,6 @@ public class CompareConfigMenuHook implements IStartup
                 subsystemFilterOpen = false;
                 Runnable pending = publishAfterSubsystemFilter;
                 publishAfterSubsystemFilter = null;
-                Global.tempLog(LOG, "subsystem filter closed editor=" + System.identityHashCode(editor)
-                    + " publishPending=" + (pending != null));
                 if (pending != null)
                     pending.run();
             }
@@ -3605,9 +3574,6 @@ public class CompareConfigMenuHook implements IStartup
             long requestedRevision = revision;
             List<ChangedFile> requestedFiles = List.copyOf(changes.keySet());
             boolean inPlace = sessions.stream().anyMatch(ComparisonRefresh::hasOverlaySource);
-            Global.tempLog(LOG, "refresh start editor=" + System.identityHashCode(editor) + " inPlace=" + inPlace
-                + " sessions=" + sessions.stream().map(IComparisonSession::getId).toList()
-                + " objects=" + requestedFiles.stream().map(ChangedFile::displayName).toList());
             if (inPlace && manager.hasActiveComparison())
             {
                 fail("Дождитесь завершения текущего пересчёта и нажмите «Обновить».", null);
@@ -3874,27 +3840,13 @@ public class CompareConfigMenuHook implements IStartup
             List<IComparisonSession> sessions)
         {
             // Та же последовательность, что при подтверждении отбора в EDT.
-            FilterBySubsystemsSettings settings =
-                (FilterBySubsystemsSettings) Global.getField(filter, "filterBySubsystemSettings");
-            Global.tempLog(LOG, "subsystem filter includeSubordinate=" + settings.isIncludeObjectsFromSubordinateSubsystems()
-                + " includeParent=" + settings.isIncludeObjectsFromParentSubsystems());
             core.clearEObjectTries();
             for (IComparisonSession session : sessions)
             {
                 for (ComparisonSide side : List.of(ComparisonSide.MAIN, ComparisonSide.OTHER))
                 {
-                    IComparisonDataSource source = session.getDataSource(side);
-                    IDtProject project = source.getDtProject();
-                    Global.tempLog(LOG, "rebuild subsystem filter session=" + session.getId() + " side=" + side
-                        + " project=" + (project == null ? null : project.getName())
-                        + " wholeProject=" + settings.isProjectChecked(project)
-                        + " includeOutside=" + settings.isIncludeNotIncludedInSubsystems(project)
-                        + " selected=" + settings.getCheckedSubsystemIds(project));
                     if (!Global.invokeVoid(filter, "createEObjectTries", session, side))
                         throw new IllegalStateException("Unable to rebuild EDT subsystem filter for " + side);
-                    Object tries = Global.getField(core, "includedInSelectedSubsystemsTrieMap");
-                    Global.tempLog(LOG, "subsystem filter rebuilt session=" + session.getId() + " side=" + side
-                        + " indexed=" + (tries instanceof Map<?, ?> map && map.containsKey(source)));
                 }
             }
         }
@@ -3913,9 +3865,7 @@ public class CompareConfigMenuHook implements IStartup
                 }
                 Object filter = Global.getField(editor, "filterBySubsystems");
                 ComparisonFilterBySubsystems core = subsystemTreeFilter(filter);
-                boolean active = !core.isFilterEmpty();
-                Global.tempLog(LOG, "overlay refresh subsystem filter active=" + active);
-                if (active)
+                if (!core.isFilterEmpty())
                     rebuildSubsystemFilter(filter, core, sessions());
                 restoreOverlayTree();
                 CompareConfigUndoSupport undo = CompareConfigUndoSupport.get(viewer);
@@ -4000,8 +3950,6 @@ public class CompareConfigMenuHook implements IStartup
                 stopLater(handles);
                 return;
             }
-            Global.tempLog(LOG, "publish editor=" + System.identityHashCode(editor)
-                + " subsystemFilterOpen=" + subsystemFilterOpen);
             // Диалог EDT хранит дескрипторы исходных сессий до закрытия, включая применение фильтра.
             if (subsystemFilterOpen)
             {
@@ -4052,10 +4000,7 @@ public class CompareConfigMenuHook implements IStartup
                         IDtProject project = session.getDataSource(side).getDtProject();
                         // addProject выставляет пометку проекта и включает объекты вне подсистем.
                         // Для уже зарегистрированных проектов сохраняем настройки пользователя.
-                        boolean registered = subsystemSettings.getAllProjects().contains(project);
-                        Global.tempLog(LOG, "connect subsystem filter session=" + session.getId() + " side=" + side
-                            + " project=" + (project == null ? null : project.getName()) + " registered=" + registered);
-                        if (!registered)
+                        if (!subsystemSettings.getAllProjects().contains(project))
                             subsystemSettings.addProject(project);
                     }
                     session.addComparisonTreeFilter(subsystemCore);
@@ -4080,7 +4025,6 @@ public class CompareConfigMenuHook implements IStartup
                     || !Global.invokeVoid(view, "setComparisonTreeSearchEngineMediator", newSearch)))
                     throw new IllegalStateException("Unable to connect search to the new comparison model");
                 rebuildingSubsystemFilter = !subsystemCore.isFilterEmpty();
-                Global.tempLog(LOG, "full refresh subsystem filter active=" + rebuildingSubsystemFilter);
                 if (rebuildingSubsystemFilter)
                     rebuildSubsystemFilter(subsystemFilter, subsystemCore, sessions);
                 if (newSearch != null)
@@ -4166,10 +4110,6 @@ public class CompareConfigMenuHook implements IStartup
 
         private void fail(String message, Throwable error)
         {
-            if (error == null)
-                Global.tempLog(LOG, message);
-            else
-                Global.tempLogException(LOG, message, error);
             if (disposed)
                 return;
             if (suspendedTree != null)

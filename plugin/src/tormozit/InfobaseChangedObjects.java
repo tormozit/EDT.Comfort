@@ -109,6 +109,7 @@ public final class InfobaseChangedObjects
 
     /** Полные имена объектов МД по (проект, база); отсутствие ключа — ещё не считалось. */
     private static final Map<String, Entry> CACHE = new ConcurrentHashMap<>();
+    private static long cacheRevision;
 
     /** Слушатели сброса кэша: перерисовать свои представления. */
     private static final List<Runnable> LISTENERS = new CopyOnWriteArrayList<>();
@@ -195,8 +196,12 @@ public final class InfobaseChangedObjects
         if (infobase == null || infobase.getUuid() == null)
             return;
         String suffix = "\n" + infobase.getUuid(); //$NON-NLS-1$
-        CACHE.keySet().removeIf(key -> key.endsWith(suffix));
-        PENDING_ATTEMPTS.keySet().removeIf(key -> key.endsWith(suffix));
+        synchronized (CACHE)
+        {
+            cacheRevision++;
+            CACHE.keySet().removeIf(key -> key.endsWith(suffix));
+            PENDING_ATTEMPTS.keySet().removeIf(key -> key.endsWith(suffix));
+        }
         notifyMarkChangedListeners();
     }
 
@@ -297,19 +302,25 @@ public final class InfobaseChangedObjects
 
     private static void schedulePendingRetry()
     {
-        if (pendingRetryScheduled)
-            return;
         Display display = Display.getDefault();
         if (display == null || display.isDisposed())
             return;
-        pendingRetryScheduled = true;
-        display.timerExec(PENDING_RETRY_DELAY_MS, () ->
+        Runnable schedule = () ->
         {
-            pendingRetryScheduled = false;
-            if (display.isDisposed())
+            if (pendingRetryScheduled)
                 return;
-            notifyListeners();
-        });
+            pendingRetryScheduled = true;
+            display.timerExec(PENDING_RETRY_DELAY_MS, () ->
+            {
+                pendingRetryScheduled = false;
+                if (!display.isDisposed())
+                    notifyListeners();
+            });
+        };
+        if (display.getThread() == Thread.currentThread())
+            schedule.run();
+        else
+            display.asyncExec(schedule);
     }
 
     /**
@@ -324,9 +335,14 @@ public final class InfobaseChangedObjects
         if (projectName == null || projectName.isBlank() || infobaseUuid == null || infobaseUuid.isBlank())
             return List.of();
         String key = cacheKey(projectName, infobaseUuid);
-        Entry cached = CACHE.get(key);
-        if (cached != null && cached.isValid())
-            return cached.refs;
+        long revision;
+        synchronized (CACHE)
+        {
+            Entry cached = CACHE.get(key);
+            if (cached != null && cached.isValid())
+                return cached.refs;
+            revision = cacheRevision;
+        }
         List<String> computed;
         try
         {
@@ -338,16 +354,27 @@ public final class InfobaseChangedObjects
             ObjectSetsDebug.problem("InfobaseChangedObjects.changedRefs: " + e); //$NON-NLS-1$
             computed = null;
         }
-        if (computed == null)
+        synchronized (CACHE)
         {
-            // Достоверного ответа нет — запомнить ненадолго, чтобы не дёргать API на каждой
-            // отрисовке ячейки; слушатели получат повтор после {@link #PENDING_RETRY_DELAY_MS}.
-            rememberUnknown(key);
-            return List.of();
+            Entry current = CACHE.get(key);
+            if (current != null && current.expiresAt == Long.MAX_VALUE)
+                return current.refs;
+            // Синхронизация или правка ресурсов могла сбросить кэш во время фонового расчёта.
+            if (revision != cacheRevision)
+            {
+                schedulePendingRetry();
+                return List.of();
+            }
+            if (computed == null)
+            {
+                // Сервисы EDT ещё не готовы. Слушатели получат уведомление для повтора.
+                rememberUnknown(key);
+                return List.of();
+            }
+            PENDING_ATTEMPTS.remove(key);
+            CACHE.put(key, new Entry(computed, Long.MAX_VALUE));
+            return computed;
         }
-        PENDING_ATTEMPTS.remove(key);
-        CACHE.put(key, new Entry(computed, Long.MAX_VALUE));
-        return computed;
     }
 
     /**
@@ -443,15 +470,19 @@ public final class InfobaseChangedObjects
     /** Сбросить кэш по всем базам проекта (изменились ресурсы или прошла синхронизация). */
     public static void invalidate(String projectName)
     {
-        if (projectName == null || projectName.isBlank())
+        synchronized (CACHE)
         {
-            CACHE.clear();
-            PENDING_ATTEMPTS.clear();
-            return;
+            cacheRevision++;
+            if (projectName == null || projectName.isBlank())
+            {
+                CACHE.clear();
+                PENDING_ATTEMPTS.clear();
+                return;
+            }
+            String prefix = projectName + "\n"; //$NON-NLS-1$
+            CACHE.keySet().removeIf(key -> key.startsWith(prefix));
+            PENDING_ATTEMPTS.keySet().removeIf(key -> key.startsWith(prefix));
         }
-        String prefix = projectName + "\n"; //$NON-NLS-1$
-        CACHE.keySet().removeIf(key -> key.startsWith(prefix));
-        PENDING_ATTEMPTS.keySet().removeIf(key -> key.startsWith(prefix));
     }
 
     /**
@@ -781,8 +812,12 @@ public final class InfobaseChangedObjects
         String projectName = project.getName();
         String infobaseUuid = infobase.getUuid().toString();
         String key = cacheKey(projectName, infobaseUuid);
-        CACHE.remove(key);
-        PENDING_ATTEMPTS.remove(key);
+        synchronized (CACHE)
+        {
+            cacheRevision++;
+            CACHE.remove(key);
+            PENDING_ATTEMPTS.remove(key);
+        }
         ObjectSets.getInstance().deleteInfobaseChangedSet(projectName, infobaseUuid);
     }
 

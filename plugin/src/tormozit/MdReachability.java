@@ -373,11 +373,7 @@ public final class MdReachability
                     if (status != ComparisonProcessStatus.COMPARISON_PROCESS_INITIALIZATION_STARTED)
                         return;
                     if (CompareConfigMenuHook.isRefreshComparison(handle))
-                    {
-                        Global.tempLog("broken-links-reachability", "skip: comparison refresh handle="
-                            + System.identityHashCode(handle));
                         return;
-                    }
                     if (!ComfortSettings.isControlMdReferencesEnabled())
                     {
                         Global.tempLog("broken-links-reachability", "skip: setting disabled");

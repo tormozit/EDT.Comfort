@@ -6,17 +6,23 @@ import org.eclipse.core.resources.IResourceChangeEvent;
 import org.eclipse.core.resources.IResourceChangeListener;
 import org.eclipse.core.resources.IResourceDelta;
 import org.eclipse.core.resources.ResourcesPlugin;
+import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.egit.core.internal.indexdiff.IndexDiffCache;
 import org.eclipse.egit.core.internal.indexdiff.IndexDiffChangedListener;
 import org.eclipse.egit.core.project.RepositoryMapping;
+import org.eclipse.jface.resource.ImageDescriptor;
 import org.eclipse.jface.viewers.ITreeContentProvider;
 import org.eclipse.jface.viewers.TreePath;
 import org.eclipse.jface.viewers.TreeViewer;
 import org.eclipse.jface.viewers.Viewer;
 import org.eclipse.jface.viewers.ViewerFilter;
+import org.eclipse.swt.SWT;
+import org.eclipse.swt.graphics.Image;
+import org.eclipse.swt.graphics.Rectangle;
 import org.eclipse.swt.widgets.Composite;
 import org.eclipse.swt.widgets.Control;
 import org.eclipse.swt.widgets.Display;
+import org.eclipse.swt.widgets.Listener;
 import org.eclipse.swt.widgets.ToolBar;
 import org.eclipse.swt.widgets.ToolItem;
 import org.eclipse.swt.widgets.Tree;
@@ -44,6 +50,7 @@ import org.eclipse.ui.navigator.INavigatorContentService;
 import org.eclipse.ui.navigator.INavigatorFilterService;
 import org.eclipse.ui.navigator.ICommonFilterDescriptor;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -51,6 +58,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.xtext.naming.QualifiedName;
 
@@ -72,6 +80,7 @@ import com._1c.g5.v8.dt.core.platform.IDtProject;
 public final class ObjectSetSubsystemsFilterBridge implements IStartup
 {
     private static final String HOOK_MARKER = "tormozit.objectSetSubsystemsBridge"; //$NON-NLS-1$
+    private static final ActiveSetStars activeSetStars = new ActiveSetStars();
     private static final String WRAPPER_MARKER = "tormozit.objectSetSubsystemsWrapper"; //$NON-NLS-1$
     private static final String EXPAND_SYNC_MARKER = "tormozit.objectSetExpandSync"; //$NON-NLS-1$
     private static final String MEMENTO_REAPPLY_MARKER = "tormozit.subsystemsMementoReapply"; //$NON-NLS-1$
@@ -131,6 +140,7 @@ public final class ObjectSetSubsystemsFilterBridge implements IStartup
                 ObjectSetSubsystemsFilterBridge::updateAllStarButtonTooltips);
             ObjectSetsAddTargetState.getInstance().addListener(
                 ObjectSetSubsystemsFilterBridge::updateAllStarButtonTooltips);
+            activeSetStars.listenForChanges(Display.getCurrent());
             updateAllStarButtonTooltips();
         });
     }
@@ -445,6 +455,7 @@ public final class ObjectSetSubsystemsFilterBridge implements IStartup
         Display display = Display.getDefault();
         if (display == null || display.isDisposed())
             return;
+        activeSetStars.requestRefresh();
         Runnable refresh = () -> refreshAllNavigators();
         if (display.getThread() == Thread.currentThread())
             refresh.run();
@@ -463,7 +474,7 @@ public final class ObjectSetSubsystemsFilterBridge implements IStartup
             display.asyncExec(() ->
             {
                 boolean affectsSets = false;
-                boolean affectsFilter = false;
+                boolean affectsActiveSet = false;
                 for (ObjectSets.SetDef set : ObjectSets.getInstance().getAllSets())
                 {
                     if (set.kind != ObjectSets.SetKind.GIT_CHANGED || !ObjectSets.isProjectOpen(set.projectName))
@@ -476,13 +487,16 @@ public final class ObjectSetSubsystemsFilterBridge implements IStartup
                     affectsSets = true;
                     ObjectSets.SetDef active = ObjectSetsAddTargetState.getInstance().getAddTargetSet(set.projectName);
                     if (active != null && active.id.equals(set.id))
-                        affectsFilter = true;
+                        affectsActiveSet = true;
                 }
                 ObjectSetsView view = ObjectSetsView.getActiveInstance();
                 if (affectsSets && view != null)
                     view.scheduleGitChangedRefresh();
-                if (affectsFilter)
+                if (affectsActiveSet)
+                {
                     maybeRefreshGitChangedFilter();
+                    activeSetStars.requestRefresh();
+                }
             });
         };
         IndexDiffCache.INSTANCE.addIndexDiffChangedListener(listener);
@@ -585,12 +599,313 @@ public final class ObjectSetSubsystemsFilterBridge implements IStartup
         boolean alreadyHooked = Boolean.TRUE.equals(tree.getData(HOOK_MARKER));
         installBridge(navigator, viewer);
         tree.setData(HOOK_MARKER, Boolean.TRUE);
+        if (!alreadyHooked)
+            activeSetStars.install(tree);
         scheduleSubsystemsMementoReapply(navigator);
         if (!alreadyHooked && ObjectSetsNavigatorFilterSupport.isActive())
             scheduleFilterRefresh(navigator, 0, "tryHook"); //$NON-NLS-1$
         Display display = Display.getDefault();
         if (display != null && !display.isDisposed())
             display.timerExec(400, () -> updateStarButtonTooltip(navigator));
+    }
+
+    private static final class ActiveSetStars
+    {
+        private static final String ROW_KEY = "tormozit.activeSetStarRow"; //$NON-NLS-1$
+        private static final int STAR_SIZE = 10;
+
+        private final Map<Tree, Listener> painters = new HashMap<>();
+        private final AtomicBoolean refreshQueued = new AtomicBoolean();
+        private final Map<TreeItem, RowRef> pendingRows = new HashMap<>();
+        private Map<String, SetRefs> refsByProject = Map.of();
+        private boolean refreshRunning;
+        private boolean refreshPending;
+        private boolean resolvingRows;
+        private boolean paintingEnabled;
+
+        void listenForChanges(Display display)
+        {
+            Runnable refresh = this::requestRefresh;
+            ObjectSets sets = ObjectSets.getInstance();
+            ObjectSetsAddTargetState targets = ObjectSetsAddTargetState.getInstance();
+            sets.addChangeListener(refresh);
+            targets.addListener(refresh);
+            InfobaseChangedObjects.addChangeListener(refresh);
+            display.disposeExec(() -> {
+                sets.removeChangeListener(refresh);
+                targets.removeListener(refresh);
+                InfobaseChangedObjects.removeChangeListener(refresh);
+            });
+        }
+
+        void install(Tree tree)
+        {
+            var activator = Activator.getDefault();
+            var bundle = activator != null ? activator.getBundle() : null;
+            var url = bundle != null ? bundle.getEntry("icons/etool16/object_set_filter_star.png") : null; //$NON-NLS-1$
+            if (url == null)
+                return;
+            Image star = ImageDescriptor.createFromURL(url).createImage(false, tree.getDisplay());
+            if (star == null)
+                return;
+            Rectangle source = star.getBounds();
+            tree.addListener(SWT.Dispose, event -> {
+                painters.remove(tree);
+                pendingRows.keySet().removeIf(item -> item.isDisposed() || item.getParent() == tree);
+                star.dispose();
+            });
+            Listener painter = event -> {
+                if (ObjectSetsNavigatorFilterSupport.isActive() || event.index != 0
+                    || !(event.item instanceof TreeItem item) || item.getParentItem() == null || item.getImage() == null)
+                    return;
+                if (!isMember(rowMembership(item)))
+                    return;
+
+                Rectangle icon = item.getImageBounds(0);
+                // Ближайший отступ занят штатными индикаторами и стрелкой раскрытия.
+                Rectangle target = new Rectangle(icon.x - icon.height - STAR_SIZE - 2,
+                    icon.y + (icon.height - STAR_SIZE) / 2, STAR_SIZE, STAR_SIZE);
+                if (target.x >= tree.getClientArea().x)
+                    event.gc.drawImage(star, 0, 0, source.width, source.height, target.x, target.y, target.width,
+                        target.height);
+            };
+            painters.put(tree, painter);
+            if (paintingEnabled)
+                tree.addListener(SWT.PaintItem, painter);
+            requestRefresh();
+        }
+
+        private void updatePainting(boolean refsChanged)
+        {
+            boolean enabled = !refsByProject.isEmpty() && !ObjectSetsNavigatorFilterSupport.isActive();
+            boolean toggle = paintingEnabled != enabled;
+            if (!toggle && !(enabled && refsChanged))
+                return;
+            paintingEnabled = enabled;
+            for (var entry : painters.entrySet())
+            {
+                Tree tree = entry.getKey();
+                if (toggle)
+                {
+                    if (enabled)
+                        tree.addListener(SWT.PaintItem, entry.getValue());
+                    else
+                        tree.removeListener(SWT.PaintItem, entry.getValue());
+                }
+                tree.redraw();
+            }
+        }
+
+        private boolean isMember(Membership membership)
+        {
+            if (membership == null || membership.fullName() == null)
+                return false;
+            SetRefs set = refsByProject.get(membership.projectName());
+            return set != null && set.refs().contains(membership.fullName());
+        }
+
+        private Membership rowMembership(TreeItem item)
+        {
+            Object element = item.getData();
+            if (element == null)
+                return null;
+            String label = item.getText();
+            Membership previous = null;
+            if (item.getData(ROW_KEY) instanceof RowRef cached && cached.element().get() == element)
+            {
+                if (cached.label().equals(label))
+                    return cached.membership();
+                previous = cached.membership();
+            }
+            RowRef row = new RowRef(new WeakReference<>(element), label, previous);
+            item.setData(ROW_KEY, row);
+            pendingRows.put(item, row);
+            if (!resolvingRows)
+            {
+                resolvingRows = true;
+                Display display = item.getDisplay();
+                display.asyncExec(() -> resolveRows(display));
+            }
+            return previous;
+        }
+
+        private void resolveRows(Display display)
+        {
+            List<RowRequest> batch = new ArrayList<>();
+            for (var entry : pendingRows.entrySet())
+            {
+                TreeItem item = entry.getKey();
+                if (item.isDisposed())
+                    continue;
+                TreeItem root = item;
+                while (root.getParentItem() != null)
+                    root = root.getParentItem();
+                batch.add(new RowRequest(new WeakReference<>(item), entry.getValue(),
+                    new WeakReference<>(root.getData())));
+            }
+            pendingRows.clear();
+            if (batch.isEmpty())
+            {
+                resolvingRows = false;
+                return;
+            }
+            Job job = Job.create("Комфорт: ссылки объектов навигатора", monitor -> { //$NON-NLS-1$
+                List<ResolvedRow> resolved = new ArrayList<>(batch.size());
+                try
+                {
+                    for (RowRequest request : batch)
+                    {
+                        if (monitor.isCanceled())
+                            break;
+                        resolved.add(new ResolvedRow(request, resolveMembership(request)));
+                    }
+                }
+                finally
+                {
+                    if (!display.isDisposed())
+                        display.asyncExec(() -> applyRows(display, resolved));
+                }
+            });
+            job.setSystem(true);
+            job.schedule();
+        }
+
+        private static Membership resolveMembership(RowRequest request)
+        {
+            Object element = request.row().element().get();
+            if (element == null)
+                return null;
+            try
+            {
+                return resolveMembership(element, request.rootElement().get());
+            }
+            catch (RuntimeException ignored)
+            {
+                return request.row().membership();
+            }
+        }
+
+        private static Membership resolveMembership(Object element, Object rootElement)
+        {
+            IProject project = rootElement != null ? CombinedSubsystemsFilter.workspaceProject(rootElement) : null;
+            if (project == null)
+                project = CombinedSubsystemsFilter.workspaceProject(element);
+            String projectName = project != null ? project.getName() : ""; //$NON-NLS-1$
+            String fullName = project != null && !NavigatorTreeElementLabels.isGroupNode(element)
+                && !NavigatorTreeElementLabels.isInsideObjectCollectionFolder(element)
+                && !NavigatorTreeElementLabels.isNavigatorConfigurationRoot(element)
+                ? GetRef.fullNameFromNavigatorElement(element) : null;
+            return new Membership(projectName, fullName);
+        }
+
+        private void applyRows(Display display, List<ResolvedRow> rows)
+        {
+            Set<Tree> redraw = new HashSet<>();
+            for (ResolvedRow resolved : rows)
+            {
+                RowRef row = resolved.request().row();
+                TreeItem item = resolved.request().item().get();
+                if (item == null || item.isDisposed() || item.getData(ROW_KEY) != row
+                    || item.getData() != row.element().get())
+                    continue;
+                Membership membership = resolved.membership();
+                item.setData(ROW_KEY, new RowRef(row.element(), row.label(), membership));
+                if (isMember(row.membership()) != isMember(membership))
+                    redraw.add(item.getParent());
+            }
+            if (paintingEnabled && !ObjectSetsNavigatorFilterSupport.isActive())
+                redraw.forEach(Tree::redraw);
+            resolveRows(display);
+        }
+
+        void requestRefresh()
+        {
+            Display display = Display.getDefault();
+            if (display == null || display.isDisposed() || !refreshQueued.compareAndSet(false, true))
+                return;
+            display.asyncExec(() -> {
+                refreshQueued.set(false);
+                updatePainting(false);
+                if (refreshRunning)
+                    refreshPending = true;
+                else
+                    refresh(display);
+            });
+        }
+
+        private void refresh(Display display)
+        {
+            if (painters.isEmpty() || ObjectSetsNavigatorFilterSupport.isActive())
+                return;
+            refreshRunning = true;
+            Map<String, SetRefs> previous = refsByProject;
+            Job job = Job.create("Комфорт: состав активных наборов объектов", monitor -> { //$NON-NLS-1$
+                Map<String, SetRefs> snapshot = previous;
+                try
+                {
+                    snapshot = collectRefs(previous);
+                }
+                finally
+                {
+                    Map<String, SetRefs> result = snapshot;
+                    if (!display.isDisposed())
+                        display.asyncExec(() -> finishRefresh(display, result));
+                }
+            });
+            job.setSystem(true);
+            job.schedule();
+        }
+
+        private static Map<String, SetRefs> collectRefs(Map<String, SetRefs> previous)
+        {
+            Map<String, SetRefs> result = new HashMap<>();
+            ObjectSetsAddTargetState targets = ObjectSetsAddTargetState.getInstance();
+            for (String projectName : targets.projectsWithAddTarget())
+            {
+                ObjectSets.SetDef set = targets.getAddTargetSet(projectName);
+                if (set == null || !ObjectSets.isProjectOpen(projectName))
+                    continue;
+                Set<String> refs = new HashSet<>();
+                for (ObjectSets.Item item : ObjectSetsItems.collectDynamicItems(set))
+                {
+                    // У обычной записи ключ уже содержит точное имя, включая форму с именем «Форма».
+                    String ref = item.key.contains(": ") ? RecentPlacesKeys.mdObjectRefFromKey(item.key) : item.key; //$NON-NLS-1$
+                    if (ref != null && !ref.isBlank())
+                        refs.add(ref);
+                }
+                boolean pending = set.kind == ObjectSets.SetKind.INFOBASE_CHANGED
+                    && InfobaseChangedObjects.isResultPending(set);
+                SetRefs old = previous.get(projectName);
+                if (pending && old != null && old.id().equals(set.id))
+                    result.put(projectName, old);
+                else if (!refs.isEmpty())
+                    result.put(projectName, new SetRefs(set.id, Set.copyOf(refs)));
+            }
+            return Map.copyOf(result);
+        }
+
+        private void finishRefresh(Display display, Map<String, SetRefs> result)
+        {
+            refreshRunning = false;
+            if (refreshPending || refreshQueued.get())
+            {
+                refreshPending = false;
+                if (!refreshQueued.get())
+                    refresh(display);
+                return;
+            }
+            if (!refsByProject.equals(result))
+            {
+                refsByProject = result;
+                updatePainting(true);
+            }
+        }
+
+        private record SetRefs(String id, Set<String> refs) {}
+        private record Membership(String projectName, String fullName) {}
+        private record RowRef(WeakReference<Object> element, String label, Membership membership) {}
+        private record RowRequest(WeakReference<TreeItem> item, RowRef row, WeakReference<Object> rootElement) {}
+        private record ResolvedRow(RowRequest request, Membership membership) {}
     }
 
     /**
