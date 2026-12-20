@@ -21,6 +21,7 @@ import org.eclipse.core.commands.NotHandledException;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.ResourcesPlugin;
+import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.Path;
 import org.eclipse.core.runtime.jobs.IJobChangeEvent;
@@ -48,6 +49,7 @@ import org.eclipse.xtext.nodemodel.ICompositeNode;
 import org.eclipse.xtext.nodemodel.INode;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.parser.IParseResult;
+import org.eclipse.xtext.parser.ParseResult;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import org.eclipse.xtext.ui.editor.model.XtextDocument;
 import org.eclipse.xtext.ui.editor.validation.AnnotationIssueProcessor;
@@ -77,6 +79,7 @@ import com._1c.g5.v8.bm.integration.IBmLifecycleListener;
 import com._1c.g5.v8.bm.integration.IBmModel;
 import com._1c.g5.v8.bm.integration.event.IBmSyncEventListener;
 import com._1c.g5.v8.dt.bsl.model.BslContextDef;
+import com._1c.g5.v8.dt.bsl.model.BslContextDefMethod;
 import com._1c.g5.v8.dt.bsl.documentation.comment.BslMultiLineCommentDocumentationProvider;
 import com._1c.g5.v8.dt.bsl.model.BslIndexPackage;
 import com._1c.g5.v8.dt.bsl.model.Method;
@@ -1170,6 +1173,17 @@ public final class BslXtextDocumentHook implements IStartup
                     if (removed == inserted.length() && (removed == 0 || root != null
                         && root.getText().regionMatches(offset, inserted, 0, removed)))
                     {
+                        if (offset == 0 && removed == 0 && root != null
+                            && StackWalker.getInstance().walk(frames -> frames.anyMatch(frame -> frame.getClassName()
+                                .equals("org.eclipse.handly.xtext.ui.editor.HandlyXtextDocument$T2MReconcilingUnitOfWork"))))
+                        {
+                            // При принудительной синхронизации Handly вызывает update(0, 0, "").
+                            // BslPartialParsingHelper оставляет прежний результат, а BslResource с частичным
+                            // результатом сохраняет старые ошибки на живых узлах. Передаём тот же AST целиком.
+                            if (resource.isOnlyMethodReparse())
+                                resource.setParseResult(new ParseResult(parse.getRootASTElement(), root, parse.hasSyntaxErrors()));
+                            state.baseline = false;
+                        }
                         return;
                     }
                     String previousHeader = state.header;
@@ -1704,11 +1718,11 @@ public final class BslXtextDocumentHook implements IStartup
     private static final class CommonModuleContexts implements IBmLifecycleListener, IBmSyncEventListener
     {
         private static final MdClassPackage MD = MdClassPackage.eINSTANCE;
+        private static final EStructuralFeature SERVER_CALL = MD.getCommonModule_ServerCall();
         private static final Set<EStructuralFeature> CONTEXT_FEATURES = Set.of(
             MD.getCommonModule_ClientManagedApplication(), MD.getCommonModule_ClientOrdinaryApplication(),
-            MD.getCommonModule_Server(), MD.getCommonModule_ExternalConnection());
+            MD.getCommonModule_Server(), MD.getCommonModule_ExternalConnection(), MD.getCommonModule_Global(), SERVER_CALL);
         private static final Path MODULE_FILE = new Path("Module.bsl"); //$NON-NLS-1$
-        private static final String LOG = "common-module-context-rebuild"; //$NON-NLS-1$
 
         private final IBmModel model;
 
@@ -1735,20 +1749,20 @@ public final class BslXtextDocumentHook implements IStartup
         {
             if (event.getChangeEvents() == null)
                 return;
-            Set<Long> moduleIds = new LinkedHashSet<>();
+            Map<Long, Boolean> modules = new LinkedHashMap<>();
             for (var change : event.getChangeEvents().values())
             {
                 EObject changed = change.getObject();
                 if (!(changed instanceof CommonModule) || !(changed instanceof IBmObject module))
                     continue;
                 if (!java.util.Collections.disjoint(change.getFeatures(), CONTEXT_FEATURES))
-                    moduleIds.add(module.bmGetId());
+                    modules.put(module.bmGetId(), change.getFeatures().contains(SERVER_CALL));
             }
-            if (!moduleIds.isEmpty())
-                scheduleRefresh(moduleIds);
+            if (!modules.isEmpty())
+                scheduleRefresh(modules);
         }
 
-        private void scheduleRefresh(Set<Long> moduleIds)
+        private void scheduleRefresh(Map<Long, Boolean> modules)
         {
             Job job = Job.create("Пересчёт проверок общего модуля", monitor -> //$NON-NLS-1$
             {
@@ -1757,24 +1771,19 @@ public final class BslXtextDocumentHook implements IStartup
                 IBmModelManager manager = Global.getOsgiService(IBmModelManager.class);
                 IProject project = manager == null ? null : manager.getProject(model);
                 if (project == null || !project.isAccessible())
-                {
-                    Global.tempLog(LOG, "project unavailable moduleIds=" + moduleIds); //$NON-NLS-1$
                     return;
-                }
-                if (CompareConfigMenuHook.deferDuringMerge(project, () -> scheduleRefresh(moduleIds)))
-                {
-                    Global.tempLog(LOG, "deferred until merge finishes project=" + project.getName() //$NON-NLS-1$
-                        + " moduleIds=" + moduleIds); //$NON-NLS-1$
+                if (CompareConfigMenuHook.deferDuringMerge(project, () -> scheduleRefresh(modules)))
                     return;
-                }
-                Set<IFile> files = resolveModuleFiles(project, manager, moduleIds);
-                Global.tempLog(LOG, "project=" + project.getName() + " moduleIds=" + moduleIds //$NON-NLS-1$ //$NON-NLS-2$
-                    + " files=" + files); //$NON-NLS-1$
-                for (IFile file : files)
+                Map<IFile, Boolean> files = resolveModuleFiles(project, manager, modules);
+                for (var entry : files.entrySet())
                 {
                     if (monitor.isCanceled())
                         return;
-                    publishChangedContext(project, manager, file, monitor);
+                    IFile file = entry.getKey();
+                    boolean serverCallChanged = entry.getValue();
+                    publishChangedContext(project, manager, file, serverCallChanged, monitor);
+                    if (!monitor.isCanceled())
+                        scheduleResourceDescriptionUpdate(file);
                     refresh(file);
                 }
             });
@@ -1784,37 +1793,42 @@ public final class BslXtextDocumentHook implements IStartup
         }
 
         private static void publishChangedContext(IProject project, IBmModelManager models, IFile file,
-            IProgressMonitor monitor)
+            boolean serverCallChanged, IProgressMonitor monitor)
         {
             URI uri = URI.createPlatformResourceURI(file.getFullPath().toString(), true);
             Activator.invalidatePreparedBslModule(uri);
             long stamp = file.getModificationStamp();
             try
             {
-                var read = ForeignModuleModel.readFresh(uri, file, resource ->
+                ForeignModuleModel.readFresh(uri, file, resource ->
                 {
                     if (!(resource instanceof BslResource bsl) || bsl.getParseResult() == null
                         || bsl.getParseResult().hasSyntaxErrors()
                         || !(bsl.getParseResult().getRootASTElement() instanceof Module module)
-                        || !(module.getOwner() instanceof CommonModule)
+                        || !(module.getOwner() instanceof CommonModule owner)
                         || !(module.getContextDef() instanceof BslContextDef context)
                         || context.getModuleUri() == null || !uri.equals(context.getModuleUri().trimFragment())
                         || context.getEnvironments() == null)
-                        return "fresh context unavailable"; //$NON-NLS-1$
+                        return null;
                     var naming = bsl.getResourceServiceProvider().get(INamingService.class);
                     String fqn = naming.getDependentObjectFqnAsString(context.getModuleUri(),
                         BslIndexPackage.Literals.MODULE_CONTEXT_DEF_INDEX);
                     Environments fresh = context.getEnvironments();
                     Environments saved = publishedEnvironments(project, models, fqn);
-                    Global.tempLog(LOG, "compare uri=" + uri + " stamp=" + stamp //$NON-NLS-1$ //$NON-NLS-2$
-                        + " fqn=" + fqn + " saved=" + saved + " fresh=" + fresh); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    if (fresh.equals(saved))
-                        return "already published"; //$NON-NLS-1$
+                    // «Вызов сервера» хранится в экспортных методах отдельно от контекстов модуля.
+                    if (!serverCallChanged && fresh.equals(saved))
+                        return null;
 
                     var provider = Global.getOsgiService(IDerivedDataManagerProvider.class);
                     var derived = provider == null ? null : provider.get(project);
                     if (derived == null || monitor.isCanceled() || file.getModificationStamp() != stamp)
-                        return "publication skipped: model unavailable, canceled or file changed"; //$NON-NLS-1$
+                        return null;
+                    if (serverCallChanged && fresh.equals(saved))
+                    {
+                        publishServerCall(project, models, fqn, owner.isServerCall());
+                        return null;
+                    }
+
                     // При смене флагов BM рассчитывает контекст без этапа публикации в сборщике.
                     // Штатный обработчик обновляет и запись BM, и индекс экспортных методов.
                     try
@@ -1826,14 +1840,53 @@ public final class BslXtextDocumentHook implements IStartup
                         // Штатный updater выключает автообёртку в текущем потоке сборки.
                         derived.enableAutoWrapping();
                     }
-                    return "publication finished: saved=" + publishedEnvironments(project, models, fqn); //$NON-NLS-1$
+                    return null;
                 });
-                Global.tempLog(LOG, "publish uri=" + uri + " result=" + read.value()); //$NON-NLS-1$ //$NON-NLS-2$
             }
-            catch (RuntimeException | LinkageError error)
+            catch (RuntimeException | LinkageError ignored)
             {
-                Global.tempLogException(LOG, "publish failed for " + uri, error); //$NON-NLS-1$
+                // Проект или модель могли закрыться во время фонового пересчёта.
             }
+        }
+
+        private static void scheduleResourceDescriptionUpdate(IFile file)
+        {
+            var workspace = file.getWorkspace();
+            Job job = Job.create("Обновление индекса общего модуля", monitor -> //$NON-NLS-1$
+            {
+                if (monitor.isCanceled() || !file.isAccessible())
+                    return;
+                try
+                {
+                    // Дельта файла запускает штатное обновление описания Xtext и его зависимостей.
+                    file.touch(monitor);
+                }
+                catch (CoreException | RuntimeException ignored)
+                {
+                    // Файл мог стать недоступным после проверки isAccessible().
+                }
+            });
+            job.setSystem(true);
+            job.setRule(workspace.getRuleFactory().modifyRule(file));
+            job.schedule();
+        }
+
+        private static void publishServerCall(IProject project, IBmModelManager models, String fqn, boolean serverCall)
+        {
+            models.executeReadWriteTask(project, transaction ->
+            {
+                if (!(transaction.getTopObjectByFqn(fqn) instanceof ModuleContextDefIndex index)
+                    || index.getContextDef() == null)
+                    return null;
+                // Сохраняем существующие ссылки типов и обновляем оба представления методов в одной транзакции.
+                for (var method : index.getContextDef().getMethods())
+                    if (method instanceof BslContextDefMethod exported && exported.isServerCall() != serverCall)
+                        exported.setServerCall(serverCall);
+                for (var method : index.getMethods())
+                    if (method.isServerCall() != serverCall)
+                        method.setServerCall(serverCall);
+                return null;
+            });
         }
 
         private static Environments publishedEnvironments(IProject project, IBmModelManager models, String fqn)
@@ -1846,30 +1899,31 @@ public final class BslXtextDocumentHook implements IStartup
             });
         }
 
-        private static Set<IFile> resolveModuleFiles(IProject project, IBmModelManager manager, Set<Long> moduleIds)
+        private static Map<IFile, Boolean> resolveModuleFiles(IProject project, IBmModelManager manager,
+            Map<Long, Boolean> modules)
         {
             try
             {
                 IResourceLookup lookup = Global.getOsgiService(IResourceLookup.class);
-                Set<IFile> files = lookup == null ? null : manager.executeReadOnlyTask(project, transaction ->
+                Map<IFile, Boolean> files = lookup == null ? null : manager.executeReadOnlyTask(project, transaction ->
                 {
-                    Set<IFile> result = new LinkedHashSet<>();
-                    for (long id : moduleIds)
+                    Map<IFile, Boolean> result = new LinkedHashMap<>();
+                    for (var entry : modules.entrySet())
                     {
-                        EObject object = transaction.getObjectById(id);
+                        EObject object = transaction.getObjectById(entry.getKey());
                         IFile metadata = object instanceof CommonModule ? lookup.getPlatformResource(object) : null;
                         IFile file = metadata == null ? null : metadata.getParent().getFile(MODULE_FILE);
                         if (file != null && file.isAccessible())
-                            result.add(file);
+                            result.put(file, entry.getValue());
                     }
                     return result;
                 });
-                return files == null ? Set.of() : files;
+                return files == null ? Map.of() : files;
             }
-            catch (RuntimeException error)
+            catch (RuntimeException ignored)
             {
-                Global.tempLogException(LOG, "resolve failed for " + project.getName(), error); //$NON-NLS-1$
-                return Set.of();
+                // Модель проекта могла закрыться во время чтения.
+                return Map.of();
             }
         }
 

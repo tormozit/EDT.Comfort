@@ -2,6 +2,10 @@
 early	org.eclipse.xtext.ui	org.eclipse.xtext.ui.editor.formatting2.ContentFormatter	tormozit.early.Activator$StockTimingWeaving
 early	org.eclipse.xtext.builder	org.eclipse.xtext.builder.clustering.CopiedResourceDescription$1	tormozit.early.Activator$GlobalExportUriWeaving
 early	com._1c.g5.v8.dt.bsl.bm	com._1c.g5.v8.dt.bsl.bm.scoping.BmAwareBslGlobalScopeProvider	tormozit.early.Activator$GlobalPropertyScopeCacheWeaving
+early	com._1c.g5.v8.dt.bsl.bm.ui	com._1c.g5.v8.dt.bsl.bm.ui.refactoring.BslBmReferenceFinder	tormozit.early.Activator$CommonModuleServerCallDiagnostics	[10.0.1.v202610211527,10.0.1.v202610211527]
+early	com._1c.g5.v8.dt.bm.xtext	com._1c.g5.v8.dt.bm.internal.xtext.ResourceDescriptionRepository$ProjectResourceDescriptionsIterator	tormozit.early.Activator$CommonModuleServerCallIndexWeaving	[18.0.0.v202610211527,18.0.0.v202610211527]
+early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.BslResourceDescriptionManager	tormozit.early.Activator$CommonModuleDependencyWeaving	[28.0.1.v202605050943,28.0.1.v202605050943]
+early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.BslResourceDescriptionManager	tormozit.early.Activator$CommonModuleDependencyWeaving	[28.1.0.v202610211527,28.1.0.v202610211527]
 early	org.eclipse.xtext.ui	org.eclipse.xtext.ui.editor.formatting2.ContentFormatter$FormattingUnitOfWork	tormozit.early.Activator$StockTimingWeaving
 early	com.e1c.g5.v8.dt.formatter.bsl.ui	com.e1c.g5.v8.dt.formatter.bsl.ui.BslContentFormatter	tormozit.early.Activator$StockTimingWeaving
 early	org.eclipse.xtext	org.eclipse.xtext.formatting2.AbstractFormatter2	tormozit.early.Activator$StockTimingWeaving

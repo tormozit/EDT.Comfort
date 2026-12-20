@@ -4,8 +4,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URLConnection;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -26,9 +28,15 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
+import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
+import org.eclipse.emf.ecore.EAttribute;
+import org.eclipse.emf.ecore.EClass;
 import org.eclipse.osgi.framework.log.FrameworkLog;
 import org.eclipse.osgi.framework.log.FrameworkLogEntry;
+import org.eclipse.xtext.findReferences.TargetURIs;
+import org.eclipse.xtext.naming.QualifiedName;
+import org.eclipse.xtext.resource.IResourceDescription;
 import org.eclipse.xtext.validation.FeatureBasedDiagnostic;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
@@ -127,6 +135,9 @@ public final class Activator
         DerivedProgressWeaving.install(context);
         DerivedCheckCancellation.install(context);
         CheckDurations.install(context);
+        context.registerService(WeavingHook.class, new CommonModuleServerCallDiagnostics(), null);
+        context.registerService(WeavingHook.class, new CommonModuleServerCallIndexWeaving(), null);
+        context.registerService(WeavingHook.class, new CommonModuleDependencyWeaving(), null);
         CheckExecutorEnabledWeaving.install(context);
         EmptyExceptStatementWeaving.install(context);
         NstrEmptyLanguageWeaving.install(context);
@@ -6546,6 +6557,529 @@ public final class Activator
                 throw failure;
             }
         }
+    }
+
+    /** EDT записывает неразрешённое имя как CommonModule.Имя и ждёт URI модуля при перепроверке. */
+    private static final class CommonModuleDependencyWeaving implements WeavingHook
+    {
+        private static final String TARGET = "com._1c.g5.v8.dt.bsl.resource.BslResourceDescriptionManager";
+        private static final Set<String> VERSIONS = Set.of(
+            "28.0.1.v202605050943", "28.1.0.v202610211527");
+        // BslAdditionalIndexInformationHelper пишет global, serverCall и имена Environment в user data модуля.
+        private static final List<String> VISIBILITY_KEYS = List.of("global", "serverCall", "SERVER", "MOBILE_SERVER",
+            "MOBILE_AUTONOMOUS_SERVER", "THIN_CLIENT", "MNG_CLIENT", "MOBILE_CLIENT", "WEB_CLIENT", "EXTERNAL_CONN",
+            "MOBILE_THIN_CLIENT", "CLIENT");
+        private static final String DESCRIPTOR = "(Ljava/util/Collection;Lorg/eclipse/xtext/resource/IResourceDescription;"
+            + "Lorg/eclipse/xtext/resource/IResourceDescriptions;)Z";
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            if (woven.getState() != WovenClass.TRANSFORMING || !TARGET.equals(woven.getClassName())
+                || !VERSIONS.contains(woven.getBundleWiring().getBundle().getVersion().toString()))
+                return;
+            try
+            {
+                var reader = new ClassReader(woven.getBytes());
+                var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                int[] returns = {0};
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
+                        String[] exceptions)
+                    {
+                        var original = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        if (!"isAffected".equals(name) || !DESCRIPTOR.equals(descriptor))
+                            return original;
+                        return new MethodVisitor(Opcodes.ASM9, original)
+                        {
+                            @Override
+                            public void visitInsn(int opcode)
+                            {
+                                if (opcode == Opcodes.IRETURN)
+                                {
+                                    returns[0]++;
+                                    super.visitVarInsn(Opcodes.ALOAD, 1);
+                                    super.visitVarInsn(Opcodes.ALOAD, 2);
+                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, "tormozit/early/Activator",
+                                        "includeCommonModuleVisibilityDependency",
+                                        "(ZLjava/util/Collection;Lorg/eclipse/xtext/resource/IResourceDescription;)Z",
+                                        false);
+                                }
+                                super.visitInsn(opcode);
+                            }
+                        };
+                    }
+                }, 0);
+                if (returns[0] != 0)
+                {
+                    woven.getDynamicImports().add("tormozit.early");
+                    woven.setBytes(writer.toByteArray());
+                }
+                else
+                    WeavingFailures.unmatched(woven, getClass());
+            }
+            catch (RuntimeException failure)
+            {
+                WeavingFailures.failed(woven, getClass(), failure);
+            }
+        }
+
+        private static org.eclipse.xtext.resource.IEObjectDescription moduleDescription(IResourceDescription description)
+        {
+            if (description != null)
+                for (var exported : description.getExportedObjects())
+                    if ("Module".equals(exported.getEClass().getName()))
+                        return exported;
+            return null;
+        }
+
+        private static boolean importsModuleName(IResourceDescription candidate, String moduleName)
+        {
+            for (var imported : candidate.getImportedNames())
+                if (imported.getSegmentCount() == 2 && "CommonModule".equalsIgnoreCase(imported.getFirstSegment())
+                    && moduleName.equalsIgnoreCase(imported.getLastSegment()))
+                    return true;
+            return false;
+        }
+    }
+
+    /** Точка входа из BslResourceDescriptionManager.isAffected. */
+    public static boolean includeCommonModuleVisibilityDependency(boolean affected,
+        Collection<IResourceDescription.Delta> deltas, IResourceDescription candidate)
+    {
+        if (affected)
+            return true;
+        try
+        {
+            for (var delta : deltas)
+            {
+                URI uri = delta.getUri();
+                if (!uri.isPlatformResource() || uri.segmentCount() != 6 || !"src".equals(uri.segment(2))
+                    || !"CommonModules".equals(uri.segment(3)) || !"Module.bsl".equals(uri.lastSegment())
+                    || uri.equals(candidate.getURI()))
+                    continue;
+                var previous = CommonModuleDependencyWeaving.moduleDescription(delta.getOld());
+                var current = CommonModuleDependencyWeaving.moduleDescription(delta.getNew());
+                if (previous == null || current == null)
+                    continue;
+                boolean visibilityChanged = CommonModuleDependencyWeaving.VISIBILITY_KEYS.stream()
+                    .anyMatch(key -> (previous.getUserData(key) != null) != (current.getUserData(key) != null));
+                if (visibilityChanged && CommonModuleDependencyWeaving.importsModuleName(candidate, URI.decode(uri.segment(4))))
+                    return true;
+            }
+        }
+        catch (RuntimeException | LinkageError ignored)
+        {
+            // При недоступном описании оставляем штатный результат отбора.
+        }
+        return false;
+    }
+
+    /** Фильтр чтения сохранённых описаний для common-module-server-call (#1208). */
+    private static final class CommonModuleServerCallIndexWeaving implements WeavingHook
+    {
+        private static final String REPOSITORY =
+            "com/_1c/g5/v8/dt/bm/internal/xtext/ResourceDescriptionRepository";
+        private static final String ITERATOR = REPOSITORY + "$ProjectResourceDescriptionsIterator";
+        private static final String READ = "(JLjava/lang/String;ZLcom/_1c/g5/v8/bm/core/IBmNamespace;"
+            + "Lcom/_1c/g5/v8/bm/core/IBmPlatformTransaction;)Lorg/eclipse/xtext/resource/IResourceDescription;";
+        private static final String READER = "tormozit$readServerCallCandidate";
+        private static final String READER_DESC = "(L" + REPOSITORY + ";" + READ.substring(1);
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            if (woven.getState() != WovenClass.TRANSFORMING || !ITERATOR.replace('/', '.').equals(woven.getClassName())
+                || !"18.0.0.v202610211527".equals(woven.getBundleWiring().getBundle().getVersion().toString()))
+                return;
+            try
+            {
+                var reader = new ClassReader(woven.getBytes());
+                var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                int[] replacements = {0};
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
+                        String[] exceptions)
+                    {
+                        var original = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        if (!"hasNext".equals(name) || !"()Z".equals(descriptor))
+                            return original;
+                        return new MethodVisitor(Opcodes.ASM9, original)
+                        {
+                            @Override
+                            public void visitMethodInsn(int opcode, String owner, String name, String descriptor,
+                                boolean isInterface)
+                            {
+                                if (opcode == Opcodes.INVOKEVIRTUAL && REPOSITORY.equals(owner)
+                                    && "doGetResourceDescription".equals(name) && READ.equals(descriptor))
+                                {
+                                    replacements[0]++;
+                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, ITERATOR, READER, READER_DESC, false);
+                                }
+                                else
+                                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                            }
+                        };
+                    }
+
+                    @Override
+                    public void visitEnd()
+                    {
+                        if (replacements[0] == 1)
+                            emitReader(super.visitMethod(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC,
+                                READER, READER_DESC, null, new String[] {"java/io/IOException"}));
+                        super.visitEnd();
+                    }
+                }, 0);
+                if (replacements[0] == 1)
+                {
+                    woven.getDynamicImports().add("tormozit.early");
+                    woven.setBytes(writer.toByteArray());
+                }
+                else
+                    WeavingFailures.unmatched(woven, getClass());
+            }
+            catch (RuntimeException failure)
+            {
+                WeavingFailures.failed(woven, getClass(), failure);
+            }
+        }
+
+        private static void emitReader(MethodVisitor visitor)
+        {
+            var read = new Label();
+            visitor.visitCode();
+            visitor.visitVarInsn(Opcodes.ALOAD, 0);
+            visitor.visitVarInsn(Opcodes.LLOAD, 1);
+            visitor.visitVarInsn(Opcodes.ALOAD, 3);
+            visitor.visitVarInsn(Opcodes.ALOAD, 5);
+            visitor.visitVarInsn(Opcodes.ALOAD, 6);
+            visitor.visitMethodInsn(Opcodes.INVOKESTATIC, "tormozit/early/Activator", "readServerCallCandidate",
+                "(Ljava/lang/Object;JLjava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)Z", false);
+            visitor.visitJumpInsn(Opcodes.IFNE, read);
+            // Штатный итератор считает null отсутствием описания и читает следующий идентификатор.
+            visitor.visitInsn(Opcodes.ACONST_NULL);
+            visitor.visitInsn(Opcodes.ARETURN);
+            visitor.visitLabel(read);
+            visitor.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+            visitor.visitVarInsn(Opcodes.ALOAD, 0);
+            visitor.visitVarInsn(Opcodes.LLOAD, 1);
+            visitor.visitVarInsn(Opcodes.ALOAD, 3);
+            visitor.visitVarInsn(Opcodes.ILOAD, 4);
+            visitor.visitVarInsn(Opcodes.ALOAD, 5);
+            visitor.visitVarInsn(Opcodes.ALOAD, 6);
+            visitor.visitMethodInsn(Opcodes.INVOKEVIRTUAL, REPOSITORY, "doGetResourceDescription", READ, false);
+            visitor.visitInsn(Opcodes.ARETURN);
+            visitor.visitMaxs(0, 0);
+            visitor.visitEnd();
+        }
+    }
+
+    /** Точка входа перед чтением описания в штатном порядке BM. */
+    public static boolean readServerCallCandidate(Object repository, long id, String project, Object namespace,
+        Object transaction)
+    {
+        var scan = CommonModuleServerCallDiagnostics.PERSISTENT_SCAN.get();
+        return scan == null || scan.readCandidate(repository, id, project, namespace, transaction);
+    }
+
+    /** Подключает индекс после контрольного совпадения выборок common-module-server-call (#1208). */
+    private static final class CommonModuleServerCallDiagnostics implements WeavingHook
+    {
+        private static final ThreadLocal<Scan> PERSISTENT_SCAN = new ThreadLocal<>();
+        private static volatile boolean indexVerified;
+        private static volatile boolean indexMismatch;
+        private static final String FINDER =
+            "com._1c.g5.v8.dt.bsl.bm.ui.refactoring.BslBmReferenceFinder";
+        private static final String FINDER_VERSION = "10.0.1.v202610211527";
+        private static final String CHECK_ACCEPTOR =
+            "com.e1c.v8codestyle.bsl.check.CommonModuleServerCallCheck$2";
+        private static final String CHECK_VERSION = "0.8.0.v20260915-2022";
+        private static final String PERSISTENT_DESCRIPTION =
+            "com._1c.g5.v8.dt.bm.internal.xtext.ResourceDescriptionRepository$PersistentResourceDescription";
+        private static final String FIND_METHOD =
+            "(Lorg/eclipse/xtext/findReferences/TargetURIs;Lorg/eclipse/emf/common/util/URI;"
+                + "Lorg/eclipse/xtext/resource/IResourceDescriptions;Ljava/util/Set;"
+                + "Lorg/eclipse/xtext/findReferences/IReferenceFinder$Acceptor;"
+                + "Lcom/_1c/g5/v8/dt/core/platform/IV8Project;Lorg/eclipse/core/runtime/SubMonitor;)V";
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            if (woven.getState() != WovenClass.TRANSFORMING || !FINDER.equals(woven.getClassName())
+                || !FINDER_VERSION.equals(woven.getBundleWiring().getBundle().getVersion().toString()))
+                return;
+            try
+            {
+                var reader = new ClassReader(woven.getBytes());
+                var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                int[] replacements = {0};
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
+                        String[] exceptions)
+                    {
+                        var original = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        if (!"findAllReferencesForBslUri".equals(name) || !FIND_METHOD.equals(descriptor))
+                            return original;
+                        return new MethodVisitor(Opcodes.ASM9, original)
+                        {
+                            @Override
+                            public void visitMethodInsn(int opcode, String owner, String name, String descriptor,
+                                boolean isInterface)
+                            {
+                                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                                if (opcode != Opcodes.INVOKEINTERFACE
+                                    || !"org/eclipse/xtext/resource/IResourceDescriptions".equals(owner)
+                                    || !"getAllResourceDescriptions".equals(name)
+                                    || !"()Ljava/lang/Iterable;".equals(descriptor))
+                                    return;
+                                replacements[0]++;
+                                // Итератор штатного обхода оборачивается до первого чтения.
+                                for (int slot : new int[] {1, 2, 4, 5, 8})
+                                    super.visitVarInsn(Opcodes.ALOAD, slot);
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC, "tormozit/early/Activator",
+                                    "observeServerCallReferences",
+                                    "(Ljava/lang/Iterable;Lorg/eclipse/xtext/findReferences/TargetURIs;"
+                                        + "Lorg/eclipse/emf/common/util/URI;Ljava/util/Set;Ljava/lang/Object;"
+                                        + "Lorg/eclipse/xtext/naming/QualifiedName;)Ljava/lang/Iterable;",
+                                    false);
+                            }
+                        };
+                    }
+                }, 0);
+                if (replacements[0] == 1)
+                {
+                    woven.getDynamicImports().add("tormozit.early");
+                    woven.setBytes(writer.toByteArray());
+                }
+                else
+                    WeavingFailures.unmatched(woven, getClass());
+            }
+            catch (RuntimeException failure)
+            {
+                WeavingFailures.failed(woven, getClass(), failure);
+            }
+        }
+
+        private static boolean isCandidate(IResourceDescription description, URI module, QualifiedName importedName,
+            Set<?> excluded)
+        {
+            if (excluded.contains(description))
+                return false;
+            if (module.equals(description.getURI().trimFragment()))
+                return true;
+            for (var name : description.getImportedNames())
+                if (importedName.equals(name))
+                    return true;
+            return false;
+        }
+
+        private static void collectSources(IResourceDescription description, TargetURIs targets, Set<URI> sources)
+        {
+            for (var reference : description.getReferenceDescriptions())
+            {
+                URI target = reference.getTargetEObjectUri();
+                URI source = reference.getSourceEObjectUri();
+                if (targets.contains(target) && !source.path().equals(target.path()))
+                    sources.add(source);
+            }
+        }
+
+        private static final class Scan implements Iterator<IResourceDescription>
+        {
+            private final Iterator<IResourceDescription> delegate;
+            private final TargetURIs targets;
+            private final URI module;
+            private final Set<?> excluded;
+            private final QualifiedName importedName;
+            private final List<IResourceDescription> persistedCandidates = new ArrayList<>();
+            private final Map<String, Set<Long>> candidateIds = new LinkedHashMap<>();
+            private final boolean useIndex;
+            private IResourceDescription persistedSample;
+            private boolean finished;
+            private boolean observationFailed;
+            private boolean indexFailed;
+
+            Scan(Iterator<IResourceDescription> delegate, TargetURIs targets, URI target, Set<?> excluded,
+                QualifiedName importedName)
+            {
+                this.delegate = delegate;
+                this.targets = targets;
+                this.module = target.trimFragment();
+                this.excluded = excluded;
+                this.importedName = importedName;
+                this.useIndex = indexVerified && !indexMismatch && module.isPlatformResource();
+            }
+
+            @Override
+            public boolean hasNext()
+            {
+                boolean more = read(delegate::hasNext);
+                if (!more && !finished && !useIndex)
+                {
+                    finished = true;
+                    compare();
+                }
+                return more;
+            }
+
+            @Override
+            public IResourceDescription next()
+            {
+                var description = read(delegate::next);
+                if (useIndex || observationFailed || description == null)
+                    return description;
+                try
+                {
+                    if (PERSISTENT_DESCRIPTION.equals(description.getClass().getName()))
+                    {
+                        persistedSample = description;
+                        if (isCandidate(description, module, importedName, excluded))
+                            persistedCandidates.add(description);
+                    }
+                }
+                catch (RuntimeException | LinkageError failure)
+                {
+                    observationFailed = true;
+                }
+                return description;
+            }
+
+            private <T> T read(Supplier<T> operation)
+            {
+                if (!useIndex)
+                    return operation.get();
+                var previous = PERSISTENT_SCAN.get();
+                PERSISTENT_SCAN.set(this);
+                try
+                {
+                    return operation.get();
+                }
+                finally
+                {
+                    if (previous == null)
+                        PERSISTENT_SCAN.remove();
+                    else
+                        PERSISTENT_SCAN.set(previous);
+                }
+            }
+
+            private boolean readCandidate(Object repository, long id, String project, Object namespace, Object transaction)
+            {
+                if (indexFailed || indexMismatch)
+                    return true;
+                try
+                {
+                    Set<Long> candidates = candidateIds.get(project);
+                    if (candidates == null)
+                    {
+                        candidates = readCandidateIds(repository, project, namespace, transaction);
+                        candidateIds.put(project, candidates);
+                    }
+                    return candidates.contains(id);
+                }
+                catch (ReflectiveOperationException | RuntimeException | LinkageError failure)
+                {
+                    indexFailed = true;
+                    return true;
+                }
+            }
+
+            private Set<Long> readCandidateIds(Object repository, String project, Object namespace, Object transaction)
+                throws ReflectiveOperationException
+            {
+                ClassLoader loader = repository.getClass().getClassLoader();
+                Class<?> transactionType = loader.loadClass("com._1c.g5.v8.bm.core.IBmPlatformTransaction");
+                Class<?> namespaceType = loader.loadClass("com._1c.g5.v8.bm.core.IBmNamespace");
+                Class<?> literals = loader.loadClass("com._1c.g5.v8.dt.bsl.model.BslIndexPackage$Literals");
+                var importedNames = literals.getField("MODULE_RESOURCE_DESCRIPTION_INDEX__IMPORTED_NAMES").get(null);
+                var find = transactionType.getMethod("getObjectsByAttributeValue", namespaceType, EAttribute.class,
+                    Object.class);
+                var getId = loader.loadClass("com._1c.g5.v8.bm.core.IBmObject").getMethod("bmGetId");
+                var evict = transactionType.getMethod("evict", namespaceType, long.class);
+                var ids = new HashSet<Long>();
+                var candidates = (Iterator<?>)find.invoke(transaction, namespace, importedNames, importedName.toString());
+                while (candidates.hasNext())
+                {
+                    long id = (long)getId.invoke(candidates.next());
+                    ids.add(id);
+                    evict.invoke(transaction, namespace, id);
+                }
+                if (project.equals(URI.decode(module.segment(1))))
+                {
+                    // Свой ресурс штатный поиск рассматривает и без импорта.
+                    var namingField = repository.getClass().getDeclaredField("namingService");
+                    namingField.setAccessible(true);
+                    Object naming = namingField.get(repository);
+                    Class<?> service = loader.loadClass("com.e1c.g5.dt.core.api.naming.INamingService");
+                    var indexClass = literals.getField("MODULE_RESOURCE_DESCRIPTION_INDEX").get(null);
+                    String fqn = (String)service.getMethod("getDependentObjectFqnAsString", URI.class, EClass.class)
+                        .invoke(naming, module, indexClass);
+                    long localId = (long)transactionType.getMethod("getTopObjectIdByFqn", namespaceType, String.class)
+                        .invoke(transaction, namespace, fqn);
+                    if (localId <= 0)
+                        throw new IllegalStateException("No persistent index entry for " + module);
+                    ids.add(localId);
+                }
+                return ids;
+            }
+
+            private void compare()
+            {
+                if (observationFailed || persistedSample == null)
+                    return;
+                try
+                {
+                    var stockSources = new HashSet<URI>();
+                    for (var description : persistedCandidates)
+                        collectSources(description, targets, stockSources);
+
+                    var repositoryField = persistedSample.getClass().getDeclaredField("repository");
+                    repositoryField.setAccessible(true);
+                    Object repository = repositoryField.get(persistedSample);
+                    Class<?> type = repository.getClass();
+                    Class<?> projectType = type.getClassLoader().loadClass("org.eclipse.core.resources.IProject");
+                    var lookup = type.getMethod("getResourceDescriptionsByImportedName",
+                        QualifiedName.class, projectType);
+                    var projects = (List<?>)type.getMethod("getOpenProjects").invoke(repository);
+                    var indexSources = new HashSet<URI>();
+                    for (Object project : projects)
+                        for (Object result : (Iterable<?>)lookup.invoke(repository, importedName, project))
+                        {
+                            var description = (IResourceDescription)result;
+                            if (isCandidate(description, module, importedName, excluded))
+                                collectSources(description, targets, indexSources);
+                        }
+                    // При ускорении остаётся порядок штатного итератора, а не порядок выдачи индекса.
+                    if (stockSources.equals(indexSources))
+                        indexVerified = true;
+                    else
+                        indexMismatch = true;
+                }
+                catch (ReflectiveOperationException | RuntimeException | LinkageError failure)
+                {
+                    // При невозможности сравнить выборки используется штатный поиск.
+                }
+            }
+        }
+    }
+
+    /** Точка входа из BslBmReferenceFinder при переборе описаний ресурсов. */
+    public static Iterable<IResourceDescription> observeServerCallReferences(Iterable<IResourceDescription> stock,
+        TargetURIs targets, URI target, Set<?> excluded, Object acceptor, QualifiedName importedName)
+    {
+        if (acceptor == null || !CommonModuleServerCallDiagnostics.CHECK_ACCEPTOR.equals(acceptor.getClass().getName()))
+            return stock;
+        var bundle = org.osgi.framework.FrameworkUtil.getBundle(acceptor.getClass());
+        if (bundle == null || !CommonModuleServerCallDiagnostics.CHECK_VERSION.equals(bundle.getVersion().toString()))
+            return stock;
+        return () -> new CommonModuleServerCallDiagnostics.Scan(stock.iterator(), targets, target, excluded, importedName);
     }
 
     /**

@@ -559,7 +559,12 @@ public final class ObjectSetSubsystemsFilterBridge implements IStartup
         {
             @Override public void partOpened(IWorkbenchPartReference ref) { tryHookFromRef(ref, "partOpened"); } //$NON-NLS-1$
             @Override public void partVisible(IWorkbenchPartReference ref) { tryHookFromRef(ref, "partVisible"); } //$NON-NLS-1$
-            @Override public void partActivated(IWorkbenchPartReference ref) { tryHookFromRef(ref, "partActivated"); } //$NON-NLS-1$
+            @Override
+            public void partActivated(IWorkbenchPartReference ref)
+            {
+                activeSetStars.traceState("partActivated " + ref.getId()); //$NON-NLS-1$
+                tryHookFromRef(ref, "partActivated"); //$NON-NLS-1$
+            }
             @Override public void partBroughtToTop(IWorkbenchPartReference ref) {}
             @Override public void partClosed(IWorkbenchPartReference ref) {}
             @Override public void partDeactivated(IWorkbenchPartReference ref) {}
@@ -611,6 +616,7 @@ public final class ObjectSetSubsystemsFilterBridge implements IStartup
 
     private static final class ActiveSetStars
     {
+        private static final String TOPIC = "navigator-stars-form-focus"; //$NON-NLS-1$
         private static final String ROW_KEY = "tormozit.activeSetStarRow"; //$NON-NLS-1$
         private static final int STAR_SIZE = 10;
 
@@ -649,22 +655,34 @@ public final class ObjectSetSubsystemsFilterBridge implements IStartup
             if (star == null)
                 return;
             Rectangle source = star.getBounds();
+            int treeId = System.identityHashCode(tree);
             tree.addListener(SWT.Dispose, event -> {
+                traceState("dispose tree=" + treeId); //$NON-NLS-1$
                 painters.remove(tree);
                 pendingRows.keySet().removeIf(item -> item.isDisposed() || item.getParent() == tree);
                 star.dispose();
             });
+            tree.addListener(SWT.FocusIn, event -> traceState("focusIn tree=" + treeId)); //$NON-NLS-1$
+            tree.addListener(SWT.FocusOut, event -> traceState("focusOut tree=" + treeId)); //$NON-NLS-1$
+            tree.addListener(SWT.Expand, event -> traceState("expand tree=" + treeId)); //$NON-NLS-1$
+            tree.addListener(SWT.Paint, event -> Global.tempLog(TOPIC, "treePaint tree=" + treeId //$NON-NLS-1$
+                + " bounds=" + new Rectangle(event.x, event.y, event.width, event.height) //$NON-NLS-1$
+                + " focused=" + tree.isFocusControl())); //$NON-NLS-1$
             Listener painter = event -> {
                 if (ObjectSetsNavigatorFilterSupport.isActive() || event.index != 0
                     || !(event.item instanceof TreeItem item) || item.getParentItem() == null || item.getImage() == null)
                     return;
-                if (!isMember(rowMembership(item)))
+                Membership membership = rowMembership(item);
+                if (!isMember(membership))
                     return;
 
                 Rectangle icon = item.getImageBounds(0);
                 // Ближайший отступ занят штатными индикаторами и стрелкой раскрытия.
                 Rectangle target = new Rectangle(icon.x - icon.height - STAR_SIZE - 2,
                     icon.y + (icon.height - STAR_SIZE) / 2, STAR_SIZE, STAR_SIZE);
+                Rectangle clip = event.gc.getClipping();
+                Global.tempLog(TOPIC, "starPaint tree=" + treeId + " ref=" + membership.fullName() //$NON-NLS-1$ //$NON-NLS-2$
+                    + " target=" + target + " clip=" + clip + " intersection=" + clip.intersection(target)); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 if (target.x >= tree.getClientArea().x)
                     event.gc.drawImage(star, 0, 0, source.width, source.height, target.x, target.y, target.width,
                         target.height);
@@ -672,13 +690,22 @@ public final class ObjectSetSubsystemsFilterBridge implements IStartup
             painters.put(tree, painter);
             if (paintingEnabled)
                 tree.addListener(SWT.PaintItem, painter);
+            traceState("install tree=" + treeId); //$NON-NLS-1$
             requestRefresh();
+        }
+
+        void traceState(String phase)
+        {
+            Global.tempLog(TOPIC, phase + " filter=" + ObjectSetsNavigatorFilterSupport.isActive() //$NON-NLS-1$
+                + " paintEnabled=" + paintingEnabled + " trees=" + painters.size() //$NON-NLS-1$ //$NON-NLS-2$
+                + " nonEmptyProjects=" + refsByProject.keySet()); //$NON-NLS-1$
         }
 
         private void updatePainting(boolean refsChanged)
         {
             boolean enabled = !refsByProject.isEmpty() && !ObjectSetsNavigatorFilterSupport.isActive();
             boolean toggle = paintingEnabled != enabled;
+            traceState("updatePainting enabled=" + enabled + " refsChanged=" + refsChanged); //$NON-NLS-1$ //$NON-NLS-2$
             if (!toggle && !(enabled && refsChanged))
                 return;
             paintingEnabled = enabled;
@@ -744,6 +771,7 @@ public final class ObjectSetSubsystemsFilterBridge implements IStartup
                     new WeakReference<>(root.getData())));
             }
             pendingRows.clear();
+            Global.tempLog(TOPIC, "resolveRows requested=" + batch.size()); //$NON-NLS-1$
             if (batch.isEmpty())
             {
                 resolvingRows = false;
@@ -801,6 +829,8 @@ public final class ObjectSetSubsystemsFilterBridge implements IStartup
         private void applyRows(Display display, List<ResolvedRow> rows)
         {
             Set<Tree> redraw = new HashSet<>();
+            int applied = 0;
+            int matched = 0;
             for (ResolvedRow resolved : rows)
             {
                 RowRef row = resolved.request().row();
@@ -810,9 +840,15 @@ public final class ObjectSetSubsystemsFilterBridge implements IStartup
                     continue;
                 Membership membership = resolved.membership();
                 item.setData(ROW_KEY, new RowRef(row.element(), row.label(), membership));
-                if (isMember(row.membership()) != isMember(membership))
+                applied++;
+                boolean member = isMember(membership);
+                if (member)
+                    matched++;
+                if (isMember(row.membership()) != member)
                     redraw.add(item.getParent());
             }
+            Global.tempLog(TOPIC, "applyRows total=" + rows.size() + " applied=" + applied //$NON-NLS-1$ //$NON-NLS-2$
+                + " matched=" + matched + " redraw=" + redraw.size()); //$NON-NLS-1$ //$NON-NLS-2$
             if (paintingEnabled && !ObjectSetsNavigatorFilterSupport.isActive())
                 redraw.forEach(Tree::redraw);
             resolveRows(display);
@@ -887,6 +923,8 @@ public final class ObjectSetSubsystemsFilterBridge implements IStartup
         private void finishRefresh(Display display, Map<String, SetRefs> result)
         {
             refreshRunning = false;
+            Global.tempLog(TOPIC, "finishRefresh projects=" + result.keySet() + " pending=" + refreshPending //$NON-NLS-1$ //$NON-NLS-2$
+                + " queued=" + refreshQueued.get()); //$NON-NLS-1$
             if (refreshPending || refreshQueued.get())
             {
                 refreshPending = false;
