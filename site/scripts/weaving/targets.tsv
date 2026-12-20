@@ -45,6 +45,7 @@ early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.validation.BslJavaValidator	torm
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.validation.BslNotifyingResourceValidator	tormozit.early.Activator$IncrementalEditorValidationWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.validation.BslSuppressionProvider	tormozit.early.Activator$EarlyWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.validation.BslSuppressionProvider	tormozit.early.Activator$SuppressionRangesWeaving
+early	com.e1c.g5.v8.dt.check	com.e1c.g5.v8.dt.internal.check.CheckResultAcceptor	tormozit.early.Activator$SuppressionRangesWeaving
 early	com._1c.g5.v8.dt.bsl.bm.ui	com._1c.g5.v8.dt.bsl.bm.ui.refactoring.BslTextSearchSupplier	tormozit.early.Activator$TextSearchInvocationWeaving
 early	com._1c.g5.v8.dt.bsl.bm.ui	com._1c.g5.v8.dt.bsl.bm.ui.refactoring.BslBmReferenceFinder$MethodLocalElementReferenceFinder	tormozit.early.Activator$LocalReferenceFinderWeaving
 early	com._1c.g5.v8.dt.bsl.comment	com._1c.g5.v8.dt.bsl.documentation.comment.BslDocumentationComment	tormozit.early.Activator$FormDataWeaving

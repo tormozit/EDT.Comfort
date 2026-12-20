@@ -3344,16 +3344,40 @@ public class Activator extends AbstractUIPlugin
     private static final class SuppressionRanges
     {
         private static final String CALLBACK = "tormozit.bslSuppression.ranges"; //$NON-NLS-1$
+        private static final String ISSUE_NODE_CALLBACK = "tormozit.bslSuppression.issueNode"; //$NON-NLS-1$
 
         static void start()
         {
             System.getProperties().put(CALLBACK, (BiFunction<Object, Object, Object>)SuppressionRanges::apply);
+            System.getProperties().put(ISSUE_NODE_CALLBACK,
+                (BiFunction<Object, Object, Object>)SuppressionRanges::issueNode);
         }
 
         static void stop()
         {
             // Уже преобразованный класс продолжает обращаться к функции после остановки бандла.
             System.getProperties().put(CALLBACK, (BiFunction<Object, Object, Object>)(module, ranges) -> ranges);
+            System.getProperties().put(ISSUE_NODE_CALLBACK, (BiFunction<Object, Object, Object>)(node, issue) -> node);
+        }
+
+        private static Object issueNode(Object node, Object issue)
+        {
+            if (!(issue instanceof com.e1c.g5.v8.dt.check.BslDirectLocationIssue directIssue)
+                || !(node instanceof INode target)
+                || !(target.getSemanticElement() instanceof com._1c.g5.v8.dt.bsl.model.Module module))
+                return node;
+
+            var location = directIssue.getDirectLocation();
+            EObject causer = location.getCauser();
+            INode local = causer != null && causer != module
+                && org.eclipse.emf.ecore.util.EcoreUtil.getRootContainer(causer) == module
+                    ? NodeModelUtils.getNode(causer) : null;
+            var resource = module.eResource();
+            Global.tempLog("bsl-region-suppression", "module=" + (resource == null ? null : resource.getURI()) //$NON-NLS-1$ //$NON-NLS-2$
+                + " offset=" + location.getOffset() + " causer=" //$NON-NLS-1$ //$NON-NLS-2$
+                + (causer == null ? "null" : causer.eClass().getName()) //$NON-NLS-1$
+                + " nodeLines=" + (local == null ? "none" : local.getStartLine() + ".." + local.getEndLine())); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            return local == null ? node : local;
         }
 
         private static Object apply(Object module, Object ranges)

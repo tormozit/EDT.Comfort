@@ -159,6 +159,7 @@ import com._1c.g5.v8.dt.compare.ui.editor.LightweightComparisonProcessHandle;
 import com._1c.g5.v8.dt.compare.ui.partialmodel.INamedViewerFilter;
 import com._1c.g5.v8.bm.core.IBmTransaction;
 import com._1c.g5.v8.bm.integration.AbstractBmTask;
+import com._1c.g5.v8.dt.compare.core.ComparisonFilterBySubsystems;
 import com._1c.g5.v8.dt.compare.core.ComparisonUtils;
 import com._1c.g5.v8.dt.compare.core.IComparisonManager;
 import com._1c.g5.v8.dt.compare.datasource.FileSystemComparisonDataSourceDescriptor;
@@ -182,6 +183,7 @@ import com._1c.g5.v8.dt.compare.ui.editor.ComparisonTreeControl;
 import com._1c.g5.v8.dt.compare.ui.util.MergeUiUtils;
 import com._1c.g5.v8.dt.core.filesystem.IQualifiedNameFilePathConverter;
 import com._1c.g5.v8.dt.core.platform.IDtProject;
+import com._1c.g5.v8.dt.md.ui.subsystems.FilterBySubsystemsSettings;
 import com._1c.g5.v8.dt.export.IExportOperation;
 import com._1c.g5.v8.dt.export.IExportOperationFactory;
 import com._1c.g5.v8.dt.export.IExportStrategy;
@@ -1987,6 +1989,11 @@ public class CompareConfigMenuHook implements IStartup
         }
     }
 
+    static boolean isRefreshComparison(ComparisonProcessHandle handle)
+    {
+        return MergeImportNotifications.isRefreshComparison(handle);
+    }
+
     // ---- IStartup ----
 
     @Override
@@ -2662,6 +2669,18 @@ public class CompareConfigMenuHook implements IStartup
                 installed.beforeTreeReconnect.remove(batch);
         }
 
+        static synchronized boolean isRefreshComparison(ComparisonProcessHandle handle)
+        {
+            if (installed == null)
+                return false;
+            var pending = installed.beforeTreeReconnect;
+            synchronized (pending)
+            {
+                return pending.keySet().stream().flatMap(batch -> batch.getDescriptors().stream())
+                    .anyMatch(descriptor -> descriptor.getHandle().equals(handle));
+            }
+        }
+
         @Override
         public void statusChanged(CompareMergeProcessBatch batch, CompareMergeProcessBatchStatus status)
         {
@@ -2760,20 +2779,25 @@ public class CompareConfigMenuHook implements IStartup
                 try
                 {
                     IComparisonSession session = manager.getComparisonSession(entry.getKey());
+                    Global.tempLog(ComparisonRefresh.LOG, "verify import handle=" + entry.getKey().hashCode()
+                        + " status=" + (session == null ? null : session.getStatus()) + " refresh=" + (reconnect != null));
                     if (session == null || session.getStatus() != ComparisonProcessStatus.COMPARISON_PROCESS_FINISHED)
                         continue;
                     IMergeSettingsModel model = entry.getValue();
                     ImportResult result = inspectImport(session, model);
                     if (reconnect != null && !result.unapplied().isEmpty())
                     {
-                        // При обновлении ветки новые идентификаторы готовы только после пересчёта.
+                        // При обновлении новые идентификаторы готовы только после пересчёта.
                         // Передаём их штатному восстановителю, пока дерево отвязано от модели.
                         try
                         {
-                            Global.invokeVoid(session, "applyRestoredMergeSettings", result.unapplied(), model);
+                            boolean invoked = Global.invokeVoid(session, "applyRestoredMergeSettings", result.unapplied(), model);
+                            Global.tempLog(ComparisonRefresh.LOG, "retry import session=" + session.getId()
+                                + " nodes=" + result.unapplied() + " invoked=" + invoked);
                         }
                         catch (RuntimeException e)
                         {
+                            Global.tempLogException(ComparisonRefresh.LOG, "retry import session=" + session.getId(), e);
                         }
                         result = inspectImport(session, model);
                     }
@@ -2786,9 +2810,12 @@ public class CompareConfigMenuHook implements IStartup
                             try
                             {
                                 session.setMustBeMerged(nodeId, true, false);
+                                Global.tempLog(ComparisonRefresh.LOG, "retry mark session=" + session.getId() + " node=" + nodeId);
                             }
                             catch (RuntimeException e)
                             {
+                                Global.tempLogException(ComparisonRefresh.LOG, "retry mark session=" + session.getId()
+                                    + " node=" + nodeId, e);
                             }
                         }
                         result = inspectImport(session, model);
@@ -2798,6 +2825,7 @@ public class CompareConfigMenuHook implements IStartup
                 }
                 catch (RuntimeException e)
                 {
+                    Global.tempLogException(ComparisonRefresh.LOG, "verify import handle=" + entry.getKey().hashCode(), e);
                 }
             }
             if (count > 0 || reconnect != null)
@@ -2827,13 +2855,16 @@ public class CompareConfigMenuHook implements IStartup
 
         private record ImportResult(int unmatched, List<Long> unapplied, List<Long> uncheckedLeaves, Set<String> objects) {}
 
+        private record ArchivedRule(String path, String owner) {}
+
         private static ImportResult inspectImport(IComparisonSession session, IMergeSettingsModel model)
         {
-            Map<SerializableMergeSettings, String> pending = new LinkedHashMap<>();
-            collectImportedRules(Global.getField(model, "root"), pending, "", null);
+            Map<SerializableMergeSettings, ArchivedRule> pending = new LinkedHashMap<>();
+            collectImportedRules(Global.getField(model, "root"), pending, "", "", null);
             int total = pending.size();
             List<Long> unapplied = new ArrayList<>();
             List<Long> uncheckedLeaves = new ArrayList<>();
+            List<String> details = new ArrayList<>();
             Set<String> objects = new LinkedHashSet<>();
             Boolean compared = session.runComparisonTreeReadonlyTask(new AbstractBmTask<Boolean>("Проверка пометок объединения")
             {
@@ -2841,27 +2872,36 @@ public class CompareConfigMenuHook implements IStartup
                 public Boolean execute(IBmTransaction transaction, IProgressMonitor monitor)
                 {
                     if (!pending.isEmpty())
-                        inspectRules(session.getRootNode(), session, model, pending, unapplied, uncheckedLeaves, objects, null);
+                        inspectRules(session.getRootNode(), session, model, pending, unapplied, uncheckedLeaves,
+                            objects, details, null);
                     return Boolean.TRUE;
                 }
             });
             if (!Boolean.TRUE.equals(compared))
                 throw new IllegalStateException("Unable to read comparison tree for import notification");
-            pending.values().stream().filter(java.util.Objects::nonNull).forEach(objects::add);
+            pending.forEach((settings, rule) ->
+            {
+                if (rule.owner() != null)
+                    objects.add(rule.owner());
+                details.add("unmatched path=" + rule.path() + " expected=" + settings.getMergeRule());
+            });
+            Global.tempLog(ComparisonRefresh.LOG, "import result session=" + session.getId() + " total=" + total
+                + " unmatched=" + pending.size() + " unapplied=" + unapplied.size() + " details=" + details);
             return new ImportResult(pending.size(), unapplied, uncheckedLeaves, objects);
         }
 
-        private static void collectImportedRules(Object archiveNode, Map<SerializableMergeSettings, String> pending,
-            String archiveKey, String objectName)
+        private static void collectImportedRules(Object archiveNode, Map<SerializableMergeSettings, ArchivedRule> pending,
+            String archiveKey, String archivePath, String objectName)
         {
             if (archiveNode == null || !(Global.invoke(archiveNode, "getChildren") instanceof Set<?> children))
                 throw new IllegalStateException("EDT merge settings tree is unavailable");
             if (Global.invoke(archiveNode, "getMergeSettingsContainer") instanceof SerializableMergeSettings settings
                 && settings.hasMergeRule())
-                pending.put(settings, objectName);
+                pending.put(settings, new ArchivedRule(archivePath, objectName));
             for (Object child : children)
                 if (child instanceof Map.Entry<?, ?> entry && entry.getKey() instanceof String key)
-                    collectImportedRules(entry.getValue(), pending, key, archivedObjectName(archiveKey, key, objectName));
+                    collectImportedRules(entry.getValue(), pending, key, archivePath + '/' + key,
+                        archivedObjectName(archiveKey, key, objectName));
         }
 
         private static String archivedObjectName(String parentKey, String key, String owner)
@@ -2883,8 +2923,8 @@ public class CompareConfigMenuHook implements IStartup
         }
 
         private static void inspectRules(ComparisonNode node, IComparisonSession session, IMergeSettingsModel model,
-            Map<SerializableMergeSettings, String> pending, List<Long> unapplied, List<Long> uncheckedLeaves,
-            Set<String> objects, String owner)
+            Map<SerializableMergeSettings, ArchivedRule> pending, List<Long> unapplied, List<Long> uncheckedLeaves,
+            Set<String> objects, List<String> details, String owner)
         {
             if (node == null || pending.isEmpty() || !model.hasSettingsUnderTree(node, session))
                 return;
@@ -2905,9 +2945,9 @@ public class CompareConfigMenuHook implements IStartup
                 }
             }
             SerializableMergeSettings saved = model.getMergeSettingContainer(node, session);
-            if (pending.containsKey(saved))
+            ArchivedRule archived = pending.remove(saved);
+            if (archived != null)
             {
-                String archivedName = pending.remove(saved);
                 MergeSettings actual = node.getMergeSettings();
                 MergeRule expected = saved.getMergeRule();
                 if (actual == null || actual.getMergeRule() != expected
@@ -2918,13 +2958,17 @@ public class CompareConfigMenuHook implements IStartup
                     boolean canBeMerged = actual != null && actual.isCanBeMerged();
                     if (leaf && canBeMerged && actual.getMergeRule() == expected && expected != MergeRule.DO_NOT_MERGE)
                         uncheckedLeaves.add(node.bmGetId());
-                    String name = owner != null ? owner : archivedName;
+                    details.add("unapplied path=" + archived.path() + " node=" + node.bmGetId()
+                        + " expected=" + expected + " actual=" + (actual == null ? null : actual.getMergeRule())
+                        + " marked=" + (actual != null && actual.isMustBeMerged()) + " leaf=" + leaf
+                        + " canBeMerged=" + canBeMerged);
+                    String name = owner != null ? owner : archived.owner();
                     if (name != null)
                         objects.add(name);
                 }
             }
             for (ComparisonNode child : node.getChildren())
-                inspectRules(child, session, model, pending, unapplied, uncheckedLeaves, objects, owner);
+                inspectRules(child, session, model, pending, unapplied, uncheckedLeaves, objects, details, owner);
         }
     }
 
@@ -2945,6 +2989,8 @@ public class CompareConfigMenuHook implements IStartup
         private final IComparisonManager manager;
         private final Action refresh;
         private final ActionContributionItem refreshContribution;
+        private boolean subsystemFilterOpen;
+        private Runnable publishAfterSubsystemFilter;
         private final Map<ChangedFile, Long> changes = new LinkedHashMap<>();
         private long revision;
         private boolean updating;
@@ -3514,6 +3560,27 @@ public class CompareConfigMenuHook implements IStartup
                 .filter(IComparisonSession.class::isInstance).map(IComparisonSession.class::cast).toList();
         }
 
+        private void runSubsystemFilter(Runnable action)
+        {
+            subsystemFilterOpen = true;
+            try
+            {
+                Global.tempLog(LOG, "subsystem filter opened editor=" + System.identityHashCode(editor)
+                    + " updating=" + updating + " sessions=" + sessions().stream().map(IComparisonSession::getId).toList());
+                action.run();
+            }
+            finally
+            {
+                subsystemFilterOpen = false;
+                Runnable pending = publishAfterSubsystemFilter;
+                publishAfterSubsystemFilter = null;
+                Global.tempLog(LOG, "subsystem filter closed editor=" + System.identityHashCode(editor)
+                    + " publishPending=" + (pending != null));
+                if (pending != null)
+                    pending.run();
+            }
+        }
+
         private void start()
         {
             if (disposed || changes.isEmpty() || updating)
@@ -3538,6 +3605,9 @@ public class CompareConfigMenuHook implements IStartup
             long requestedRevision = revision;
             List<ChangedFile> requestedFiles = List.copyOf(changes.keySet());
             boolean inPlace = sessions.stream().anyMatch(ComparisonRefresh::hasOverlaySource);
+            Global.tempLog(LOG, "refresh start editor=" + System.identityHashCode(editor) + " inPlace=" + inPlace
+                + " sessions=" + sessions.stream().map(IComparisonSession::getId).toList()
+                + " objects=" + requestedFiles.stream().map(ChangedFile::displayName).toList());
             if (inPlace && manager.hasActiveComparison())
             {
                 fail("Дождитесь завершения текущего пересчёта и нажмите «Обновить».", null);
@@ -3793,6 +3863,42 @@ public class CompareConfigMenuHook implements IStartup
 
         private record OverlayTreeState(Object input, TreePosition position, List<?> artifacts) {}
 
+        private static ComparisonFilterBySubsystems subsystemTreeFilter(Object filter)
+        {
+            if (Global.invoke(filter, "convertToComparisonTreeFilter") instanceof ComparisonFilterBySubsystems core)
+                return core;
+            throw new IllegalStateException("EDT subsystem filter is unavailable");
+        }
+
+        private static void rebuildSubsystemFilter(Object filter, ComparisonFilterBySubsystems core,
+            List<IComparisonSession> sessions)
+        {
+            // Та же последовательность, что при подтверждении отбора в EDT.
+            FilterBySubsystemsSettings settings =
+                (FilterBySubsystemsSettings) Global.getField(filter, "filterBySubsystemSettings");
+            Global.tempLog(LOG, "subsystem filter includeSubordinate=" + settings.isIncludeObjectsFromSubordinateSubsystems()
+                + " includeParent=" + settings.isIncludeObjectsFromParentSubsystems());
+            core.clearEObjectTries();
+            for (IComparisonSession session : sessions)
+            {
+                for (ComparisonSide side : List.of(ComparisonSide.MAIN, ComparisonSide.OTHER))
+                {
+                    IComparisonDataSource source = session.getDataSource(side);
+                    IDtProject project = source.getDtProject();
+                    Global.tempLog(LOG, "rebuild subsystem filter session=" + session.getId() + " side=" + side
+                        + " project=" + (project == null ? null : project.getName())
+                        + " wholeProject=" + settings.isProjectChecked(project)
+                        + " includeOutside=" + settings.isIncludeNotIncludedInSubsystems(project)
+                        + " selected=" + settings.getCheckedSubsystemIds(project));
+                    if (!Global.invokeVoid(filter, "createEObjectTries", session, side))
+                        throw new IllegalStateException("Unable to rebuild EDT subsystem filter for " + side);
+                    Object tries = Global.getField(core, "includedInSelectedSubsystemsTrieMap");
+                    Global.tempLog(LOG, "subsystem filter rebuilt session=" + session.getId() + " side=" + side
+                        + " indexed=" + (tries instanceof Map<?, ?> map && map.containsKey(source)));
+                }
+            }
+        }
+
         private void finishOverlayUpdate(List<CompareMergeProcessDescriptor> descriptors, long requestedRevision)
         {
             if (disposed)
@@ -3805,6 +3911,12 @@ public class CompareConfigMenuHook implements IStartup
                     if (status != ComparisonProcessStatus.COMPARISON_PROCESS_FINISHED)
                         throw new IllegalStateException("Comparison did not finish: " + status);
                 }
+                Object filter = Global.getField(editor, "filterBySubsystems");
+                ComparisonFilterBySubsystems core = subsystemTreeFilter(filter);
+                boolean active = !core.isFilterEmpty();
+                Global.tempLog(LOG, "overlay refresh subsystem filter active=" + active);
+                if (active)
+                    rebuildSubsystemFilter(filter, core, sessions());
                 restoreOverlayTree();
                 CompareConfigUndoSupport undo = CompareConfigUndoSupport.get(viewer);
                 if (undo != null)
@@ -3858,9 +3970,7 @@ public class CompareConfigMenuHook implements IStartup
                     if (status == CompareMergeProcessBatchStatus.COMPARISON_FINISHED)
                     {
                         manager.removeStatusListener(this);
-                        if (!inPlace && !display.isDisposed())
-                            display.asyncExec(finished);
-                        else if (!inPlace)
+                        if (!inPlace && display.isDisposed())
                             stopLater(descriptors.stream().map(CompareMergeProcessDescriptor::getHandle).toList());
                     }
                 }
@@ -3868,16 +3978,14 @@ public class CompareConfigMenuHook implements IStartup
             manager.addStatusListener(listener);
             try
             {
-                if (inPlace)
-                    MergeImportNotifications.finishImportBeforeReconnect(batch, finished);
+                MergeImportNotifications.finishImportBeforeReconnect(batch, finished);
                 manager.startComparison(batch);
             }
             catch (RuntimeException e)
             {
                 manager.removeStatusListener(listener);
-                if (inPlace)
-                    MergeImportNotifications.cancelReconnect(batch);
-                else
+                MergeImportNotifications.cancelReconnect(batch);
+                if (!inPlace)
                     stopLater(descriptors.stream().map(CompareMergeProcessDescriptor::getHandle).toList());
                 fail("Не удалось запустить сравнение.", e);
             }
@@ -3892,12 +4000,23 @@ public class CompareConfigMenuHook implements IStartup
                 stopLater(handles);
                 return;
             }
+            Global.tempLog(LOG, "publish editor=" + System.identityHashCode(editor)
+                + " subsystemFilterOpen=" + subsystemFilterOpen);
+            // Диалог EDT хранит дескрипторы исходных сессий до закрытия, включая применение фильтра.
+            if (subsystemFilterOpen)
+            {
+                publishAfterSubsystemFilter = () -> publish(previous, descriptors, requestedRevision);
+                return;
+            }
             List<Object> artifacts = (List<Object>) artifacts();
             List<Object> replacement = new ArrayList<>();
             List<IComparisonSession> sessions = new ArrayList<>();
             TreePosition position = TreePosition.capture(tree);
             Object oldSearch = Global.getField(editor, "searchEngineMediator");
             Object newSearch = null;
+            Object subsystemFilter = Global.getField(editor, "filterBySubsystems");
+            ComparisonFilterBySubsystems subsystemCore = null;
+            boolean rebuildingSubsystemFilter = false;
             boolean swapped = false;
             try
             {
@@ -3923,13 +4042,30 @@ public class CompareConfigMenuHook implements IStartup
                         throw new IllegalStateException("Unable to initialize the new editor model");
                     replacement.add(artifact);
                 }
+                subsystemCore = subsystemTreeFilter(subsystemFilter);
+                FilterBySubsystemsSettings subsystemSettings =
+                    (FilterBySubsystemsSettings) Global.getField(editor, "filterBySubsystemSettings");
+                for (IComparisonSession session : sessions)
+                {
+                    for (ComparisonSide side : List.of(ComparisonSide.MAIN, ComparisonSide.OTHER))
+                    {
+                        IDtProject project = session.getDataSource(side).getDtProject();
+                        // addProject выставляет пометку проекта и включает объекты вне подсистем.
+                        // Для уже зарегистрированных проектов сохраняем настройки пользователя.
+                        boolean registered = subsystemSettings.getAllProjects().contains(project);
+                        Global.tempLog(LOG, "connect subsystem filter session=" + session.getId() + " side=" + side
+                            + " project=" + (project == null ? null : project.getName()) + " registered=" + registered);
+                        if (!registered)
+                            subsystemSettings.addProject(project);
+                    }
+                    session.addComparisonTreeFilter(subsystemCore);
+                }
                 if (oldSearch != null)
                 {
                     var constructor = oldSearch.getClass().getConstructor(List.class);
                     newSearch = constructor.newInstance(sessions);
                     if (Global.getField(oldSearch, "treeFilters") instanceof List<?> filters)
                         Global.invokeVoid(newSearch, "setTreeFilters", List.copyOf(filters));
-                    Global.invokeVoid(newSearch, "setTreeReadyForSearch", true);
                 }
                 viewer.setSelection(StructuredSelection.EMPTY);
                 tree.setRedraw(false);
@@ -3939,11 +4075,16 @@ public class CompareConfigMenuHook implements IStartup
                     Object artifact = replacement.get(i);
                     artifacts.set(i, artifact);
                     Global.invokeVoid(editor, "handleComparisonProcessInitializationFinished", artifact);
-                    Global.invokeVoid(editor, "addFilterBySubsystemsToComparisonSession", artifact);
                 }
                 if (newSearch != null && (!Global.setFieldForce(editor, "searchEngineMediator", newSearch)
                     || !Global.invokeVoid(view, "setComparisonTreeSearchEngineMediator", newSearch)))
                     throw new IllegalStateException("Unable to connect search to the new comparison model");
+                rebuildingSubsystemFilter = !subsystemCore.isFilterEmpty();
+                Global.tempLog(LOG, "full refresh subsystem filter active=" + rebuildingSubsystemFilter);
+                if (rebuildingSubsystemFilter)
+                    rebuildSubsystemFilter(subsystemFilter, subsystemCore, sessions);
+                if (newSearch != null)
+                    Global.invokeVoid(newSearch, "setTreeReadyForSearch", true);
                 view.refresh();
                 position.restore(viewer);
                 CompareConfigMultiMarkSupport multiMark = CompareConfigMultiMarkSupport.get(tree);
@@ -3963,6 +4104,8 @@ public class CompareConfigMenuHook implements IStartup
                     }
                     try
                     {
+                        if (rebuildingSubsystemFilter)
+                            rebuildSubsystemFilter(subsystemFilter, subsystemCore, sessions());
                         view.refresh();
                         position.restore(viewer);
                     }
@@ -4023,6 +4166,10 @@ public class CompareConfigMenuHook implements IStartup
 
         private void fail(String message, Throwable error)
         {
+            if (error == null)
+                Global.tempLog(LOG, message);
+            else
+                Global.tempLogException(LOG, message, error);
             if (disposed)
                 return;
             if (suspendedTree != null)
@@ -5817,7 +5964,7 @@ public class CompareConfigMenuHook implements IStartup
                     viewer.setData(CORRECTION_DATA_KEY, correction);
                     if (viewer instanceof CheckboxTreeViewer ctv && treeControl != null
                             && isFilterAwareChecksEnabled(editor))
-                        correction.installCheckHooks(ctv, treeControl, editor);
+                        correction.installCheckHooks(ctv, editor);
                     viewer.setData(FILTER_FLAG, Boolean.TRUE);
                 }
                 catch (Exception e)
@@ -5834,10 +5981,10 @@ public class CompareConfigMenuHook implements IStartup
         private static final String FILTER_AWARE_CHECKBOX_LABEL =
             "Каскадный пересчет пометок с учетом фильтра (экспериментально)"; //$NON-NLS-1$
         private static final String FILTER_AWARE_CHECKBOX_TOOLTIP =
-            "При активном отборе по подсистемам или combo «Показывать…» "
-                + "пометки и серые предки — только по видимым узлам; "
-                + "«Отметить все»/клик по папке не трогают скрытые.\n"
-                + "Выключено — штатное поведение EDT."; //$NON-NLS-1$
+            "При включении каскадная установка и снятие пометок учитывают отбор по подсистемам "
+                + "и фильтр «Показывать…». При выключении следующие действия выполняются по правилам EDT. "
+                + "Выставленные пометки сохраняются."; //$NON-NLS-1$
+        private static final String CHECK_CASCADE_LOG = "compare-check-cascade"; //$NON-NLS-1$
 
         /**
          * Временно: состояние флажка «Каскадный пересчёт…» — только на время жизни
@@ -5903,7 +6050,8 @@ public class CompareConfigMenuHook implements IStartup
 
             Button check = new Button(host, SWT.CHECK);
             check.setText(FILTER_AWARE_CHECKBOX_LABEL);
-            check.setToolTipText(FILTER_AWARE_CHECKBOX_TOOLTIP + Global.pluginSignForTooltip());
+            check.setToolTipText(TooltipText.wrap(check,
+                FILTER_AWARE_CHECKBOX_TOOLTIP + Global.pluginSignForTooltip()));
             check.setSelection(isFilterAwareChecksEnabled(editor));
             check.moveBelow(combo);
             host.addDisposeListener(e -> FILTER_AWARE_CHECKS_STATE.remove(editor));
@@ -5996,31 +6144,18 @@ public class CompareConfigMenuHook implements IStartup
         private static void applyFilterAwareChecksToggle(IEditorPart editor, boolean enabled)
         {
             AbstractTreeViewer viewer = resolveTreeViewer(editor);
-            if (!(viewer instanceof CheckboxTreeViewer ctv))
+            if (!(viewer instanceof CheckboxTreeViewer ctv)
+                    || !(ctv.getData(CORRECTION_DATA_KEY) instanceof CorrectionViewerFilter correction))
+            {
+                Global.tempLog(CHECK_CASCADE_LOG, "toggle enabled=" + enabled + " hook unavailable");
                 return;
-            Object view = Global.getField(editor, "comparisonView"); //$NON-NLS-1$
-            Object treeControl = view instanceof DtComparisonView
-                    ? ((DtComparisonView) view).getTreeControl()
-                    : null;
-            Object corrObj = viewer.getData(CORRECTION_DATA_KEY);
+            }
+            // После установки провайдера флажок выбирает только обработчик следующих действий.
             if (enabled)
-            {
-                if (corrObj instanceof CorrectionViewerFilter correction && treeControl != null)
-                {
-                    if (Boolean.TRUE.equals(ctv.getData("tormozit.subsystemFilterCheckHook"))) //$NON-NLS-1$
-                    {
-                        correction.syncCheckHooksAfterPrefOn(ctv);
-                    }
-                    else
-                    {
-                        correction.installCheckHooks(ctv, treeControl, editor);
-                    }
-                }
-            }
-            else if (corrObj instanceof CorrectionViewerFilter correction)
-            {
-                correction.deactivateCheckHooks(ctv);
-            }
+                correction.installCheckHooks(ctv, editor);
+            Global.tempLog(CHECK_CASCADE_LOG, "toggle editor=" + System.identityHashCode(editor)
+                + " enabled=" + enabled + " filteredDisplay=" + correction.ourCheckStateProviderActive
+                + " cachedAggregates=" + correction.aggregateCheckedUi.size());
         }
 
         private static AbstractTreeViewer resolveTreeViewer(IEditorPart editor)
@@ -6124,7 +6259,7 @@ public class CompareConfigMenuHook implements IStartup
              * Корень / «Общие» / папки + кнопки «Отметить все»/снять.
              * Без отборов — прозрачный проброс в EDT.
              */
-            void installCheckHooks(CheckboxTreeViewer ctv, Object treeControl, IEditorPart editor)
+            void installCheckHooks(CheckboxTreeViewer ctv, IEditorPart editor)
             {
                 if (Boolean.TRUE.equals(ctv.getData(CHECK_HOOK_FLAG)))
                     return;
@@ -6155,29 +6290,6 @@ public class CompareConfigMenuHook implements IStartup
                 ctv.setData(CHECK_HOOK_FLAG, Boolean.TRUE);
                 installRootRepaintOnTreeExpand(ctv);
                 scheduleStartupAggregateRepaint(ctv, 0);
-            }
-
-            /** Флажок снят: вернуть штатный CheckStateProvider, сбросить кэш агрегатов. */
-            void deactivateCheckHooks(CheckboxTreeViewer ctv)
-            {
-                if (ctv == null || ctv.getControl() == null || ctv.getControl().isDisposed())
-                    return;
-                ourCheckStateProviderActive = false;
-                if (edtCheckStateProvider != null)
-                    ctv.setCheckStateProvider(edtCheckStateProvider);
-                clearAggregateUiCache();
-            }
-
-            /**
-             * Флажок снова включён на уже установленном хуке.
-             * Без startupSettle/startupRepaint(+2.6с): дерево уже построено, а отложенный
-             * wipe кэша красил родителей в full при kids=1 (Clip_854591).
-             */
-            void syncCheckHooksAfterPrefOn(CheckboxTreeViewer ctv)
-            {
-                syncCheckHooksToFilterState(ctv);
-                clearAggregateUiCache();
-                paintVisibleAggregateTreeItems(ctv);
             }
 
             private static final String ROOT_EXPAND_HOOK_FLAG = "tormozit.compareRootExpandRepaint"; //$NON-NLS-1$
@@ -6225,14 +6337,14 @@ public class CompareConfigMenuHook implements IStartup
             {
                 if (ctv == null || ctv.getControl() == null || ctv.getControl().isDisposed())
                     return;
-                if (!shouldRestrictChecksToVisible() || isStartupSettleActive())
+                if (!hasActiveCheckFilter() || isStartupSettleActive())
                     return;
                 // Задержка: после Expand дети/provider ещё не готовы (Clip_854585).
                 ctv.getControl().getDisplay().timerExec(80, () ->
                 {
                     if (ctv.getControl() == null || ctv.getControl().isDisposed())
                         return;
-                    if (!shouldRestrictChecksToVisible())
+                    if (!hasActiveCheckFilter())
                         return;
                     if (from != null)
                     {
@@ -6294,7 +6406,7 @@ public class CompareConfigMenuHook implements IStartup
                 {
                     if (ctv.getControl() == null || ctv.getControl().isDisposed())
                         return;
-                    if (!shouldRestrictChecksToVisible())
+                    if (!hasActiveCheckFilter())
                     {
                         return;
                     }
@@ -6635,6 +6747,14 @@ public class CompareConfigMenuHook implements IStartup
                 @Override
                 public void run()
                 {
+                    if (!dropAction && ctv.getTree().getData(ComparisonRefresh.KEY) instanceof ComparisonRefresh refresh)
+                        refresh.runSubsystemFilter(this::runFilter);
+                    else
+                        runFilter();
+                }
+
+                private void runFilter()
+                {
                     Object saved = firstSelectedElement(ctv);
                     original.run();
                     if (dropAction)
@@ -6895,12 +7015,12 @@ public class CompareConfigMenuHook implements IStartup
                         // Нет детей в модели: checkable + видим → своя галка;
                         // иначе null (не участвует в родителе).
                         AggregateCheck noKids = aggregateWhenNoConsideredChildren(ctv, node,
-                                shouldRestrictChecksToVisible());
+                                hasActiveCheckFilter());
                         if (ctx != null)
                             ctx.putAggregate(node, noKids);
                         return noKids;
                     }
-                    boolean restrictVisible = shouldRestrictChecksToVisible();
+                    boolean restrictVisible = hasActiveCheckFilter();
                     boolean anyChecked = false;
                     boolean anyUnchecked = false;
                     boolean anyGrayed = false;
@@ -7034,13 +7154,13 @@ public class CompareConfigMenuHook implements IStartup
             {
                 if (ctv == null || ctv.getControl() == null || ctv.getControl().isDisposed())
                     return;
-                if (!shouldRestrictChecksToVisible())
+                if (!hasActiveCheckFilter())
                 {
                     if (ourCheckStateProviderActive)
                     {
-                        ctv.setCheckStateProvider(edtCheckStateProvider);
                         ourCheckStateProviderActive = false;
                         clearAggregateUiCache();
+                        ctv.setCheckStateProvider(edtCheckStateProvider);
                     }
                     return;
                 }
@@ -7062,8 +7182,8 @@ public class CompareConfigMenuHook implements IStartup
                 }
                 edtCheckStateProvider =
                         existingObj instanceof ICheckStateProvider p ? p : null;
-                ctv.setCheckStateProvider(new FilterAwareCheckStateProvider(edtCheckStateProvider));
                 ourCheckStateProviderActive = true;
+                ctv.setCheckStateProvider(new FilterAwareCheckStateProvider(edtCheckStateProvider));
             }
 
             /** checked/grayed агрегатов при активном отборе — без обхода в paint. */
@@ -7302,7 +7422,7 @@ public class CompareConfigMenuHook implements IStartup
                 public boolean isChecked(Object element)
                 {
                     // Без скрывающих отборов этот provider не должен быть установлен.
-                    if (!shouldRestrictChecksToVisible())
+                    if (!hasActiveCheckFilter())
                         return delegate != null ? delegate.isChecked(element)
                                 : element instanceof IPartialModelNode n && n.isChecked();
                     if (element instanceof IPartialModelNode node
@@ -7319,7 +7439,7 @@ public class CompareConfigMenuHook implements IStartup
                 @Override
                 public boolean isGrayed(Object element)
                 {
-                    if (!shouldRestrictChecksToVisible())
+                    if (!hasActiveCheckFilter())
                         return delegate != null ? delegate.isGrayed(element)
                                 : element instanceof IPartialModelNode n && n.isGrayed();
                     if (element instanceof IPartialModelNode node
@@ -7364,8 +7484,9 @@ public class CompareConfigMenuHook implements IStartup
 
                 private void runGroup()
                 {
-                    if (!shouldRestrictChecksToVisible())
+                    if (!isFilterAwareChecksEnabled(editor) || !hasActiveCheckFilter())
                     {
+                        clearAggregateUiCache();
                         CompareConfigUndoSupport.record(ctv, original::run);
                         return;
                     }
@@ -7430,11 +7551,11 @@ public class CompareConfigMenuHook implements IStartup
                         return;
                     }
 
-                    // Без скрывающих отборов: EDT ставит mustBeMerged; серые предков
-                    // всё равно рисуем мы (видимы все → как EDT, единый путь).
-                    if (!shouldRestrictChecksToVisible())
+                    // Штатный обработчик обновляет дерево, поэтому сбрасываем кэш до его вызова.
+                    if (!isFilterAwareChecksEnabled(hookedEditor) || !hasActiveCheckFilter())
                     {
                         syncCheckHooksToFilterState(ctv);
+                        clearAggregateUiCache();
                         CompareConfigUndoSupport.record(ctv,
                                 el instanceof IPartialModelNode target ? target : null, () ->
                         {
@@ -7512,6 +7633,9 @@ public class CompareConfigMenuHook implements IStartup
                         if (session != null)
                             break;
                     }
+                    Global.tempLog(CHECK_CASCADE_LOG, "cascade editor=" + System.identityHashCode(hookedEditor)
+                        + " node=" + clicked.getNodeId() + " checked=" + want + " targets=" + targets.size()
+                        + " session=" + (session == null ? null : session.getId()));
                     if (session == null || targets.isEmpty())
                         return targets.size();
                     IComparisonSession sessionFinal = session;
@@ -7679,7 +7803,7 @@ public class CompareConfigMenuHook implements IStartup
             {
                 if (child == null || !child.isCheckable())
                     return false;
-                if (ctv == null || !shouldRestrictChecksToVisible())
+                if (ctv == null || !hasActiveCheckFilter())
                     return true;
                 return isVisibleForCheck(ctv, parent, child);
             }
@@ -8064,14 +8188,11 @@ public class CompareConfigMenuHook implements IStartup
             }
 
             /**
-             * Каскад пометок только по видимым: активен отбор по подсистемам
-             * и/или штатный фильтр combo (не {@link INamedViewerFilter#NONE}).
+             * Активный отбор определяет отображение агрегатов независимо от режима каскада.
              */
-            private boolean shouldRestrictChecksToVisible()
+            private boolean hasActiveCheckFilter()
             {
-                if (!isFilterAwareChecksEnabled(hookedEditor))
-                    return false;
-                return !isFilterEmpty() || isNamedComparisonFilterActive();
+                return hookedEditor != null && (!isFilterEmpty() || isNamedComparisonFilterActive());
             }
 
             private boolean isNamedComparisonFilterActive()
@@ -8290,7 +8411,7 @@ public class CompareConfigMenuHook implements IStartup
                 // При активном отборе isHaveChildrenExcludedFromMerge=true из‑за
                 // скрытых (мы их сняли) — UI должен быть full/empty по видимым,
                 // серость считает только наш агрегат.
-                boolean excl = !shouldRestrictChecksToVisible()
+                boolean excl = !hasActiveCheckFilter()
                         && ms.isHaveChildrenExcludedFromMerge();
                 node.setChecked(must);
                 Global.invoke(node, "setGrayed", Boolean.valueOf(excl)); //$NON-NLS-1$

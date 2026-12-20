@@ -15,7 +15,7 @@ public class SmartOutlineLabelProvider extends LabelProvider implements IStyledL
     private final Object imageSource;
     private final Function<Object, String> matchTextFn;
     private final Predicate<Object> skipHighlight;
-    private Function<Object, String> textOverride;
+    private Function<Object, StyledString> textOverride;
     private SmartMatcher highlightMatcher = new SmartMatcher(""); //$NON-NLS-1$
     public SmartOutlineLabelProvider(IStyledLabelProvider baseStyled) {
 
@@ -65,14 +65,14 @@ public class SmartOutlineLabelProvider extends LabelProvider implements IStyledL
     public StyledString getStyledText(Object element) {
 
         StyledString styledString = obtainBaseStyledText(element);
-        String replacement = textOverride != null ? textOverride.apply(element) : null;
+        StyledString replacement = textOverride != null ? textOverride.apply(element) : null;
         if (replacement != null)
-            styledString = new StyledString(replacement);
+            styledString = replacement;
         applyHighlightIfNeeded(element, styledString);
         return styledString;
     }
 
-    public void setTextOverride(Function<Object, String> textOverride)
+    public void setTextOverride(Function<Object, StyledString> textOverride)
     {
         this.textOverride = textOverride;
     }

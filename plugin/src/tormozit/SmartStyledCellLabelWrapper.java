@@ -5,6 +5,7 @@ import org.eclipse.jface.viewers.IBaseLabelProvider;
 import org.eclipse.jface.viewers.ILabelProvider;
 import org.eclipse.jface.viewers.ILabelProviderListener;
 import org.eclipse.jface.viewers.StyledCellLabelProvider;
+import org.eclipse.jface.viewers.StyledString;
 import org.eclipse.jface.viewers.ViewerColumn;
 import org.eclipse.jface.viewers.ViewerCell;
 import org.eclipse.swt.graphics.Image;
@@ -18,7 +19,7 @@ public final class SmartStyledCellLabelWrapper extends StyledCellLabelProvider
         implements SmartLabelHighlight, ILabelProvider
 {
     private final StyledCellLabelProvider base;
-    private java.util.function.Function<Object, String> textOverride;
+    private java.util.function.Function<Object, StyledString> textOverride;
     private SmartMatcher highlightMatcher = new SmartMatcher(""); //$NON-NLS-1$
     private SmartOutlineFilter bslFlatFilter;
     private IBaseLabelProvider bslFlatLabelSource;
@@ -62,11 +63,11 @@ public final class SmartStyledCellLabelWrapper extends StyledCellLabelProvider
             String flat = resolveSubscriptionLabelOverride(cell.getElement());
             if (flat != null)
                 text = flat;
-            String replacement = textOverride != null ? textOverride.apply(cell.getElement()) : null;
+            StyledString replacement = textOverride != null ? textOverride.apply(cell.getElement()) : null;
             if (replacement != null)
             {
-                text = replacement;
-                cell.setStyleRanges(null);
+                text = replacement.getString();
+                cell.setStyleRanges(replacement.getStyleRanges());
             }
             if (text != null)
                 cell.setText(text);
@@ -82,7 +83,7 @@ public final class SmartStyledCellLabelWrapper extends StyledCellLabelProvider
         SmartMatchHighlight.appendMatchRanges(cell, highlightMatcher.getHighlightRanges(text));
     }
 
-    public void setTextOverride(java.util.function.Function<Object, String> textOverride)
+    public void setTextOverride(java.util.function.Function<Object, StyledString> textOverride)
     {
         this.textOverride = textOverride;
     }
@@ -99,9 +100,9 @@ public final class SmartStyledCellLabelWrapper extends StyledCellLabelProvider
             baseText = text instanceof String ? (String) text : ""; //$NON-NLS-1$
         }
         String flat = resolveSubscriptionLabelOverride(element);
-        String replacement = textOverride != null ? textOverride.apply(element) : null;
+        StyledString replacement = textOverride != null ? textOverride.apply(element) : null;
         if (replacement != null)
-            return replacement;
+            return replacement.getString();
         return flat != null ? flat : baseText;
     }
 

@@ -329,7 +329,7 @@ public final class MdReachability
     private static boolean comparisonsWatched;
 
     /**
-     * С началом любого сравнения конфигураций параллельно проверяет участвующие в нём проекты
+     * С началом сравнения конфигураций параллельно проверяет участвующие в нём проекты
      * рабочей области: недостижимые папки сравнение учитывает как существующие объекты. Сравнение
      * не задерживается; найденное показывается в панели «Поиск» с уведомлением.
      * <p>
@@ -372,6 +372,12 @@ public final class MdReachability
                         + System.identityHashCode(handle) + " status=" + status);
                     if (status != ComparisonProcessStatus.COMPARISON_PROCESS_INITIALIZATION_STARTED)
                         return;
+                    if (CompareConfigMenuHook.isRefreshComparison(handle))
+                    {
+                        Global.tempLog("broken-links-reachability", "skip: comparison refresh handle="
+                            + System.identityHashCode(handle));
+                        return;
+                    }
                     if (!ComfortSettings.isControlMdReferencesEnabled())
                     {
                         Global.tempLog("broken-links-reachability", "skip: setting disabled");

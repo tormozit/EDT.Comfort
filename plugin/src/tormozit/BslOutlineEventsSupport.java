@@ -66,9 +66,11 @@ import com._1c.g5.v8.dt.bsl.common.IModuleExtensionService;
 import com._1c.g5.v8.dt.bsl.common.IModuleExtensionServiceProvider;
 import com._1c.g5.v8.dt.bsl.contextdef.IBslModuleContextDefService;
 import com._1c.g5.v8.dt.bsl.core.IParentPreprocessor;
+import com._1c.g5.v8.dt.bsl.core.IRegionPreprocessor;
 import com._1c.g5.v8.dt.bsl.model.DeclareStatement;
 import com._1c.g5.v8.dt.bsl.model.Module;
 import com._1c.g5.v8.dt.bsl.model.ModuleType;
+import com._1c.g5.v8.dt.bsl.model.RegionPreprocessorType;
 import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
 import com._1c.g5.v8.dt.bsl.ui.event.BslModuleEventData;
 import com._1c.g5.v8.dt.bsl.ui.event.BslModuleRegionsInfoServiceProvider;
@@ -120,6 +122,7 @@ public final class BslOutlineEventsSupport
     private static final String SUBSCRIPTION_TREE_LABELS_PATCHED_KEY =
             "tormozit.bslOutlineSubscriptionTreeLabelsPatched"; //$NON-NLS-1$
     private static final String TYPE_NAMES_USER_DATA = "typeNames"; //$NON-NLS-1$
+    private static final String SKIP_CHECK_SUFFIX = " (skip-check)"; //$NON-NLS-1$
     private static volatile boolean outlinePageListenerInstalled;
     private BslOutlineEventsSupport() {}
     static boolean isEnabled()
@@ -218,10 +221,8 @@ public final class BslOutlineEventsSupport
         // Пункт «Создать обработчик события» нужен и при выключенной замене фильтров списка.
         installCreateHandlerMenuOverride(viewer, outlinePage);
         if (isEnabled())
-        {
             installEventHandlerActivation(viewer, outlinePage, null);
-            installOutlinePageSubscriptionTreeLabels(viewer, outlinePage);
-        }
+        installOutlinePageLabels(viewer, outlinePage);
         return true;
     }
 
@@ -320,10 +321,9 @@ public final class BslOutlineEventsSupport
         return data instanceof SubscriptionFlatLabels ? (SubscriptionFlatLabels) data : null;
     }
 
-    /** Подписи {@code ИмяМодуля.ИмяОбработчика} в дереве {@code ContentOutline}. */
-    static void installOutlinePageSubscriptionTreeLabels(TreeViewer viewer, Object outlinePage)
+    private static void installOutlinePageLabels(TreeViewer viewer, Object outlinePage)
     {
-        if (!isEnabled() || viewer == null || outlinePage == null || !isBslOutlinePage(outlinePage))
+        if (viewer == null || outlinePage == null || !isBslOutlinePage(outlinePage))
             return;
         Tree tree = viewer.getTree();
         if (tree == null || tree.isDisposed())
@@ -336,7 +336,11 @@ public final class BslOutlineEventsSupport
             if (!wrapOutlinePageSubscriptionTreeLabels(viewer, labelSource, tree))
                 return;
             tree.setData(SUBSCRIPTION_TREE_LABELS_PATCHED_KEY, Boolean.TRUE);
+            if (!isEnabled())
+                viewer.refresh();
         }
+        if (!isEnabled())
+            return;
         SubscriptionFlatLabels labels = createSubscriptionFlatLabels();
         expandEventSection(viewer);
         enrichSubscriptionFlatLabels(labels, viewer, outlinePage, null, labelSource);
@@ -374,7 +378,10 @@ public final class BslOutlineEventsSupport
             IStyledLabelProvider wrapped = new OutlinePageSubscriptionStyledLabelWrapper(inner, labelSource, tree);
             ILabelProvider imageSource = rawLp instanceof ILabelProvider ? (ILabelProvider) rawLp : null;
             SmartOutlineLabelProvider smartLp = new SmartOutlineLabelProvider(wrapped, imageSource);
-            return injectDelegatingStyledProvider(delegating, smartLp);
+            if (!injectDelegatingStyledProvider(delegating, smartLp))
+                return false;
+            SmartMatchHighlight.enableColorsOnSelection(delegating);
+            return true;
         }
         return false;
     }
@@ -405,12 +412,14 @@ public final class BslOutlineEventsSupport
         return false;
     }
 
-    /** Исходная директива вместо пустой штатной подписи родительского узла #Если. */
-    static Function<Object, String> preprocessorLabels(Object popup)
+    /** Подписи областей и родительских узлов #Если в быстрой схеме. */
+    static Function<Object, StyledString> outlineTextOverrides(Object popup)
     {
         BslXtextEditor editor = IrMethodListHandler.resolveBslEditor(popup);
         IDocument document = editor != null ? editor.getDocument() : null;
         return element -> {
+            if (element instanceof IRegionPreprocessor region && regionHasSkipCheck(region))
+                return new StyledString(region.getRegionName()).append(SKIP_CHECK_SUFFIX, StyledString.DECORATIONS_STYLER);
             if (document == null || !(element instanceof IParentPreprocessor preprocessor))
                 return null;
             try
@@ -420,7 +429,7 @@ public final class BslOutlineEventsSupport
                     return null;
                 IRegion line = document.getLineInformationOfOffset(info.getFullRange().getOffset());
                 String text = document.get(line.getOffset(), line.getLength()).strip();
-                return text.startsWith("#") ? text : null; //$NON-NLS-1$
+                return text.startsWith("#") ? new StyledString(text) : null; //$NON-NLS-1$
             }
             catch (CoreException | BadLocationException e)
             {
@@ -428,6 +437,77 @@ public final class BslOutlineEventsSupport
                 return null;
             }
         };
+    }
+
+    private static boolean regionHasSkipCheck(Object element)
+    {
+        if (!(element instanceof IRegionPreprocessor region)
+            || region.getPreprocessorType() != RegionPreprocessorType.REGION)
+            return false;
+        try
+        {
+            ISourceElementInfo info = region.getSourceElementInfo();
+            var snapshot = info == null ? null : info.getSnapshot();
+            var range = info == null ? null : info.getFullRange();
+            int offset = range == null ? -1 : range.getOffset();
+            boolean marked = snapshot != null && hasRegionSkipCheck(snapshot.getContents(), offset);
+            Global.tempLog("bsl-outline-skip-check", "region=" + region.getRegionName() + " offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " snapshot=" + (snapshot != null) + " marked=" + marked); //$NON-NLS-1$ //$NON-NLS-2$
+            return marked;
+        }
+        catch (CoreException e)
+        {
+            Global.logError(TAG, "region suppression label", e); //$NON-NLS-1$
+            return false;
+        }
+    }
+
+    /** Читает комментарий на строке открытия области и прилегающий к ней блок комментариев. */
+    private static boolean hasRegionSkipCheck(String source, int openingOffset)
+    {
+        if (openingOffset < 0 || openingOffset >= source.length() || source.charAt(openingOffset) != '#')
+            return false;
+        int end = openingOffset;
+        while (end < source.length() && !isLineBreak(source.charAt(end)))
+            end++;
+        String header = source.substring(openingOffset, end);
+        int comment = header.indexOf("//"); //$NON-NLS-1$
+        if (comment >= 0 && isSkipCheckComment(header.substring(comment)))
+            return true;
+
+        int start = openingOffset;
+        while (start > 0 && !isLineBreak(source.charAt(start - 1)))
+            start--;
+        while (start > 0)
+        {
+            end = start - 1;
+            if (source.charAt(end) == '\n' && end > 0 && source.charAt(end - 1) == '\r')
+                end--;
+            start = end;
+            while (start > 0 && !isLineBreak(source.charAt(start - 1)))
+                start--;
+            String line = source.substring(start, end).stripLeading();
+            if (!line.startsWith("//")) //$NON-NLS-1$
+                return false;
+            if (line.substring(2).stripLeading().startsWith("@skip-warning")) //$NON-NLS-1$
+                return false;
+            if (isSkipCheckComment(line))
+                return true;
+        }
+        return false;
+    }
+
+    private static boolean isLineBreak(char ch)
+    {
+        return ch == '\r' || ch == '\n';
+    }
+
+    private static boolean isSkipCheckComment(String comment)
+    {
+        if (!comment.substring(2).stripLeading().startsWith("@skip-check ")) //$NON-NLS-1$
+            return false;
+        var codes = BslCheckDefinitionHandler.suppressionCodes(comment);
+        return codes != null && codes.find();
     }
 
     /** {@code BslOutlineLabelProvider} из popup — для фильтра и иконок. */
@@ -3512,18 +3592,13 @@ public final class BslOutlineEventsSupport
         public StyledString getStyledText(Object element)
         {
             StyledString styled = delegate != null ? delegate.getStyledText(element) : null;
-            String text = styled != null ? styled.getString() : ""; //$NON-NLS-1$
+            if (styled != null && regionHasSkipCheck(element))
+                return new StyledString().append(styled).append(SKIP_CHECK_SUFFIX, StyledString.DECORATIONS_STYLER);
             SubscriptionFlatLabels labels = getOutlinePageSubscriptionFlatLabels(tree);
-            if (labels != null)
-            {
-                String treeLabel = resolveTreeSubscriptionHandlerLabel(element, labelSource, labels);
-                if (treeLabel != null)
-                    text = treeLabel;
-            }
-            if (text == null || text.isEmpty())
-            if (styled != null && text.equals(styled.getString()))
-                return styled;
-            return new StyledString(text != null ? text : ""); //$NON-NLS-1$
+            String treeLabel = labels == null ? null : resolveTreeSubscriptionHandlerLabel(element, labelSource, labels);
+            if (treeLabel != null)
+                return new StyledString(treeLabel);
+            return styled != null ? styled : new StyledString();
         }
 
         @Override

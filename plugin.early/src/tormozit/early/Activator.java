@@ -4568,20 +4568,30 @@ public final class Activator
     private static final class SuppressionRangesWeaving implements WeavingHook
     {
         static final String CALLBACK = "tormozit.bslSuppression.ranges"; //$NON-NLS-1$
+        private static final String ISSUE_NODE_CALLBACK = "tormozit.bslSuppression.issueNode"; //$NON-NLS-1$
         private static final String TARGET = "com._1c.g5.v8.dt.bsl.validation.BslSuppressionProvider"; //$NON-NLS-1$
+        private static final String ACCEPTOR = "com.e1c.g5.v8.dt.internal.check.CheckResultAcceptor"; //$NON-NLS-1$
         private static final String DESCRIPTOR = "(Lcom/_1c/g5/v8/dt/bsl/model/Module;)Ljava/util/Map;"; //$NON-NLS-1$
         private static final String FUNCTION = "java/util/function/BiFunction"; //$NON-NLS-1$
 
         static void install(BundleContext context)
         {
             System.getProperties().put(CALLBACK, (BiFunction<Object, Object, Object>) (module, ranges) -> ranges);
+            System.getProperties().put(ISSUE_NODE_CALLBACK, (BiFunction<Object, Object, Object>) (node, issue) -> node);
             context.registerService(WeavingHook.class, new SuppressionRangesWeaving(), null);
         }
 
         @Override
         public void weave(WovenClass woven)
         {
-            if (woven.getState() != WovenClass.TRANSFORMING || !TARGET.equals(woven.getClassName()))
+            if (woven.getState() != WovenClass.TRANSFORMING)
+                return;
+            if (ACCEPTOR.equals(woven.getClassName()))
+            {
+                weaveIssueNode(woven);
+                return;
+            }
+            if (!TARGET.equals(woven.getClassName()))
                 return;
             try
             {
@@ -4634,6 +4644,67 @@ public final class Activator
             {
                 WeavingFailures.failed(woven, getClass(), failure);
                 System.setProperty(CALLBACK + ".status", "weave failed: " + failure); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+        }
+
+        /**
+         * check 6.0.100.v202605050943–6.0.102.v202610211527: проверка подавления берёт первый
+         * узел из addIssue. У замечания с точной позицией подставляем узел причины замечания.
+         */
+        private static void weaveIssueNode(WovenClass woven)
+        {
+            String status = ISSUE_NODE_CALLBACK + ".status"; //$NON-NLS-1$
+            try
+            {
+                ClassReader reader = new ClassReader(woven.getBytes());
+                ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                int[] nodeCalls = { 0 };
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String descriptor,
+                        String signature, String[] exceptions)
+                    {
+                        MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        if (!"addIssue".equals(name) //$NON-NLS-1$
+                            || !"(Ljava/lang/Object;Lcom/e1c/g5/v8/dt/check/Issue;)V".equals(descriptor) //$NON-NLS-1$
+                            || (access & Opcodes.ACC_STATIC) != 0)
+                            return mv;
+                        return new MethodVisitor(Opcodes.ASM9, mv)
+                        {
+                            @Override
+                            public void visitMethodInsn(int opcode, String owner, String name, String descriptor,
+                                boolean isInterface)
+                            {
+                                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                                if (opcode != Opcodes.INVOKESTATIC
+                                    || !"org/eclipse/xtext/nodemodel/util/NodeModelUtils".equals(owner) //$NON-NLS-1$
+                                    || !"getNode".equals(name) //$NON-NLS-1$
+                                    || !"(Lorg/eclipse/emf/ecore/EObject;)Lorg/eclipse/xtext/nodemodel/ICompositeNode;" //$NON-NLS-1$
+                                        .equals(descriptor)
+                                    || ++nodeCalls[0] != 1)
+                                    return;
+                                EarlyWeaving.emitGetProperty(mv, ISSUE_NODE_CALLBACK, FUNCTION);
+                                mv.visitInsn(Opcodes.SWAP);
+                                mv.visitVarInsn(Opcodes.ALOAD, 2);
+                                mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, FUNCTION, "apply", //$NON-NLS-1$
+                                    "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", true); //$NON-NLS-1$
+                                mv.visitTypeInsn(Opcodes.CHECKCAST, "org/eclipse/xtext/nodemodel/ICompositeNode"); //$NON-NLS-1$
+                            }
+                        };
+                    }
+                }, 0);
+                boolean ok = nodeCalls[0] == 2;
+                if (ok)
+                    woven.setBytes(writer.toByteArray());
+                else
+                    WeavingFailures.unmatched(woven, SuppressionRangesWeaving.class);
+                System.setProperty(status, ok ? "woven" : "skipped: getNode calls=" + nodeCalls[0]); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                WeavingFailures.failed(woven, SuppressionRangesWeaving.class, failure);
+                System.setProperty(status, "weave failed: " + failure); //$NON-NLS-1$
             }
         }
     }
