@@ -473,16 +473,18 @@ public final class EditorTabIconDiagHook implements IStartup
     /** @param known уже прочитанный объект редактора или {@code null} — прочитать здесь */
     private static void applyTitleImage(IEditorPart editor, Image image, TabModel known)
     {
-        if (editor == null || !usableImage(image))
+        if (editor == null)
             return;
         TabModel tab = known != null ? known : TabModel.of(editor);
+        // Закрытие соседнего редактора может уничтожить общий Image декоратора EDT.
+        // Базовая иконка и критичность из модели позволяют собрать значок заново.
         image = currentProblemImage(tab, image);
         Image extension = extensionWinsImage(tab, image);
         if (extension != null)
             image = extension;
         CTabFolder folder = folderOf(editor);
         CTabItem item = itemOf(editor, folder);
-        if (item == null || item.isDisposed())
+        if (!usableImage(image) || item == null || item.isDisposed())
             return;
         MPart mpart = mpartOf(editor);
         if (mpart == null)
