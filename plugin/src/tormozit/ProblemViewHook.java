@@ -49,7 +49,6 @@ import org.eclipse.jface.viewers.DelegatingStyledCellLabelProvider;
 import org.eclipse.jface.viewers.ISelection;
 import org.eclipse.jface.viewers.IOpenListener;
 import org.eclipse.jface.viewers.IStructuredSelection;
-import org.eclipse.jface.viewers.OwnerDrawLabelProvider;
 import org.eclipse.jface.viewers.StructuredSelection;
 import org.eclipse.jface.viewers.StyledString;
 import org.eclipse.jface.viewers.TreeViewer;
@@ -57,7 +56,6 @@ import org.eclipse.jface.viewers.TreeViewerColumn;
 import org.eclipse.jface.viewers.ViewerCell;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.custom.CCombo;
-import org.eclipse.swt.graphics.Image;
 import org.eclipse.swt.graphics.Point;
 import org.eclipse.swt.graphics.Rectangle;
 import org.eclipse.swt.layout.GridData;
@@ -67,7 +65,6 @@ import org.eclipse.swt.widgets.Composite;
 import org.eclipse.swt.widgets.Control;
 import org.eclipse.swt.widgets.Display;
 import org.eclipse.swt.widgets.Label;
-import org.eclipse.swt.widgets.Listener;
 import org.eclipse.swt.widgets.Monitor;
 import org.eclipse.swt.widgets.Shell;
 import org.eclipse.swt.widgets.Tree;
@@ -185,8 +182,6 @@ public final class ProblemViewHook implements IStartup
     private static final String CHECKS_PAGE_ID = "com.e1c.g5.v8.dt.checks.properties"; //$NON-NLS-1$
     private static final String CODE_COLUMN_TITLE = "Код проверки"; //$NON-NLS-1$
     private static final String VIEW_TITLE = "Проблемы конфигурации"; //$NON-NLS-1$
-    private static final String ICON_LOG_TOPIC = "problem-view-icons"; //$NON-NLS-1$
-    private static final String ICON_PAINT_PROBE_KEY = "tormozit.problemViewIconPaintProbe"; //$NON-NLS-1$
     private static final String SUPPRESS_ISSUE_COMMAND_ID =
         "com._1c.g5.v8.dt.ui.command.suppressIssue"; //$NON-NLS-1$
 
@@ -664,8 +659,6 @@ public final class ProblemViewHook implements IStartup
         installResultChangeGate(view);
         installScopeLabel(view);
         installOpenOverride(view);
-        if (view.getAdapter(TreeViewer.class) instanceof TreeViewer viewer && !viewer.getTree().isDisposed())
-            installIconPaintProbe(viewer, viewer.getTree());
         installComfortScope(view);
         UpdateWaitIndicator.install(view);
         refreshComfortScope(view);
@@ -882,8 +875,6 @@ public final class ProblemViewHook implements IStartup
                     + className(manager) + ", updateListener=" + className(listener) //$NON-NLS-1$
                     + " (панель обновляется штатно)"; //$NON-NLS-1$
                 Debug.log(msg);
-                Global.tempLog(ICON_LOG_TOPIC, "gate.install skipped view=" + identity(view) //$NON-NLS-1$
-                    + " manager=" + identity(manager) + " listener=" + identity(listener)); //$NON-NLS-1$ //$NON-NLS-2$
                 return;
             }
             installMarkerEventProbe(markerManager);
@@ -899,13 +890,10 @@ public final class ProblemViewHook implements IStartup
                 + ", менеджер " + identity(markerManager) //$NON-NLS-1$
                 + ", тумблер=" + ComfortSettings.isProblemViewUpdateGateEnabled(); //$NON-NLS-1$
             Debug.log(installed);
-            Global.tempLog(ICON_LOG_TOPIC, "gate.install view=" + identity(view) //$NON-NLS-1$
-                + " enabled=" + ComfortSettings.isProblemViewUpdateGateEnabled()); //$NON-NLS-1$
         }
         catch (RuntimeException e)
         {
             Debug.log("заслонка обновлений: не установлена — " + e); //$NON-NLS-1$
-            Global.tempLogException(ICON_LOG_TOPIC, "gate.install view=" + identity(view), e); //$NON-NLS-1$
         }
     }
 
@@ -915,7 +903,6 @@ public final class ProblemViewHook implements IStartup
      */
     static void applyUpdateGateEnabled(boolean enabled)
     {
-        Global.tempLog(ICON_LOG_TOPIC, "gate.toggle enabled=" + enabled); //$NON-NLS-1$
         ComfortSettings.setProblemViewUpdateGateEnabled(enabled);
         syncUpdateGateCommandState(enabled);
         if (enabled)
@@ -1866,7 +1853,6 @@ public final class ProblemViewHook implements IStartup
             if (!ComfortSettings.isReplaceListFiltersEnabled()
                 || !ComfortSettings.isProblemViewUpdateGateEnabled())
             {
-                logEvent("bypass", event, ""); //$NON-NLS-1$ //$NON-NLS-2$
                 MarkerChangeTap.get().discard();
                 stock.handleMarkersChanged(event);
                 return;
@@ -1875,7 +1861,6 @@ public final class ProblemViewHook implements IStartup
             // момент держит хранилище — читать его отсюда и задерживать коммит одинаково плохо
             eventCount++;
             MarkersChangedEvent previous = pending.getAndSet(event);
-            logEvent("queued", event, " replaced=" + identity(previous)); //$NON-NLS-1$ //$NON-NLS-2$
             if (previous != null)
             {
                 // Пачка схлопывается в одну сверку: проекты вытесненного события в отпечаток
@@ -1925,7 +1910,6 @@ public final class ProblemViewHook implements IStartup
                         + ", подряд не передано " + swallowedInRow //$NON-NLS-1$
                         + ", отбор снят " + sinceText(filterSnapshotAt) + ": " + filterDescription; //$NON-NLS-1$
                     Debug.log(msg);
-                    logEvent("skip", event, " reason=" + verdict.reason()); //$NON-NLS-1$ //$NON-NLS-2$
                     return;
                 }
                 boolean sourceIdle = isSourceIdle(event, filterSnapshot);
@@ -1938,8 +1922,6 @@ public final class ProblemViewHook implements IStartup
                 // повторного события про это изменение маркеров не будет
                 Global.logError(Debug.TAG, "заслонка обновлений: решение сорвалось, событие " //$NON-NLS-1$
                     + eventCount + " потеряно", t); //$NON-NLS-1$
-                Global.tempLogException(ICON_LOG_TOPIC, "gate.evaluate view=" + identity(view) //$NON-NLS-1$
-                    + " event=" + identity(event), t); //$NON-NLS-1$
                 throw t;
             }
         }
@@ -2046,7 +2028,6 @@ public final class ProblemViewHook implements IStartup
             sourceIdleJob.cancel();
             UpdateWaitIndicator.setWaitingForIndex(view, false);
             MarkersChangedEvent held = pending.getAndSet(null);
-            logEvent("release", held, " listener=" + identity(stock)); //$NON-NLS-1$ //$NON-NLS-2$
             if (stock instanceof DelayedMarkerUpdateListener listener)
             {
                 // Так EDT обновляет панель при смене её отбора: новая задача заново читает
@@ -2071,16 +2052,9 @@ public final class ProblemViewHook implements IStartup
                 + changedProjectNames(event) + ") передано панели, всего передано " //$NON-NLS-1$
                 + passedCount + " из " + eventCount + " — " + reason; //$NON-NLS-1$ //$NON-NLS-2$
             Debug.log(msg);
-            logEvent("deliver", event, " reason=" + reason); //$NON-NLS-1$ //$NON-NLS-2$
             stock.handleMarkersChanged(event);
             // Отбор мог измениться вместе с результатом (например, сменился текущий объект)
             refreshFilterSnapshot();
-        }
-
-        private void logEvent(String action, MarkersChangedEvent event, String detail)
-        {
-            Global.tempLog(ICON_LOG_TOPIC, "gate." + action + " view=" + identity(view) //$NON-NLS-1$ //$NON-NLS-2$
-                + " event=" + identity(event) + detail); //$NON-NLS-1$
         }
 
         /** Снимает текущий отбор панели в UI-потоке — там его строить безопасно. */
@@ -2234,51 +2208,8 @@ public final class ProblemViewHook implements IStartup
         CellLabelProvider provider = original;
         if (original instanceof DelegatingStyledCellLabelProvider styled
             && column.getViewer() instanceof TreeViewer viewer)
-        {
             provider = new TypeRenameLabelProvider(styled, viewer, column.getColumn());
-            installIconPaintProbe(viewer, viewer.getTree());
-        }
-        TreeColumn widget = column.getColumn();
-        String context = " tree=" + identity(widget.getParent()) //$NON-NLS-1$
-            + " column=" + widget.getParent().indexOf(widget) + " original=" + identity(original) //$NON-NLS-1$ //$NON-NLS-2$
-            + " provider=" + identity(provider) + " ownerDrawProvider=" + (provider instanceof OwnerDrawLabelProvider); //$NON-NLS-1$ //$NON-NLS-2$
-        Global.tempLog(ICON_LOG_TOPIC, "column.install.begin" + context); //$NON-NLS-1$
         column.setLabelProvider(provider);
-        Global.tempLog(ICON_LOG_TOPIC, "column.install" + context); //$NON-NLS-1$
-    }
-
-    private static void installIconPaintProbe(TreeViewer viewer, Tree tree)
-    {
-        if (tree.getData(ICON_PAINT_PROBE_KEY) != null)
-            return;
-        Display display = tree.getDisplay();
-        // Не читать текст и изображения: GTK может вызвать SetData внутри отрисовки.
-        Listener filter = event ->
-        {
-            if (event.widget != tree || !(event.item instanceof TreeItem item))
-                return;
-            String context = " tree=" + identity(tree) + " root=" + identity(viewer.getInput()) //$NON-NLS-1$ //$NON-NLS-2$
-                + " item=" + identity(item) + " element=" + identity(item.isDisposed() ? null : item.getData()); //$NON-NLS-1$ //$NON-NLS-2$
-            if (event.type == SWT.SetData)
-            {
-                Global.tempLog(ICON_LOG_TOPIC, "row.setData" + context + " row=" + event.index); //$NON-NLS-1$ //$NON-NLS-2$
-            }
-            else
-            {
-                Global.tempLog(ICON_LOG_TOPIC, "cell.paint" + context + " column=" + event.index //$NON-NLS-1$ //$NON-NLS-2$
-                    + " foreground=" + ((event.detail & SWT.FOREGROUND) != 0)); //$NON-NLS-1$
-            }
-        };
-        display.addFilter(SWT.PaintItem, filter);
-        display.addFilter(SWT.SetData, filter);
-        tree.setData(ICON_PAINT_PROBE_KEY, Boolean.TRUE);
-        tree.addDisposeListener(event ->
-        {
-            display.removeFilter(SWT.PaintItem, filter);
-            display.removeFilter(SWT.SetData, filter);
-        });
-        Global.tempLog(ICON_LOG_TOPIC, "paint.install tree=" + identity(tree) //$NON-NLS-1$
-            + " paintListeners=" + tree.getListeners(SWT.PaintItem).length); //$NON-NLS-1$
     }
 
     private static IssueType issueTypeOf(Object element, ClassLoader loader)
@@ -2444,25 +2375,16 @@ public final class ProblemViewHook implements IStartup
         @Override
         public void update(ViewerCell cell)
         {
-            String field = fieldName();
-            boolean description = isDescription(field);
-            boolean traceIcon = description || "com._1c.g5.v8.dt.internal.ui.validation.SeverityField".equals(field); //$NON-NLS-1$
             try
             {
-                if (traceIcon)
-                    Global.tempLog(ICON_LOG_TOPIC, "cell.update.begin" + cellContext(cell)); //$NON-NLS-1$
                 super.update(cell);
-                if (traceIcon)
-                    Global.tempLog(ICON_LOG_TOPIC, "cell.update" + cellContext(cell) //$NON-NLS-1$
-                        + " finalImage=" + imageState(cell) + " ownerDraw=" + isOwnerDrawEnabled()); //$NON-NLS-1$ //$NON-NLS-2$
             }
             catch (RuntimeException | LinkageError error)
             {
-                if (traceIcon)
-                    Global.tempLogException(ICON_LOG_TOPIC, "cell.update failed" + cellContext(cell), error); //$NON-NLS-1$
                 // Поломка ячейки уже повторялась: одна строка на вид ошибки, без повтора на каждую строку.
+                String field = fieldName();
                 UpdateWaitIndicator.noteLabelFailure(cell, CreationDateSorting.FIELD_CLASS.equals(field),
-                    AnchorLocation.FIELD_CLASS.equals(field), description, error);
+                    AnchorLocation.FIELD_CLASS.equals(field), isDescription(field), error);
                 throw error;
             }
         }
@@ -2483,13 +2405,7 @@ public final class ProblemViewHook implements IStartup
             String text = styled.getString();
             String rewritten = rewrite(element, text);
             if (isDescription(field))
-            {
                 rewritten = rewritten.replace("\r\n", " ").replace('\r', ' ').replace('\n', ' '); //$NON-NLS-1$ //$NON-NLS-2$
-                Global.tempLog(ICON_LOG_TOPIC, "cell.description tree=" + identity(viewer.getTree()) //$NON-NLS-1$
-                    + " provider=" + identity(this) + " element=" + identity(element) //$NON-NLS-1$ //$NON-NLS-2$
-                    + " edtLength=" + text.length() + " edtHash=" + Integer.toHexString(text.hashCode()) //$NON-NLS-1$ //$NON-NLS-2$
-                    + " finalLength=" + rewritten.length() + " finalHash=" + Integer.toHexString(rewritten.hashCode())); //$NON-NLS-1$ //$NON-NLS-2$
-            }
             return text.equals(rewritten) ? styled : new StyledString(rewritten);
         }
 
@@ -2503,21 +2419,6 @@ public final class ProblemViewHook implements IStartup
         private static boolean isDescription(String field)
         {
             return "com._1c.g5.v8.dt.internal.ui.validation.TitleField".equals(field); //$NON-NLS-1$
-        }
-
-        private String cellContext(ViewerCell cell)
-        {
-            return " tree=" + identity(viewer.getTree()) + " root=" + identity(viewer.getInput()) //$NON-NLS-1$ //$NON-NLS-2$
-                + " wrapper=" + identity(this) + " column=" + cell.getColumnIndex() //$NON-NLS-1$ //$NON-NLS-2$
-                + " item=" + identity(cell.getItem()) + " element=" + identity(cell.getElement()); //$NON-NLS-1$ //$NON-NLS-2$
-        }
-
-        private static String imageState(ViewerCell cell)
-        {
-            if (cell.getItem().isDisposed())
-                return "itemDisposed"; //$NON-NLS-1$
-            Image image = cell.getImage();
-            return image != null && image.isDisposed() ? identity(image) + "(disposed)" : identity(image); //$NON-NLS-1$
         }
 
         @Override
@@ -2534,13 +2435,6 @@ public final class ProblemViewHook implements IStartup
             return ValidationChecksFilterHook.replaceDisplayedType(issueTypeOf(element, loader), text);
         }
 
-        @Override
-        public void dispose()
-        {
-            Global.tempLog(ICON_LOG_TOPIC, "column.dispose tree=" + identity(viewer.getTree()) //$NON-NLS-1$
-                + " provider=" + identity(this) + " delegate=" + identity(getStyledStringProvider())); //$NON-NLS-1$ //$NON-NLS-2$
-            super.dispose();
-        }
     }
 
     /**
@@ -5527,6 +5421,11 @@ public final class ProblemViewHook implements IStartup
             SearchBox search = findProblemSearchBox(viewer.getTree().getParent());
             if (search == null || !(search.getParent().getLayout() instanceof GridLayout layout))
                 return;
+            search.setToolTipText(TooltipText.wrap(search,
+                "Введите начало слова. Регистр букв не важен.\n" //$NON-NLS-1$
+                    + "Например, «Элемент» найдёт «ЭлементDOM». Чтобы найти «ПостроительDOM», введите «Построитель».\n" //$NON-NLS-1$
+                    + "Для поиска по нескольким словам введите их начала через пробел в том же порядке, что и в описании.\n" //$NON-NLS-1$
+                    + "Символы * и ? пропускаются." + Global.pluginSignForTooltip())); //$NON-NLS-1$
             Composite header = search.getParent();
             Label status = statusLabel(view);
             if (status == null || status.getParent() != header)

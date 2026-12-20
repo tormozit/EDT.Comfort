@@ -127,6 +127,7 @@ public final class Activator
         EarlyWeaving.install(context);
         FindNextWeaving.install(context);
         FindReplaceWordBoundaryWeaving.install(context);
+        OccurrenceAnnotationModelWeaving.install(context);
         context.registerService(WeavingHook.class, new OccurrenceLiteralWeaving(), null);
         context.registerService(WeavingHook.class, new NaparnikWeaving(), null);
         TextSearchInvocationWeaving.install(context);
@@ -11762,6 +11763,101 @@ public final class Activator
             catch (RuntimeException | LinkageError failure)
             {
                 WeavingFailures.failed(woven, getClass(), failure);
+            }
+        }
+    }
+
+    /** Модель аннотаций может исчезнуть, пока задание подсветки ещё выполняется. */
+    private static final class OccurrenceAnnotationModelWeaving implements WeavingHook
+    {
+        private static final String BASE =
+            "com._1c.g5.v8.dt.markermatcher.ui.AbstractOccurrenceMarker"; //$NON-NLS-1$
+        private static final String MODEL = "Lorg/eclipse/jface/text/source/IAnnotationModel;"; //$NON-NLS-1$
+        private static final String CALLBACK = "tormozit.occurrences.logMissingAnnotationModel"; //$NON-NLS-1$
+
+        static void install(BundleContext context)
+        {
+            System.getProperties().put(CALLBACK, (Consumer<String>) OccurrenceAnnotationModelWeaving::logSkip);
+            context.registerService(WeavingHook.class, new OccurrenceAnnotationModelWeaving(), null);
+        }
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            String className = woven.getClassName();
+            if (woven.getState() != WovenClass.TRANSFORMING
+                || !(BASE.equals(className) || OccurrenceLiteralWeaving.TARGET.equals(className)))
+                return;
+            try
+            {
+                byte[] transformed = transform(woven.getBytes());
+                if (transformed != null)
+                    woven.setBytes(transformed);
+                else
+                    WeavingFailures.unmatched(woven, getClass());
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                WeavingFailures.failed(woven, getClass(), failure);
+            }
+        }
+
+        private static byte[] transform(byte[] bytes)
+        {
+            var reader = new ClassReader(bytes);
+            var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+            int[] matched = { 0 };
+            reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+            {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor,
+                    String signature, String[] exceptions)
+                {
+                    MethodVisitor method = super.visitMethod(access, name, descriptor, signature, exceptions);
+                    boolean clear = "deleteAllManagableAnnotations".equals(name) && ("(" + MODEL + ")V").equals(descriptor); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    boolean replace = "replaceAnnotations".equals(name) && ("(Ljava/util/Map;" + MODEL + ")V").equals(descriptor); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    if (!(clear || replace) || (access & Opcodes.ACC_STATIC) != 0)
+                        return method;
+                    Object[] locals = clear
+                        ? new Object[] { reader.getClassName(), Type.getType(MODEL).getInternalName() }
+                        : new Object[] { reader.getClassName(), "java/util/Map", Type.getType(MODEL).getInternalName() }; //$NON-NLS-1$
+                    return new MethodVisitor(Opcodes.ASM9, method)
+                    {
+                        @Override
+                        public void visitCode()
+                        {
+                            super.visitCode();
+                            Label proceed = new Label();
+                            visitVarInsn(Opcodes.ALOAD, locals.length - 1);
+                            visitJumpInsn(Opcodes.IFNONNULL, proceed);
+                            EarlyWeaving.emitGetProperty(this, CALLBACK, "java/util/function/Consumer"); //$NON-NLS-1$
+                            visitLdcInsn(reader.getClassName() + "." + name); //$NON-NLS-1$
+                            visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Consumer", "accept", //$NON-NLS-1$ //$NON-NLS-2$
+                                "(Ljava/lang/Object;)V", true); //$NON-NLS-1$
+                            visitInsn(Opcodes.RETURN);
+                            visitLabel(proceed);
+                            visitFrame(Opcodes.F_NEW, locals.length, locals, 0, new Object[0]);
+                            matched[0]++;
+                        }
+                    };
+                }
+            }, ClassReader.EXPAND_FRAMES);
+            return matched[0] == 2 ? writer.toByteArray() : null;
+        }
+
+        private static synchronized void logSkip(String method)
+        {
+            try
+            {
+                var log = diagnosticPath("temp-logs/occurrence-annotation-model.log"); //$NON-NLS-1$
+                java.nio.file.Files.createDirectories(log.getParent());
+                java.nio.file.Files.writeString(log, java.time.OffsetDateTime.now()
+                    + " skip annotationModel=null method=" + method + System.lineSeparator(), //$NON-NLS-1$
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+            }
+            catch (IOException | SecurityException ignored)
+            {
+                // Ошибка записи диагностики не должна прерывать задание подсветки.
             }
         }
     }

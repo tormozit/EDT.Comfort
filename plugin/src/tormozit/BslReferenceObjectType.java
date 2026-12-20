@@ -21,11 +21,13 @@ import com._1c.g5.v8.dt.bsl.model.BslPackage;
 import com._1c.g5.v8.dt.mcore.ITypeNameMapping;
 import com._1c.g5.v8.dt.mcore.McoreFactory;
 import com._1c.g5.v8.dt.mcore.McorePackage;
+import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.TypeSet;
+import com._1c.g5.v8.dt.mcore.util.McoreUtil;
 import com.google.common.base.Predicate;
 
 /** Набор объектных типов метаданных для анализа BSL (#1240). */
-final class BslReferenceObjectType
+public final class BslReferenceObjectType
 {
     static final String NAME = "AnyObject"; //$NON-NLS-1$
     static final String NAME_RU = "СсылочныйОбъект"; //$NON-NLS-1$
@@ -49,6 +51,20 @@ final class BslReferenceObjectType
     static boolean isObjectCategory(String typeName)
     {
         return typeName != null && CATEGORIES.contains(MdTypeMapping.firstSegment(typeName));
+    }
+
+    /** Пересечение набора СсылочныйОбъект с объектными типами, из которых он состоит. */
+    public static boolean intersects(TypeItem expected, TypeItem actual)
+    {
+        boolean expectedSet = expected instanceof TypeSet && NAME.equals(McoreUtil.getTypeName(expected));
+        boolean actualSet = actual instanceof TypeSet && NAME.equals(McoreUtil.getTypeName(actual));
+        if (!expectedSet && !actualSet)
+            return false;
+        String other = McoreUtil.getTypeName(expectedSet ? actual : expected);
+        boolean compatible = expectedSet && actualSet || isObjectCategory(other);
+        Global.tempLog("reference-object-type-compatibility", "expected=" + McoreUtil.getTypeName(expected) //$NON-NLS-1$ //$NON-NLS-2$
+            + " actual=" + McoreUtil.getTypeName(actual) + " compatible=" + compatible); //$NON-NLS-1$ //$NON-NLS-2$
+        return compatible;
     }
 
     static boolean isGetObject(String method)

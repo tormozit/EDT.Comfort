@@ -65,6 +65,7 @@ import tormozit.BslQueryResultTypes;
 import tormozit.BslLiteralValues;
 import tormozit.BslMethodParameterTypes;
 import tormozit.BslDocCommentTypeMerge;
+import tormozit.BslReferenceObjectType;
 import tormozit.ComfortCheckIds;
 import tormozit.FormItemTypes;
 import tormozit.PlatformTemplateTypes;
@@ -645,7 +646,8 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             actual = withKnownExtensions(actual);
             for (TypeItem target : expected)
                 for (TypeItem value : actual)
-                    if (PlatformTemplateTypes.isTemplateOf(value, target, context)
+                    if (BslReferenceObjectType.intersects(target, value)
+                        || PlatformTemplateTypes.isTemplateOf(value, target, context)
                         || PlatformTemplateTypes.isTemplateOf(target, value, context)
                         || FormItemTypes.isExtensionOfBase(value, target)
                         || baseWithoutExtension(target, value, actual) || descends(value, target, context))

@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.List;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.emf.common.util.URI;
+import org.eclipse.emf.ecore.EObject;
 import org.eclipse.xtext.naming.IQualifiedNameConverter;
 import org.eclipse.xtext.resource.XtextResource;
 import org.eclipse.xtext.scoping.IScopeProvider;
@@ -45,6 +46,12 @@ public final class BslMethodParameterTypes
 
     /** Возвращает null, если описание параметра или контекст его вычисления отсутствуют. */
     public static List<TypeItem> fromComment(Method method, FormalParam parameter)
+    {
+        return fromComment(method, parameter, method);
+    }
+
+    /** Штатная подсказка передаёт место использования параметра в расчёт секций его типа. */
+    static List<TypeItem> fromComment(Method method, FormalParam parameter, EObject use)
     {
         List<TypeItem> documented = null;
         try
@@ -82,7 +89,7 @@ public final class BslMethodParameterTypes
                                 List<TypeItem> result = new ArrayList<>();
                                 for (var section : field.getTypeSections())
                                     result.addAll(comment.computeTypeSectionTypes(section, scope, scopeProvider,
-                                        converter, comments, projects, oldFormat, method, context));
+                                        converter, comments, projects, oldFormat, use, context));
                                 return result;
                             }
                         };

@@ -1627,7 +1627,7 @@ public class Activator extends AbstractUIPlugin
         private static final String DOCUMENTATION_NODE = "tormozit.docCommentLink.documentationNode"; //$NON-NLS-1$
         /** Готовых моделей целей: одна модель крупного модуля — единицы мегабайт. */
         private static final int MODELS_MAX = 64;
-        /** Под MODELS. Вытесненная модель остаётся доступна, пока её держит другой потребитель. */
+        /** Под MODELS. Вытесненная модель остаётся доступна, пока её держит другой потребитель. LRU вытеснение. Пробовал более сложные правила вытеснения, но выигрыша особого не дало.*/
         private static final Map<URI, CachedModel> EVICTED_MODELS = new java.util.WeakHashMap<>();
         /**
          * Связанные модули, LRU. Мягкие ссылки позволяют освободить модели при нехватке кучи.

@@ -56,11 +56,14 @@ import org.eclipse.xtext.ui.resource.XtextLiveScopeResourceSetProvider;
 
 import com._1c.g5.v8.dt.bsl.model.Expression;
 import com._1c.g5.v8.dt.bsl.model.FeatureEntry;
+import com._1c.g5.v8.dt.bsl.model.FormalParam;
+import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.Module;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.Variable;
 import com._1c.g5.v8.dt.bsl.resource.BslResource;
 import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
+import com._1c.g5.v8.dt.bsl.typesystem.util.TypeSystemUtil;
 
 import com._1c.g5.v8.dt.core.platform.IDtProject;
 import com._1c.g5.v8.dt.form.model.Form;
@@ -502,12 +505,12 @@ public final class BslOccurrenceContextResolver
      *         (у потребителя строка остаётся с предыдущей оценкой)
      */
     /**
-     * «Произвольный» в ответе ИР — это «тип не определён», а не тип. Пропустить такой ответ дальше
+     * «Произвольный» в модели или ответе ИР означает, что тип не определён. Пропустить его дальше
      * нельзя: {@link #suitabilityByType} видит непустой тип, не находит совпадения с искомым и даёт
      * «Подходит» = «Нет» — настоящее вхождение получает отрицательный вердикт и пропадает из отбора
      * «Только подходящие». Поэтому такие имена выбрасываем; не осталось ничего — ответа нет.
      */
-    private static String dropUnknownIrTypes(String types)
+    private static String dropUnknownTypes(String types)
     {
         if (types == null || types.isBlank())
             return types;
@@ -556,7 +559,7 @@ public final class BslOccurrenceContextResolver
         IRSession session = irSession(file);
         if (session == null)
             return null;
-        return uniqueParentTypes(dropUnknownIrTypes(IrBslExpressionHtmlSupport.fetchCurrentExpressionTypes(
+        return uniqueParentTypes(dropUnknownTypes(IrBslExpressionHtmlSupport.fetchCurrentExpressionTypes(
             session, content, GetRef.resolveSetTextModuleName(file), parentEndOffset)));
     }
 
@@ -634,7 +637,8 @@ public final class BslOccurrenceContextResolver
         }
         catch (Exception | LinkageError e)
         {
-            // Разбор модуля моделью BSL — не гарантированная операция: в колонке остаётся «?».
+            Global.tempLog("search-parent-type", "file=" + file.getFullPath() + " offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " error=" + e); //$NON-NLS-1$
             resolved = ""; //$NON-NLS-1$
         }
         resolved = uniqueParentTypes(resolved);
@@ -1029,19 +1033,44 @@ public final class BslOccurrenceContextResolver
 
         Expression receiver = SmartContentAssistProcessor.ReceiverTypeLabel.receiverInResource(xtextResource,
             dotOffset, offset);
-        logType("  receiver path: dotOffset=" + dotOffset //$NON-NLS-1$
-            + " receiver=" + (receiver != null ? receiver.eClass().getName() : "null")); //$NON-NLS-1$ //$NON-NLS-2$
+        String logContext = "uri=" + xtextResource.getURI() + " offset=" + offset + " dot=" + dotOffset; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        Global.tempLog("search-parent-type", logContext //$NON-NLS-1$
+            + " receiver=" + (receiver == null ? null : receiver.eClass().getName())); //$NON-NLS-1$
         if (receiver == null)
             return ""; //$NON-NLS-1$
-        String types = SmartContentAssistProcessor.ReceiverTypeLabel.formatTypes(receiver);
+        INode receiverNode = NodeModelUtils.findActualNodeFor(receiver);
+        int receiverOffset = receiverNode == null ? dotOffset : receiverNode.getOffset();
+        Method method = EcoreUtil2.getContainerOfType(receiver, Method.class);
+        Environments environments = method == null ? Environments.ALL : method.environments();
+        String types = ""; //$NON-NLS-1$
+        try (var scope = BslStructureInsertCommentTypes.interactiveTypes(() -> Thread.currentThread().isInterrupted()))
+        {
+            types = formatHintTypes(xtextResource,
+                BslExpressionDetails.expressionTypes(receiver, xtextResource, environments, receiverOffset));
+            Global.tempLog("search-parent-type", logContext + " expressionTypes=" + types); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+        catch (RuntimeException | LinkageError error)
+        {
+            Global.tempLog("search-parent-type", logContext + " expressionError=" + error); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+        if (!types.isEmpty())
+            return refineFormDataType(types, xtextResource, content, offset);
+        if (receiver instanceof StaticFeatureAccess access)
+        {
+            types = parameterHintTypes(access, xtextResource, receiverOffset, logContext);
+            if (!types.isEmpty())
+                return refineFormDataType(types, xtextResource, content, offset);
+        }
+
+        types = dropUnknownTypes(SmartContentAssistProcessor.ReceiverTypeLabel.formatTypes(receiver));
         if (!types.isEmpty())
             return refineFormDataType(types, xtextResource, content, offset);
         // У загруженного нами ресурса типы в самом выражении пустые (их проставляет конвейер
         // редактора), поэтому берём результат вычислителя, а не состояние модели.
-        String computed = sanitizeComputedTypes(
+        String computed = dropUnknownTypes(sanitizeComputedTypes(
             SmartContentAssistProcessor.ReceiverTypeLabel.formatTypeItems(
-                computeTypes(xtextResource.getResourceServiceProvider(), receiver)));
-        logType("  receiver computed types=«" + computed + "»"); //$NON-NLS-1$ //$NON-NLS-2$
+                computeTypes(xtextResource.getResourceServiceProvider(), receiver))));
+        Global.tempLog("search-parent-type", logContext + " computedTypes=" + computed); //$NON-NLS-1$ //$NON-NLS-2$
         if (!computed.isEmpty())
             return refineFormDataType(computed, xtextResource, content, offset);
         // Вычислитель молчит: приёмник мог связаться как ImplicitVariable без типового состояния —
@@ -1050,6 +1079,36 @@ public final class BslOccurrenceContextResolver
         return formType.isEmpty() ? computed : formType;
     }
 
+
+    /** Как в штатной подсказке параметра: сначала его описание, затем состояние в точке обращения. */
+    private static String parameterHintTypes(StaticFeatureAccess access, XtextResource resource, int offset,
+        String logContext)
+    {
+        Set<String> types = new LinkedHashSet<>();
+        for (FeatureEntry entry : access.getFeatureEntries())
+        {
+            if (!(entry.getFeature() instanceof FormalParam parameter)
+                || !(parameter.eContainer() instanceof Method method))
+                continue;
+            String documented = formatHintTypes(resource, BslMethodParameterTypes.fromComment(method, parameter, access));
+            Global.tempLog("search-parent-type", logContext + " parameter=" + parameter.getName() //$NON-NLS-1$ //$NON-NLS-2$
+                + " documentedTypes=" + documented); //$NON-NLS-1$
+            String type = documented.isEmpty() ? formatHintTypes(resource,
+                TypeSystemUtil.getVariableTypesAtOffset(parameter, offset, method.environments())) : documented;
+            if (!type.isEmpty())
+                types.add(type);
+        }
+        return String.join(", ", types); //$NON-NLS-1$
+    }
+
+    private static String formatHintTypes(XtextResource resource, List<TypeItem> items)
+    {
+        if (items == null || items.isEmpty())
+            return ""; //$NON-NLS-1$
+        List<TypeItem> resolved = items.stream().map(item -> ForeignModuleModel.resolveForHint(item, resource))
+            .filter(item -> item instanceof TypeItem && !item.eIsProxy()).map(TypeItem.class::cast).toList();
+        return dropUnknownTypes(SmartContentAssistProcessor.ReceiverTypeLabel.formatTypeItems(resolved));
+    }
 
     /**
      * Отсекает из строки типов нерезолвнутые прокси-объекты вида
@@ -1475,6 +1534,20 @@ public final class BslOccurrenceContextResolver
         return new Sought(base, objectName, SoughtKind.OTHER, null);
     }
 
+    /** Названия типов выражения для колонки «Тип родителя». */
+    static String parentTypeLabel(String types)
+    {
+        if (types.indexOf(':') < 0)
+            return types;
+        Set<String> names = new LinkedHashSet<>();
+        for (String part : types.split(",")) //$NON-NLS-1$
+        {
+            int colon = part.indexOf(':');
+            names.add((colon < 0 ? part : part.substring(0, colon)).trim());
+        }
+        return String.join(", ", names); //$NON-NLS-1$
+    }
+
     /**
      * Значение колонки «Подходит» по вычисленному «Типу родителя» (составной — типы через запятую).
      *
@@ -1490,10 +1563,11 @@ public final class BslOccurrenceContextResolver
         for (String raw : parentTypeCsv.split(",")) //$NON-NLS-1$
         {
             String type = raw.trim();
-            // «ДанныеФормыСтруктура:СправочникОбъект.Валюты» — подходимость судим по типу после «:».
             int colon = type.indexOf(':');
+            // Платформенный член сравниваем с типом данных формы, ссылку на метаданные —
+            // с порождающим типом реквизита после двоеточия.
             if (colon >= 0)
-                type = type.substring(colon + 1).trim();
+                type = (sought.isPlatformMember() ? type.substring(0, colon) : type.substring(colon + 1)).trim();
             if (!type.isEmpty() && suitMatches(sought, type))
                 return SUITABLE_YES;
         }

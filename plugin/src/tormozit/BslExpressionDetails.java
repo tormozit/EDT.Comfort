@@ -314,6 +314,16 @@ final class BslExpressionDetails
         return html;
     }
 
+    /** Расчёт выражения для фоновых сведений в подсказках и в результатах поиска. */
+    static List<TypeItem> expressionTypes(Expression expression, XtextResource resource,
+        Environments environments, int offset)
+    {
+        List<TypeItem> types = BslStructureInsertCommentTypes.interactiveTypesActive()
+            ? BslStructureInsertCommentTypes.interactiveExpressionTypes(expression, environments)
+            : resource.getResourceServiceProvider().get(TypesComputer.class).computeTypes(expression, environments);
+        return offset < 0 ? types : BslStructureInsertCommentTypes.narrowAtOffset(types, resource, offset);
+    }
+
     private static Details describe(XtextResource resource, EObject member, int offset, Request request,
         Set<HandlerTarget> targets)
     {
@@ -360,37 +370,25 @@ final class BslExpressionDetails
                 if (hint != null && !hint.isBlank())
                     hints.add(hint);
             }
-            String source;
             List<TypeItem> types;
-            if (object instanceof Expression && BslStructureInsertCommentTypes.interactiveTypesActive())
+            if (object instanceof Expression expression
+                && (BslStructureInsertCommentTypes.interactiveTypesActive() || property == null))
             {
-                source = "interactiveExpression"; //$NON-NLS-1$
-                types = BslStructureInsertCommentTypes.interactiveExpressionTypes(object, environments);
-            }
-            else if (object instanceof Variable variable)
-            {
-                source = "variableState"; //$NON-NLS-1$
-                types = TypeSystemUtil.getVariableTypesAtOffset(variable, position, environments);
-            }
-            else if (property != null)
-            {
-                source = "interactiveProperty"; //$NON-NLS-1$
-                types = BslStructureInsertCommentTypes.interactivePropertyTypes(property,
-                    resource.getContents().get(0), environments);
-            }
-            else if (object instanceof Expression)
-            {
-                source = "nativeExpression"; //$NON-NLS-1$
-                types = resource.getResourceServiceProvider().get(TypesComputer.class).computeTypes(object, environments);
+                types = expressionTypes(expression, resource, environments, offset >= 0 ? position : -1);
             }
             else
             {
-                source = "empty"; //$NON-NLS-1$
-                types = List.of();
+                if (object instanceof Variable variable)
+                    types = TypeSystemUtil.getVariableTypesAtOffset(variable, position, environments);
+                else if (property != null)
+                    types = BslStructureInsertCommentTypes.interactivePropertyTypes(property,
+                        resource.getContents().get(0), environments);
+                else
+                    types = List.of();
+                // Тип обращения внутри ветки ТипЗнч(): готовый тип переменной приходит без сужения.
+                if (offset >= 0)
+                    types = BslStructureInsertCommentTypes.narrowAtOffset(types, resource, position);
             }
-            // Тип обращения внутри ветки ТипЗнч(): готовый тип переменной приходит без сужения.
-            if (offset >= 0)
-                types = BslStructureInsertCommentTypes.narrowAtOffset(types, resource, position);
             if (types != null)
                 describedTypes.addAll(types);
             if (types != null && types.stream().anyMatch(type -> "ValueTable".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$

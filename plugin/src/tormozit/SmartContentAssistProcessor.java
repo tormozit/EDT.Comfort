@@ -564,9 +564,15 @@ public class SmartContentAssistProcessor implements IContentAssistProcessor
                 || !(viewer.getDocument() instanceof IXtextDocument document))
                 return;
             prepared = true;
-            if (memberDot >= 0 && resource != null)
-                BslStructureInsertCommentTypes.prepareMemberCompletionTypes(
-                    ReceiverTypeLabel.findReceiverExpression(resource, memberDot, offset));
+            if (memberDot >= 0)
+            {
+                Expression receiver = resource == null ? null
+                    : ReceiverTypeLabel.findReceiverExpression(resource, memberDot, offset);
+                BslStructureInsertCommentTypes.prepareMemberCompletionTypes(receiver);
+                Global.tempLog("assist-member-type", "prepare " + (resource == null ? null : resource.getURI())
+                    + " dot=" + memberDot + " receiver=" + (receiver == null ? null : receiver.eClass().getName())
+                    + " text=" + (receiver == null ? "" : ReceiverTypeLabel.formatExpressionSourceText(receiver)));
+            }
             BslStructureInsertCommentTypes.refreshQueryTypesForAssist(resource, offset, status ->
             {
                 shown = true;
@@ -9987,6 +9993,10 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                     + " elapsedNs=" + (System.nanoTime() - nativeStarted)
                     + " count=" + (raw == null ? -1 : raw.length)
                     + " mode=" + delegateAssistMode() + " thread=" + Thread.currentThread().getName());
+                if (receiverOnly)
+                    Global.tempLog("assist-member-type", "native proposals dot=" + memberDot + " names="
+                        + (raw == null ? null : Arrays.stream(raw).filter(java.util.Objects::nonNull)
+                            .map(SmartContentAssistProcessor::filterMatchName).toList()));
             }
             if (raw != null && raw.length > 0 && !containsOnlyTemplateProposals(raw))
                 rememberMemberReceiverTypes(completionDocument, off);

@@ -681,7 +681,8 @@ public final class ConfigSearchResultsHook implements IStartup
                 {
                     if (!(element instanceof MatchRow row) || !row.needsContext())
                         return ""; //$NON-NLS-1$
-                    return row.parentType != null ? row.parentType : MATCH_UNKNOWN_TYPE;
+                    return row.parentType != null ? BslOccurrenceContextResolver.parentTypeLabel(row.parentType)
+                        : MATCH_UNKNOWN_TYPE;
                 }
 
                 @Override

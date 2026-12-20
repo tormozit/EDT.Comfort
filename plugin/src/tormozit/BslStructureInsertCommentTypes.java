@@ -4728,7 +4728,15 @@ public final class BslStructureInsertCommentTypes
         if (interactive != null && interactive.nativeRead == 0 && types != null
             && (object instanceof Expression || object instanceof com._1c.g5.v8.dt.bsl.model.Function)
             && interactive.acceptsExpression(object))
-            return interactive.expression(object, environments, types);
+        {
+            List<TypeItem> computed = interactive.expression(object, environments, types);
+            if (interactive.receiverOnly && object == interactive.receiver)
+                Global.tempLog("assist-member-type", "expression " + object.eResource().getURI()
+                    + " offset=" + interactive.receiverStart + " environments=" + environments
+                    + " edt=" + types.stream().map(BslStructureInsertCommentTypes::moduleTypeName).toList()
+                    + " computed=" + computed.stream().map(BslStructureInsertCommentTypes::moduleTypeName).toList());
+            return computed;
+        }
         if (object instanceof Invocation call && call.getMethodAccess() instanceof DynamicFeatureAccess access)
             return metadataFindTypes(types, access, List.of());
         if (object instanceof com._1c.g5.v8.dt.bsl.model.Function function)
@@ -4813,7 +4821,15 @@ public final class BslStructureInsertCommentTypes
         InteractiveTypes interactive = INTERACTIVE_TYPES.get();
         if (interactive != null && interactive.nativeRead == 0 && types != null && variable != null && offset >= 0
             && interactive.acceptsVariable(variable, offset))
-            return interactive.variable(variable, offset, environments, types);
+        {
+            List<TypeItem> computed = interactive.variable(variable, offset, environments, types);
+            if (interactive.receiverOnly && variable instanceof com._1c.g5.v8.dt.bsl.model.FormalParam)
+                Global.tempLog("assist-member-type", "variable " + variable.eResource().getURI()
+                    + " offset=" + offset + " parameter=" + variable.getName() + " environments=" + environments
+                    + " edt=" + types.stream().map(BslStructureInsertCommentTypes::moduleTypeName).toList()
+                    + " computed=" + computed.stream().map(BslStructureInsertCommentTypes::moduleTypeName).toList());
+            return computed;
+        }
         return localVariableTypes(types, variable, offset, environments);
     }
 
@@ -5305,6 +5321,211 @@ public final class BslStructureInsertCommentTypes
             return item instanceof Type && ("ValueTable".equals(name) || "ValueTree".equals(name)); //$NON-NLS-1$ //$NON-NLS-2$
         }
 
+        /** Состав вложенной таблицы переносится вместе с типом переменной при её чтении. */
+        private static List<TypeItem> withPropertyTableColumns(List<TypeItem> types, Variable variable, StaticFeatureAccess read,
+            Environments environments)
+        {
+            if (types.isEmpty())
+                return types;
+            RefinementTiming timing = REFINEMENT_TIMING.get();
+            long started = timing == null ? 0 : System.nanoTime();
+            Method method = EcoreUtil2.getContainerOfType(read, Method.class);
+            ICompositeNode node = NodeModelUtils.findActualNodeFor(read);
+            if (method == null || method.eResource() == null || node == null)
+                return types;
+            StatementPlan plan = statementPlan(method);
+            Map<List<String>, NestedTablePath> paths = plan.nestedTablePaths.get(variable);
+            if (timing != null)
+            {
+                timing.columnLookups++;
+                timing.columnLookupNs += System.nanoTime() - started;
+            }
+            if (paths == null)
+                return types;
+
+            List<TypeItem> result = types;
+            for (var entry : paths.entrySet())
+            {
+                NestedTablePath path = entry.getValue();
+                boolean beforeFirstAddition = node.getOffset() < path.firstAdditionEnd();
+                long scanStarted = timing == null ? 0 : System.nanoTime();
+                List<Invocation> additions = beforeFirstAddition ? List.of()
+                    : propertyColumnAdditions(path.access(), read, node.getOffset(), method,
+                        environments, plan.nestedTableStatements.getOrDefault(variable, List.of()));
+                if (timing != null)
+                {
+                    if (beforeFirstAddition)
+                        timing.earlyColumnReads++;
+                    else
+                        timing.columnScans++;
+                    timing.columnScanNs += System.nanoTime() - scanStarted;
+                }
+                Global.tempLog("assist-member-type", "column additions " + method.eResource().getURI()
+                    + " method=" + method.getName() + " offset=" + node.getOffset() + " path=" + entry.getKey()
+                    + " additions=" + additions.stream().map(BslStructureInsertCommentTypes::insertedKey).toList());
+                if (!additions.isEmpty())
+                {
+                    long copyStarted = timing == null ? 0 : System.nanoTime();
+                    result = rewriteTableProperty(result, entry.getKey(), 0, additions, method, read);
+                    if (timing != null)
+                        timing.columnCopyNs += System.nanoTime() - copyStarted;
+                }
+            }
+            return result;
+        }
+
+        private static List<Invocation> propertyColumnAdditions(DynamicFeatureAccess tableAccess, EObject read,
+            int offset, Method method, Environments environments, List<SimpleStatement> statements)
+        {
+            List<Branch> readPath = branchPath(read, method);
+            Map<String, Invocation> additions = new java.util.LinkedHashMap<>();
+            for (SimpleStatement statement : statements)
+            {
+                BslNodeLookup.checkCanceled();
+                if (end(statement) > offset)
+                    continue;
+                Expression value = statement.getRight() == null ? statement.getLeft() : statement.getRight();
+                Invocation call = value instanceof Invocation invocation ? invocation : null;
+                DynamicFeatureAccess operation = call != null
+                    && call.getMethodAccess() instanceof DynamicFeatureAccess access ? access : null;
+                boolean sameTable = operation != null && isColumnCollection(operation.getSource())
+                    && TypeOfBranchNarrowing.samePath(((DynamicFeatureAccess)operation.getSource()).getSource(), tableAccess);
+                if (!sameTable && additions.isEmpty())
+                    continue;
+                Environmental scope = EcoreUtil2.getContainerOfType(statement, Environmental.class);
+                Environments available = scope == null ? null : scope.environments();
+                List<Branch> writePath = branchPath(statement, method);
+                if (available != null && !available.containsAny(environments) || conflicts(writePath, readPath))
+                    continue;
+                boolean definite = readPath.containsAll(writePath) && (available == null || available.containsAll(environments))
+                    && sameGroupingBlocks(statement, read, method);
+                if (sameTable)
+                {
+                    Invocation addition = columnAddition(statement);
+                    if (addition != null)
+                    {
+                        String name = insertedKey(addition);
+                        if (name != null && IDENTIFIER.matcher(name).matches())
+                            additions.putIfAbsent(name.toLowerCase(Locale.ROOT), addition);
+                    }
+                    else if (definite && clearsOrDeletes(operation.getName()))
+                    {
+                        String key = literalKey(call);
+                        if (clears(operation.getName()) || key == null)
+                            additions.clear();
+                        else
+                            additions.remove(key.toLowerCase(Locale.ROOT));
+                    }
+                }
+                if (definite && replacesTable(tableAccess, statement, call, operation))
+                    additions.clear();
+            }
+            return List.copyOf(additions.values());
+        }
+
+        private static List<TypeItem> rewriteTableProperty(List<TypeItem> types, List<String> path, int depth,
+            List<Invocation> additions, Method method, EObject read)
+        {
+            List<TypeItem> result = null;
+            for (int i = 0; i < types.size(); i++)
+            {
+                BslNodeLookup.checkCanceled();
+                TypeItem item = types.get(i);
+                if (!(EcoreUtil.resolve(item, read) instanceof Type type) || type.eIsProxy()
+                    || type.getContextDef() == null || type.getContextDef().eIsProxy())
+                    continue;
+                Type copy = null;
+                if (depth == path.size())
+                {
+                    if (isTable(type))
+                        copy = copyWithAddedColumns(type, additions, method, read);
+                }
+                else
+                {
+                    String field = path.get(depth);
+                    List<Property> matches = columnProperties(type, field);
+                    if (matches.isEmpty())
+                        continue;
+                    List<TypeItem> original = new ArrayList<>();
+                    for (Property property : matches)
+                        original.addAll(property.getTypes());
+                    List<TypeItem> updated = rewriteTableProperty(original, path, depth + 1, additions, method, read);
+                    if (updated != original)
+                    {
+                        copy = EcoreUtil2.cloneWithProxies(type);
+                        if (copy.getContextDef() == null || copy.getContextDef().eContainer() != copy)
+                            continue;
+                        Property property = EcoreUtil2.cloneWithProxies(matches.get(0));
+                        setColumnTypes(property, updated);
+                        putColumnProperty(copy, columnProperties(copy, field), property);
+                    }
+                }
+                if (copy != null)
+                {
+                    if (result == null)
+                        result = new ArrayList<>(types);
+                    result.set(i, copy);
+                }
+            }
+            return result == null ? types : result;
+        }
+
+        private static Type copyWithAddedColumns(Type table, List<Invocation> additions, Method method, EObject read)
+        {
+            Type copy = EcoreUtil2.cloneWithProxies(table);
+            if (copy.getContextDef() == null || copy.getContextDef().eContainer() != copy)
+            {
+                Global.tempLog("assist-member-type", "column context " + method.eResource().getURI()
+                    + " offset=" + InteractiveTypes.position(read) + " shared=true type=" + McoreUtil.getTypeName(table));
+                return null;
+            }
+            for (Invocation addition : additions)
+                applyChange(copy, new ColumnChange(addition, insertedKey(addition), null, false, false, false, false), method);
+            if (BslInvocationTypeRules.isComputedUnload(table))
+                BslInvocationTypeRules.copyUnloadComposition(table, copy);
+            TypeContainer columns = columnCollection(copy);
+            Global.tempLog("assist-member-type", "column context " + method.eResource().getURI()
+                + " offset=" + InteractiveTypes.position(read) + " columns=" + (columns == null ? null : columns.allTypes().stream()
+                    .filter(Type.class::isInstance).map(Type.class::cast).map(Type::getContextDef)
+                    .filter(java.util.Objects::nonNull).flatMap(context -> context.allProperties().stream())
+                    .map(Property::getName).distinct().toList()));
+            return copy;
+        }
+
+        private static boolean replacesTable(DynamicFeatureAccess table, SimpleStatement statement,
+            Invocation call, DynamicFeatureAccess operation)
+        {
+            String name = operation == null ? null : operation.getName();
+            String key = isInsert(name) || clearsOrDeletes(name) ? literalKey(call) : null;
+            for (Expression part = table; part != null;
+                part = part instanceof DynamicFeatureAccess property ? property.getSource() : null)
+            {
+                if (statement.getRight() != null && TypeOfBranchNarrowing.samePath(statement.getLeft(), part))
+                    return true;
+                if (operation != null && part instanceof DynamicFeatureAccess property
+                    && TypeOfBranchNarrowing.samePath(operation.getSource(), property.getSource())
+                    && (clears(name) || key != null && key.equalsIgnoreCase(property.getName())))
+                    return true;
+            }
+            return false;
+        }
+
+        private static boolean clearsOrDeletes(String name)
+        {
+            return clears(name) || "Удалить".equalsIgnoreCase(name) || "Delete".equalsIgnoreCase(name);
+        }
+
+        private static boolean clears(String name)
+        {
+            return "Очистить".equalsIgnoreCase(name) || "Clear".equalsIgnoreCase(name);
+        }
+
+        private static String literalKey(Invocation call)
+        {
+            return !call.getParams().isEmpty() && call.getParams().get(0) instanceof StringLiteral literal
+                ? new DefaultStringLiteralTextProvider(literal).getText() : null;
+        }
+
         private static StatementPlan statementPlan(Method method)
         {
             return BOUND_PLANS.get(new StatementPlanKey(method), method.eResource(),
@@ -5319,12 +5540,15 @@ public final class BslStructureInsertCommentTypes
         }
 
         private record StatementPlanKey(Method method) {}
+        private record NestedTablePath(DynamicFeatureAccess access, int firstAdditionEnd) {}
 
         /** Переименования и добавления по переменной в порядке операторов. */
         private static final class StatementPlan
         {
             final java.util.Map<Variable, List<SimpleStatement>> assignments = new java.util.IdentityHashMap<>();
             final java.util.Map<Variable, List<SimpleStatement>> columnChanges = new java.util.IdentityHashMap<>();
+            final Map<Variable, Map<List<String>, NestedTablePath>> nestedTablePaths = new IdentityHashMap<>();
+            final Map<Variable, List<SimpleStatement>> nestedTableStatements = new IdentityHashMap<>();
 
             StatementPlan(List<SimpleStatement> statements)
             {
@@ -5351,8 +5575,43 @@ public final class BslStructureInsertCommentTypes
                         Variable table = columnVariable(access.getSource());
                         if (table != null)
                             columnChanges.computeIfAbsent(table, key -> new ArrayList<>()).add(statement);
+                        else if (((DynamicFeatureAccess)access.getSource()).getSource() instanceof DynamicFeatureAccess path)
+                        {
+                            Variable root = sourceVariable(path);
+                            if (root != null)
+                            {
+                                Deque<String> fields = new ArrayDeque<>();
+                                for (Expression current = path; current instanceof DynamicFeatureAccess part; current = part.getSource())
+                                {
+                                    if (part.getName() == null)
+                                    {
+                                        fields.clear();
+                                        break;
+                                    }
+                                    fields.addFirst(part.getName().toLowerCase(Locale.ROOT));
+                                }
+                                if (!fields.isEmpty())
+                                    nestedTablePaths.computeIfAbsent(root, key -> new java.util.LinkedHashMap<>())
+                                        .merge(List.copyOf(fields), new NestedTablePath(path, end(statement)),
+                                            (first, next) -> first.firstAdditionEnd() <= next.firstAdditionEnd() ? first : next);
+                            }
+                        }
                     }
                 }
+                if (!nestedTablePaths.isEmpty())
+                    for (SimpleStatement statement : statements)
+                    {
+                        BslNodeLookup.checkCanceled();
+                        Variable assigned = statement.getRight() == null ? null : sourceVariable(statement.getLeft());
+                        Expression value = statement.getRight() == null ? statement.getLeft() : statement.getRight();
+                        Variable receiver = value instanceof Invocation call
+                            && call.getMethodAccess() instanceof DynamicFeatureAccess access
+                                ? sourceVariable(access.getSource()) : null;
+                        if (nestedTablePaths.containsKey(assigned))
+                            nestedTableStatements.computeIfAbsent(assigned, key -> new ArrayList<>()).add(statement);
+                        if (receiver != assigned && nestedTablePaths.containsKey(receiver))
+                            nestedTableStatements.computeIfAbsent(receiver, key -> new ArrayList<>()).add(statement);
+                    }
             }
         }
 
@@ -5532,12 +5791,18 @@ public final class BslStructureInsertCommentTypes
                 : table.getCollectionElementTypes();
         }
 
+        private static TypeContainer columnCollection(Type table)
+        {
+            return "ValueTree".equals(McoreUtil.getTypeName(table)) //$NON-NLS-1$
+                ? ValueTreeDynamicContextDefProvider.getColumnCollectionType(table)
+                : ValueTableDynamicContextDefProvider.getColumnCollectionType(table);
+        }
+
         private static void applyChange(Type table, ColumnChange change, Method method)
         {
             boolean tree = "ValueTree".equals(McoreUtil.getTypeName(table)); //$NON-NLS-1$
             TypeContainer rows = rows(table);
-            TypeContainer columns = tree ? ValueTreeDynamicContextDefProvider.getColumnCollectionType(table)
-                : ValueTableDynamicContextDefProvider.getColumnCollectionType(table);
+            TypeContainer columns = columnCollection(table);
             Invocation addition = change.source() instanceof Invocation call ? call : null;
             if (rows == null || columns == null)
                 return;
@@ -6047,6 +6312,35 @@ public final class BslStructureInsertCommentTypes
 
     /** Область запроса редактора; потоки проверки модуля её не наследуют. */
     private static final ThreadLocal<InteractiveTypes> INTERACTIVE_TYPES = new ThreadLocal<>();
+    private static final ThreadLocal<RefinementTiming> REFINEMENT_TIMING = new ThreadLocal<>();
+
+    private static final class RefinementTiming
+    {
+        private final long started = System.nanoTime();
+        int columnLookups;
+        int earlyColumnReads;
+        int columnScans;
+        int structureReads;
+        int rowCalls;
+        long columnLookupNs;
+        long columnScanNs;
+        long columnCopyNs;
+        long structureNs;
+        long rowNs;
+
+        void log(DynamicFeatureAccess access)
+        {
+            long elapsedUs = (System.nanoTime() - started) / 1_000;
+            Global.tempLog("bsl-refinement-phases", "access=" + EcoreUtil.getURI(access)
+                + " member=" + access.getName() + " elapsedUs=" + elapsedUs
+                + " columnLookups=" + columnLookups + " columnLookupUs=" + columnLookupNs / 1_000
+                + " earlyColumnReads=" + earlyColumnReads + " columnScans=" + columnScans
+                + " columnScanUs=" + columnScanNs / 1_000 + " columnCopyUs=" + columnCopyNs / 1_000
+                + " structureReads=" + structureReads + " structureInclusiveUs=" + structureNs / 1_000
+                + " rowCalls=" + rowCalls + " rowUs=" + rowNs / 1_000
+                + " thread=" + Thread.currentThread().getName());
+        }
+    }
     private static final ThreadLocal<ExportedMemberTypesPreparation> EXPORTED_MEMBER_TYPES = new ThreadLocal<>();
 
     static boolean awaitCallingModuleTypesForMembers(URI method)
@@ -6138,7 +6432,11 @@ public final class BslStructureInsertCommentTypes
         BslResource resource = access.eResource() instanceof BslResource bsl ? bsl : null;
         var holder = resource == null ? null : resource.getContextHolder();
         if (previous != null || holder == null)
-            return interactiveTypes(() -> Thread.currentThread().isInterrupted());
+        {
+            if (previous == null)
+                INTERACTIVE_TYPES.set(new InteractiveTypes(() -> Thread.currentThread().isInterrupted()));
+            return new InteractiveTypesScope(previous, access);
+        }
 
         var pass = (MemberRefinements)holder.getContext()
             .computeIfAbsent(MemberRefinements.class, ignored -> new MemberRefinements());
@@ -6148,7 +6446,7 @@ public final class BslStructureInsertCommentTypes
                 : new MemberRefinements.Model(resource, parse,
                     new InteractiveTypes(() -> Thread.currentThread().isInterrupted())));
         INTERACTIVE_TYPES.set(model.types());
-        return new InteractiveTypesScope(previous);
+        return new InteractiveTypesScope(previous, access);
     }
 
     private static final class MemberRefinements
@@ -6281,10 +6579,21 @@ public final class BslStructureInsertCommentTypes
     static final class InteractiveTypesScope implements AutoCloseable
     {
         private final InteractiveTypes previous;
+        private final DynamicFeatureAccess measuredAccess;
+        private final RefinementTiming previousTiming;
 
         InteractiveTypesScope(InteractiveTypes previous)
         {
+            this(previous, null);
+        }
+
+        private InteractiveTypesScope(InteractiveTypes previous, DynamicFeatureAccess measuredAccess)
+        {
             this.previous = previous;
+            this.measuredAccess = measuredAccess;
+            previousTiming = measuredAccess == null ? null : REFINEMENT_TIMING.get();
+            if (measuredAccess != null)
+                REFINEMENT_TIMING.set(new RefinementTiming());
         }
 
         @Override
@@ -6294,6 +6603,15 @@ public final class BslStructureInsertCommentTypes
                 INTERACTIVE_TYPES.remove();
             else
                 INTERACTIVE_TYPES.set(previous);
+            if (measuredAccess != null)
+            {
+                RefinementTiming timing = REFINEMENT_TIMING.get();
+                if (previousTiming == null)
+                    REFINEMENT_TIMING.remove();
+                else
+                    REFINEMENT_TIMING.set(previousTiming);
+                timing.log(measuredAccess);
+            }
         }
     }
 
@@ -6452,6 +6770,7 @@ public final class BslStructureInsertCommentTypes
                 {
                     // Готовый тип внутри ветки уже сужен, а объединение с типом присваивания его теряет.
                     result = TypeOfBranchNarrowing.narrow(result, access);
+                    result = ColumnRenames.withPropertyTableColumns(result, sourceVariable(access), access, environments);
                 }
                 result = List.copyOf(result);
                 expressions.put(key, result);
@@ -6517,13 +6836,16 @@ public final class BslStructureInsertCommentTypes
                 for (Assignment candidate : plan.assignments.getOrDefault(variable, List.of()))
                     if (candidate.end <= offset && (assignment == null || candidate.end > assignment.end))
                         assignment = candidate;
+                int from = assignment == null ? -1 : assignment.end;
                 if (assignment != null)
                 {
                     List<TypeItem> replaced = BslDocCommentComputedTypes.replacedAssignmentTypes(
                         assignment.value, variable, offset, environments);
                     if (!replaced.isEmpty())
                     {
-                        List<TypeItem> basis = annotatedProperties(replaced, variable, offset, assignment.end,
+                        List<TypeItem> basis = structureProperties(replaced, variable, method, offset, from,
+                            environments, plan);
+                        basis = annotatedProperties(basis, variable, offset, from,
                             environments, plan);
                         List<TypeItem> result = List.copyOf(localVariableTypes(basis, variable, offset, environments));
                         variables.put(key, result);
@@ -6535,6 +6857,7 @@ public final class BslStructureInsertCommentTypes
                     List<TypeItem> nativeBasis = variableNative(variable, offset, environments, provided);
                     if (provided != null || assignment == null)
                         nativeBasis = moduleVariableAssignmentTypes(nativeBasis, variable, offset, environments);
+                    nativeBasis = structureProperties(nativeBasis, variable, method, offset, from, environments, plan);
                     // Присваивание в этом методе задаёт тип само. Без него переменная модуля
                     // несёт вложения из других методов, без отбора по директиве.
                     if (assignment == null)
@@ -6571,12 +6894,12 @@ public final class BslStructureInsertCommentTypes
                         }
                 if (inferred.isEmpty() && variable instanceof com._1c.g5.v8.dt.bsl.model.FormalParam param)
                     inferred = incoming(param, method, environments);
-                int from = assignment == null ? -1 : assignment.end;
                 boolean changed = plan.changes.getOrDefault(variable, List.of()).stream()
                     .anyMatch(position -> position > from && position <= offset);
                 List<TypeItem> result;
                 if (inferred.isEmpty())
-                    result = variableNative(variable, offset, environments, provided);
+                    result = structureProperties(variableNative(variable, offset, environments, provided),
+                        variable, method, offset, from, environments, plan);
                 else if (!changed && frame.parameters.containsKey(variable))
                     result = inferred;
                 else
@@ -6599,6 +6922,7 @@ public final class BslStructureInsertCommentTypes
                         basis = filterTypesByCommentMask(inferred, nativeBasis);
                     else
                         basis = merge(nativeBasis, inferred);
+                    basis = structureProperties(basis, variable, method, offset, from, environments, plan);
                     basis = annotatedProperties(basis, variable, offset, from, environments, plan);
                     result = localVariableTypes(basis, variable, offset, environments);
                 }
@@ -6613,6 +6937,133 @@ public final class BslStructureInsertCommentTypes
         }
 
         private final java.util.Map<ExpressionKey, List<TypeItem>> annotationTypes = new java.util.HashMap<>();
+
+        private enum StructureOperation { INSERT, DELETE, CLEAR }
+
+        private record StructureWrite(Invocation call, int start, int end, StructureOperation operation,
+            String key, Environments environments, List<Branch> path) {}
+
+        /** Параметр получает состав структуры из аргумента, затем учитываются записи до точки чтения. */
+        private List<TypeItem> structureProperties(List<TypeItem> types, Variable variable, Method method,
+            int offset, int from, Environments environments, Plan plan)
+        {
+            List<StructureWrite> writes = plan.structureWrites.get(variable);
+            if (writes == null || types == null || types.stream().noneMatch(InteractiveTypes::mutableStructure))
+                return types;
+            RefinementTiming timing = REFINEMENT_TIMING.get();
+            long started = timing == null ? 0 : System.nanoTime();
+            try
+            {
+                return applyStructureWrites(types, variable, method, offset, from, environments, writes);
+            }
+            finally
+            {
+                if (timing != null)
+                {
+                    timing.structureReads++;
+                    timing.structureNs += System.nanoTime() - started;
+                }
+            }
+        }
+
+        private List<TypeItem> applyStructureWrites(List<TypeItem> types, Variable variable, Method method,
+            int offset, int from, Environments environments, List<StructureWrite> writes)
+        {
+            EObject read = semanticObjectAt(method, offset);
+            List<Branch> readPath = branchPath(read, method);
+            Map<String, List<StructureWrite>> byKey = new java.util.LinkedHashMap<>();
+            for (StructureWrite write : writes)
+            {
+                check();
+                if (write.start() < from || write.end() > offset || conflicts(write.path(), readPath)
+                    || !write.environments().containsAny(environments))
+                    continue;
+                boolean definite = readPath.containsAll(write.path()) && write.environments().containsAll(environments)
+                    && ColumnRenames.sameGroupingBlocks(write.call(), read, method);
+                String key = write.key() == null ? null : write.key().toLowerCase(Locale.ROOT);
+                switch (write.operation())
+                {
+                    case INSERT ->
+                    {
+                        if (definite)
+                            byKey.remove(key);
+                        byKey.computeIfAbsent(key, ignored -> new ArrayList<>()).add(write);
+                    }
+                    case DELETE ->
+                    {
+                        if (definite && key != null)
+                            byKey.remove(key);
+                    }
+                    case CLEAR ->
+                    {
+                        if (definite)
+                            byKey.clear();
+                    }
+                }
+            }
+            if (receiverOnly)
+                Global.tempLog("assist-member-type", "structure " + method.eResource().getURI() + " method="
+                    + method.getName() + " variable=" + variable.getName() + " offset=" + offset + " from=" + from
+                    + " writes=" + writes.size() + " visible=" + byKey.keySet());
+            if (byKey.isEmpty())
+                return types;
+            Map<StructureWrite, List<TypeItem>> fields = new java.util.LinkedHashMap<>();
+            for (List<StructureWrite> candidates : byKey.values())
+            {
+                List<TypeItem> valueTypes = new ArrayList<>();
+                for (StructureWrite write : candidates)
+                {
+                    check();
+                    var arguments = write.call().getParams();
+                    if (arguments.size() > 1)
+                        add(valueTypes, expression(arguments.get(1), environments.intersect(write.environments()), null));
+                }
+                StructureWrite latest = candidates.get(candidates.size() - 1);
+                fields.put(latest, valueTypes);
+                if (receiverOnly)
+                    Global.tempLog("assist-member-type", "structure field=" + latest.key() + " write=" + latest.start()
+                        + " read=" + offset + " types="
+                        + valueTypes.stream().map(BslStructureInsertCommentTypes::moduleTypeName).toList());
+            }
+            List<TypeItem> result = new ArrayList<>(types.size());
+            for (TypeItem item : types)
+            {
+                check();
+                if (!mutableStructure(item) || !(EcoreUtil.resolve(item, variable) instanceof Type structure)
+                    || structure.eIsProxy() || structure.getContextDef() == null || structure.getContextDef().eIsProxy())
+                {
+                    result.add(item);
+                    continue;
+                }
+                Type copy = EcoreUtil2.cloneWithProxies(structure);
+                ContextDef context = copy.getContextDef();
+                if (context.eContainer() != copy)
+                {
+                    ContextDefWithRefItem own = McoreFactory.eINSTANCE.createContextDefWithRefItem();
+                    own.setEnvironments(context.getEnvironments());
+                    own.getRefMethods().addAll(context.allMethods());
+                    own.getRefProperties().addAll(context.allProperties());
+                    copy.setContextDef(own);
+                }
+                for (var field : fields.entrySet())
+                {
+                    StructureWrite write = field.getKey();
+                    ColumnRenames.addProperty(copy, write.key(), insertedKeyLiteral(write.call()), method,
+                        true, field.getValue(), !field.getValue().isEmpty(), true);
+                }
+                if (receiverOnly)
+                    Global.tempLog("assist-member-type", "structure context " + method.eResource().getURI()
+                        + " variable=" + variable.getName() + " offset=" + offset + " properties="
+                        + copy.getContextDef().allProperties().stream().map(Property::getName).toList());
+                result.add(copy);
+            }
+            return result;
+        }
+
+        private static boolean mutableStructure(TypeItem type)
+        {
+            return "Structure".equals(moduleTypeName(type)); //$NON-NLS-1$
+        }
 
         private static boolean hasAssignmentSeeLink(Invocation invocation, Method method, Module module)
         {
@@ -6800,8 +7251,100 @@ public final class BslStructureInsertCommentTypes
             if (computed != null)
                 return computed;
             List<TypeItem> result = merge(nativeResult, inferred);
-            return call.getMethodAccess() instanceof DynamicFeatureAccess access
-                ? metadataFindTypes(result, access, owners) : result;
+            if (call.getMethodAccess() instanceof DynamicFeatureAccess access)
+            {
+                result = tableRowResults(call, access, owners, result);
+                return metadataFindTypes(result, access, owners);
+            }
+            return result;
+        }
+
+        /** Результат операций со строками берёт схему получателя, включая колонки, добавленные позже конструктора. */
+        private List<TypeItem> tableRowResults(Invocation call, DynamicFeatureAccess access, List<TypeItem> owners,
+            List<TypeItem> types)
+        {
+            String name = access.getName();
+            boolean array = "НайтиСтроки".equalsIgnoreCase(name) || "FindRows".equalsIgnoreCase(name);
+            if (!array && !BslQueryResultTypes.returnsUnloadedRow(name) && !isInsert(name)
+                && !"Добавить".equalsIgnoreCase(name) && !"Add".equalsIgnoreCase(name))
+                return types;
+            if (array ? types.stream().noneMatch(type -> "Array".equals(moduleTypeName(type)))
+                : !BslQueryResultTypes.hasUnloadedRow(types))
+                return types;
+            RefinementTiming timing = REFINEMENT_TIMING.get();
+            long started = timing == null ? 0 : System.nanoTime();
+            try
+            {
+                return projectTableRows(call, owners, types, name, array);
+            }
+            finally
+            {
+                if (timing != null)
+                {
+                    timing.rowCalls++;
+                    timing.rowNs += System.nanoTime() - started;
+                }
+            }
+        }
+
+        private List<TypeItem> projectTableRows(Invocation call, List<TypeItem> owners, List<TypeItem> types,
+            String name, boolean array)
+        {
+            List<TypeItem> rows = new ArrayList<>();
+            for (TypeItem owner : owners)
+            {
+                check();
+                if (!(ForeignModuleModel.resolveForHint(owner, call.eResource()) instanceof Type table))
+                    continue;
+                TypeContainer elements = ColumnRenames.isTable(table) ? ColumnRenames.rows(table)
+                    : "ValueTreeRowCollection".equals(moduleTypeName(table)) ? table.getCollectionElementTypes() : null;
+                if (elements != null)
+                    for (TypeItem element : elements.allTypes())
+                        if (rowHasColumns(element))
+                            add(rows, List.of(element));
+            }
+            if (receiverOnly)
+                Global.tempLog("assist-member-type", "row result " + call.eResource().getURI() + " offset=" + position(call)
+                    + " operation=" + name + " owners=" + owners.stream().map(BslStructureInsertCommentTypes::moduleTypeName).toList()
+                    + " rows=" + rows.stream().map(Type.class::cast).map(Type::getContextDef)
+                        .map(context -> context.allProperties().stream().filter(DerivedProperty.class::isInstance)
+                            .map(Property::getName).toList()).toList());
+            if (rows.isEmpty())
+                return types;
+
+            List<TypeItem> result = new ArrayList<>(types);
+            if (array)
+            {
+                if (!(call.eResource() instanceof XtextResource resource))
+                    return types;
+                IRuntimeVersionSupport versions = resource.getResourceServiceProvider().get(IRuntimeVersionSupport.class);
+                Version version = versions == null ? Version.LATEST : versions.getRuntimeVersionOrDefault(call, Version.LATEST);
+                IEObjectProvider provider = IEObjectProvider.Registry.INSTANCE.get(McorePackage.Literals.TYPE_ITEM, version);
+                if (provider == null)
+                    return types;
+                Type projected = TypeSystemUtil.createExtendedArrayType(rows, provider, call);
+                if (projected == null)
+                    return types;
+                result.removeIf(type -> "Array".equals(moduleTypeName(type))
+                    && (!(type instanceof Type existing) || existing.getCollectionElementTypes() == null
+                        || existing.getCollectionElementTypes().allTypes().stream().noneMatch(InteractiveTypes::rowHasColumns)));
+                result.add(0, projected);
+            }
+            else
+            {
+                Set<String> rowNames = new HashSet<>();
+                rows.forEach(row -> rowNames.add(moduleTypeName(row)));
+                result.removeIf(type -> rowNames.contains(moduleTypeName(type)) && !rowHasColumns(type));
+                result.addAll(0, rows);
+            }
+            dropRepeatedTypes(result);
+            return result;
+        }
+
+        private static boolean rowHasColumns(TypeItem item)
+        {
+            return item instanceof Type row && !row.eIsProxy() && row.getContextDef() != null
+                && row.getContextDef().allProperties().stream().anyMatch(DerivedProperty.class::isInstance);
         }
 
         private List<TypeItem> functionCall(Invocation call, Function function, Environments environments)
@@ -6970,11 +7513,24 @@ public final class BslStructureInsertCommentTypes
                 calls.put(module, indexed);
             }
             List<TypeItem> result = new ArrayList<>();
-            for (Invocation call : indexed.getOrDefault(method, List.of()))
+            List<Invocation> localCalls = indexed.getOrDefault(method, List.of());
+            if (receiverOnly)
+                Global.tempLog("assist-member-type", "incoming " + method.eResource().getURI()
+                    + " method=" + method.getName() + " parameter=" + parameter.getName()
+                    + " index=" + index + " calls=" + localCalls.size());
+            for (Invocation call : localCalls)
             {
                 check();
                 if (call.getParams().size() > index)
-                    add(result, expression(call.getParams().get(index), environments, null));
+                {
+                    List<TypeItem> argumentTypes = expression(call.getParams().get(index), environments, null);
+                    if (receiverOnly)
+                        Global.tempLog("assist-member-type", "argument " + call.eResource().getURI()
+                            + " offset=" + position(call) + " method=" + method.getName()
+                            + " parameter=" + parameter.getName() + " environments=" + environments
+                            + " types=" + argumentTypes.stream().map(BslStructureInsertCommentTypes::moduleTypeName).toList());
+                    add(result, argumentTypes);
+                }
             }
             add(result, incomingFromCallingModules(method, index, environments));
             return result;
@@ -7237,6 +7793,7 @@ public final class BslStructureInsertCommentTypes
             final java.util.Map<Variable, List<Assignment>> assignments = new java.util.IdentityHashMap<>();
             final java.util.Map<Variable, List<Integer>> changes = new java.util.IdentityHashMap<>();
             final java.util.Map<Variable, List<Invocation>> annotations = new java.util.IdentityHashMap<>();
+            final Map<Variable, List<StructureWrite>> structureWrites = new IdentityHashMap<>();
             final List<Loop> loops = new ArrayList<>();
             final List<Expression> returns = new ArrayList<>();
 
@@ -7265,8 +7822,14 @@ public final class BslStructureInsertCommentTypes
                     {
                         changed(access.getSource(), node.getEndOffset());
                         Variable variable = sourceVariable(access.getSource());
-                        if (variable != null && insertedKey(call) != null)
-                            annotations.computeIfAbsent(variable, ignored -> new ArrayList<>()).add(call);
+                        if (variable != null)
+                        {
+                            String key = insertedKey(call);
+                            if (key != null)
+                                annotations.computeIfAbsent(variable, ignored -> new ArrayList<>()).add(call);
+                            if (access.getSource() instanceof StaticFeatureAccess)
+                                recordStructureWrite(method, node, call, access, variable, key);
+                        }
                     }
                     else if (object instanceof com._1c.g5.v8.dt.bsl.model.ReturnStatement statement && statement.getExpression() != null)
                         returns.add(statement.getExpression());
@@ -7277,6 +7840,32 @@ public final class BslStructureInsertCommentTypes
                             loops.add(new Loop(sourceVariable(loop.getVariableAccess()), loop.getCollection(), collection.getEndOffset(), node.getEndOffset()));
                     }
                 }
+            }
+
+            private void recordStructureWrite(Method method, ICompositeNode node, Invocation call,
+                DynamicFeatureAccess access, Variable variable, String key)
+            {
+                String name = access.getName();
+                if (name == null)
+                    return;
+                StructureOperation operation;
+                switch (name.toLowerCase(Locale.ROOT))
+                {
+                    case "вставить", "insert" -> operation = StructureOperation.INSERT;
+                    case "удалить", "delete" -> operation = StructureOperation.DELETE;
+                    case "очистить", "clear" -> operation = StructureOperation.CLEAR;
+                    default -> { return; }
+                }
+                if (operation == StructureOperation.INSERT && (key == null || !ColumnRenames.IDENTIFIER.matcher(key).matches()))
+                    return;
+                if (operation == StructureOperation.DELETE && !call.getParams().isEmpty()
+                    && call.getParams().get(0) instanceof StringLiteral literal)
+                    key = new DefaultStringLiteralTextProvider(literal).getText();
+                Environmental scope = EcoreUtil2.getContainerOfType(call, Environmental.class);
+                Environments available = scope == null ? null : scope.environments();
+                structureWrites.computeIfAbsent(variable, ignored -> new ArrayList<>())
+                    .add(new StructureWrite(call, node.getOffset(), node.getEndOffset(), operation, key,
+                        available == null ? Environments.ALL : available, branchPath(call, method)));
             }
 
             private void changed(Expression source, int offset)
