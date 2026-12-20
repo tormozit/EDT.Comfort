@@ -20,6 +20,7 @@ import org.eclipse.emf.ecore.resource.ResourceSet;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.xtext.EcoreUtil2;
 import org.eclipse.xtext.resource.XtextResource;
+import org.eclipse.xtext.util.CancelIndicator;
 
 import com._1c.g5.v8.dt.bsl.common.DefaultStringLiteralTextProvider;
 import com._1c.g5.v8.dt.bsl.common.IBslPreferences;
@@ -65,7 +66,6 @@ import tormozit.BslLiteralValues;
 import tormozit.BslMethodParameterTypes;
 import tormozit.BslDocCommentTypeMerge;
 import tormozit.ComfortCheckIds;
-import tormozit.Global;
 import tormozit.FormItemTypes;
 import tormozit.PlatformTemplateTypes;
 import tormozit.TypeDescriptionPresentationHook;
@@ -79,8 +79,6 @@ import tormozit.TypeDescriptionPresentationHook;
 public final class BslValueTypeCheck extends BasicCheck<Object>
 {
     private static final String WRONG_TYPE = "wrong-type-expression"; //$NON-NLS-1$
-    /** Временный лог: какой модуль и какое разрешение экспортного метода держат проверку. */
-    private static final String VALUE_TYPE_LOG = "value-type-check"; //$NON-NLS-1$
 
     @Override
     public String getCheckId()
@@ -123,21 +121,13 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
         if (OpenModulesOnly.skip(module, parameters))
             return;
         boolean queryScopeOwner = BslQueryResultTypes.beginOpenModuleCalculation(module);
-        long started = System.nanoTime();
-        String moduleUri = String.valueOf(resource.getURI());
-        String thread = Thread.currentThread().getName();
-        Global.tempLog(VALUE_TYPE_LOG, "begin module=" + moduleUri + " thread=" + thread); //$NON-NLS-1$ //$NON-NLS-2$
-        Session session = new Session(resource, acceptor);
+        Session session = new Session(resource, acceptor, monitor::isCanceled);
         try
         {
             session.check(module, monitor);
         }
         finally
         {
-            Global.tempLog(VALUE_TYPE_LOG, "end ms=" + (System.nanoTime() - started) / 1_000_000L //$NON-NLS-1$
-                + " resolves=" + session.resolveLoads + " cacheHits=" + session.resolveCacheHits //$NON-NLS-1$ //$NON-NLS-2$
-                + " resolveMs=" + session.resolveNanos / 1_000_000L //$NON-NLS-1$
-                + " module=" + moduleUri + " thread=" + thread); //$NON-NLS-1$ //$NON-NLS-2$
             BslQueryResultTypes.endOpenModuleCalculation(queryScopeOwner);
         }
     }
@@ -152,6 +142,8 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
         private final IBslPreferences preferences;
         private final ResultAcceptor acceptor;
         private final boolean projectValidation;
+        private final CancelIndicator cancellation;
+        private final BslQueryResultTypes.ParameterCheckPass queryParameters = new BslQueryResultTypes.ParameterCheckPass();
         private final Set<IssueKey> reported = new HashSet<>();
         private final Map<EObject, Environments> typeIssues = new IdentityHashMap<>();
         /**
@@ -162,11 +154,8 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             new IdentityHashMap<>();
         /** Исходные BSL-методы экспортных методов модулей по URI: разрешение грузит модуль вызываемого метода. */
         private final Map<URI, com._1c.g5.v8.dt.bsl.model.Method> sourceMethods = new HashMap<>();
-        private int resolveCacheHits;
-        private int resolveLoads;
-        private long resolveNanos;
 
-        Session(XtextResource resource, ResultAcceptor acceptor)
+        Session(XtextResource resource, ResultAcceptor acceptor, CancelIndicator cancellation)
         {
             var services = resource.getResourceServiceProvider();
             legacy = services.get(TypesChecker.class);
@@ -174,6 +163,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             dynamic = services.get(DynamicFeatureAccessComputer.class);
             preferences = services.get(IBslPreferences.class);
             this.acceptor = acceptor;
+            this.cancellation = cancellation;
             projectValidation = BslLiteralValues.isProjectValidation(resource);
         }
 
@@ -310,18 +300,10 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             if (uri.isRelative() && contextResource != null)
                 uri = uri.resolve(contextResource.getURI());
             if (sourceMethods.containsKey(uri))
-            {
-                resolveCacheHits++;
-                return sourceMethods.get(uri);
-            }
+            return sourceMethods.get(uri);
             com._1c.g5.v8.dt.bsl.model.Method method = null;
             ResourceSet set = contextResource == null ? null : contextResource.getResourceSet();
             boolean loaded = set != null && set.getResource(uri.trimFragment(), false) != null;
-            String thread = Thread.currentThread().getName();
-            Global.tempLog(VALUE_TYPE_LOG, "resolve begin uri=" + uri + " loaded=" + loaded //$NON-NLS-1$ //$NON-NLS-2$
-                + " from=" + (contextResource == null ? "" : contextResource.getURI()) //$NON-NLS-1$ //$NON-NLS-2$
-                + " thread=" + thread); //$NON-NLS-1$
-            long started = System.nanoTime();
             try
             {
                 if (projectValidation && !loaded && contextResource != null)
@@ -345,18 +327,9 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                         method = resolved;
                 }
             }
-            catch (RuntimeException error)
+            catch (RuntimeException ignored)
             {
                 // Контекст модели недоступен: вызов остаётся непроверенным, как и раньше.
-                Global.tempLog(VALUE_TYPE_LOG, "resolve failed uri=" + uri + " " + error); //$NON-NLS-1$ //$NON-NLS-2$
-            }
-            finally
-            {
-                long nanos = System.nanoTime() - started;
-                resolveLoads++;
-                resolveNanos += nanos;
-                Global.tempLog(VALUE_TYPE_LOG, "resolve end ms=" + nanos / 1_000_000L //$NON-NLS-1$
-                    + " uri=" + uri + " resolved=" + (method != null) + " thread=" + thread); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             }
             sourceMethods.put(uri, method);
             return method;
@@ -451,17 +424,15 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             }
         }
 
-        /** Общая сигнатура УстановитьПараметр не ограничивает значение; ограничение задаёт схема запроса. */
+        /** Тип значения при установке параметра задаёт схема запроса. */
         private void checkQueryParameter(Invocation invocation, Environments envs)
         {
-            if (!(invocation.getMethodAccess() instanceof DynamicFeatureAccess access)
-                || !("УстановитьПараметр".equalsIgnoreCase(access.getName()) //$NON-NLS-1$
-                    || "SetParameter".equalsIgnoreCase(access.getName())) //$NON-NLS-1$
-                || invocation.getParams().size() != 2
+            if (invocation.getParams().size() != 2
+                || BslQueryResultTypes.queryParameterReceiver(invocation) == null
                 || !(invocation.getParams().get(0) instanceof StringLiteral literal))
                 return;
             String name = new DefaultStringLiteralTextProvider(literal).getText();
-            List<TypeItem> expected = BslQueryResultTypes.queryParameterTypesForCheck(invocation, name);
+            List<TypeItem> expected = queryParameters.types(invocation, name, cancellation);
             Expression value = invocation.getParams().get(1);
             checkValue(value, expected, envs, ImplicitConversions.DISALLOWED);
         }

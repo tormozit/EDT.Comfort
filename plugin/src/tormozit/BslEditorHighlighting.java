@@ -89,32 +89,11 @@ public final class BslEditorHighlighting
             && (moduleType == ModuleType.COMMON_MODULE ? !environments.containsAny(Environments.MNG_CLIENTS)
                 : Environments.ALL_SERVERS.containsAll(environments));
         boolean serverCalls = !skipServerCalls && ComfortSettings.isServerCallHighlightingEnabled();
-        Global.tempLog("bsl-module-open", "highlight server calls module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
-            + " moduleType=" + moduleType + " environments=" + environments //$NON-NLS-1$ //$NON-NLS-2$
-            + " skipServerCalls=" + skipServerCalls + " scan=" + serverCalls); //$NON-NLS-1$ //$NON-NLS-2$
-        long start = System.nanoTime();
-        long members = 0L;
-        long variables = 0L;
-        long queries = 0L;
-        try
-        {
-            highlightMemberNamesAndServerCalls(root, acceptor, cancelIndicator, serverCalls);
-            members = System.nanoTime() - start;
-            long stage = System.nanoTime();
-            if (ComfortSettings.isImplicitVariableHighlightingEnabled() && !isCanceled(cancelIndicator))
-                highlightImplicitVariableCreations(root, acceptor, cancelIndicator);
-            variables = System.nanoTime() - stage;
-            stage = System.nanoTime();
-            if (ComfortSettings.isQueryLiteralHighlightingEnabled() && !isCanceled(cancelIndicator))
-                QueryLiterals.highlight(nativeCalculator, root, acceptor, cancelIndicator);
-            queries = System.nanoTime() - stage;
-        }
-        finally
-        {
-            Global.tempLog("bsl-module-open", "highlight phases module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                + " memberAndServerUs=" + members / 1_000L + " implicitVariablesUs=" + variables / 1_000L //$NON-NLS-1$ //$NON-NLS-2$
-                + " queryLiteralsUs=" + queries / 1_000L + " totalUs=" + (System.nanoTime() - start) / 1_000L); //$NON-NLS-1$ //$NON-NLS-2$
-        }
+        highlightMemberNamesAndServerCalls(root, acceptor, cancelIndicator, serverCalls);
+        if (ComfortSettings.isImplicitVariableHighlightingEnabled() && !isCanceled(cancelIndicator))
+            highlightImplicitVariableCreations(root, acceptor, cancelIndicator);
+        if (ComfortSettings.isQueryLiteralHighlightingEnabled() && !isCanceled(cancelIndicator))
+            QueryLiterals.highlight(nativeCalculator, root, acceptor, cancelIndicator);
     }
 
     /**

@@ -182,6 +182,7 @@ public class Activator extends AbstractUIPlugin
         RollbackTransactionFix.start();
         UnknownFormParameterAccessFix.start();
         DocCommentLinks.start();
+        CreateParameterQuickfixProvider.installVariableQuickfix();
         UiWaitCheckDeferral.start();
         QueryNullCastFix.start();
         CheckRecomputeNotifications.install();
@@ -382,6 +383,7 @@ public class Activator extends AbstractUIPlugin
         RollbackTransactionFix.stop();
         UnknownFormParameterAccessFix.stop();
         DocCommentLinks.stop();
+        CreateParameterQuickfixProvider.uninstallVariableQuickfix();
         UiWaitCheckDeferral.stop();
         RightsEditDialogHook.stop();
         QueryNullCastFix.stop();

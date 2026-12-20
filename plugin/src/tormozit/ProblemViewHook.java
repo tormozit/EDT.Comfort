@@ -45,11 +45,13 @@ import org.eclipse.e4.ui.model.application.ui.menu.MToolBarElement;
 import org.eclipse.jface.preference.IPreferenceStore;
 import org.eclipse.jface.preference.PreferenceDialog;
 import org.eclipse.jface.viewers.CellLabelProvider;
-import org.eclipse.jface.viewers.ColumnLabelProvider;
+import org.eclipse.jface.viewers.DelegatingStyledCellLabelProvider;
 import org.eclipse.jface.viewers.ISelection;
 import org.eclipse.jface.viewers.IOpenListener;
 import org.eclipse.jface.viewers.IStructuredSelection;
+import org.eclipse.jface.viewers.OwnerDrawLabelProvider;
 import org.eclipse.jface.viewers.StructuredSelection;
+import org.eclipse.jface.viewers.StyledString;
 import org.eclipse.jface.viewers.TreeViewer;
 import org.eclipse.jface.viewers.TreeViewerColumn;
 import org.eclipse.jface.viewers.ViewerCell;
@@ -65,6 +67,7 @@ import org.eclipse.swt.widgets.Composite;
 import org.eclipse.swt.widgets.Control;
 import org.eclipse.swt.widgets.Display;
 import org.eclipse.swt.widgets.Label;
+import org.eclipse.swt.widgets.Listener;
 import org.eclipse.swt.widgets.Monitor;
 import org.eclipse.swt.widgets.Shell;
 import org.eclipse.swt.widgets.Tree;
@@ -183,6 +186,7 @@ public final class ProblemViewHook implements IStartup
     private static final String CODE_COLUMN_TITLE = "Код проверки"; //$NON-NLS-1$
     private static final String VIEW_TITLE = "Проблемы конфигурации"; //$NON-NLS-1$
     private static final String ICON_LOG_TOPIC = "problem-view-icons"; //$NON-NLS-1$
+    private static final String ICON_PAINT_PROBE_KEY = "tormozit.problemViewIconPaintProbe"; //$NON-NLS-1$
     private static final String SUPPRESS_ISSUE_COMMAND_ID =
         "com._1c.g5.v8.dt.ui.command.suppressIssue"; //$NON-NLS-1$
 
@@ -267,6 +271,7 @@ public final class ProblemViewHook implements IStartup
             "com._1c.g5.v8.dt.internal.ui.validation.lazytree.LazyProblemView"; //$NON-NLS-1$
         private static final String CALLBACK = "tormozit.problemView.created"; //$NON-NLS-1$
         private static final String DEFER_UPDATE_CALLBACK = "tormozit.problemView.deferUpdate"; //$NON-NLS-1$
+        private static final String LABEL_PROVIDER_CALLBACK = "tormozit.problemView.setLabelProvider"; //$NON-NLS-1$
         private static boolean registered;
 
         static synchronized void install()
@@ -292,6 +297,8 @@ public final class ProblemViewHook implements IStartup
             });
             System.getProperties().put(DEFER_UPDATE_CALLBACK,
                 (java.util.function.BiPredicate<Object, IllegalStateException>) UpdateWaitIndicator::deferModelUpdate);
+            System.getProperties().put(LABEL_PROVIDER_CALLBACK,
+                (java.util.function.BiConsumer<TreeViewerColumn, CellLabelProvider>) ProblemViewHook::setColumnLabelProvider);
             context.registerService(WeavingHook.class, new CheckSelectorCreation(), null);
             registered = true;
         }
@@ -326,6 +333,8 @@ public final class ProblemViewHook implements IStartup
                     MethodVisitor method = super.visitMethod(access, name, descriptor, signature, exceptions);
                     if ("update".equals(name) && "(Lorg/eclipse/core/runtime/IProgressMonitor;Z)V".equals(descriptor)) //$NON-NLS-1$ //$NON-NLS-2$
                         return deferUpdateOnInactiveModel(method, reader.getClassName(), touched);
+                    if ("initColumns".equals(name) && "()V".equals(descriptor)) //$NON-NLS-1$ //$NON-NLS-2$
+                        return installStyledColumnProvider(method, touched);
                     if (!"createPartControl".equals(name) //$NON-NLS-1$
                         || !"(Lorg/eclipse/swt/widgets/Composite;)V".equals(descriptor)) //$NON-NLS-1$
                         return method;
@@ -355,6 +364,37 @@ public final class ProblemViewHook implements IStartup
                 }
             }, ClassReader.EXPAND_FRAMES);
             return touched[0] ? writer.toByteArray() : null;
+        }
+
+        /** Выбираем провайдер до регистрации JFace, пока исходный ещё не владеет ресурсами колонки. */
+        private static MethodVisitor installStyledColumnProvider(MethodVisitor method, boolean[] touched)
+        {
+            return new MethodVisitor(Opcodes.ASM9, method)
+            {
+                @Override
+                public void visitMethodInsn(int opcode, String owner, String name, String descriptor, boolean itf)
+                {
+                    if (opcode != Opcodes.INVOKEVIRTUAL || !"org/eclipse/jface/viewers/TreeViewerColumn".equals(owner) //$NON-NLS-1$
+                        || !"setLabelProvider".equals(name) //$NON-NLS-1$
+                        || !"(Lorg/eclipse/jface/viewers/CellLabelProvider;)V".equals(descriptor)) //$NON-NLS-1$
+                    {
+                        super.visitMethodInsn(opcode, owner, name, descriptor, itf);
+                        return;
+                    }
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "getProperties", //$NON-NLS-1$ //$NON-NLS-2$
+                        "()Ljava/util/Properties;", false); //$NON-NLS-1$
+                    super.visitLdcInsn(LABEL_PROVIDER_CALLBACK);
+                    super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/Properties", "get", //$NON-NLS-1$ //$NON-NLS-2$
+                        "(Ljava/lang/Object;)Ljava/lang/Object;", false); //$NON-NLS-1$
+                    super.visitTypeInsn(Opcodes.CHECKCAST, "java/util/function/BiConsumer"); //$NON-NLS-1$
+                    // Переставляем callback перед парой (колонка, исходный провайдер).
+                    super.visitInsn(Opcodes.DUP_X2);
+                    super.visitInsn(Opcodes.POP);
+                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer", "accept", //$NON-NLS-1$ //$NON-NLS-2$
+                        "(Ljava/lang/Object;Ljava/lang/Object;)V", true); //$NON-NLS-1$
+                    touched[0] = true;
+                }
+            };
         }
 
         /** Если отбор ещё нельзя построить, прерываем задачу до изменения дерева и итогов. */
@@ -624,7 +664,8 @@ public final class ProblemViewHook implements IStartup
         installResultChangeGate(view);
         installScopeLabel(view);
         installOpenOverride(view);
-        installTypeRename(view);
+        if (view.getAdapter(TreeViewer.class) instanceof TreeViewer viewer && !viewer.getTree().isDisposed())
+            installIconPaintProbe(viewer, viewer.getTree());
         installComfortScope(view);
         UpdateWaitIndicator.install(view);
         refreshComfortScope(view);
@@ -2188,72 +2229,44 @@ public final class ProblemViewHook implements IStartup
         status.setData(STATS_TOOLTIP_KEY, enable ? Boolean.TRUE : null);
     }
 
-    /**
-     * В дереве и подсказках строк штатное имя {@link IssueType#ERROR} совпадает
-     * с критичностью {@code ERRORS}. Подменяем только там, где элемент — этот
-     * тип, не группу «Ошибки конфигурации».
-     */
-    private static void installTypeRename(IViewPart view)
+    private static void setColumnLabelProvider(TreeViewerColumn column, CellLabelProvider original)
     {
-        if (!(view.getAdapter(TreeViewer.class) instanceof TreeViewer viewer))
-            return;
-        Tree tree = viewer.getTree();
-        if (tree == null || tree.isDisposed())
-            return;
-        // Колонки штатная панель пересоздаёт при смене их набора (LazyProblemView.initColumns),
-        // поэтому обёртку проверяем у каждой колонки при каждом вызове, а не один раз на дерево.
-        ClassLoader loader = view.getClass().getClassLoader();
-        int wrapped = 0;
-        boolean creationDateWrapped = false;
-        for (int i = 0; i < tree.getColumnCount(); i++)
+        CellLabelProvider provider = original;
+        if (original instanceof DelegatingStyledCellLabelProvider styled
+            && column.getViewer() instanceof TreeViewer viewer)
         {
-            TreeViewerColumn column = resolveViewerColumn(viewer, tree, i);
-            if (column == null)
-                continue;
-            Object lpObj = Global.invoke(column, "getLabelProvider"); //$NON-NLS-1$
-            if (lpObj instanceof TypeRenameLabelProvider || !(lpObj instanceof CellLabelProvider lp))
-                continue;
-            // LazyProblemView.initColumns кладёт в данные колонки её MarkerField.
-            Object field = column.getColumn().getData();
-            String fieldName = field == null ? "" : field.getClass().getName(); //$NON-NLS-1$
-            boolean creationDate = CreationDateSorting.FIELD_CLASS.equals(fieldName);
-            TypeRenameLabelProvider wrapper = new TypeRenameLabelProvider(lp, loader, viewer, creationDate,
-                AnchorLocation.FIELD_CLASS.equals(fieldName),
-                "com._1c.g5.v8.dt.internal.ui.validation.TitleField".equals(fieldName), //$NON-NLS-1$
-                "com._1c.g5.v8.dt.internal.ui.validation.SeverityField".equals(fieldName)); //$NON-NLS-1$
-            boolean installed = Global.invokeVoid(column, "setLabelProvider", wrapper, Boolean.FALSE); //$NON-NLS-1$
-            Global.tempLog(ICON_LOG_TOPIC, "column.install view=" + identity(view) //$NON-NLS-1$
-                + " tree=" + identity(tree) + " column=" + i + " field=" + fieldName //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " delegate=" + identity(lp) + " wrapper=" + identity(wrapper) //$NON-NLS-1$ //$NON-NLS-2$
-                + " installed=" + installed); //$NON-NLS-1$
-            if (!installed)
-            {
-                Debug.log("installTypeRename: 2-arg setLabelProvider not found"); //$NON-NLS-1$
-                continue;
-            }
-            wrapped++;
-            creationDateWrapped |= wrapper.creationDate;
+            provider = new TypeRenameLabelProvider(styled, viewer, column.getColumn());
+            installIconPaintProbe(viewer, viewer.getTree());
         }
-        if (wrapped > 0)
-        {
-            Debug.log("installTypeRename: wrapped " + wrapped + " columns"); //$NON-NLS-1$
-        }
-        if (creationDateWrapped)
-            GroupCreationDate.relabel(viewer);
+        column.setLabelProvider(provider);
+        TreeColumn widget = column.getColumn();
+        Global.tempLog(ICON_LOG_TOPIC, "column.install tree=" + identity(widget.getParent()) //$NON-NLS-1$
+            + " column=" + widget.getParent().indexOf(widget) + " original=" + identity(original) //$NON-NLS-1$ //$NON-NLS-2$
+            + " provider=" + identity(provider) + " ownerDrawProvider=" + (provider instanceof OwnerDrawLabelProvider)); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
-    private static TreeViewerColumn resolveViewerColumn(TreeViewer viewer, Tree tree, int index)
+    private static void installIconPaintProbe(TreeViewer viewer, Tree tree)
     {
-        Object vc = Global.invoke(viewer, "getViewerColumn", Integer.valueOf(index)); //$NON-NLS-1$
-        if (vc instanceof TreeViewerColumn tvc)
-            return tvc;
-        if (index >= 0 && index < tree.getColumnCount())
+        if (tree.getData(ICON_PAINT_PROBE_KEY) != null)
+            return;
+        Display display = tree.getDisplay();
+        // Фильтр наблюдает уже отправленные PaintItem. Слушатель на самом дереве включает owner-draw в SWT.
+        Listener filter = event ->
         {
-            TreeColumn column = tree.getColumn(index);
-            if (column != null && column.getData("org.eclipse.jface.columnViewer") instanceof TreeViewerColumn fromData) //$NON-NLS-1$
-                return fromData;
-        }
-        return null;
+            if (event.widget != tree || !(event.item instanceof TreeItem item))
+                return;
+            CellLabelProvider provider = viewer.getLabelProvider(event.index);
+            Image image = item.getImage(event.index);
+            Global.tempLog(ICON_LOG_TOPIC, "cell.paint tree=" + identity(tree) + " root=" + identity(viewer.getInput()) //$NON-NLS-1$ //$NON-NLS-2$
+                + " column=" + event.index + " item=" + identity(item) + " element=" + identity(item.getData()) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " provider=" + identity(provider) + " ownerDrawProvider=" + (provider instanceof OwnerDrawLabelProvider) //$NON-NLS-1$ //$NON-NLS-2$
+                + " foreground=" + ((event.detail & SWT.FOREGROUND) != 0) + " image=" + identity(image)); //$NON-NLS-1$ //$NON-NLS-2$
+        };
+        display.addFilter(SWT.PaintItem, filter);
+        tree.setData(ICON_PAINT_PROBE_KEY, Boolean.TRUE);
+        tree.addDisposeListener(event -> display.removeFilter(SWT.PaintItem, filter));
+        Global.tempLog(ICON_LOG_TOPIC, "paint.install tree=" + identity(tree) //$NON-NLS-1$
+            + " paintListeners=" + tree.getListeners(SWT.PaintItem).length); //$NON-NLS-1$
     }
 
     private static IssueType issueTypeOf(Object element, ClassLoader loader)
@@ -2400,79 +2413,76 @@ public final class ProblemViewHook implements IStartup
     /**
      * Подмена штатного имени {@link IssueType#ERROR} в тексте ячейки и подсказке;
      * в колонке «Создано» у строки группы — {@link GroupCreationDate}.
-     * Штатный провайдер не диспозится ({@code setLabelProvider(..., false)}).
+     * JFace ведёт жизненный цикл провайдера и рисует ячейки штатным owner-draw.
      */
-    private static final class TypeRenameLabelProvider extends ColumnLabelProvider
+    private static final class TypeRenameLabelProvider extends DelegatingStyledCellLabelProvider
     {
-        private final CellLabelProvider delegate;
-
         private final ClassLoader loader;
-
         private final TreeViewer viewer;
+        private final TreeColumn column;
 
-        /** Колонка «Создано» ({@code CreationDateField}). */
-        final boolean creationDate;
-
-        /** Колонка «Положение» ({@code LocationField}). */
-        private final boolean location;
-
-        /** Колонка «Описание»: переносы допустимы в подсказке, но не в строке дерева. */
-        private final boolean description;
-
-        /** Пиктограммы EDT находятся в колонках описания и критичности. */
-        private final boolean traceIcon;
-
-        private TypeRenameLabelProvider(CellLabelProvider delegate, ClassLoader loader, TreeViewer viewer,
-            boolean creationDate, boolean location, boolean description, boolean severity)
+        private TypeRenameLabelProvider(DelegatingStyledCellLabelProvider original, TreeViewer viewer, TreeColumn column)
         {
-            this.delegate = delegate;
-            this.loader = loader;
+            super(original.getStyledStringProvider());
+            this.loader = getStyledStringProvider().getClass().getClassLoader();
             this.viewer = viewer;
-            this.creationDate = creationDate;
-            this.location = location;
-            this.description = description;
-            this.traceIcon = description || severity;
+            this.column = column;
         }
 
         @Override
         public void update(ViewerCell cell)
         {
+            String field = fieldName();
+            boolean description = isDescription(field);
+            boolean traceIcon = description || "com._1c.g5.v8.dt.internal.ui.validation.SeverityField".equals(field); //$NON-NLS-1$
             try
             {
-                delegate.update(cell);
-                String edtImage = traceIcon ? imageState(cell) : null;
-                updateText(cell);
+                super.update(cell);
                 if (traceIcon)
                     Global.tempLog(ICON_LOG_TOPIC, "cell.update" + cellContext(cell) //$NON-NLS-1$
-                        + " edtImage=" + edtImage + " finalImage=" + imageState(cell)); //$NON-NLS-1$ //$NON-NLS-2$
+                        + " finalImage=" + imageState(cell) + " ownerDraw=" + isOwnerDrawEnabled()); //$NON-NLS-1$ //$NON-NLS-2$
             }
             catch (RuntimeException | LinkageError error)
             {
                 if (traceIcon)
                     Global.tempLogException(ICON_LOG_TOPIC, "cell.update failed" + cellContext(cell), error); //$NON-NLS-1$
                 // Поломка ячейки уже повторялась: одна строка на вид ошибки, без повтора на каждую строку.
-                UpdateWaitIndicator.noteLabelFailure(cell, creationDate, location, description, error);
+                UpdateWaitIndicator.noteLabelFailure(cell, CreationDateSorting.FIELD_CLASS.equals(field),
+                    AnchorLocation.FIELD_CLASS.equals(field), description, error);
                 throw error;
             }
         }
 
-        private void updateText(ViewerCell cell)
+        @Override
+        protected StyledString getStyledText(Object element)
         {
-            if (creationDate)
+            StyledString styled = super.getStyledText(element);
+            String field = fieldName();
+            if (CreationDateSorting.FIELD_CLASS.equals(field))
             {
-                String max = GroupCreationDate.text(viewer, loader, cell.getElement());
-                if (max != null)
-                    cell.setText(max);
-                return;
+                String max = GroupCreationDate.text(viewer, loader, element);
+                return max == null ? styled : new StyledString(max);
             }
             // Текст «Положение» подменяет вплетение в Marker.getLocation() (AnchorLocation); имя типа здесь не заменять.
-            if (location)
-                return;
-            String rewritten = rewrite(cell.getElement(), cell.getText());
-            if (description && rewritten != null)
+            if (AnchorLocation.FIELD_CLASS.equals(field))
+                return styled;
+            String text = styled.getString();
+            String rewritten = rewrite(element, text);
+            if (isDescription(field))
                 rewritten = rewritten.replace("\r\n", " ").replace('\r', ' ').replace('\n', ' '); //$NON-NLS-1$ //$NON-NLS-2$
-            if (rewritten != null && !rewritten.equals(cell.getText()))
-                cell.setText(rewritten);
+            return text.equals(rewritten) ? styled : new StyledString(rewritten);
+        }
+
+        private String fieldName()
+        {
+            // EDT записывает MarkerField после регистрации провайдера в initColumns.
+            Object field = column.isDisposed() ? null : column.getData();
+            return field == null ? "" : field.getClass().getName(); //$NON-NLS-1$
+        }
+
+        private static boolean isDescription(String field)
+        {
+            return "com._1c.g5.v8.dt.internal.ui.validation.TitleField".equals(field); //$NON-NLS-1$
         }
 
         private String cellContext(ViewerCell cell)
@@ -2493,10 +2503,8 @@ public final class ProblemViewHook implements IStartup
         @Override
         public String getToolTipText(Object element)
         {
-            Object tip = Global.invoke(delegate, "getToolTipText", element); //$NON-NLS-1$
-            if (location)
-                return tip instanceof String s ? s : null;
-            return rewrite(element, tip instanceof String s ? s : null);
+            String tip = super.getToolTipText(element);
+            return AnchorLocation.FIELD_CLASS.equals(fieldName()) ? tip : rewrite(element, tip);
         }
 
         private String rewrite(Object element, String text)
@@ -2509,10 +2517,9 @@ public final class ProblemViewHook implements IStartup
         @Override
         public void dispose()
         {
-            if (traceIcon)
-                Global.tempLog(ICON_LOG_TOPIC, "column.dispose tree=" + identity(viewer.getTree()) //$NON-NLS-1$
-                    + " wrapper=" + identity(this) + " delegate=" + identity(delegate)); //$NON-NLS-1$ //$NON-NLS-2$
-            // Штатный провайдер живёт у колонки; не диспозить его вместе с обёрткой.
+            Global.tempLog(ICON_LOG_TOPIC, "column.dispose tree=" + identity(viewer.getTree()) //$NON-NLS-1$
+                + " provider=" + identity(this) + " delegate=" + identity(getStyledStringProvider())); //$NON-NLS-1$ //$NON-NLS-2$
+            super.dispose();
         }
     }
 
@@ -4705,7 +4712,6 @@ public final class ProblemViewHook implements IStartup
                     if (updateFinished)
                     {
                         SelectionKeeper.afterUpdate(view);
-                        installTypeRename(view);
                         GroupCreationDate.invalidate(view);
                     }
                     apply(view, statusLabel(view));

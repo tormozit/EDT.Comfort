@@ -71,6 +71,7 @@ public final class Activator
     public void start(BundleContext context)
     {
         WeavingFailures.install();
+        context.registerService(WeavingHook.class, new NavigationHistoryWeaving(), null);
         context.registerService(WeavingHook.class, new XdtoValidationDiagnostics(), null);
         LocalModelNetworkGuard.install(context);
         PlatformModelUriWeaving.install(context);
@@ -169,6 +170,69 @@ public final class Activator
         catch (RuntimeException ignored)
         {
             // Некорректный URI обработает штатный загрузчик ресурса.
+        }
+    }
+
+    private static final class NavigationHistoryWeaving implements WeavingHook
+    {
+        private static final String TARGET = "org.eclipse.ui.internal.NavigationHistoryEntry"; //$NON-NLS-1$
+        private static final String CALLBACK = "tormozit.navigationHistory.restoreBsl"; //$NON-NLS-1$
+        private static final String PREDICATE = "java/util/function/Predicate"; //$NON-NLS-1$
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            if (woven.getState() != WovenClass.TRANSFORMING || !TARGET.equals(woven.getClassName()))
+                return;
+            try
+            {
+                ClassReader reader = new ClassReader(woven.getBytes());
+                ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                boolean[] patched = { false };
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String descriptor,
+                        String signature, String[] exceptions)
+                    {
+                        MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        if (!"restoreLocation".equals(name) || !"()V".equals(descriptor)) //$NON-NLS-1$ //$NON-NLS-2$
+                            return mv;
+                        patched[0] = true;
+                        return new MethodVisitor(Opcodes.ASM9, mv)
+                        {
+                            @Override
+                            public void visitCode()
+                            {
+                                super.visitCode();
+                                EarlyWeaving.emitGetProperty(mv, CALLBACK, PREDICATE);
+                                mv.visitInsn(Opcodes.DUP);
+                                Label noCallback = new Label();
+                                Label original = new Label();
+                                mv.visitJumpInsn(Opcodes.IFNULL, noCallback);
+                                mv.visitVarInsn(Opcodes.ALOAD, 0);
+                                mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, PREDICATE, "test", //$NON-NLS-1$
+                                    "(Ljava/lang/Object;)Z", true); //$NON-NLS-1$
+                                mv.visitJumpInsn(Opcodes.IFEQ, original);
+                                mv.visitInsn(Opcodes.RETURN);
+                                mv.visitLabel(noCallback);
+                                mv.visitFrame(Opcodes.F_SAME1, 0, null, 1, new Object[] { PREDICATE });
+                                mv.visitInsn(Opcodes.POP);
+                                mv.visitLabel(original);
+                                mv.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+                            }
+                        };
+                    }
+                }, 0);
+                if (patched[0])
+                    woven.setBytes(writer.toByteArray());
+                else
+                    WeavingFailures.unmatched(woven, getClass());
+            }
+            catch (Throwable failure)
+            {
+                WeavingFailures.failed(woven, getClass(), failure);
+            }
         }
     }
 
@@ -1750,7 +1814,6 @@ public final class Activator
             properties.put(PREFIX + "commentScope", (BiFunction<Object, Object, Object>) (original, resource) -> original);
             properties.put(PREFIX + "singleThreadValidation", (BiFunction<Object, Object, Object>) (original, module) -> original);
             properties.put(PREFIX + "diagnosticPhase", (java.util.function.BiConsumer<Object, Object>) (module, phase) -> { });
-            properties.put(PREFIX + "linkPhase", (java.util.function.BiConsumer<Object, Object>) (resource, phase) -> { });
             properties.put(PREFIX + "issuesBegin", (java.util.function.BiConsumer<Object, Object>) (document, monitor) -> { });
             properties.put(PREFIX + "issuesEnd", (BiFunction<Object, Object, Object>) (issues, mergeContext) -> issues);
             properties.put(PREFIX + "automaticJob", (BiConsumer<Object, Object>) (document, job) -> { });
@@ -1877,22 +1940,11 @@ public final class Activator
                                     "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
                             }
 
-                            private void linkPhase(String phase)
-                            {
-                                callback(this, "linkPhase", "BiConsumer");
-                                super.visitVarInsn(Opcodes.ALOAD, 0);
-                                super.visitLdcInsn(phase);
-                                super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer",
-                                    "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
-                            }
-
                             @Override public void visitCode()
                             {
                                 super.visitCode();
                                 if (diagnostic)
                                     diagnosticPhase("diagnostic.begin");
-                                if (resolve)
-                                    linkPhase("begin");
                                 if (issues) { issues("issuesBegin"); sites[3]++; }
                                 if (executor)
                                 {
@@ -2072,8 +2124,6 @@ public final class Activator
                             {
                                 if (diagnostic && opcode == Opcodes.IRETURN)
                                     diagnosticPhase("diagnostic.end");
-                                if (resolve && opcode == Opcodes.RETURN)
-                                    linkPhase("end");
                                 if (issues && opcode == Opcodes.ARETURN)
                                 {
                                     callback(this, "issuesEnd", "BiFunction");
@@ -9414,7 +9464,15 @@ public final class Activator
     }
 
 
-    /** Подпись подавления проверки — первая строка сообщения; само описание проблемы сохраняется целиком. */
+    @SuppressWarnings("unchecked")
+    public static boolean replaceVariableQuickfix(Object issue, Object acceptor)
+    {
+        Object callback = System.getProperties().get("tormozit.quickFixPresentation.createVariable"); //$NON-NLS-1$
+        return callback instanceof BiPredicate<?, ?> predicate
+            && ((BiPredicate<Object, Object>)predicate).test(issue, acceptor);
+    }
+
+    /** Подписи быстрых исправлений и подмена исправления неопределённой переменной. */
     private static final class QuickFixPresentationWeaving implements WeavingHook
     {
         private static final String TARGET = "com._1c.g5.v8.dt.bsl.ui.quickfix.BslQuickfixProvider"; //$NON-NLS-1$
@@ -9436,7 +9494,10 @@ public final class Activator
                 byte[] transformed = transform(woven.getBytes());
                 System.getProperties().put(STATUS + ".woven", transformed != null); //$NON-NLS-1$
                 if (transformed != null)
+                {
+                    woven.getDynamicImports().add("tormozit.early"); //$NON-NLS-1$
                     woven.setBytes(transformed);
+                }
                 else
                     WeavingFailures.unmatched(woven, getClass());
             }
@@ -9452,15 +9513,21 @@ public final class Activator
             var reader = new ClassReader(bytes);
             var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
             AtomicBoolean changed = new AtomicBoolean();
-            reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+            var visitor = new ClassVisitor(Opcodes.ASM9, writer)
             {
+                private int variableFixSites;
+
                 @Override
                 public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
                     String[] exceptions)
                 {
                     MethodVisitor original = super.visitMethod(access, name, descriptor, signature, exceptions);
-                    if (!"skipCheckQuickFix".equals(name) || !descriptor.equals( //$NON-NLS-1$
+                    if (!descriptor.equals( //$NON-NLS-1$
                         "(Lorg/eclipse/xtext/validation/Issue;Lorg/eclipse/xtext/ui/editor/quickfix/IssueResolutionAcceptor;)V")) //$NON-NLS-1$
+                        return original;
+                    if ("createVariable".equals(name)) //$NON-NLS-1$
+                        return variableFix(original);
+                    if (!"skipCheckQuickFix".equals(name)) //$NON-NLS-1$
                         return original;
                     return new MethodVisitor(Opcodes.ASM9, original)
                     {
@@ -9484,8 +9551,38 @@ public final class Activator
                         }
                     };
                 }
-            }, 0);
-            return changed.get() ? writer.toByteArray() : null;
+
+                private MethodVisitor variableFix(MethodVisitor original)
+                {
+                    return new MethodVisitor(Opcodes.ASM9, original)
+                    {
+                        @Override
+                        public void visitFieldInsn(int opcode, String owner, String name, String descriptor)
+                        {
+                            // EDT уже проверила данные ошибки и отсекла повторяющееся исправление.
+                            if (opcode == Opcodes.GETSTATIC
+                                && "com/_1c/g5/v8/dt/bsl/ui/quickfix/Messages".equals(owner) //$NON-NLS-1$
+                                && "BslQuickfixProvider_Create_variable_with_name".equals(name) //$NON-NLS-1$
+                                && "Ljava/lang/String;".equals(descriptor)) //$NON-NLS-1$
+                            {
+                                Label stockFix = new Label();
+                                super.visitVarInsn(Opcodes.ALOAD, 1);
+                                super.visitVarInsn(Opcodes.ALOAD, 2);
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC, "tormozit/early/Activator", //$NON-NLS-1$
+                                    "replaceVariableQuickfix", "(Ljava/lang/Object;Ljava/lang/Object;)Z", false); //$NON-NLS-1$ //$NON-NLS-2$
+                                super.visitJumpInsn(Opcodes.IFEQ, stockFix);
+                                super.visitInsn(Opcodes.RETURN);
+                                super.visitLabel(stockFix);
+                                super.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+                                variableFixSites++;
+                            }
+                            super.visitFieldInsn(opcode, owner, name, descriptor);
+                        }
+                    };
+                }
+            };
+            reader.accept(visitor, 0);
+            return changed.get() && visitor.variableFixSites == 1 ? writer.toByteArray() : null;
         }
     }
 

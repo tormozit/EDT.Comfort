@@ -65,6 +65,7 @@ import com._1c.g5.v8.dt.platform.IEObjectProvider;
 import com._1c.g5.v8.dt.platform.version.IRuntimeVersionSupport;
 import com._1c.g5.v8.dt.platform.version.Version;
 import com._1c.g5.v8.dt.metadata.mdclass.AbstractForm;
+import com._1c.g5.v8.dt.metadata.mdclass.DataProcessorAttribute;
 
 /**
  * Дополнение типа формы экспортом её модуля и допуск {@code ПолучитьФорму} в
@@ -235,21 +236,21 @@ public final class BslFormTypeContextEnrichment
         return List.of((TypeItem)provider.getProxy("Arbitrary")); //$NON-NLS-1$
     }
 
-    /** Тип произвольного реквизита уточняется в точке чтения и по присваиваниям в модуле формы. */
+    /** Тип произвольного реквизита формы или обработки уточняется по присваиваниям в модуле. */
     private static Object afterAttributeAccessTypes(Object[] args)
     {
         StaticFeatureAccess access = (StaticFeatureAccess)args[1];
         // КоманднаяПанель/CommandBar: дополняем FormGroup расширением командной панели.
         Object commandBarResult = FormItemTypes.withCommandBarExtension(args[0], access.getName());
         if (access.getFeatureEntries().isEmpty()
-            || !(access.getFeatureEntries().get(0).getFeature() instanceof DerivedProperty property)
-            || !(property.getSource() instanceof FormAttribute attribute)
-            || attribute.getValueType() == null
-            || !access.getFeatureEntries().stream().allMatch(entry -> sameProperty(entry.getFeature(), property)))
+            || !(access.getFeatureEntries().get(0).getFeature() instanceof DerivedProperty property))
             return commandBarResult;
-        for (TypeItem item : attribute.getValueType().getTypes())
-            if (!isArbitrary(item))
-                return commandBarResult;
+        EObject source = property.getSource();
+        var type = source instanceof FormAttribute attribute ? attribute.getValueType()
+            : source instanceof DataProcessorAttribute attribute && !attribute.eIsProxy() ? attribute.getType() : null;
+        boolean arbitrary = type != null && type.getTypes().stream().allMatch(BslFormTypeContextEnrichment::isArbitrary);
+        if (!arbitrary || !access.getFeatureEntries().stream().allMatch(entry -> sameProperty(entry.getFeature(), property)))
+            return commandBarResult;
         Set<StaticFeatureAccess> visiting = ATTRIBUTE_ACCESS_VISITING.get();
         if (!visiting.add(access))
             return commandBarResult;
@@ -336,9 +337,12 @@ public final class BslFormTypeContextEnrichment
     {
         if (feature == property)
             return true;
-        if (!(feature instanceof DerivedProperty derived)
-            || !(derived.getSource() instanceof FormAttribute source)
-            || !(property.getSource() instanceof FormAttribute attribute))
+        if (!(feature instanceof DerivedProperty derived))
+            return false;
+        EObject source = derived.getSource();
+        EObject attribute = property.getSource();
+        if (!(source instanceof FormAttribute && attribute instanceof FormAttribute)
+            && !(source instanceof DataProcessorAttribute && attribute instanceof DataProcessorAttribute))
             return false;
         return source == attribute || (source.eResource() != null || source.eIsProxy())
             && (attribute.eResource() != null || attribute.eIsProxy())

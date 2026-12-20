@@ -150,7 +150,6 @@ import com._1c.g5.v8.dt.platform.version.Version;
  *
  * <p>Из строковых и ссылочных литералов перенесена премия имени типа в {@code ТипЗнч(Х) = Тип("…")}.
  * Остальные премии литералов (в том числе имена событий {@code УстановитьДействие}) не перенесены.
- * Тип параметра запроса ({@code УстановитьПараметр}) не считается — только имя параметра.
  */
 final class BslExpectedTypePremiums
 {
@@ -738,15 +737,15 @@ final class BslExpectedTypePremiums
         Context context = new Context(document, anchor, anchor, parent, "", 0, anchor, "", null); //$NON-NLS-1$ //$NON-NLS-2$
         Expectation expectation = new Expectation(queryTypes, receiver, "=", "", -1, false, null); //$NON-NLS-1$ //$NON-NLS-2$
         Premiums result = Premiums.empty();
-        Map<String, Word> words = words(proposals, Map.of(), Map.of());
+        Map<String, Word> words = words(proposals, Map.of(), Map.of(), null);
         typePremiums(result, context, expectation, words, null, QUERY_LANGUAGE);
         // ЗагрузитьСтатистикуВыбораВТаблицуСлов; «внутри выражения» в запросе не различается
         String statisticsContext = queryStatisticsContext(parent, parentTypes);
         if (!GLOBAL_CONTEXT.equals(statisticsContext))
-            weightPremiums(result, words, ChoiceStatistics.weights(project, statisticsContext, false, QUERY_LANGUAGE),
+            weightPremiums(result, words, ChoiceStatistics.weights(project, statisticsContext, QUERY_LANGUAGE),
                 words.size(), !parent.isEmpty());
         if (parent.isEmpty())
-            weightPremiums(result, words, ChoiceStatistics.weights(project, GLOBAL_CONTEXT, false, QUERY_LANGUAGE),
+            weightPremiums(result, words, ChoiceStatistics.weights(project, GLOBAL_CONTEXT, QUERY_LANGUAGE),
                 words.size(), false);
         return new Premiums(Map.copyOf(result.values()), Set.copyOf(result.autoOpen()));
     }
@@ -1782,19 +1781,22 @@ final class BslExpectedTypePremiums
             }
             return new CallExpectation(types, expressionText(args.get(0)), methodName);
         }
-        // Запрос.УстановитьПараметр: тип значения — из схемы запроса, приёмник — имя параметра.
-        boolean setQueryParameter = ("УстановитьПараметр".equalsIgnoreCase(methodName) //$NON-NLS-1$
-            || "SetParameter".equalsIgnoreCase(methodName)) //$NON-NLS-1$
-            && containsIgnoreCase(typeNames(sourceTypes), "Запрос"); //$NON-NLS-1$
-        if (index == 1 && !args.isEmpty()
-            && (setQueryParameter || "Вставить".equalsIgnoreCase(methodName) && source != null //$NON-NLS-1$
-                && lower(expressionText(source)).endsWith("параметры"))) //$NON-NLS-1$
+        if (index == 1 && !args.isEmpty())
         {
-            String parameter = literalText(args.get(0));
-            if (IDENTIFIER.matcher(parameter).matches())
-                return new CallExpectation(setQueryParameter
-                    ? new ArrayList<>(BslQueryResultTypes.queryParameterTypes(invocation, parameter))
-                    : new ArrayList<>(), parameter, methodName);
+            Expression query = BslQueryResultTypes.queryParameterReceiver(invocation);
+            boolean insertParameter = "Вставить".equalsIgnoreCase(methodName) && source != null //$NON-NLS-1$
+                && lower(expressionText(source)).endsWith("параметры"); //$NON-NLS-1$
+            if (query != null || insertParameter)
+            {
+                String parameter = literalText(args.get(0));
+                if (IDENTIFIER.matcher(parameter).matches())
+                {
+                    List<TypeItem> queryTypes = BslQueryResultTypes.queryParameterTypes(invocation, parameter);
+                    if (!queryTypes.isEmpty() || insertParameter
+                        || query == source && containsIgnoreCase(typeNames(sourceTypes), "Запрос")) //$NON-NLS-1$
+                        return new CallExpectation(new ArrayList<>(queryTypes), parameter, methodName);
+                }
+            }
         }
         // ТаблицаЗначений/ТабличнаяЧасть.Найти(Значение, "Колонка")
         if ("Найти".equalsIgnoreCase(methodName) && index == 0 && args.size() > 1 && isTableType(sourceTypes)) //$NON-NLS-1$
@@ -3445,13 +3447,13 @@ final class BslExpectedTypePremiums
                 }
             }
             // ИР: ТипЯзыка = "ИмяТипа" — статистика родителя или «<ИмяТипа>», с автооткрытием
-            Map<String, Word> literalWords = words(list, variableTypes, scene.predefinedTypes());
+            Map<String, Word> literalWords = words(list, variableTypes, scene.predefinedTypes(), scene.statisticsContext());
             weightPremiums(result, literalWords, ChoiceStatistics.weights(project, scene.statisticsContext(),
-                scene.insideExpression(), MODULE_LANGUAGE), literalWords.size(), true);
+                MODULE_LANGUAGE), literalWords.size(), true);
             return result;
         }
         // Типы строк списка уже есть в предложениях: это не чтение модели и нужно до первого показа.
-        Map<String, Word> words = words(list, variableTypes, scene.predefinedTypes());
+        Map<String, Word> words = words(list, variableTypes, scene.predefinedTypes(), scene.statisticsContext());
         // После «Перейти » автооткрытие даёт только наличие меток: обычные слова места
         // (статистика, даже ключевые слова) не должны открывать список без меток.
         if (SmartContentAssistProcessor.isGotoLabelPosition(context.document(), context.caret()))
@@ -3493,14 +3495,15 @@ final class BslExpectedTypePremiums
             adder.loopIteratorNames();
             return result;
         }
-        // ИР: ИмяТипа с конструктором. Штатный список типов по-прежнему ранжирует EDT.
-        if (endsWithWord(stripEnd(context.preceding()), "Новый")) //$NON-NLS-1$
+        // ИР: ИмяТипа с конструктором. Контекст статистики тот же, что и при записи выбора.
+        if (TYPE_NAME_CONTEXT.equals(scene.statisticsContext())
+            && endsWithWord(stripEnd(context.preceding()), "Новый")) //$NON-NLS-1$
         {
             if (adder != null)
                 adder.queryTemplate();
             // ИР: контекст не локальный — только «<ИмяТипа>», без «Глобальный»
-            weightPremiums(result, words, ChoiceStatistics.weights(project, TYPE_NAME_CONTEXT, scene.insideExpression(),
-                MODULE_LANGUAGE), words.size(), true);
+            Map<String, Integer> weights = ChoiceStatistics.weights(project, scene.statisticsContext(), MODULE_LANGUAGE);
+            weightPremiums(result, words, weights, words.size(), true);
             return result;
         }
         if (adder != null)
@@ -3524,8 +3527,7 @@ final class BslExpectedTypePremiums
                 ChoiceStatistics.migrateFormContext(project, scene.legacyStatisticsContext(), scene.statisticsContext());
             if (!GLOBAL_CONTEXT.equals(scene.statisticsContext()))
             {
-                Map<String, Integer> weights = ChoiceStatistics.weights(project, scene.statisticsContext(),
-                    scene.insideExpression(), MODULE_LANGUAGE);
+                Map<String, Integer> weights = ChoiceStatistics.weights(project, scene.statisticsContext(), MODULE_LANGUAGE);
                 Map<String, Map<String, Integer>> sharedWeights = new HashMap<>();
                 for (ICompletionProposal proposal : list)
                 {
@@ -3535,7 +3537,7 @@ final class BslExpectedTypePremiums
                     Map<String, Integer> shared = sharedWeights.computeIfAbsent(sharedContext, key -> {
                         if (detailed)
                             ChoiceStatistics.migrateFormContext(project, scene.statisticsContext(), key);
-                        return ChoiceStatistics.weights(project, key, scene.insideExpression(), MODULE_LANGUAGE);
+                        return ChoiceStatistics.weights(project, key, MODULE_LANGUAGE);
                     });
                     String word = lower(SmartContentAssistProcessor.filterMatchName(proposal));
                     for (String prefix : List.of("m:", "p:")) //$NON-NLS-1$ //$NON-NLS-2$
@@ -3549,8 +3551,8 @@ final class BslExpectedTypePremiums
                 weightPremiums(result, words, weights, words.size(), !context.parent().isEmpty());
             }
             if (context.parent().isEmpty())
-                weightPremiums(result, words, ChoiceStatistics.weights(project, GLOBAL_CONTEXT,
-                    scene.insideExpression(), MODULE_LANGUAGE), words.size(), false);
+                weightPremiums(result, words, ChoiceStatistics.weights(project, GLOBAL_CONTEXT, MODULE_LANGUAGE),
+                    words.size(), false);
         }
         return result;
     }
@@ -4809,7 +4811,7 @@ final class BslExpectedTypePremiums
             {
                 words.put(key, new Word(key, name, List.of(), false, false));
                 added.put(key, new BslAddedWordProposal(name, BslAddedWordProposal.Kind.CONSTRUCTION, template,
-                    BslAddedWordProposal.Absorb.WORD, -1, "", null, reopen, false, projectWord)); //$NON-NLS-1$
+                    BslAddedWordProposal.Absorb.WORD, -1, "", null, reopen, false, projectWord).asValueExpression()); //$NON-NLS-1$
             }
             add(result, words, key, rating, autoOpen);
         }
@@ -5679,13 +5681,7 @@ final class BslExpectedTypePremiums
 
     /** Слова списка по имени в нижнем регистре; первое вхождение имени побеждает. */
     private static Map<String, Word> words(ICompletionProposal[] list, Map<String, List<String>> variableTypes,
-        Map<String, String> predefinedTypes)
-    {
-        return words(list, variableTypes, predefinedTypes, true);
-    }
-
-    private static Map<String, Word> words(ICompletionProposal[] list, Map<String, List<String>> variableTypes,
-        Map<String, String> predefinedTypes, boolean withTypes)
+        Map<String, String> predefinedTypes, String statisticsContext)
     {
         Map<String, Word> words = new LinkedHashMap<>();
         for (ICompletionProposal proposal : list)
@@ -5698,11 +5694,10 @@ final class BslExpectedTypePremiums
             if (key.isEmpty() || words.containsKey(key))
                 continue;
             List<String> local = variableTypes.get(key);
-            boolean method = IrBslExpressionHtmlSupport.KIND_METHOD.equals(
-                BslCompletionSideHintResolver.resolveElementKind(proposal));
+            boolean method = isChoiceMethod(statisticsContext, proposal);
             // Значения, которые EDT подставила под ожидаемый тип места, — слова этого места, как локальные
-            boolean placeValue = withTypes && predefinedTypeIn(proposal, predefinedTypes) != null;
-            List<String> types = local != null ? local : withTypes ? proposalTypes(proposal, predefinedTypes) : List.of();
+            boolean placeValue = predefinedTypeIn(proposal, predefinedTypes) != null;
+            List<String> types = local != null ? local : proposalTypes(proposal, predefinedTypes);
             words.put(key, new Word(key, name, types, method, local != null || placeValue));
         }
         return words;
@@ -6080,14 +6075,18 @@ final class BslExpectedTypePremiums
                 {
                     return;
                 }
-                // Новые слова: копии строк и <СоздатьПеременную> в статистику не идут, прочие — конструкции
-                // глобального контекста
-                if (proposal instanceof BslAddedWordProposal word)
+                // Копии строк и <СоздатьПеременную> в статистику не идут. Генератор после «Новый»
+                // относится к списку имён типов, остальные конструкции — к глобальному контексту.
+                if (SmartContentAssistProcessor.unwrapProposal(proposal) instanceof BslAddedWordProposal word)
                 {
                     if (word.isStatistical() || word.isProjectWord() && snapshot.project() == null)
                         return;
-                    ChoiceStatistics.record(word.isProjectWord() ? snapshot.project() : null, GLOBAL_CONTEXT,
-                        word.getWord(), word.isMethod(), true, MODULE_LANGUAGE);
+                    String context = snapshot.scene().statisticsContext();
+                    if (!TYPE_NAME_CONTEXT.equals(context))
+                        context = GLOBAL_CONTEXT;
+                    ChoiceStatistics.record(word.isProjectWord() ? snapshot.project() : null, context,
+                        word.getWord(), word.isMethod(), choiceWithoutValue(word, null, context, word.getWord(), false),
+                        MODULE_LANGUAGE);
                     return;
                 }
                 Object info = proposalInfo(proposal);
@@ -6097,11 +6096,10 @@ final class BslExpectedTypePremiums
                 String word = SmartContentAssistProcessor.filterMatchName(proposal);
                 if (word.isEmpty())
                     return;
-                boolean method = IrBslExpressionHtmlSupport.KIND_METHOD.equals(
-                    BslCompletionSideHintResolver.resolveElementKind(proposal));
-                List<String> types = proposalTypes(proposal, snapshot.scene().predefinedTypes());
                 // Конструкции и литералы — в глобальный контекст
                 String context = statisticsContextForChoice(snapshot.scene().statisticsContext(), proposal);
+                boolean method = isChoiceMethod(context, proposal);
+                Object feature = statisticsFeature(info);
                 PlatformChoiceMembers members = platformChoiceMembers(context);
                 List<String> parentTypes = snapshot.scene().facts() != null ? snapshot.scene().facts().parentTypes() : List.of();
                 PlatformChoiceMembers parentMembers = members != null || parentTypes.isEmpty() ? members
@@ -6110,13 +6108,15 @@ final class BslExpectedTypePremiums
                     && !(context.startsWith("Форма.") && parentMembers.formCollection()); //$NON-NLS-1$
                 boolean projectWord = isProjectChoice(context, word, method, members,
                     isKnownPlatformChoice(context, word, method)
-                        || isPlatformWord(proposal, statisticsFeature(info), snapshot.scene().predefinedTypes()));
+                        || isPlatformWord(proposal, feature, snapshot.scene().predefinedTypes()));
                 if (dynamic)
                     return;
                 // Без проекта слову проекта места нет: в таблицу рабочей области оно не пишется
                 if (projectWord && snapshot.project() == null)
                     return;
-                ChoiceStatistics.record(projectWord ? snapshot.project() : null, context, word, method, types.isEmpty(),
+                boolean typeLiteral = TYPE_LITERAL.matcher(snapshot.context().preceding()).find();
+                boolean withoutValue = choiceWithoutValue(proposal, feature, context, word, typeLiteral);
+                ChoiceStatistics.record(projectWord ? snapshot.project() : null, context, word, method, withoutValue,
                     MODULE_LANGUAGE);
             }
             catch (RuntimeException e)
@@ -6141,6 +6141,39 @@ final class BslExpectedTypePremiums
         }
     }
 
+    /** После «Новый» варианты «Тип» и «Тип(…)» обозначают одно имя типа. */
+    private static boolean isChoiceMethod(String context, ICompletionProposal proposal)
+    {
+        return !TYPE_NAME_CONTEXT.equals(context) && IrBslExpressionHtmlSupport.KIND_METHOD.equals(
+            BslCompletionSideHintResolver.resolveElementKind(proposal));
+    }
+
+    /** Признак слова для статистики. Не зависит от того, удалось ли определить тип результата. */
+    private static boolean choiceWithoutValue(ICompletionProposal proposal, Object feature, String context, String word,
+        boolean typeLiteral)
+    {
+        if (typeLiteral || TYPE_NAME_CONTEXT.equals(context))
+            return true;
+        if (isBslValueLiteral(word))
+            return false;
+        if (proposal instanceof BslAddedWordProposal added)
+            return added.isWithoutValue();
+        if (feature instanceof com._1c.g5.v8.dt.bsl.model.Method method && !method.eIsProxy())
+            return !(method instanceof com._1c.g5.v8.dt.bsl.model.Function);
+        if (feature instanceof com._1c.g5.v8.dt.mcore.Method method && !method.eIsProxy())
+            return !method.isRetVal();
+        return SmartContentAssistProcessor.isKeywordProposal(proposal);
+    }
+
+    private static boolean isBslValueLiteral(String word)
+    {
+        return switch (lower(word))
+        {
+            case "неопределено", "undefined", "null", "истина", "true", "ложь", "false" -> true; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$ //$NON-NLS-5$ //$NON-NLS-6$ //$NON-NLS-7$
+            default -> false;
+        };
+    }
+
     /** Обёртки EDT сохраняют исходный элемент; сами обёртки не принадлежат описанию платформы. */
     private static Object statisticsFeature(Object info)
     {
@@ -6153,7 +6186,8 @@ final class BslExpectedTypePremiums
             for (EObject item : element.getList())
             {
                 Object feature = statisticsFeature(item);
-                if (feature instanceof Property || feature instanceof com._1c.g5.v8.dt.mcore.Method)
+                if (feature instanceof Property || feature instanceof com._1c.g5.v8.dt.mcore.Method
+                    || feature instanceof com._1c.g5.v8.dt.bsl.model.Method)
                     return feature;
             }
         }
@@ -6301,11 +6335,14 @@ final class BslExpectedTypePremiums
         private static final Set<File> DIRTY = new HashSet<>();
         private static Job saveJob;
 
-        /** Веса слов контекста языка {@code language} по обеим таблицам: ключ {@code m:}/{@code p:} + имя. */
-        static synchronized Map<String, Integer> weights(IProject project, String context, boolean withValueOnly,
-            int language)
+        /**
+         * Веса слов контекста и языка по обеим таблицам: ключ {@code m:}/{@code p:} + имя.
+         * «Без значения» описывает выбранное слово. Допустимость слова в текущем месте определяет список предложений.
+         */
+        static synchronized Map<String, Integer> weights(IProject project, String context, int language)
         {
             Map<String, Integer> result = new HashMap<>();
+            boolean typeNames = TYPE_NAME_CONTEXT.equalsIgnoreCase(context);
             for (File file : new File[] { platformFile(), projectFile(project) })
             {
                 if (file == null)
@@ -6315,9 +6352,9 @@ final class BslExpectedTypePremiums
                     String[] parts = row.getKey().split("\t", -1); //$NON-NLS-1$
                     if (parts.length < 4 || !parts[0].equalsIgnoreCase(context) || language(parts) != language)
                         continue;
-                    if (withValueOnly && "1".equals(parts[3])) //$NON-NLS-1$
-                        continue;
-                    result.merge(("1".equals(parts[2]) ? "m:" : "p:") + lower(parts[1]), row.getValue(), Integer::sum); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    // У старых записей конструктор со скобками мог сохраниться как метод.
+                    boolean method = !typeNames && "1".equals(parts[2]); //$NON-NLS-1$
+                    result.merge((method ? "m:" : "p:") + lower(parts[1]), row.getValue(), Integer::sum); //$NON-NLS-1$ //$NON-NLS-2$
                 }
             }
             return result;
@@ -6465,6 +6502,7 @@ final class BslExpectedTypePremiums
             if (!file.isFile())
                 return rows;
             boolean migrated = false;
+            boolean literalsChanged = false;
             try (BufferedReader reader = Files.newBufferedReader(file.toPath(), StandardCharsets.UTF_8))
             {
                 String line;
@@ -6480,7 +6518,11 @@ final class BslExpectedTypePremiums
                         continue;
                     try
                     {
-                        rows.put(line.substring(0, tab), Integer.valueOf(line.substring(tab + 1)));
+                        int count = Integer.parseInt(line.substring(tab + 1));
+                        String savedKey = line.substring(0, tab);
+                        String normalizedKey = normalizeValueLiteralKey(savedKey);
+                        literalsChanged |= !normalizedKey.equals(savedKey);
+                        rows.merge(normalizedKey, count, Integer::sum);
                     }
                     catch (NumberFormatException ignored)
                     {
@@ -6523,7 +6565,24 @@ final class BslExpectedTypePremiums
                 DIRTY.add(file);
                 scheduleSave();
             }
+            if (literalsChanged)
+            {
+                DIRTY.add(file);
+                scheduleSave();
+            }
             return rows;
+        }
+
+        /** Исправляем старые строки только для однозначных литералов BSL. */
+        private static String normalizeValueLiteralKey(String savedKey)
+        {
+            String[] parts = savedKey.split("\\t", -1); //$NON-NLS-1$
+            if (parts.length >= 4 && language(parts) == MODULE_LANGUAGE && GLOBAL_CONTEXT.equalsIgnoreCase(parts[0])
+                && "0".equals(parts[2]) && "1".equals(parts[3]) && isBslValueLiteral(parts[1])) //$NON-NLS-1$ //$NON-NLS-2$
+            {
+                return key(parts[0], parts[1], false, false, MODULE_LANGUAGE);
+            }
+            return savedKey;
         }
 
         private static void scheduleSave()
@@ -6598,6 +6657,7 @@ final class BslExpectedTypePremiums
         private static final String KEY_COL_FILL_MODE = "colFillMode"; //$NON-NLS-1$
         private static final int RESET_ID = IDialogConstants.CLIENT_ID + 1;
         private static final int DELETE_ID = IDialogConstants.CLIENT_ID + 2;
+        private static final int CONTEXT_COLUMN = 1;
         private static final int COUNT_COLUMN = 5;
         private static final String[] HEADERS = { "Язык", "Контекст", "Слово", "Метод", "Без значения", "Выборов" }; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$ //$NON-NLS-5$ //$NON-NLS-6$
         private static final int[] DEFAULT_WIDTHS = { 70, 200, 220, 60, 90, 70 };
@@ -6702,8 +6762,12 @@ final class BslExpectedTypePremiums
             interaction.install(hasSavedWidths);
             interaction.setHeaderTooltipExtra(columns[COUNT_COLUMN],
                 "Изменить — двойной щелчок, F2 или Enter. 0 удаляет строку."); //$NON-NLS-1$
+            interaction.setColumnSortComparator(columns[CONTEXT_COLUMN],
+                Comparator.comparing((Object element) -> ((ChoiceRow)element).context(), String.CASE_INSENSITIVE_ORDER)
+                    .thenComparing(element -> ((ChoiceRow)element).word(), String.CASE_INSENSITIVE_ORDER));
+            interaction.enableHeaderSort();
+            interaction.restoreHeaderSort(CONTEXT_COLUMN, true);
             reload(null);
-            interaction.enableHeaderSort(settings);
 
             table.addListener(SWT.MouseDoubleClick, event ->
             {

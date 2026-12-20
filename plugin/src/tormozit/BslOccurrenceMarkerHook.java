@@ -9,12 +9,20 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import java.util.function.Function;
 
+import org.eclipse.core.runtime.IStatus;
+import org.eclipse.core.runtime.jobs.IJobChangeEvent;
+import org.eclipse.core.runtime.jobs.Job;
+import org.eclipse.core.runtime.jobs.JobChangeAdapter;
 import org.eclipse.jface.text.BadLocationException;
 import org.eclipse.jface.text.IDocument;
 import org.eclipse.jface.text.ITextSelection;
 import org.eclipse.jface.text.TextSelection;
 import org.eclipse.jface.text.Position;
 import org.eclipse.jface.text.source.Annotation;
+import org.eclipse.jface.text.source.AnnotationModelEvent;
+import org.eclipse.jface.text.source.IAnnotationModel;
+import org.eclipse.jface.text.source.IAnnotationModelListener;
+import org.eclipse.jface.text.source.IAnnotationModelListenerExtension;
 import org.eclipse.jface.text.source.ISourceViewer;
 import org.eclipse.jface.dialogs.IPageChangeProvider;
 import org.eclipse.jface.dialogs.IPageChangedListener;
@@ -23,6 +31,7 @@ import org.eclipse.jface.viewers.ISelection;
 import org.eclipse.jface.viewers.ISelectionChangedListener;
 import org.eclipse.jface.viewers.ISelectionProvider;
 import org.eclipse.jface.viewers.SelectionChangedEvent;
+import org.eclipse.swt.custom.StyledText;
 import org.eclipse.swt.widgets.Display;
 import org.eclipse.ui.IEditorPart;
 import org.eclipse.ui.IEditorReference;
@@ -34,6 +43,7 @@ import org.eclipse.ui.IWorkbenchPartReference;
 import org.eclipse.ui.IWorkbenchWindow;
 import org.eclipse.ui.PlatformUI;
 import org.eclipse.xtext.ui.editor.XtextEditor;
+import org.eclipse.xtext.ui.editor.occurrences.DefaultOccurrenceComputer;
 import org.eclipse.xtext.ui.editor.occurrences.MarkOccurrenceActionContributor;
 import org.eclipse.xtext.ui.editor.occurrences.OccurrenceMarker;
 import org.eclipse.xtext.ui.editor.model.TerminalsTokenTypeToPartitionMapper;
@@ -177,6 +187,7 @@ public final class BslOccurrenceMarkerHook implements IStartup
         // earlyStartup идёт не в потоке UI — вся работа с рабочим столом только через asyncExec.
         Display.getDefault().asyncExec(() ->
         {
+            OccurrenceTrace.installJobListener();
             PlatformUI.getWorkbench().addWindowListener(new IWindowListener()
             {
                 @Override public void windowOpened(IWorkbenchWindow w) { hookWindow(w); }
@@ -226,7 +237,10 @@ public final class BslOccurrenceMarkerHook implements IStartup
             return;
         ISelectionChangedListener wrapper = wrappers.remove(editor);
         if (wrapper != null && editor.getSelectionProvider() instanceof IPostSelectionProvider post)
+        {
             post.removePostSelectionChangedListener(wrapper);
+            OccurrenceTrace.log("detach editor=" + OccurrenceTrace.id(editor)); //$NON-NLS-1$
+        }
     }
 
     /**
@@ -264,10 +278,15 @@ public final class BslOccurrenceMarkerHook implements IStartup
         if (editor.getSite() == null || wrappers.containsKey(editor))
             return;
 
+        ISourceViewer viewer = editor.getInternalSourceViewer();
+        OccurrenceTrace.observe(editor, viewer);
         OccurrenceMarker marker = findMarker(editor);
         ISelectionProvider provider = editor.getSelectionProvider();
         if (marker == null || !(provider instanceof IPostSelectionProvider post))
         {
+            OccurrenceTrace.log("attach-wait editor=" + OccurrenceTrace.id(editor) + " attempt=" + attempt //$NON-NLS-1$ //$NON-NLS-2$
+                + " viewer=" + OccurrenceTrace.id(viewer) + " marker=" + OccurrenceTrace.id(marker) //$NON-NLS-1$ //$NON-NLS-2$
+                + " provider=" + OccurrenceTrace.id(provider)); //$NON-NLS-1$
             if (attempt >= MAX_ATTACH_ATTEMPTS)
                 return;
             Display.getDefault().asyncExec(() -> attach(editor, attempt + 1));
@@ -276,13 +295,41 @@ public final class BslOccurrenceMarkerHook implements IStartup
 
         Object listener = Global.invoke(marker, "getSelectionChangedListener"); //$NON-NLS-1$
         if (!(listener instanceof ISelectionChangedListener stock))
+        {
+            OccurrenceTrace.log("attach-no-listener editor=" + OccurrenceTrace.id(editor) //$NON-NLS-1$
+                + " marker=" + OccurrenceTrace.id(marker)); //$NON-NLS-1$
             return;
+        }
 
-        ISelectionChangedListener wrapper =
-            event -> stock.selectionChanged(widen(editor, marker, event));
+        ISelectionChangedListener wrapper = event ->
+        {
+            ISourceViewer currentViewer = editor.getInternalSourceViewer();
+            String context = " editor=" + OccurrenceTrace.id(editor) + " viewer=" + OccurrenceTrace.id(currentViewer); //$NON-NLS-1$ //$NON-NLS-2$
+            OccurrenceTrace.log("post-selection" + context + OccurrenceTrace.range(event.getSelection())); //$NON-NLS-1$
+            OccurrenceTrace.observe(editor, currentViewer);
+            SelectionChangedEvent forwarded = widen(editor, marker, event);
+            OccurrenceTrace.log("stock-enter" + context + OccurrenceTrace.range(forwarded.getSelection()) //$NON-NLS-1$
+                + " enabled=" + Global.getField(marker, "isMarkOccurrences")); //$NON-NLS-1$ //$NON-NLS-2$
+            long start = System.nanoTime();
+            try
+            {
+                stock.selectionChanged(forwarded);
+            }
+            catch (RuntimeException | Error failure)
+            {
+                Global.tempLogException(OccurrenceTrace.TOPIC, "stock-error" + context, failure); //$NON-NLS-1$
+                throw failure;
+            }
+            finally
+            {
+                OccurrenceTrace.log("stock-exit" + context + " ms=" + (System.nanoTime() - start) / 1_000_000); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+        };
         post.removePostSelectionChangedListener(stock);
         post.addPostSelectionChangedListener(wrapper);
         wrappers.put(editor, wrapper);
+        OccurrenceTrace.log("attach-ok editor=" + OccurrenceTrace.id(editor) + " viewer=" + OccurrenceTrace.id(viewer) //$NON-NLS-1$ //$NON-NLS-2$
+            + " marker=" + OccurrenceTrace.id(marker)); //$NON-NLS-1$
     }
 
     /** Штатный маркер вхождений редактора — {@code null}, если он ещё не создан. */
@@ -298,6 +345,7 @@ public final class BslOccurrenceMarkerHook implements IStartup
         }
         catch (Exception e)
         {
+            Global.tempLogException(OccurrenceTrace.TOPIC, "find-marker editor=" + OccurrenceTrace.id(editor), e); //$NON-NLS-1$
             return null;
         }
     }
@@ -352,7 +400,145 @@ public final class BslOccurrenceMarkerHook implements IStartup
         }
         catch (Exception e)
         {
+            Global.tempLogException(OccurrenceTrace.TOPIC, "widen editor=" + OccurrenceTrace.id(editor), e); //$NON-NLS-1$
             return event;
+        }
+    }
+
+    /** Временная диагностика от каретки до изменения модели аннотаций. */
+    private static final class OccurrenceTrace implements IAnnotationModelListener, IAnnotationModelListenerExtension
+    {
+        private static final String TOPIC = "bsl-occurrences"; //$NON-NLS-1$
+        private static final String WIDGET_KEY = "tormozit.bslOccurrenceTrace"; //$NON-NLS-1$
+        private static final String TEXT_JOB =
+            "com._1c.g5.v8.dt.bsl.ui.editor.occurrences.BslOccurrenceMarker$InnerMarkOccurrencesJob"; //$NON-NLS-1$
+        private static final String SEMANTIC_JOB =
+            "org.eclipse.xtext.ui.editor.occurrences.OccurrenceMarker$MarkOccurrenceJob"; //$NON-NLS-1$
+
+        private final String context;
+        private IAnnotationModel model;
+
+        private OccurrenceTrace(BslXtextEditor editor, ISourceViewer viewer)
+        {
+            context = " editor=" + id(editor) + " viewer=" + id(viewer); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+
+        static void observe(BslXtextEditor editor, ISourceViewer viewer)
+        {
+            StyledText widget = viewer == null ? null : viewer.getTextWidget();
+            if (widget == null || widget.isDisposed())
+                return;
+            if (widget.getData(WIDGET_KEY) instanceof OccurrenceTrace existing)
+            {
+                existing.observeModel(viewer.getAnnotationModel());
+                return;
+            }
+
+            OccurrenceTrace trace = new OccurrenceTrace(editor, viewer);
+            widget.setData(WIDGET_KEY, trace);
+            widget.addCaretListener(event ->
+            {
+                log("caret" + trace.context + " widgetOffset=" + event.caretOffset); //$NON-NLS-1$ //$NON-NLS-2$
+                trace.observeModel(viewer.getAnnotationModel());
+            });
+            widget.addDisposeListener(event -> trace.observeModel(null));
+            IAnnotationModel current = viewer.getAnnotationModel();
+            log("observe" + trace.context + " model=" + id(current)); //$NON-NLS-1$ //$NON-NLS-2$
+            trace.observeModel(current);
+        }
+
+        void observeModel(IAnnotationModel current)
+        {
+            if (model == current)
+                return;
+            if (model != null)
+                model.removeAnnotationModelListener(this);
+            log("model" + context + " previous=" + id(model) + " current=" + id(current)); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            model = current;
+            if (model != null)
+                model.addAnnotationModelListener(this);
+        }
+
+        @Override
+        public void modelChanged(IAnnotationModel source)
+        {
+            log("model-changed" + context + " model=" + id(source)); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+
+        @Override
+        public void modelChanged(AnnotationModelEvent event)
+        {
+            int added = countOccurrences(event.getAddedAnnotations());
+            int removed = countOccurrences(event.getRemovedAnnotations());
+            int changed = countOccurrences(event.getChangedAnnotations());
+            if (added != 0 || removed != 0 || changed != 0)
+                log("annotations" + context + " model=" + id(event.getAnnotationModel()) //$NON-NLS-1$ //$NON-NLS-2$
+                    + " added=" + added + " removed=" + removed + " changed=" + changed); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        }
+
+        private static int countOccurrences(Annotation[] annotations)
+        {
+            int count = 0;
+            for (Annotation annotation : annotations)
+            {
+                String type = annotation.getType();
+                if (DefaultOccurrenceComputer.OCCURRENCE_ANNOTATION_TYPE.equals(type)
+                    || DefaultOccurrenceComputer.DECLARATION_ANNOTATION_TYPE.equals(type))
+                    count++;
+            }
+            return count;
+        }
+
+        static void installJobListener()
+        {
+            Job.getJobManager().addJobChangeListener(new JobChangeAdapter()
+            {
+                @Override public void scheduled(IJobChangeEvent event) { job("scheduled", event); } //$NON-NLS-1$
+                @Override public void running(IJobChangeEvent event) { job("running", event); } //$NON-NLS-1$
+                @Override public void done(IJobChangeEvent event) { job("done", event); } //$NON-NLS-1$
+            });
+        }
+
+        private static void job(String stage, IJobChangeEvent event)
+        {
+            Job job = event.getJob();
+            String type = job.getClass().getName();
+            String detail;
+            if (TEXT_JOB.equals(type))
+            {
+                detail = " mode=text viewer=" + id(Global.getField(job, "viewer")) //$NON-NLS-1$ //$NON-NLS-2$
+                    + range(Global.getField(job, "selection")); //$NON-NLS-1$
+            }
+            else if (SEMANTIC_JOB.equals(type)
+                && Global.getField(job, "initialEditor") instanceof BslXtextEditor editor) //$NON-NLS-1$
+            {
+                detail = " mode=semantic editor=" + id(editor) + range(Global.getField(job, "initialSelection")); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+            else
+                return;
+
+            IStatus result = event.getResult();
+            log("job-" + stage + " job=" + id(job) + detail + " state=" + job.getState() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " severity=" + (result == null ? "-" : result.getSeverity())); //$NON-NLS-1$ //$NON-NLS-2$
+            if (result != null && result.getException() != null)
+                Global.tempLogException(TOPIC, "job-error job=" + id(job), result.getException()); //$NON-NLS-1$
+        }
+
+        static String range(Object selection)
+        {
+            if (selection instanceof ITextSelection text)
+                return " offset=" + text.getOffset() + " length=" + text.getLength(); //$NON-NLS-1$ //$NON-NLS-2$
+            return " selection=" + (selection == null ? "-" : selection.getClass().getName()); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+
+        static String id(Object object)
+        {
+            return object == null ? "-" : Integer.toHexString(System.identityHashCode(object)); //$NON-NLS-1$
+        }
+
+        static void log(String message)
+        {
+            Global.tempLog(TOPIC, message);
         }
     }
 

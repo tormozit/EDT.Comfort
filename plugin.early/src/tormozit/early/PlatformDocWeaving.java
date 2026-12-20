@@ -4,6 +4,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
@@ -30,8 +31,25 @@ public final class PlatformDocWeaving implements WeavingHook
     private static final Map<String, String> DATA_PARAMETERS = Map.of(
         "RecordChanges1831.html", "1731",
         "DeleteChangeRecords1832.html", "1733");
-    private static final Pattern PARAMETER = Pattern.compile(
-        "(<params\\s[^>]*?\\bcode=\"(\\d+)\"[^>]*?\\btype=\")([^\"]+)(\")");
+    // Базовые типы из mdTypeSets.xml для объектов, входящих в состав плана обмена.
+    private static final List<String> DATA_OBJECT_TYPES = List.of(
+        "$CatalogObject$",
+        "$DocumentObject$",
+        "$BusinessProcessObject$",
+        "$TaskObject$",
+        "$ChartOfCharacteristicTypesObject$",
+        "$ChartOfAccountsObject$",
+        "$ChartOfCalculationTypesObject$",
+        "$InformationRegisterRecordSet$",
+        "$AccumulationRegisterRecordSet$",
+        "$AccountingRegisterRecordSet$",
+        "$CalculationRegisterRecordSet$",
+        "$SequenceRecordSet$",
+        "$RecalculationRecordSet$");
+    private static final Pattern DATA_PARAMETER = Pattern.compile(
+        "(<params\\s[^>]*?\\bcode=\"(?:1731|1733)\"[^>]*?\\btype=\")([^\"]+)(\")");
+    private static final Pattern DATA_SELECTION_RESULT = Pattern.compile(
+        "(<methods\\s[^>]*?\\bcode=\"1838\"[^>]*?\\bretValType=\")([^\"]+)(\")");
     private static final Pattern UNDEFINED_REFERENCE = Pattern.compile(
         "(core:Type platform:/plugin/com\\._1c\\.g5\\.v8\\.dt\\.platform_v[^\\s]+/types/)Undefined\\.type#/0");
 
@@ -141,7 +159,8 @@ public final class PlatformDocWeaving implements WeavingHook
 
     public static InputStream correctPlatformParameterTypes(InputStream stream, String resource) throws IOException
     {
-        boolean model = resource.endsWith("/ExchangePlansManager.type")
+        boolean selection = resource.endsWith("/DataSelection.type");
+        boolean model = (selection || resource.endsWith("/ExchangePlansManager.type"))
             && resource.startsWith("platform:/plugin/com._1c.g5.v8.dt.platform_v");
         boolean russian = resource.startsWith("nl/ru/html/");
         String code = null;
@@ -172,27 +191,34 @@ public final class PlatformDocWeaving implements WeavingHook
         }
         var utf8 = StandardCharsets.UTF_8;
         String content = new String(original, utf8);
-        String corrected = model ? correctModel(content) : correctDocumentation(content, code, russian);
+        String corrected = model ? correctModel(content, selection) : correctDocumentation(content, code, russian);
         return new ByteArrayInputStream(content.equals(corrected) ? original : corrected.getBytes(utf8));
     }
 
-    private static String correctModel(String content)
+    private static String correctModel(String content, boolean selection)
     {
-        var parameters = PARAMETER.matcher(content);
-        return parameters.replaceAll(parameter ->
+        var signatures = (selection ? DATA_SELECTION_RESULT : DATA_PARAMETER).matcher(content);
+        return signatures.replaceAll(signature ->
         {
-            if (!DATA_PARAMETERS.containsValue(parameter.group(2)))
-                return Matcher.quoteReplacement(parameter.group());
-            String types = parameter.group(3);
+            String types = signature.group(2);
             var reference = UNDEFINED_REFERENCE.matcher(types);
-            if (reference.find())
-            {
-                String metadataType = reference.group(1) + "MetadataObject.type#/0";
-                if (!types.contains(metadataType))
-                    types += " " + metadataType;
-            }
-            return Matcher.quoteReplacement(parameter.group(1) + types + parameter.group(4));
+            if (!reference.find())
+                return Matcher.quoteReplacement(signature.group());
+            String prefix = reference.group(1);
+            StringBuilder additional = new StringBuilder();
+            if (!selection)
+                appendModelType(additional, types, prefix, "MetadataObject");
+            for (String type : DATA_OBJECT_TYPES)
+                appendModelType(additional, types, prefix, type);
+            return Matcher.quoteReplacement(signature.group(1) + types + additional + signature.group(3));
         });
+    }
+
+    private static void appendModelType(StringBuilder additional, String existing, String prefix, String type)
+    {
+        String reference = prefix + type + ".type#/0";
+        if (!existing.contains(reference))
+            additional.append(' ').append(reference);
     }
 
     private static String correctDocumentation(String content, String code, boolean russian)

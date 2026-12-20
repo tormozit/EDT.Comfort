@@ -2,6 +2,7 @@ package tormozit;
 
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.TreeMap;
@@ -28,6 +29,7 @@ import org.eclipse.core.commands.NotHandledException;
 import org.eclipse.core.commands.common.NotDefinedException;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.EStructuralFeature;
+import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.jface.text.AbstractInformationControl;
@@ -78,6 +80,9 @@ import org.eclipse.xtext.ui.editor.hyperlinking.XtextHyperlink;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import org.eclipse.xtext.util.concurrent.IUnitOfWork;
 
+import com._1c.g5.v8.dt.bsl.documentation.comment.BslCommentUtils;
+import com._1c.g5.v8.dt.bsl.documentation.comment.BslDocumentationComment;
+import com._1c.g5.v8.dt.bsl.documentation.comment.BslMultiLineCommentDocumentationProvider;
 import com._1c.g5.v8.dt.bsl.documentation.comment.LinkPart;
 import com._1c.g5.v8.dt.bsl.model.BslContextDefMethod;
 import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
@@ -447,6 +452,14 @@ public final class BslEditorHyperlinkHook implements IStartup
      */
     private record ParameterDescriptionLink(IHyperlink link, boolean declaration) {}
 
+    private record DocumentedMethod(URI uri, String name) {}
+
+    /** Отрицательное смещение означает ссылку на следующий метод в цепочке «См.». */
+    private record ParameterDocumentation(DocumentedMethod method, int offset) {}
+
+    private record ParameterDocumentationAt(IRegion region, String name, boolean declaration,
+        ParameterDocumentation documentation) {}
+
     private record StockLinks(boolean any, boolean formalParam)
     {
         static final StockLinks NONE = new StockLinks(false, false);
@@ -567,34 +580,52 @@ public final class BslEditorHyperlinkHook implements IStartup
     {
         if (!(viewer.getDocument() instanceof IXtextDocument document))
             return null;
+        boolean allowInherited = Display.getCurrent() == null;
         try
         {
-            return ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
+            ParameterDocumentationAt at = ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
             {
-                if (resource.getParseResult() == null)
+                if (resource == null || resource.getParseResult() == null)
                     return null;
                 ILeafNode leaf = BslNodeLookup.findLeafNodeAtOffset(resource.getParseResult().getRootNode(), offset);
                 EObject target = new org.eclipse.xtext.resource.EObjectAtOffsetHelper()
                     .resolveElementAt(resource, offset);
                 com._1c.g5.v8.dt.bsl.model.FormalParam parameter = formalParamAt(resource, target, leaf, offset);
-                // Метод часто лежит не прямо в модуле (область), параметр — не прямо в методе.
-                com._1c.g5.v8.dt.bsl.model.Method method = parameter == null ? null
-                    : EcoreUtil2.getContainerOfType(parameter, com._1c.g5.v8.dt.bsl.model.Method.class);
-                com._1c.g5.v8.dt.bsl.model.Module module = method == null ? null
-                    : EcoreUtil2.getContainerOfType(method, com._1c.g5.v8.dt.bsl.model.Module.class);
-                if (parameter == null || method == null || module == null)
+                Method method = parameter == null ? null : EcoreUtil2.getContainerOfType(parameter, Method.class);
+                if (method == null)
                     return null;
                 INode paramNode = NodeModelUtils.findActualNodeFor(parameter);
                 boolean declaration = paramNode != null && leaf.getOffset() >= paramNode.getOffset()
                     && leaf.getOffset() < paramNode.getOffset() + paramNode.getLength();
-                int start = parameterDescriptionOffset(method, module, parameter.getName());
-                if (start < 0)
-                    return null;
-                var place = new BslStructureInsertCommentTypes.PropertySourceTarget(EcoreUtil.getURI(method),
-                    start, parameter.getName().length());
-                return new ParameterDescriptionLink(new PropertyHyperlink(
-                    new Region(leaf.getOffset(), leaf.getLength()), place, editor, page, "Описание"), declaration);
+                String name = parameter.getName();
+                ParameterDocumentation description = parameterDocumentation(method, name,
+                    allowInherited && declaration);
+                return description == null ? null : new ParameterDocumentationAt(
+                    new Region(leaf.getOffset(), leaf.getLength()), name, declaration, description);
             });
+            if (at == null)
+                return null;
+            ParameterDocumentation documentation = at.documentation();
+            if (documentation.offset() >= 0)
+            {
+                var place = new BslStructureInsertCommentTypes.PropertySourceTarget(documentation.method().uri(),
+                    documentation.offset(), at.name().length());
+                return new ParameterDescriptionLink(
+                    new PropertyHyperlink(at.region(), place, editor, page, "Описание"), at.declaration());
+            }
+            // Сначала отпускаем модель исходного модуля, затем читаем модули цепочки.
+            var visited = new HashSet<URI>();
+            while (documentation != null && documentation.offset() < 0 && visited.add(documentation.method().uri()))
+            {
+                BslNodeLookup.checkCanceled();
+                documentation = readParameterDocumentation(document, documentation.method(), at.name());
+            }
+            return documentation == null || documentation.offset() < 0 ? null : new ParameterDescriptionLink(
+                new InheritedParameterHyperlink(at.region(), documentation.method(), at.name(), editor, page), true);
+        }
+        catch (OperationCanceledException canceled)
+        {
+            throw canceled;
         }
         catch (RuntimeException | LinkageError ignored)
         {
@@ -602,10 +633,84 @@ public final class BslEditorHyperlinkHook implements IStartup
         }
     }
 
-    static int parameterDescriptionOffset(com._1c.g5.v8.dt.bsl.model.Method method,
-        com._1c.g5.v8.dt.bsl.model.Module module, String parameterName)
+    private static ParameterDocumentation parameterDocumentation(Method method, String name, boolean allowInherited)
     {
-        var comment = BslStructureInsertCommentTypes.parseMethodComment(method, module);
+        Module module = EcoreUtil2.getContainerOfType(method, Module.class);
+        var comment = module == null ? null : BslStructureInsertCommentTypes.parseMethodComment(method, module);
+        int offset = parameterDescriptionOffset(method, name, comment);
+        if (offset >= 0)
+            return new ParameterDocumentation(new DocumentedMethod(EcoreUtil.getURI(method), method.getName()), offset);
+        if (!allowInherited || comment == null || comment.getParametersSection() != null
+            || comment.getReturnSection() != null || comment.getDescription() == null)
+            return null;
+        URI source = method.eResource().getURI();
+        var services = IResourceServiceProvider.Registry.INSTANCE.getResourceServiceProvider(source);
+        LinkPart link = inheritedDocumentationLink(comment);
+        if (link == null && comment.getDescription().getParts().isEmpty() && services != null)
+        {
+            // Новый разборщик EDT может оставить однострочное «См. Модуль.Метод.» пустым.
+            var provider = services.get(BslMultiLineCommentDocumentationProvider.class);
+            var oldFormat = provider == null ? null : BslCommentUtils.parseTemplateComment(method, true, provider);
+            link = inheritedDocumentationLink(oldFormat);
+        }
+        if (link == null)
+            return null;
+        EObject target = ParamHintHtmlModifier.ParameterSeeLinks.resolveIndexedTarget(link, method, services);
+        DocumentedMethod referenced = target instanceof Method local
+            ? new DocumentedMethod(EcoreUtil.getURI(local), local.getName())
+            : target instanceof BslContextDefMethod exported && exported.getSourceUri() != null
+                ? new DocumentedMethod(exported.getSourceUri().resolve(source), exported.getName()) : null;
+        return referenced == null || !ForeignModuleModel.isBslResource(referenced.uri()) || !referenced.uri().hasFragment()
+            ? null : new ParameterDocumentation(referenced, -1);
+    }
+
+    private static LinkPart inheritedDocumentationLink(BslDocumentationComment comment)
+    {
+        if (comment == null || comment.getParametersSection() != null || comment.getReturnSection() != null
+            || comment.getDescription() == null)
+            return null;
+        // Штатный computeParameterTypes берёт последнюю ссылку общего описания метода.
+        var parts = comment.getDescription().getParts();
+        return !parts.isEmpty() && parts.get(parts.size() - 1) instanceof LinkPart link ? link : null;
+    }
+
+    private static ParameterDocumentation readParameterDocumentation(IXtextDocument origin, DocumentedMethod target,
+        String name)
+    {
+        URI moduleUri = target.uri().trimFragment();
+        if (moduleUri.equals(origin.getResourceURI()))
+            return ContentAssistSessionReloader.readOnlyPeekAst(origin,
+                resource -> parameterDocumentationAt(resource, target, name));
+        var documents = BslQueryResultTypes.openDocuments(moduleUri);
+        if (!documents.isEmpty())
+            return ContentAssistSessionReloader.readOnlyPeekAst(documents.get(0),
+                resource -> parameterDocumentationAt(resource, target, name));
+        IFile file = ForeignModuleModel.fileOf(moduleUri);
+        return file == null ? null : ForeignModuleModel.read(moduleUri, file, null,
+            resource -> parameterDocumentationAt(resource, target, name)).value();
+    }
+
+    private static ParameterDocumentation parameterDocumentationAt(Resource resource, DocumentedMethod target,
+        String name)
+    {
+        Method method = documentedMethod(resource, target);
+        return method == null ? null : parameterDocumentation(method, name, true);
+    }
+
+    private static Method documentedMethod(Resource resource, DocumentedMethod target)
+    {
+        return resource != null && resource.getEObject(target.uri().fragment()) instanceof Method method
+            && target.name().equalsIgnoreCase(method.getName()) ? method : null;
+    }
+
+    static int parameterDescriptionOffset(Method method, Module module, String parameterName)
+    {
+        return parameterDescriptionOffset(method, parameterName,
+            BslStructureInsertCommentTypes.parseMethodComment(method, module));
+    }
+
+    private static int parameterDescriptionOffset(Method method, String parameterName, BslDocumentationComment comment)
+    {
         var definition = comment == null || comment.getParametersSection() == null ? null
             : comment.getParametersSection().getParameterByName(parameterName);
         INode node = NodeModelUtils.findActualNodeFor(method);
@@ -616,6 +721,35 @@ public final class BslEditorHyperlinkHook implements IStartup
         int offset = node.getTotalOffset() + lines[line] + definition.getNameOffset();
         return node.getRootNode().getText().regionMatches(true, offset, parameterName, 0, parameterName.length())
             ? offset : -1;
+    }
+
+    private record InheritedParameterHyperlink(IRegion region, DocumentedMethod target, String name,
+        BslXtextEditor source, IWorkbenchPage page) implements IHyperlink
+    {
+        @Override public IRegion getHyperlinkRegion() { return region; }
+        @Override public String getTypeLabel() { return null; }
+        @Override public String getHyperlinkText() { return "Описание"; }
+
+        @Override
+        public void open()
+        {
+            try (HistoryScope scope = new HistoryScope(page, source))
+            {
+                var editor = GoToDefinition.openBslModuleGranularEditor(ForeignModuleModel.fileOf(target.uri()));
+                if (editor == null || editor.getDocument() == null)
+                    return;
+                int offset = editor.getDocument().readOnly(resource -> {
+                    Method method = documentedMethod(resource, target);
+                    Module module = method == null ? null : EcoreUtil2.getContainerOfType(method, Module.class);
+                    return module == null ? -1 : parameterDescriptionOffset(method, module, name);
+                });
+                if (offset >= 0)
+                {
+                    editor.selectAndReveal(offset, name.length());
+                    scope.markOpened();
+                }
+            }
+        }
     }
 
     /** Первый переход также запускает общий досчёт; UI-поток не разбирает запрос. */

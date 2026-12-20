@@ -2,15 +2,21 @@ package tormozit;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiPredicate;
 
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.Path;
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
+import org.eclipse.jface.text.BadLocationException;
 import org.eclipse.jface.text.IDocument;
+import org.eclipse.jface.text.ITextViewer;
+import org.eclipse.jface.text.TextUtilities;
 import org.eclipse.jface.text.contentassist.ICompletionProposal;
 import org.eclipse.jface.text.contentassist.IContextInformation;
+import org.eclipse.swt.custom.StyledText;
 import org.eclipse.swt.graphics.Image;
 import org.eclipse.swt.graphics.Point;
 import org.eclipse.text.edits.InsertEdit;
@@ -35,8 +41,10 @@ import com._1c.g5.v8.dt.bsl.model.FeatureEntry;
 import com._1c.g5.v8.dt.bsl.model.FormalParam;
 import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.Method;
+import com._1c.g5.v8.dt.bsl.model.Statement;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.ui.quickfix.AbstractExternalQuickfixProvider;
+import com._1c.g5.v8.dt.bsl.ui.quickfix.BslQuickFixUtil;
 import com.e1c.g5.v8.dt.check.settings.CheckUid;
 import com.e1c.g5.v8.dt.check.settings.ICheckRepository;
 
@@ -54,6 +62,119 @@ public final class CreateParameterQuickfixProvider extends AbstractExternalQuick
     private static final String MANY_PARAMETERS_CHECK_ID = ComfortCheckIds.STATIC_ACCESS_PARAMETERS;
     /** Код той же проблемы в штатном валидаторе — на случай, когда реестр не подменил его коротким. */
     private static final String MANY_PARAMETERS_CODE = "many-actual-parameters"; //$NON-NLS-1$
+    private static final String VARIABLE_QUICKFIX = "tormozit.quickFixPresentation.createVariable"; //$NON-NLS-1$
+    private static final String VARIABLE_LOG = "bsl-create-variable"; //$NON-NLS-1$
+
+    static void installVariableQuickfix()
+    {
+        System.getProperties().put(VARIABLE_QUICKFIX,
+            (BiPredicate<Object, Object>)CreateParameterQuickfixProvider::replaceVariableQuickfix);
+    }
+
+    static void uninstallVariableQuickfix()
+    {
+        System.getProperties().remove(VARIABLE_QUICKFIX);
+    }
+
+    private static boolean replaceVariableQuickfix(Object problem, Object target)
+    {
+        if (!(problem instanceof Issue issue) || !(target instanceof IssueResolutionAcceptor acceptor))
+            return false;
+        String[] data = issue.getData();
+        URI uri = issue.getUriToProblem();
+        boolean available = data != null && data.length >= 2 && data[1] != null && !data[1].isBlank()
+            && uri != null && uri.fragment() != null;
+        Global.tempLog(VARIABLE_LOG, "offer offset=" + issue.getOffset() + " available=" + available);
+        if (!available)
+            return false;
+
+        String name = data[1];
+        acceptor.accept(issue, "Создать переменную",
+            "Вставить присваивание перед инструкцией, в которой используется переменная."
+                + Global.pluginSignForTooltip(),
+            null, (IModificationContext context) -> {
+                IXtextDocument document = context.getXtextDocument();
+                Global.tempLog(VARIABLE_LOG, "apply offset=" + issue.getOffset() + " document=" + (document != null));
+                if (document == null)
+                    return;
+                AtomicReference<InsertEdit> insertion = new AtomicReference<>();
+                new ExternalQuickfixModification<EObject>(issue, EObject.class, element -> {
+                    InsertEdit edit = variableInsertion(document, issue.getOffset(), name, element);
+                    insertion.set(edit);
+                    return edit;
+                }).apply(context);
+                moveToVariableValue(context, document, insertion.get());
+            });
+        return true;
+    }
+
+    private static void moveToVariableValue(IModificationContext context, IXtextDocument document, InsertEdit edit)
+    {
+        ITextViewer viewer = BslQuickFixUtil.getTextViewer(context);
+        StyledText widget = viewer == null ? null : viewer.getTextWidget();
+        Global.tempLog(VARIABLE_LOG, "schedule caret inserted=" + (edit != null)
+            + " viewer=" + (viewer != null) + " widget=" + (widget != null && !widget.isDisposed()));
+        if (edit == null || widget == null || widget.isDisposed())
+            return;
+
+        int offset = edit.getOffset();
+        String text = edit.getText();
+        int caret = offset + text.indexOf(';');
+        // Xtext ставит выделение предложения после apply, поэтому переносим каретку после него.
+        widget.getDisplay().asyncExec(() -> {
+            try
+            {
+                boolean current = !widget.isDisposed() && viewer.getDocument() == document
+                    && text.equals(document.get(offset, text.length()));
+                Global.tempLog(VARIABLE_LOG, "move caret offset=" + caret + " current=" + current);
+                if (!current)
+                    return;
+                viewer.setSelectedRange(caret, 0);
+                viewer.revealRange(caret, 0);
+                boolean focused = widget.setFocus();
+                Global.tempLog(VARIABLE_LOG, "caret selection=" + viewer.getSelectedRange() + " focused=" + focused);
+            }
+            catch (BadLocationException e)
+            {
+                Global.tempLog(VARIABLE_LOG, "invalid caret offset=" + caret);
+            }
+        });
+    }
+
+    private static InsertEdit variableInsertion(IXtextDocument document, Integer problemOffset, String name,
+        EObject element)
+    {
+        StaticFeatureAccess access = access(element);
+        ICompositeNode accessNode = access == null ? null : NodeModelUtils.findActualNodeFor(access);
+        Statement statement = EcoreUtil2.getContainerOfType(access, Statement.class);
+        ICompositeNode statementNode = statement == null ? null : NodeModelUtils.findActualNodeFor(statement);
+        boolean matches = accessNode != null && name.equalsIgnoreCase(access.getName()) && isUnresolved(access)
+            && problemOffset != null && problemOffset >= accessNode.getOffset()
+            && problemOffset < accessNode.getEndOffset();
+        Global.tempLog(VARIABLE_LOG, "resolve element=" + element.eClass().getName()
+            + " problemOffset=" + problemOffset + " accessOffset=" + (accessNode == null ? -1 : accessNode.getOffset())
+            + " statementOffset=" + (statementNode == null ? -1 : statementNode.getOffset()) + " matches=" + matches);
+        if (!matches || statementNode == null)
+            return null;
+
+        int offset = statementNode.getOffset();
+        try
+        {
+            int line = document.getLineOfOffset(offset);
+            int start = document.getLineOffset(line);
+            String prefix = document.get(start, offset - start);
+            String delimiter = document.getLineDelimiter(line);
+            if (delimiter == null)
+                delimiter = TextUtilities.getDefaultLineDelimiter(document);
+            String separator = prefix.isBlank() ? delimiter + prefix : " "; //$NON-NLS-1$
+            return new InsertEdit(offset, access.getName() + " = ;" + separator); //$NON-NLS-1$
+        }
+        catch (BadLocationException e)
+        {
+            Global.tempLog(VARIABLE_LOG, "invalid document offset=" + offset);
+            return null;
+        }
+    }
 
     @Fix("undefined-variable")
     public void createParameter(Issue issue, IssueResolutionAcceptor acceptor)
@@ -71,14 +192,15 @@ public final class CreateParameterQuickfixProvider extends AbstractExternalQuick
             IXtextDocument document = context.getXtextDocument();
             if (document == null)
                 return;
-            String name = document.readOnly(resource -> {
+            String name = ContentAssistSessionReloader.readOnlyPeekAst(document, resource -> {
+                if (resource == null)
+                    return null;
                 StaticFeatureAccess access = access(resource.getEObject(uri.fragment()));
                 return insertion(access) == null ? null : access.getName();
             });
             if (name == null)
                 return;
-            String title = "Создать параметр «" + name + "»";
-            acceptor.accept(issue, title,
+            acceptor.accept(issue, "Создать параметр метода",
                 "Добавить параметр со Знач в конец списка параметров текущей процедуры или функции."
                     + Global.pluginSignForTooltip(),
                 null, (IModificationContext modificationContext) -> {
@@ -159,13 +281,7 @@ public final class CreateParameterQuickfixProvider extends AbstractExternalQuick
     private static InsertEdit insertion(StaticFeatureAccess access)
     {
         if (access == null || access.getName() == null || access.getName().isBlank()
-            || access.getImplicitVariable() != null)
-            return null;
-        // Для undefined-variable EDT может вернуть обращение без единого FeatureEntry.
-        boolean unresolved = access.getFeatureEntries().isEmpty()
-            || access.getFeatureEntries().stream().anyMatch(entry ->
-                entry.getFeature() == null || entry.getFeature().eIsProxy());
-        if (!unresolved)
+            || !isUnresolved(access))
             return null;
         Method method = EcoreUtil2.getContainerOfType(access, Method.class);
         if (method == null)
@@ -180,6 +296,14 @@ public final class CreateParameterQuickfixProvider extends AbstractExternalQuick
         if (accessNode == null || parens == null || accessNode.getOffset() <= parens[1].getOffset())
             return null;
         return appendParameters(method, List.of(access.getName()));
+    }
+
+    private static boolean isUnresolved(StaticFeatureAccess access)
+    {
+        // Для undefined-variable EDT может вернуть обращение без единого FeatureEntry.
+        return access.getImplicitVariable() == null && (access.getFeatureEntries().isEmpty()
+            || access.getFeatureEntries().stream().anyMatch(entry ->
+                entry.getFeature() == null || entry.getFeature().eIsProxy()));
     }
 
     /** Вызываемый метод, только если он из того же модуля: правка вносится в документ вызова. */

@@ -75,6 +75,7 @@ import com._1c.g5.v8.dt.mcore.McoreFactory;
 import com._1c.g5.v8.dt.mcore.McorePackage;
 import com._1c.g5.v8.dt.mcore.Property;
 import com._1c.g5.v8.dt.mcore.Type;
+import com._1c.g5.v8.dt.mcore.TypeContainer;
 import com._1c.g5.v8.dt.mcore.TypeContainerDef;
 import com._1c.g5.v8.dt.mcore.TypeContainerRef;
 import com._1c.g5.v8.dt.mcore.TypeItem;
@@ -305,6 +306,20 @@ public class BslInvocationTypeRules
             .anyMatch(adapter -> adapter instanceof UnloadComposition composition && composition.complete);
     }
 
+    /** Копирование типа с последующими изменениями колонок сохраняет полноту исходной выгрузки. */
+    static void copyUnloadComposition(Type source, Type copy)
+    {
+        boolean complete = hasCompleteUnloadColumns(source);
+        copy.eAdapters().add(new UnloadComposition(complete));
+        TypeContainer rows = copy.getCollectionElementTypes();
+        TypeContainer columns = ValueTableDynamicContextDefProvider.getColumnCollectionType(copy);
+        for (TypeContainer container : new TypeContainer[] {rows, columns})
+            if (container != null)
+                for (TypeItem item : container.allTypes())
+                    if (EcoreUtil.isAncestor(copy, item))
+                        item.eAdapters().add(new UnloadComposition(complete));
+    }
+
     /** Колонки всех возможных получателей. Свойства платформенной строки сами по себе не доказывают полноту. */
     static UnloadColumns unloadSourceColumns(List<TypeItem> receivers, EObject context)
     {
@@ -368,20 +383,54 @@ public class BslInvocationTypeRules
         return -1;
     }
 
-    static UnloadColumns unloadColumns(Invocation invocation, DynamicFeatureAccess access, List<TypeItem> receivers)
+    static Boolean columnProjectionComplete(Invocation invocation, DynamicFeatureAccess access,
+        List<TypeItem> receivers, Function<Expression, List<TypeItem>> typesOf)
     {
         int argument = unloadColumnArgument(access.getName());
-        return argument < 0 ? null : new Call(invocation, access).unloadColumns(receivers, argument);
-    }
-
-    static List<TypeItem> interactiveUnload(Invocation invocation, DynamicFeatureAccess access,
-        List<TypeItem> receivers)
-    {
-        int argument = unloadColumnArgument(access.getName());
-        if (argument < 0 || receivers.isEmpty())
+        if (argument >= 0)
+        {
+            UnloadColumns result = new Call(invocation, access).unloadColumns(receivers, argument);
+            return result == null ? null : result.complete();
+        }
+        if (!isValueTableCopy(access.getName()) || receivers.stream().noneMatch(Call::isValueTable))
             return null;
         Call call = new Call(invocation, access);
-        return call.collectionUnload(receivers, argument);
+        String names = call.columnArgument(1);
+        if (names == null || names.isBlank())
+            return null;
+        List<TypeItem> result = typesOf.apply(invocation);
+        return !result.isEmpty() && result.stream().allMatch(item -> call.resolve(item) instanceof Type type
+            && hasCompleteUnloadColumns(type));
+    }
+
+    static List<TypeItem> interactiveColumnProjection(Invocation invocation, DynamicFeatureAccess access,
+        List<TypeItem> receivers)
+    {
+        if (receivers.isEmpty())
+            return null;
+        int argument = unloadColumnArgument(access.getName());
+        if (argument >= 0)
+            return new Call(invocation, access).collectionUnload(receivers, argument);
+        if (isValueTableCopy(access.getName()) && receivers.stream().anyMatch(Call::isValueTable))
+        {
+            Call call = new Call(invocation, access);
+            String names = call.columnArgument(1);
+            if (names != null && !names.isBlank())
+                return call.explicitTableCopy(receivers, names);
+        }
+        return null;
+    }
+
+    private static boolean isValueTableCopy(String name)
+    {
+        return "Скопировать".equalsIgnoreCase(name) || "Copy".equalsIgnoreCase(name); //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
+    /** Схема получателя после свёртки. Общий тип платформы не меняется. */
+    static Type groupedValueTable(Invocation invocation, Type receiver, boolean keepOriginal)
+    {
+        return Call.isValueTable(receiver)
+            ? new Call(invocation, invocation.getMethodAccess()).groupedTable(receiver, keepOriginal) : null;
     }
 
     private static final class UnloadComposition extends AdapterImpl
@@ -1361,16 +1410,15 @@ public class BslInvocationTypeRules
 
         /**
          * {@code ВычислитьСкопироватьКолонки}: таблица значений с колонками получателя; имена колонок —
-         * второй параметр у {@code Скопировать/Выгрузить}, первый у остальных. Нет колонки в известном
-         * составе — как ИР, исключение (тип не подменяется). Состава нет в типе (комментарий, поле
-         * структуры, параметр) — имя из параметра становится колонкой результата.
+         * второй параметр у {@code Скопировать/Выгрузить}, первый у остальных.
+         * Явный список у {@code Скопировать} уточняет состав результата так же, как у выгрузки.
          */
         List<TypeItem> copyColumns()
         {
-            boolean second = name.equalsIgnoreCase("Скопировать") || name.equalsIgnoreCase("Copy") //$NON-NLS-1$ //$NON-NLS-2$
-                || name.equalsIgnoreCase("Выгрузить") || name.equalsIgnoreCase("Unload"); //$NON-NLS-1$ //$NON-NLS-2$
-            Expression namesExpression = param(second ? 1 : 0);
-            String names = namesExpression == null ? "" : stringValue(namesExpression); //$NON-NLS-1$
+            boolean copyTable = isValueTableCopy(name);
+            String names = columnArgument(copyTable || unloadColumnArgument(name) == 1 ? 1 : 0);
+            if (copyTable && names != null && !names.isBlank())
+                return explicitTableCopy(receiverTypes(), names);
             if (names == null)
                 return null;
             List<Property> all = concreteColumns(allRowProperties(receiverRows()));
@@ -1379,6 +1427,55 @@ public class BslInvocationTypeRules
             List<Property> columns = names.isBlank() ? all : columnsByNames(all, names, false);
             Type table = columns != null ? valueTableType(columns) : null;
             return table == null ? null : List.of(table);
+        }
+
+        private static boolean isValueTable(TypeItem type)
+        {
+            return "ValueTable".equals(typeName(type)); //$NON-NLS-1$
+        }
+
+        private List<Property> tableColumns(List<TypeItem> receivers)
+        {
+            List<Property> columns = new ArrayList<>();
+            for (TypeItem item : receivers)
+                if (isValueTable(item))
+                    for (TypeItem row : rowsOf(List.of(item)))
+                        mergeTabularColumns(columns, concreteColumns(properties(List.of(row))));
+            return columns;
+        }
+
+        private String columnArgument(int index)
+        {
+            Expression argument = param(index);
+            return argument == null || argument instanceof com._1c.g5.v8.dt.bsl.model.EmptyExpression
+                ? "" : stringValue(argument); //$NON-NLS-1$
+        }
+
+        List<TypeItem> explicitTableCopy(List<TypeItem> receivers, String names)
+        {
+            UnloadColumns projection = explicitColumnProjection(tableColumns(receivers), names);
+            Type table = projection.complete() ? projectedTable(projection) : null;
+            return table == null ? null : List.of(table);
+        }
+
+        Type groupedTable(Type receiver, boolean keepOriginal)
+        {
+            List<Property> source = tableColumns(List.of(receiver));
+            List<Property> selected = new ArrayList<>();
+            boolean complete = !keepOriginal;
+            for (int index = 0; index < 2; index++)
+            {
+                String names = columnArgument(index);
+                if (names != null && names.isBlank())
+                    continue;
+                UnloadColumns part = names == null ? new UnloadColumns(List.of(), false)
+                    : explicitColumnProjection(source, names);
+                mergeColumnNames(selected, part.columns());
+                complete &= part.complete();
+            }
+            if (!complete)
+                mergeColumnNames(selected, source);
+            return projectedTable(new UnloadColumns(selected, complete));
         }
 
         /**
@@ -1438,25 +1535,26 @@ public class BslInvocationTypeRules
             if (names == null)
                 result = new UnloadColumns(source.columns(), false);
             else if (!names.isBlank())
-            {
-                // Явный список задаёт колонки результата. Тип неизвестной исходной колонки — «Произвольный».
-                List<Property> selected = columnsByNames(source.columns(), names, true);
-                result = selected == null || selected.isEmpty()
-                    ? new UnloadColumns(List.of(), false) : new UnloadColumns(selected, true);
-            }
-            if (resource.getURI().toString().endsWith("/Documents/Документ1/ObjectModule.bsl")) //$NON-NLS-1$
-                Global.tempLog("bsl-column-member-validation", "unload resource=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " requested=" + names + " sourceComplete=" + source.complete() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " columns=" + result.columns().stream().map(Property::getName).toList() //$NON-NLS-1$
-                    + " complete=" + result.complete()); //$NON-NLS-1$
+                result = explicitColumnProjection(source.columns(), names);
             return result;
+        }
+
+        private UnloadColumns explicitColumnProjection(List<Property> source, String names)
+        {
+            List<Property> selected = columnsByNames(source, names, true);
+            return selected == null || selected.isEmpty()
+                ? new UnloadColumns(List.of(), false) : new UnloadColumns(selected, true);
         }
 
         List<TypeItem> collectionUnload(List<TypeItem> receivers, int argumentIndex)
         {
             UnloadColumns result = unloadColumns(receivers, argumentIndex);
-            if (result == null)
-                return null;
+            Type table = result == null ? null : projectedTable(result);
+            return table == null ? null : List.of(table);
+        }
+
+        private Type projectedTable(UnloadColumns result)
+        {
             List<Property> columnsForResult = new ArrayList<>();
             mergeColumnNames(columnsForResult, result.columns());
             Type table = valueTableType(columnsForResult);
@@ -1467,7 +1565,7 @@ public class BslInvocationTypeRules
             table.eAdapters().add(new UnloadComposition(result.complete()));
             row.eAdapters().add(new UnloadComposition(result.complete()));
             columns.eAdapters().add(new UnloadComposition(result.complete()));
-            return List.of(table);
+            return table;
         }
 
         /** {@code ВычислитьТаблицаЗначенийВыгрузитьКолонку}: массив значений колонки (имя или номер). */

@@ -12,7 +12,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
@@ -193,9 +192,6 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         Object current = Global.getField(document, "resource"); //$NON-NLS-1$
         if (current instanceof XtextResource resource)
             EDITOR_TYPE_RESOURCES.add(resource);
-        Global.tempLog("bsl-module-open", "initial query plans editor attached module=" + document.getResourceURI() //$NON-NLS-1$ //$NON-NLS-2$
-            + " resourceId=" + Integer.toHexString(System.identityHashCode(current)) //$NON-NLS-1$
-            + " registered=" + (current instanceof XtextResource)); //$NON-NLS-1$
     }
 
     @Override
@@ -237,17 +233,12 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         boolean registered = EDITOR_TYPE_RESOURCES.contains(resource);
         boolean editorResource = registered || openDocuments(resource.getURI()).stream()
             .anyMatch(document -> Global.getField(document, "resource") == resource); //$NON-NLS-1$
-        Global.tempLog("bsl-module-open", "initial query plans module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
-            + " resourceId=" + Integer.toHexString(System.identityHashCode(resource)) //$NON-NLS-1$
-            + " registered=" + registered + " editorResource=" + editorResource //$NON-NLS-1$ //$NON-NLS-2$
-            + " enabled=" + INITIAL_EDITOR_QUERY_PLANS_EXPERIMENT); //$NON-NLS-1$
         if (!editorResource || !INITIAL_EDITOR_QUERY_PLANS_EXPERIMENT)
             return null;
         Session session = session(resource, true);
         if (session.initialEditorPlansPrepared)
             return null;
 
-        long started = System.nanoTime();
         var types = new IdentityHashMap<Invocation, InitialQueryResult>();
         long metadata = METADATA_GENERATION.get();
         Boolean previous = PLAN_ON_DEMAND.get();
@@ -273,9 +264,8 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         {
             throw canceled;
         }
-        catch (RuntimeException | LinkageError failure)
+        catch (RuntimeException | LinkageError ignored)
         {
-            Global.tempLogException("bsl-module-open", "initial query plans failed module=" + resource.getURI(), failure); //$NON-NLS-1$ //$NON-NLS-2$
             return null;
         }
         finally
@@ -284,8 +274,6 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 PLAN_ON_DEMAND.remove();
             else
                 PLAN_ON_DEMAND.set(previous);
-            Global.tempLog("bsl-module-open", "initial query plans prepared module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                + " calls=" + types.size() + " ms=" + (System.nanoTime() - started) / 1_000_000L); //$NON-NLS-1$ //$NON-NLS-2$
         }
 
         session.initialEditorPlansPrepared = true;
@@ -307,7 +295,6 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         private final long metadata;
         private final Map<Invocation, InitialQueryResult> types;
         private final Set<Invocation> used = java.util.concurrent.ConcurrentHashMap.newKeySet();
-        private final AtomicInteger hits = new AtomicInteger();
 
         private InitialEditorQueryPlans(Session session, XtextResource resource, long metadata,
             Map<Invocation, InitialQueryResult> types)
@@ -325,7 +312,6 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             if (planned == null)
                 return null;
             used.add(invocation);
-            hits.incrementAndGet();
             return planned.types();
         }
 
@@ -346,9 +332,6 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         public void close()
         {
             session.initialEditorPlans = null;
-            Global.tempLog("bsl-module-open", "initial query plans consumed module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                + " plannedCalls=" + types.size() + " distinctCalls=" + used.size() + " reads=" + hits.get() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " completed=" + (session.appliedInitialPlans != null)); //$NON-NLS-1$
         }
     }
 
@@ -1098,6 +1081,8 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
     }
 
     private static final Set<String> SET_PARAMETER_METHODS = Set.of("setparameter", "установитьпараметр"); //$NON-NLS-1$ //$NON-NLS-2$
+    private static final Set<String> INSERT_METHODS = Set.of("insert", "вставить"); //$NON-NLS-1$ //$NON-NLS-2$
+    private static final Set<String> PARAMETERS_PROPERTIES = Set.of("parameters", "параметры"); //$NON-NLS-1$ //$NON-NLS-2$
 
     private static final ThreadLocal<Boolean> OPEN_MODULE_CALCULATION = new ThreadLocal<>();
 
@@ -1145,8 +1130,8 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
     }
 
     /**
-     * Имена параметров запроса для литерала — первого аргумента {@code Запрос.УстановитьПараметр("…")}:
-     * текст запроса той же переменной ({@link Plan#queryLiteral}), параметры — из его схемы.
+     * Имена параметров для первого аргумента {@code Запрос.УстановитьПараметр} или {@code Запрос.Параметры.Вставить}:
+     * имена из всех текстов, с которыми объект выполняется ниже вызова.
      * Пустой результат означает, что назначение литерала не определено.
      * Вызывающий держит readOnly документа.
      */
@@ -1156,8 +1141,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         StringLiteral argument = EcoreUtil2.getContainerOfType(object, StringLiteral.class);
         if (argument == null || !(argument.eContainer() instanceof Invocation invocation)
             || invocation.getParams().indexOf(argument) != 0
-            || !(invocation.getMethodAccess() instanceof DynamicFeatureAccess access)
-            || !SET_PARAMETER_METHODS.contains(lower(access.getName())))
+            || queryParameterReceiver(invocation) == null)
             return Map.of();
         return queryParametersOf(invocation);
     }
@@ -1165,56 +1149,203 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
     /** Ожидаемые типы значения именованного параметра из схемы запроса. Вызывающий держит readOnly документа. */
     public static List<TypeItem> queryParameterTypes(Invocation invocation, String name)
     {
-        return queryParameterTypesForCheck(invocation, name);
+        return typesOfQueryParameter(queryParametersOf(invocation), name);
     }
 
     /** Проверка типов параметров не зависит от флажка расширенного расчёта типов редактора. */
     public static List<TypeItem> queryParameterTypesForCheck(Invocation invocation, String name)
     {
-        for (var entry : queryParametersOf(invocation).entrySet())
+        return new ParameterCheckPass().types(invocation, name, CancelIndicator.NullImpl);
+    }
+
+    private static List<TypeItem> typesOfQueryParameter(Map<String, Property> parameters, String name)
+    {
+        for (var entry : parameters.entrySet())
             if (name.equalsIgnoreCase(entry.getKey()))
                 return new ArrayList<>(entry.getValue().getTypes());
         return List.of();
     }
 
-    private static Map<String, com._1c.g5.v8.dt.mcore.Property> queryParametersOf(Invocation invocation)
+    static Map<String, Property> queryParametersOf(Invocation invocation)
     {
-        Plan plan = setParameterPlan(invocation, CancelIndicator.NullImpl);
-        if (plan == null)
-            return Map.of();
-        DynamicFeatureAccess access = (DynamicFeatureAccess)invocation.getMethodAccess();
-        StringLiteral literal = plan.queryLiteral(access.getSource(), invocation, true);
-        String text = literal == null ? null : queryText(literal);
-        IDependentQuerySchemaProvider provider = Global.getOsgiService(IDependentQuerySchemaProvider.class);
-        if (text == null || provider == null)
-            return Map.of();
-        QuerySchema schema = provider.getQuerySchema(literal,
-            com._1c.g5.v8.dt.bsl.model.BslPackage.Literals.STRING_LITERAL__LINES,
-            (object, feature) -> text, plan.cancellation);
-        return schema == null ? Map.of() : plan.parameters(new ParameterSchema(schema, parameterNames(schema)));
-    }
-
-    static Collection<String> setParameterNamesForCheck(Invocation invocation, CancelIndicator cancellation)
-    {
-        Plan plan = setParameterPlan(invocation, cancellation);
-        ParameterSchema parameters = plan == null ? null : plan.completeParameterSchema(invocation);
-        return parameters == null ? null : parameters.names().values();
-    }
-
-    private static Plan setParameterPlan(Invocation invocation, CancelIndicator cancellation)
-    {
-        if (!(invocation.getMethodAccess() instanceof DynamicFeatureAccess access)
-            || !SET_PARAMETER_METHODS.contains(lower(access.getName())) || !canComputeQueryModel(invocation))
-            return null;
-        Method method = EcoreUtil2.getContainerOfType(invocation, Method.class);
+        Method method = parameterMethod(invocation);
         if (method == null)
-            return null;
+            return Map.of();
         Plan plan = new Plan(method, ""); //$NON-NLS-1$
-        plan.cancellation = cancellation;
-        return plan;
+        return queryParametersOf(plan, plan.parameterQueryLiterals(invocation), false);
+    }
+
+    private static Map<String, Property> queryParametersOf(Plan plan, ParameterTexts texts, boolean requireComplete)
+    {
+        if (texts.candidates().isEmpty() || requireComplete && !texts.complete())
+            return Map.of();
+        IDependentQuerySchemaProvider provider = Global.getOsgiService(IDependentQuerySchemaProvider.class);
+        if (provider == null)
+            return Map.of();
+        List<ParameterSchema> schemas = new ArrayList<>();
+        for (ParameterText candidate : texts.candidates())
+        {
+            QuerySchema schema = provider.getQuerySchema(candidate.literal(),
+                com._1c.g5.v8.dt.bsl.model.BslPackage.Literals.STRING_LITERAL__LINES,
+                (object, feature) -> candidate.text(), plan.cancellation);
+            if (requireComplete && !hasCompleteParameterNames(schema))
+                return Map.of();
+            if (schema != null)
+                schemas.add(new ParameterSchema(schema, parameterNames(schema)));
+        }
+        return plan.parameters(schemas);
+    }
+
+    /** План и результаты последней группы установок параметров живут только в проходе проверки. */
+    public static final class ParameterCheckPass
+    {
+        private Plan plan;
+        private Invocation previous;
+        private ParameterTexts texts;
+        private boolean namesComputed;
+        private Collection<String> names;
+        private Map<String, Property> properties;
+
+        Collection<String> names(Invocation invocation, CancelIndicator cancellation)
+        {
+            if (!prepare(invocation, cancellation))
+                return null;
+            if (!namesComputed)
+            {
+                names = completeNames();
+                namesComputed = true;
+            }
+            return names;
+        }
+
+        public List<TypeItem> types(Invocation invocation, String name, CancelIndicator cancellation)
+        {
+            if (!prepare(invocation, cancellation))
+                return List.of();
+            if (properties == null)
+                properties = queryParametersOf(plan, texts, true);
+            return typesOfQueryParameter(properties, name);
+        }
+
+        private Collection<String> completeNames()
+        {
+            if (!texts.complete())
+                return null;
+            Map<String, String> result = new java.util.LinkedHashMap<>();
+            for (ParameterText candidate : texts.candidates())
+            {
+                ParameterSchema parameters = plan.completeParameterSchema(candidate.literal(), candidate.text());
+                if (parameters == null)
+                    return null;
+                parameters.names().forEach(result::putIfAbsent);
+            }
+            return List.copyOf(result.values());
+        }
+
+        private boolean prepare(Invocation invocation, CancelIndicator cancellation)
+        {
+            Method method = parameterMethod(invocation);
+            if (method == null)
+                return false;
+            if (cancellation.isCanceled())
+                throw new org.eclipse.core.runtime.OperationCanceledException();
+            if (plan == null || plan.method != method)
+            {
+                plan = new Plan(method, ""); //$NON-NLS-1$
+                previous = null;
+            }
+            plan.cancellation = cancellation;
+            if (invocation == previous)
+                return true;
+            if (previous == null || !sharesRange(previous, invocation))
+            {
+                texts = plan.parameterQueryLiterals(invocation);
+                namesComputed = false;
+                names = null;
+                properties = null;
+            }
+            previous = invocation;
+            return true;
+        }
+
+        /** Между соседними операторами одной ветви нет смены текста, объекта или выполнения запроса. */
+        private static boolean sharesRange(Invocation first, Invocation second)
+        {
+            if (!(first.eContainer() instanceof SimpleStatement firstStatement)
+                || !(second.eContainer() instanceof SimpleStatement secondStatement)
+                || firstStatement.getLeft() != first || firstStatement.getRight() != null
+                || secondStatement.getLeft() != second || secondStatement.getRight() != null
+                || firstStatement.eContainer() != secondStatement.eContainer()
+                || firstStatement.eContainingFeature() != secondStatement.eContainingFeature()
+                || !firstStatement.eContainingFeature().isMany())
+                return false;
+            Variable target = variable(queryParameterReceiver(first));
+            if (target == null || target != variable(queryParameterReceiver(second)))
+                return false;
+            List<?> statements = (List<?>)firstStatement.eContainer().eGet(firstStatement.eContainingFeature());
+            int position = statements.indexOf(firstStatement);
+            // В аргументах может находиться выполнение запроса или преобразование его текста.
+            return position >= 0 && position + 1 < statements.size() && statements.get(position + 1) == secondStatement
+                && EcoreUtil2.getAllContentsOfType(first, Invocation.class).isEmpty()
+                && EcoreUtil2.getAllContentsOfType(second, Invocation.class).isEmpty();
+        }
+    }
+
+    private static Method parameterMethod(Invocation invocation)
+    {
+        if (queryParameterReceiver(invocation) == null || !canComputeQueryModel(invocation))
+            return null;
+        return EcoreUtil2.getContainerOfType(invocation, Method.class);
+    }
+
+    /** Получатель из формы вызова. Тип запроса подтверждается при поиске его создания и текста. */
+    public static Expression queryParameterReceiver(Invocation invocation)
+    {
+        if (!(invocation.getMethodAccess() instanceof DynamicFeatureAccess access))
+            return null;
+        if (SET_PARAMETER_METHODS.contains(lower(access.getName())))
+            return access.getSource();
+        return isQueryParametersInsert(access) ? ((DynamicFeatureAccess)access.getSource()).getSource() : null;
+    }
+
+    static boolean isQueryParametersInsert(Invocation invocation)
+    {
+        return invocation.getMethodAccess() instanceof DynamicFeatureAccess access && isQueryParametersInsert(access);
+    }
+
+    private static boolean isQueryParametersInsert(DynamicFeatureAccess access)
+    {
+        return INSERT_METHODS.contains(lower(access.getName()))
+            && access.getSource() instanceof DynamicFeatureAccess property
+            && PARAMETERS_PROPERTIES.contains(lower(property.getName()));
     }
 
     private record ParameterSchema(QuerySchema schema, Map<String, String> names) {}
+    private record ParameterText(StringLiteral literal, String text) {}
+
+    private record ParameterTexts(List<ParameterText> candidates, boolean complete)
+    {
+        static ParameterTexts fromLiterals(Collection<StringLiteral> literals, boolean complete)
+        {
+            List<ParameterText> candidates = new ArrayList<>();
+            for (StringLiteral literal : literals)
+            {
+                String text = queryText(literal);
+                if (text == null)
+                    complete = false;
+                else if (text.indexOf('&') >= 0)
+                    candidates.add(new ParameterText(literal, text));
+            }
+            return new ParameterTexts(List.copyOf(candidates), complete);
+        }
+    }
+
+    private static boolean hasCompleteParameterNames(QuerySchema schema)
+    {
+        return schema != null && schema.eResource() instanceof XtextResource resource
+            && resource.getParseResult() != null && !resource.getParseResult().hasSyntaxErrors()
+            && !schema.getQueries().isEmpty();
+    }
 
     static boolean hasCompleteQueryParameters(TypeItem item)
     {
@@ -1449,76 +1580,32 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
     static void refreshModule(Resource resource, Module module, Predicate<Method> recompute,
         CancelIndicator cancellation)
     {
-        long started = System.nanoTime();
         Session session = session(resource, true);
         List<Method> methods = new ArrayList<>(module.allMethods());
         AppliedInitialQueryPlans applied = REUSE_INITIAL_EDITOR_QUERY_RESULTS ? session.appliedInitialPlans : null;
         session.appliedInitialPlans = null;
         if (applied != null && (!(resource instanceof XtextResource xtext) || applied.parse().get() != xtext.getParseResult()))
             applied = null;
-        int visited = 0;
-        int reused = 0;
-        class RecomputeTiming implements Predicate<Method>
+        dropStalePlans(session, methods);
+        for (Method method : methods)
         {
-            long elapsed;
-            long maximum;
-            int calls;
-
-            @Override
-            public boolean test(Method method)
-            {
-                long started = System.nanoTime();
-                calls++;
-                try
-                {
-                    return recompute.test(method);
-                }
-                finally
-                {
-                    long duration = System.nanoTime() - started;
-                    elapsed += duration;
-                    maximum = Math.max(maximum, duration);
-                }
-            }
-        }
-        var typePass = new RecomputeTiming();
-        try
-        {
-            dropStalePlans(session, methods);
-            for (Method method : methods)
-            {
-                if (cancellation.isCanceled())
-                    throw new org.eclipse.core.runtime.OperationCanceledException();
-                if (refresh(session, method, status -> {}, typePass, false, applied))
-                    reused++;
-                visited++;
-            }
-        }
-        finally
-        {
-            long total = System.nanoTime() - started;
-            Global.tempLog("bsl-module-open", "query type refresh module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                + " visited=" + visited + " methods=" + methods.size() + " reused=" + reused //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " reuseEnabled=" + REUSE_INITIAL_EDITOR_QUERY_RESULTS //$NON-NLS-1$
-                + " ms=" + total / 1_000_000L + " planAndTraversalUs=" + (total - typePass.elapsed) / 1_000L //$NON-NLS-1$ //$NON-NLS-2$
-                + " recomputes=" + typePass.calls + " recomputeUs=" + typePass.elapsed / 1_000L //$NON-NLS-1$ //$NON-NLS-2$
-                + " maxRecomputeUs=" + typePass.maximum / 1_000L); //$NON-NLS-1$
+            if (cancellation.isCanceled())
+                throw new org.eclipse.core.runtime.OperationCanceledException();
+            refresh(session, method, status -> {}, recompute, false, applied);
         }
     }
 
-    private static boolean refresh(Session session, Method method, Consumer<String> status, Predicate<Method> recompute,
+    private static void refresh(Session session, Method method, Consumer<String> status, Predicate<Method> recompute,
         boolean pruneStalePlans, AppliedInitialQueryPlans applied)
     {
         ICompositeNode node = NodeModelUtils.findActualNodeFor(method);
         if (node == null)
-            return false;
+            return;
         String text = node.getText();
         Plan previous = session.plans.get(method);
         Map<Invocation, InitialQueryResult> installed = applied == null ? null : applied.byMethod().get(method);
         if (installed == null && previous != null && previous.complete && current(previous, text))
-        {
-            return false;
-        }
+            return;
         try
         {
             Plan plan = installed == null && current(previous, text) ? previous : new Plan(method, text);
@@ -1543,16 +1630,13 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             {
                 plan.types.replaceAll((invocation, result) -> installed.get(invocation).types());
                 plan.complete = true;
-                return true;
+                return;
             }
             if (installed != null || !plan.types.isEmpty() || previous != null && !previous.types.isEmpty())
             {
                 status.accept("Расчёт типов результата запроса…"); //$NON-NLS-1$
-                boolean recomputed = recompute.test(method);
-                if (!recomputed)
-                {
-                    return false;
-                }
+                if (!recompute.test(method))
+                    return;
                 BslDocCommentComputedTypes.bumpTypesGeneration();
             }
             plan.complete = true;
@@ -1562,7 +1646,6 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             // Не сохраняем неудачу как готовый результат: следующий запрос повторит расчёт.
             session.plans.remove(method);
         }
-        return false;
     }
 
     private static boolean canReuseInitialResults(Plan plan, Map<Invocation, Shape> shapes,
@@ -1746,8 +1829,6 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             boolean retry = false;
             boolean completed = false;
             int generation = BslDocCommentComputedTypes.typesGeneration();
-            long started = System.nanoTime();
-            boolean wholeModule = batch.containsKey(WHOLE_MODULE);
             try
             {
                 if (closed || monitor.isCanceled())
@@ -1760,12 +1841,6 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 completed = Boolean.TRUE.equals(BslNodeLookup.compute(monitor,
                     () -> ContentAssistSessionReloader.readOnlyPeekAstLowPriority(document, monitor, resource ->
                 {
-                    if (wholeModule)
-                        Global.tempLog("bsl-module-open", "query refresh read module=" + document.getResourceURI() //$NON-NLS-1$ //$NON-NLS-2$
-                            + " waitUs=" + (System.nanoTime() - started) / 1_000L //$NON-NLS-1$
-                            + " resourceId=" + Integer.toHexString(System.identityHashCode(resource)) //$NON-NLS-1$
-                            + " parseId=" + Integer.toHexString(System.identityHashCode(resource.getParseResult())) //$NON-NLS-1$
-                            + " typesGeneration=" + BslDocCommentComputedTypes.typesGeneration()); //$NON-NLS-1$
                     if (closed || monitor.isCanceled() || !ContentAssistSessionReloader.isModelCurrent(document))
                         throw new org.eclipse.core.runtime.OperationCanceledException();
                     java.util.Set<Integer> offsets = new java.util.LinkedHashSet<>(batch.keySet());
@@ -1801,11 +1876,6 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             {
                 int currentGeneration = BslDocCommentComputedTypes.typesGeneration();
                 needsValidation |= batch.containsValue(Boolean.TRUE) && generation != currentGeneration;
-                if (wholeModule)
-                    Global.tempLog("bsl-module-open", "query refresh job module=" + document.getResourceURI() //$NON-NLS-1$ //$NON-NLS-2$
-                        + " us=" + (System.nanoTime() - started) / 1_000L //$NON-NLS-1$
-                        + " complete=" + completed + " retry=" + retry + " needsValidation=" + needsValidation //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                        + " typesGenerationBefore=" + generation + " typesGenerationAfter=" + currentGeneration); //$NON-NLS-1$ //$NON-NLS-2$
                 synchronized (TYPE_REFRESH_JOBS)
                 {
                     if (closed)
@@ -2862,12 +2932,18 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
 
         private StringLiteral queryLiteral(Expression expression, Invocation execute, boolean strictQueryText)
         {
+            return queryLiteral(expression, execute, start(execute), strictQueryText);
+        }
+
+        private StringLiteral queryLiteral(Expression expression, Invocation use, int position, boolean strictQueryText)
+        {
             Variable variable = variable(expression);
-            SimpleStatement creation = variable == null ? null : lastAssignment(variable, execute, false, -1);
-            if (creation != null && !dominates(creation, execute))
+            SimpleStatement creation = variable == null ? null : lastAssignment(variable, position, false, -1, false);
+            if (creation != null && !dominates(creation, use))
                 return null;
-            if (variable != null && (hasLoopWrite(variable, execute, false)
-                || hasLoopWrite(variable, execute, true, strictQueryText) || escaped(variable, creation, execute, strictQueryText)))
+            if (variable != null && (hasLoopWrite(variable, use, position, false, false)
+                || hasLoopWrite(variable, use, position, true, strictQueryText)
+                || escaped(variable, creation, position, strictQueryText)))
                 return null;
             Expression constructor = creation == null ? expression : creation.getRight();
             OperatorStyleCreator creator = constructor instanceof OperatorStyleCreator created
@@ -2877,9 +2953,9 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 return null;
             if (variable != null)
             {
-                SimpleStatement textAssignment = lastAssignment(variable, execute, true, end(creation), strictQueryText);
+                SimpleStatement textAssignment = lastAssignment(variable, position, true, end(creation), strictQueryText);
                 if (textAssignment != null)
-                    return dominates(textAssignment, execute)
+                    return dominates(textAssignment, use)
                         ? queryTextLiteral(textAssignment.getRight(), strictQueryText) : null;
             }
             return creator != null && creator.getParams().size() == 1
@@ -2927,9 +3003,14 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         private SimpleStatement lastAssignment(Variable target, EObject use, boolean queryText, int after,
             boolean strictQueryText)
         {
+            return lastAssignment(target, start(use), queryText, after, strictQueryText);
+        }
+
+        private SimpleStatement lastAssignment(Variable target, int position, boolean queryText, int after,
+            boolean strictQueryText)
+        {
             SimpleStatement last = null;
             int lastStart = -1;
-            int position = start(use);
             for (SimpleStatement assignment : assignments)
             {
                 if (cancellation.isCanceled())
@@ -2990,10 +3071,10 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         /** Поздняя запись в теле цикла достигает использования на следующей итерации. */
         private boolean hasLoopWrite(Variable target, EObject use, boolean queryText)
         {
-            return hasLoopWrite(target, use, queryText, false);
+            return hasLoopWrite(target, use, start(use), queryText, false);
         }
 
-        private boolean hasLoopWrite(Variable target, EObject use, boolean queryText, boolean strictQueryText)
+        private boolean hasLoopWrite(Variable target, EObject use, int position, boolean queryText, boolean strictQueryText)
         {
             for (EObject parent = use.eContainer(); parent != null && parent != method; parent = parent.eContainer())
             {
@@ -3001,7 +3082,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                     continue;
                 for (SimpleStatement assignment : assignments)
                 {
-                    if (assignment.getRight() == null || start(assignment) <= start(use)
+                    if (assignment.getRight() == null || start(assignment) <= position
                         || !EcoreUtil.isAncestor(parent, assignment))
                         continue;
                     Expression left = assignment.getLeft();
@@ -3035,13 +3116,13 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
          * Присваивание запроса другой переменной допускает изменение его текста по другой ссылке.
          * Передачу запроса или его текста в параметры вызовов не проверяем.
          */
-        private boolean escaped(Variable target, SimpleStatement creation, Invocation execute, boolean strictQueryText)
+        private boolean escaped(Variable target, SimpleStatement creation, int position, boolean strictQueryText)
         {
             if (staticAccesses == null)
                 staticAccesses = EcoreUtil2.getAllContentsOfType(method, StaticFeatureAccess.class);
             for (StaticFeatureAccess access : staticAccesses)
             {
-                if (variable(access) != target || start(access) <= end(creation) || end(access) >= start(execute))
+                if (variable(access) != target || start(access) <= end(creation) || end(access) >= position)
                     continue;
                 SimpleStatement assignment = EcoreUtil2.getContainerOfType(access, SimpleStatement.class);
                 if (assignment != null && assignment.getRight() == access)
@@ -3424,21 +3505,22 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             return new Result(List.copyOf(columns), true, false, List.of(), true);
         }
 
-        /** Полный набор имён для типа коллекции, автодополнения и проверки литерала. */
+        /** НайтиПараметры читает текст, присвоенный к моменту этого вызова. */
         private ParameterSchema completeParameterSchema(Invocation invocation)
         {
             DynamicFeatureAccess access = (DynamicFeatureAccess)invocation.getMethodAccess();
+            Expression receiver = access.getSource();
+            StringLiteral literal = queryLiteral(receiver, invocation, true);
+            return literal != null && !hasQueryTextReplacement(receiver, invocation, -1, Integer.MAX_VALUE)
+                ? completeParameterSchema(literal, queryText(literal)) : null;
+        }
+
+        private ParameterSchema completeParameterSchema(StringLiteral literal, String text)
+        {
             try
             {
-                StringLiteral literal = queryLiteral(access.getSource(), invocation, true);
-                if (literal == null || hasQueryTextReplacement(access.getSource(), invocation))
-                    return null;
-                QuerySchema schema = literalSchema(literal, cancellation);
-                if (schema != null && schema.eResource() instanceof XtextResource resource
-                    && resource.getParseResult() != null && !resource.getParseResult().hasSyntaxErrors()
-                    && !schema.getQueries().isEmpty())
-                    return new ParameterSchema(schema, parameterNames(schema));
-                return null;
+                QuerySchema schema = literalSchema(literal, text, cancellation);
+                return hasCompleteParameterNames(schema) ? new ParameterSchema(schema, parameterNames(schema)) : null;
             }
             catch (org.eclipse.core.runtime.OperationCanceledException canceled)
             {
@@ -3450,15 +3532,90 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             }
         }
 
-        private boolean hasQueryTextReplacement(Expression receiver, Invocation use)
+        /** Для каждого выполнения берём текст на момент этого выполнения. */
+        private ParameterTexts parameterQueryLiterals(Invocation use)
+        {
+            Expression receiver = queryParameterReceiver(use);
+            Variable target = variable(receiver);
+            int limit = target == null ? end(method) : parameterQueryEnd(target, use);
+            List<Invocation> executions = target == null ? List.of() : parameterExecutions(target, use, limit);
+            if (executions.isEmpty())
+            {
+                StringLiteral literal = parameterQueryLiteral(receiver, target, use, null, limit);
+                return literal == null ? new ParameterTexts(List.of(), false)
+                    : ParameterTexts.fromLiterals(List.of(literal), true);
+            }
+            Set<StringLiteral> literals = new java.util.LinkedHashSet<>();
+            boolean complete = true;
+            for (Invocation execution : executions)
+            {
+                StringLiteral literal = parameterQueryLiteral(receiver, target, use, execution, limit);
+                complete &= literal != null;
+                if (literal != null)
+                    literals.add(literal);
+            }
+            return ParameterTexts.fromLiterals(literals, complete);
+        }
+
+        private StringLiteral parameterQueryLiteral(Expression receiver, Variable target, Invocation use,
+            Invocation execution, int limit)
+        {
+            int before = execution == null ? limit : start(execution);
+            StringLiteral literal = queryLiteral(receiver, execution == null ? use : execution, before, true);
+            int after = literal == null || target == null ? -1 : end(lastAssignment(target, before, true, -1, true));
+            return literal != null && hasQueryTextReplacement(receiver, use, after, before) ? null : literal;
+        }
+
+        /** Конец метода или первое переприсваивание переменной другому значению. */
+        private int parameterQueryEnd(Variable target, Invocation use)
+        {
+            int limit = end(method);
+            int after = end(use);
+            for (SimpleStatement assignment : assignments)
+            {
+                if (cancellation.isCanceled())
+                    throw new org.eclipse.core.runtime.OperationCanceledException();
+                if (assignment.getRight() == null || variable(assignment.getLeft()) != target)
+                    continue;
+                int position = start(assignment);
+                if (position >= after && position < limit)
+                    limit = position;
+            }
+            return limit;
+        }
+
+        private List<Invocation> parameterExecutions(Variable target, Invocation use, int limit)
+        {
+            if (!(executionStatement(use) instanceof Statement setter) || end(use) < 0)
+                return List.of();
+            int after = end(use);
+            List<Invocation> executions = new ArrayList<>();
+            for (Invocation call : invocations())
+            {
+                if (cancellation.isCanceled())
+                    throw new org.eclipse.core.runtime.OperationCanceledException();
+                if (!(call.getMethodAccess() instanceof DynamicFeatureAccess access)
+                    || !BslTempTableSessions.isQueryExecution(access.getName()) || variable(access.getSource()) != target)
+                    continue;
+                int position = start(call);
+                if (position < after || position >= limit
+                    || !(executionStatement(call) instanceof Statement statement)
+                    || !(dominates(statement, use) || dominates(setter, call)))
+                    continue;
+                executions.add(call);
+            }
+            return executions;
+        }
+
+        private boolean hasQueryTextReplacement(Expression receiver, Invocation use, int after, int before)
         {
             Variable target = variable(receiver);
             if (target == null)
                 return false;
             int useStart = start(use);
             SimpleStatement creation = lastAssignment(target, use, false, -1);
-            int creationEnd = end(creation);
-            List<Invocation> replacements = new ArrayList<>();
+            int creationEnd = Math.max(end(creation), after);
+            List<Expression> replacements = new ArrayList<>();
             List<Statement> boundaries = new ArrayList<>();
             for (Invocation call : invocations())
             {
@@ -3473,11 +3630,20 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 else if (replacesQueryText(call, target) && start(call) >= creationEnd)
                     replacements.add(call);
             }
+            for (SimpleStatement assignment : assignments)
+            {
+                if (cancellation.isCanceled())
+                    throw new org.eclipse.core.runtime.OperationCanceledException();
+                if (isQueryText(assignment.getLeft(), target)
+                    && assignment.getRight() instanceof BinaryExpression binary
+                    && concatenatesQueryText(binary, target) && start(binary) >= creationEnd)
+                    replacements.add(binary);
+            }
             if (replacements.isEmpty())
                 return false;
 
             boundaries.addAll(EcoreUtil2.getAllContentsOfType(method, ReturnStatement.class));
-            for (Invocation replacement : replacements)
+            for (Expression replacement : replacements)
             {
                 int position = start(replacement);
                 // Выполнение или возврат закрывают интервал только на пути к этой замене.
@@ -3487,10 +3653,17 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 boolean newQuery = assignment != null && dominates(assignment, replacement)
                     && assignment.getRight() instanceof OperatorStyleCreator created
                     && "Query".equals(McoreUtil.getTypeName(created.getType())); //$NON-NLS-1$
-                if (!pastBoundary && !newQuery)
+                if (position < before && !pastBoundary && !newQuery)
                     return true;
             }
             return false;
+        }
+
+        private boolean concatenatesQueryText(Expression expression, Variable target)
+        {
+            return isQueryText(expression, target)
+                || expression instanceof BinaryExpression binary && binary.getOperation() == BinaryOperation.PLUS
+                    && (concatenatesQueryText(binary.getLeft(), target) || concatenatesQueryText(binary.getRight(), target));
         }
 
         private boolean replacesQueryText(Invocation call, Variable target)
@@ -3513,12 +3686,25 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         }
 
         /** Ожидаемые типы значений параметров из EDT. */
-        private Map<String, Property> parameters(ParameterSchema parameters)
+        private Map<String, Property> parameters(List<ParameterSchema> schemas)
         {
-            QuerySchema schema = parameters.schema();
-            if (parameters.names().isEmpty())
-                return Map.of();
+            Map<String, String> names = new java.util.LinkedHashMap<>();
             Map<String, java.util.Set<TypeItem>> types = new java.util.HashMap<>();
+            for (ParameterSchema parameters : schemas)
+            {
+                parameters.names().forEach(names::putIfAbsent);
+                if (!parameters.names().isEmpty())
+                    collectParameterTypes(parameters.schema(), types);
+            }
+            Map<String, Property> result = new java.util.LinkedHashMap<>();
+            for (var entry : names.entrySet())
+                result.put(entry.getValue(), BslLiteralValues.valueDescription(entry.getValue(),
+                    types.getOrDefault(entry.getKey(), Set.of())));
+            return result;
+        }
+
+        private void collectParameterTypes(QuerySchema schema, Map<String, Set<TypeItem>> types)
+        {
             try
             {
                 if (schema.eResource() instanceof XtextResource queryResource)
@@ -3566,11 +3752,6 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             {
                 // Ошибка расчёта типов не должна убирать найденные имена параметров.
             }
-            Map<String, Property> result = new java.util.LinkedHashMap<>();
-            for (var entry : parameters.names().entrySet())
-                result.put(entry.getValue(), BslLiteralValues.valueDescription(entry.getValue(),
-                    types.getOrDefault(entry.getKey(), Set.of())));
-            return result;
         }
 
         private Type queryParameterValueList(List<TypeItem> valueTypes)
@@ -3898,10 +4079,14 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
      */
     static QuerySchema literalSchema(StringLiteral literal, CancelIndicator cancellation)
     {
+        return literalSchema(literal, queryText(literal), cancellation);
+    }
+
+    private static QuerySchema literalSchema(StringLiteral literal, String text, CancelIndicator cancellation)
+    {
         IDependentQuerySchemaProvider provider = Global.getOsgiService(IDependentQuerySchemaProvider.class);
         if (provider == null)
             throw new IllegalStateException("IDependentQuerySchemaProvider unavailable"); //$NON-NLS-1$
-        String text = queryText(literal);
         if (text == null)
             return null;
         String resourceUri = literal.eResource() == null ? "" : String.valueOf(literal.eResource().getURI()); //$NON-NLS-1$

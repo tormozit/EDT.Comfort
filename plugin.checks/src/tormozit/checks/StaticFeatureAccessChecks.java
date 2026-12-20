@@ -294,9 +294,12 @@ public abstract class StaticFeatureAccessChecks extends BasicCheck<Object>
             if (group == Group.UNKNOWN_MEMBER)
             {
                 if (!notCovered.isEmpty())
-                    issue(DynamicFeatureAccessComputerHook.formatUnknownMemberMessage(access,
-                        MESSAGES.unknown_feature_for_left_part_of_expression(), notCovered), access,
-                        BslPackage.Literals.FEATURE_ACCESS__NAME, -1, notCovered);
+                {
+                    String message = DynamicFeatureAccessComputerHook.unknownMemberDiagnostic(access,
+                        MESSAGES.unknown_feature_for_left_part_of_expression(), notCovered);
+                    if (message != null)
+                        issue(message, access, BslPackage.Literals.FEATURE_ACCESS__NAME, -1, notCovered);
+                }
                 return;
             }
             for (FeatureEntry entry : entries)

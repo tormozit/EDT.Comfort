@@ -234,8 +234,6 @@ public final class BslXtextDocumentHook implements IStartup
         /** Показывает сохранённые проблемы проекта до первой публикации живой проверки редактора. */
         private static final class SavedEditorProblems extends JobChangeAdapter
         {
-            private static final String LOG = "bsl-module-open"; //$NON-NLS-1$
-
             private final IXtextDocument document;
             private final IDocumentExtension4 stamped;
             private final IAnnotationModelExtension model;
@@ -270,11 +268,7 @@ public final class BslXtextDocumentHook implements IStartup
                 if (module == null || !module.isPlatformResource() || display == null || display.isDisposed()
                     || !(annotationModel instanceof IAnnotationModelExtension model)
                     || !(issueProcessor instanceof AnnotationIssueProcessor processor))
-                {
-                    Global.tempLog(LOG, "saved problems annotation processor unavailable module=" + module //$NON-NLS-1$
-                        + " processor=" + (issueProcessor == null ? null : issueProcessor.getClass().getName())); //$NON-NLS-1$
-                    return;
-                }
+                return;
                 var preview = new SavedEditorProblems(document, stamped, model, processor, module, display);
                 validationJob.addJobChangeListener(preview);
                 Job read = Job.createSystem("Комфорт: сохранённые проблемы модуля", preview::read); //$NON-NLS-1$
@@ -284,14 +278,10 @@ public final class BslXtextDocumentHook implements IStartup
 
             private void read(IProgressMonitor monitor)
             {
-                long started = System.nanoTime();
                 var markerManager = Global.getOsgiService(IMarkerManagerV2.class);
                 IFile file = ForeignModuleModel.fileOf(module);
                 if (markerManager == null || file == null)
-                {
-                    Global.tempLog(LOG, "saved problems unavailable module=" + module); //$NON-NLS-1$
-                    return;
-                }
+                return;
                 var project = file.getProject();
                 Set<Object> paths = new LinkedHashSet<>();
                 paths.add(file.getFullPath().toString());
@@ -306,11 +296,11 @@ public final class BslXtextDocumentHook implements IStartup
                     var reader = markerManager.createReader(project);
                     try (var markers = reader.markers(MarkerFilter.createObjectFilter(project, paths)))
                     {
-                        collect(markers.iterator(), problems, Set.of(), monitor, "object"); //$NON-NLS-1$
+                        collect(markers.iterator(), problems, Set.of(), monitor);
                     }
                     try (var markers = reader.markers(bySource))
                     {
-                        collect(markers.iterator(), problems, paths, monitor, "source"); //$NON-NLS-1$
+                        collect(markers.iterator(), problems, paths, monitor);
                     }
                     // У языкового маркера объектом может быть URI отдельного элемента с фрагментом.
                     // Если индекс по файлу промахнулся, отбираем по URI из самих маркеров хранилища.
@@ -318,50 +308,35 @@ public final class BslXtextDocumentHook implements IStartup
                     {
                         try (var markers = reader.markers(MarkerFilter.createProjectFilter(project)))
                         {
-                            collect(markers.iterator(), problems, Set.of(), monitor, "project"); //$NON-NLS-1$
+                            collect(markers.iterator(), problems, Set.of(), monitor);
                         }
                     }
                 }
-                catch (RuntimeException | LinkageError failure)
+                catch (RuntimeException | LinkageError ignored)
                 {
-                    Global.tempLogException(LOG, "saved problems read failed module=" + module, failure); //$NON-NLS-1$
                     return;
                 }
-                Global.tempLog(LOG, "saved problems read module=" + module + " positioned=" + problems.size() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " ms=" + (System.nanoTime() - started) / 1_000_000L); //$NON-NLS-1$
                 if (!monitor.isCanceled() && !validated.get() && !problems.isEmpty() && !display.isDisposed())
                 {
                     var additions = createAnnotations(problems, monitor);
                     if (!display.isDisposed() && !monitor.isCanceled())
-                    {
-                        long submitted = System.nanoTime();
-                        display.asyncExec(() -> show(additions, submitted));
-                    }
+                        display.asyncExec(() -> show(additions));
                 }
             }
 
             private void collect(java.util.Iterator<Marker> markers, List<SavedProblem> problems,
-                Set<Object> alreadyScannedObjectIds, IProgressMonitor monitor, String index)
+                Set<Object> alreadyScannedObjectIds, IProgressMonitor monitor)
             {
-                int scanned = 0;
-                int found = 0;
-                int overlap = 0;
-                int addedBefore = problems.size();
                 while (!monitor.isCanceled() && !validated.get() && markers.hasNext())
                 {
                     Marker marker = markers.next();
-                    scanned++;
                     if (!ProblemIndicatorSupport.inModule(marker, module))
                         continue;
-                    found++;
                     // Пересечение индексов не должно добавлять запись дважды. Совпадающие
                     // сообщения из одного индекса остаются отдельными записями хранилища EDT.
                     Object objectId = MarkerIndex.OBJECT_ID.getValue(marker);
                     if (objectId != null && alreadyScannedObjectIds.contains(objectId))
-                    {
-                        overlap++;
-                        continue;
-                    }
+                    continue;
                     Integer offset = StandardExtraInfo.TEXT_OFFSET.get(marker);
                     Integer length = StandardExtraInfo.TEXT_LENGTH.get(marker);
                     Integer line = StandardExtraInfo.TEXT_LINE.get(marker);
@@ -380,14 +355,10 @@ public final class BslXtextDocumentHook implements IStartup
                         ProblemIndicatorSupport.markerUri(marker),
                         Boolean.TRUE.equals(StandardExtraInfo.TEXT_SYNTAX_ERROR.get(marker)), offset, length, line));
                 }
-                Global.tempLog(LOG, "saved problems index=" + index + " module=" + module //$NON-NLS-1$ //$NON-NLS-2$
-                    + " scanned=" + scanned + " matched=" + found + " overlap=" + overlap //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    + " added=" + (problems.size() - addedBefore)); //$NON-NLS-1$
             }
 
             private Map<Annotation, Position> createAnnotations(List<SavedProblem> problems, IProgressMonitor monitor)
             {
-                long started = System.nanoTime();
                 List<Issue> issues = new ArrayList<>();
                 for (SavedProblem problem : problems)
                 {
@@ -408,7 +379,6 @@ public final class BslXtextDocumentHook implements IStartup
                 }
                 try
                 {
-                    long positionsReady = System.nanoTime();
                     // Этот же метод Xtext создаёт живые аннотации редактора. processIssues здесь
                     // заменил бы весь набор диагностик и вызвал бы потребителей новой проверки.
                     Class<?> multimap = AnnotationIssueProcessor.class.getClassLoader()
@@ -423,32 +393,22 @@ public final class BslXtextDocumentHook implements IStartup
                             if (key instanceof XtextAnnotation annotation && value instanceof Position position)
                                 annotations.put(annotation, position);
                         });
-                    Global.tempLog(LOG, "saved problems native annotations module=" + module + " issues=" + issues.size() //$NON-NLS-1$ //$NON-NLS-2$
-                        + " generated=" + annotations.size() + " factory=" + (result instanceof Map<?, ?>) //$NON-NLS-1$ //$NON-NLS-2$
-                        + " positionUs=" + (positionsReady - started) / 1_000L //$NON-NLS-1$
-                        + " annotationUs=" + (System.nanoTime() - positionsReady) / 1_000L); //$NON-NLS-1$
                     return annotations;
                 }
-                catch (ClassNotFoundException | RuntimeException | LinkageError failure)
+                catch (ClassNotFoundException | RuntimeException | LinkageError ignored)
                 {
-                    Global.tempLogException(LOG, "saved problems native annotations failed module=" + module, failure); //$NON-NLS-1$
                     return Map.of();
                 }
             }
 
-            private void show(Map<Annotation, Position> additions, long submitted)
+            private void show(Map<Annotation, Position> additions)
             {
-                long entered = System.nanoTime();
                 boolean current = module.equals(document.getResourceURI()) && stamp == stamped.getModificationStamp();
                 if (current && !validated.get() && !additions.isEmpty())
                 {
                     shown = additions.keySet().toArray(Annotation[]::new);
                     model.replaceAnnotations(new Annotation[0], additions);
                 }
-                Global.tempLog(LOG, "saved problems shown module=" + module + " count=" + shown.length //$NON-NLS-1$ //$NON-NLS-2$
-                    + " currentDocument=" + current + " validated=" + validated.get() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " uiQueueUs=" + (entered - submitted) / 1_000L //$NON-NLS-1$
-                    + " applyUs=" + (System.nanoTime() - entered) / 1_000L); //$NON-NLS-1$
             }
 
             private Position position(SavedProblem problem)
@@ -488,7 +448,6 @@ public final class BslXtextDocumentHook implements IStartup
                         {
                             model.replaceAnnotations(shown, Map.of());
                             shown = new Annotation[0];
-                            Global.tempLog(LOG, "saved problems replaced module=" + module); //$NON-NLS-1$
                         }
                     });
             }
@@ -813,13 +772,6 @@ public final class BslXtextDocumentHook implements IStartup
                 (BiFunction<Object, Object, Object>) IncrementalEditorValidation::singleThreadValidation);
             properties.put(PREFIX + "diagnosticPhase",
                 (BiConsumer<Object, Object>) IncrementalEditorValidation::diagnosticPhase);
-            properties.put(PREFIX + "linkPhase", (BiConsumer<Object, Object>) (resource, phase) ->
-            {
-                if (resource instanceof BslResource bsl)
-                    Global.tempLog("bsl-module-open", "link " + phase + " module=" + bsl.getURI() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                        + " resourceId=" + Integer.toHexString(System.identityHashCode(bsl)) //$NON-NLS-1$
-                        + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$
-            });
             properties.put(PREFIX + "commentScope", (java.util.function.BiFunction<Object, Object, Object>) (original, target) ->
             {
                 Session session = session(target);
@@ -1423,12 +1375,6 @@ public final class BslXtextDocumentHook implements IStartup
                         boolean sameText = openingStamp.longValue() == stamped.getModificationStamp();
                         boolean fullParse = parse != null && !resource.isOnlyMethodReparse();
                         opening = sameText && state.edits == 0 && !partial && fullParse;
-                        Global.tempLog("bsl-module-open", "opening validation scope module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                            + " sameText=" + sameText + " fullParse=" + fullParse + " partial=" + partial //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                            + " edits=" + state.edits + " opening=" + opening //$NON-NLS-1$ //$NON-NLS-2$
-                            + " resourceId=" + Integer.toHexString(System.identityHashCode(resource)) //$NON-NLS-1$
-                            + " parseId=" + Integer.toHexString(System.identityHashCode(parse)) //$NON-NLS-1$
-                            + " typesGeneration=" + BslDocCommentComputedTypes.typesGeneration()); //$NON-NLS-1$
                     }
                     Session session = new Session(resource, parse, state.edits, partial, opening,
                         method, scopeOverride, methods, multipleMethods,
@@ -1469,10 +1415,6 @@ public final class BslXtextDocumentHook implements IStartup
                 eligible = state.active == session && state.edits == session.edits()
                     && resource.getParseResult() == session.parse() && session.parse().getRootASTElement() == module;
             }
-            Global.tempLog("bsl-module-open", "opening validation mode module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                + " originalSingleThread=" + original + " forkJoin=" + eligible //$NON-NLS-1$ //$NON-NLS-2$
-                + " thread=" + Thread.currentThread().getName() //$NON-NLS-1$
-                + " typesGeneration=" + BslDocCommentComputedTypes.typesGeneration()); //$NON-NLS-1$
             return eligible ? Boolean.FALSE : original;
         }
 
@@ -1565,8 +1507,6 @@ public final class BslXtextDocumentHook implements IStartup
                             + issue.getMessage()).sorted().toList();
                     String signature = java.util.UUID.nameUUIDFromBytes(String.join("\n", signatures) //$NON-NLS-1$
                         .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
-                    Global.tempLog("bsl-module-open", "validation diagnostics module=" + session.resource().getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                        + " count=" + issues.size() + " signature=" + signature); //$NON-NLS-1$ //$NON-NLS-2$
                     Global.tempLog("bsl-module-issues", "module=" + session.resource().getURI() //$NON-NLS-1$ //$NON-NLS-2$
                         + " signature=" + signature + " issues=" + issues.stream() //$NON-NLS-1$ //$NON-NLS-2$
                             .map(issue -> issue.getCode() + "@" + issue.getOffset() + "+" + issue.getLength()) //$NON-NLS-1$ //$NON-NLS-2$

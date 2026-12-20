@@ -943,18 +943,14 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 return null;
             boolean missing = BslLiteralValues.columnRowMemberMissing(access, types,
                 args[1] instanceof Environments environments ? environments : null);
-            Global.tempLog("bsl-column-member-validation", "legacy row warning resource=" + access.eResource().getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                + " member=" + access.getName() + " source=" + access.getSource().eClass().getName() //$NON-NLS-1$ //$NON-NLS-2$
-                + " issued=" + missing + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$ //$NON-NLS-2$
             return missing ? formatUnknownMemberMessage(access, (String)args[2], types) : null;
         }
         catch (org.eclipse.core.runtime.OperationCanceledException | java.util.concurrent.CancellationException canceled)
         {
             throw canceled;
         }
-        catch (RuntimeException | LinkageError failure)
+        catch (RuntimeException | LinkageError ignored)
         {
-            Global.tempLogException("bsl-column-member-validation", "Расчёт предупреждения о колонке", failure); //$NON-NLS-1$ //$NON-NLS-2$
             return null;
         }
     }
@@ -964,60 +960,102 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
     {
         if (!(args[2] instanceof FeatureAccess access))
             return fallback;
-        String message = (String)args[0];
-        Object context = args[3];
+        return unknownMemberDiagnostic(access, (String)args[0], args[3]);
+    }
+
+    /** Быстрый поиск уже не нашёл член в указанных окружениях. */
+    public static String unknownMemberDiagnostic(FeatureAccess access, String message, Environments environments)
+    {
+        return unknownMemberDiagnostic(access, message, (Object)environments);
+    }
+
+    private static String unknownMemberDiagnostic(FeatureAccess access, String message, Object context)
+    {
         try
         {
-            java.util.List<?> types = unknownMemberReceiverTypes(access, context);
+            List<?> types = unknownMemberReceiverTypes(access, context);
             if (types.stream().anyMatch(candidate -> candidate instanceof TypeItem type
-                && hasRuntimeDependentMembers(McoreUtil.getTypeName(type))))
+                && hasOpenMembers(McoreUtil.getTypeName(type))))
                 return null;
             // Пустой индекс экспортных методов — ещё не «метода нет». Вердикт после подготовки модуля.
             if (UnreadyCommonModule.hold(access, types))
                 return null;
-            if (access instanceof DynamicFeatureAccess property && !isMethodAccess(property))
+            if (access instanceof DynamicFeatureAccess dynamic && dynamic.getSource() != null)
             {
                 List<TypeItem> receiverTypes = types.stream().filter(TypeItem.class::isInstance)
                     .map(TypeItem.class::cast).toList();
-                if (receiverTypes.stream().anyMatch(BslLiteralValues::isColumnRow))
+                Environments environments = context instanceof Environments actual ? actual
+                    : BslLiteralValues.memberValidationEnvironments(dynamic);
+                if (!isMethodAccess(dynamic) && receiverTypes.stream().anyMatch(BslLiteralValues::isColumnRow))
                 {
                     if (receiverTypes.size() != types.size()
-                        || !BslLiteralValues.columnRowMemberMissing(property, receiverTypes,
-                            context instanceof Environments environments ? environments : null))
+                        || !BslLiteralValues.columnRowMemberMissing(dynamic, receiverTypes, environments))
                         return null;
+                    if (receiverTypes.stream().anyMatch(type -> "FormDataCollectionItem".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
+                        Global.tempLog("form-collection-comment", "property warning context=" + EcoreUtil.getURI(dynamic) //$NON-NLS-1$ //$NON-NLS-2$
+                            + " member=" + dynamic.getName()); //$NON-NLS-1$
+                    return formatUnknownMemberMessage(dynamic, message, receiverTypes);
                 }
-                if (receiverTypes.stream().anyMatch(type -> "FormDataCollectionItem".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
-                    Global.tempLog("form-collection-comment", "property warning context=" + EcoreUtil.getURI(property) //$NON-NLS-1$ //$NON-NLS-2$
-                        + " member=" + property.getName()); //$NON-NLS-1$
+                return refinedUnknownMemberDiagnostic(dynamic, message, environments, receiverTypes);
             }
 
             return formatUnknownMemberMessage(access, message, types);
         }
-        catch (org.eclipse.core.runtime.OperationCanceledException canceled)
+        catch (org.eclipse.core.runtime.OperationCanceledException | java.util.concurrent.CancellationException canceled)
         {
             throw canceled;
         }
         catch (RuntimeException | LinkageError failure)
         {
-            return formatUnknownMemberMessage(access, message, java.util.List.of());
+            Global.tempLogException("bsl-missing-member-refinement", "Уточнение неизвестного члена", failure); //$NON-NLS-1$ //$NON-NLS-2$
+            return null;
         }
     }
 
-    /** Формат сообщения для уже выданного замечания проверки Комфорта. */
-    public static String formatUnknownMemberMessage(FeatureAccess access, String message, Environments environments)
+    private static String refinedUnknownMemberDiagnostic(DynamicFeatureAccess access, String message,
+        Environments environments, List<TypeItem> fastTypes)
     {
-        try
+        long start = System.nanoTime();
+        try (var scope = BslStructureInsertCommentTypes.memberRefinementTypes(access))
         {
-            return formatUnknownMemberMessage(access, message, unknownMemberReceiverTypes(access, environments));
+            List<TypeItem> refined = BslStructureInsertCommentTypes.interactiveExpressionTypes(access.getSource(), environments);
+            boolean found = BslStructureInsertCommentTypes.interactiveMemberExists(access, refined, environments);
+            boolean complete = !found && refinedMemberListComplete(access, refined, environments);
+            long elapsedUs = (System.nanoTime() - start) / 1_000;
+            Global.tempLog("bsl-missing-member-refinement", "access=" + EcoreUtil.getURI(access) //$NON-NLS-1$ //$NON-NLS-2$
+                + " member=" + access.getName() + " environments=" + environments //$NON-NLS-1$ //$NON-NLS-2$
+                + " fast=" + fastTypes.stream().map(McoreUtil::getTypeName).toList() //$NON-NLS-1$
+                + " refined=" + refined.stream().map(McoreUtil::getTypeName).toList() //$NON-NLS-1$
+                + " found=" + found + " complete=" + complete + " elapsedUs=" + elapsedUs); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            return complete ? formatUnknownMemberMessage(access, message, refined) : null;
         }
-        catch (org.eclipse.core.runtime.OperationCanceledException canceled)
+    }
+
+    private static boolean refinedMemberListComplete(DynamicFeatureAccess access, List<TypeItem> types, Environments environments)
+    {
+        // Экспортные члены шаблонного типа зависят от конкретного объекта метаданных.
+        if (types.isEmpty() || types.stream().map(McoreUtil::getTypeName)
+            .anyMatch(name -> hasOpenMembers(name) || PlatformTemplateTypes.isTemplateName(name))
+            || UnreadyCommonModule.hold(access, types))
+            return false;
+        boolean method = isMethodAccess(access);
+        if (!method && types.stream().anyMatch(BslLiteralValues::isColumnRow))
+            return BslLiteralValues.columnRowMemberMissing(access, types, environments);
+        List<Type> owners = new ArrayList<>();
+        for (TypeItem item : types)
         {
-            throw canceled;
+            if (!method && BslTemplateTypes.hasCompleteSpreadsheetParameters(item))
+                continue;
+            if (!(EcoreUtil.resolve(item, access) instanceof Type type) || type.eIsProxy())
+                return false;
+            owners.add(type);
         }
-        catch (RuntimeException | LinkageError failure)
-        {
-            return formatUnknownMemberMessage(access, message, java.util.List.of());
-        }
+        return method || incompletePropertyOwners(owners, access).isEmpty();
+    }
+
+    private static boolean hasOpenMembers(String name)
+    {
+        return name == null || "Arbitrary".equals(name) || hasRuntimeDependentMembers(name); //$NON-NLS-1$
     }
 
     private static java.util.List<?> unknownMemberReceiverTypes(FeatureAccess access, Object context)
@@ -1087,6 +1125,16 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
     private static boolean isMetadataCollection(String name)
     {
         return "MetadataObjectCollection".equals(name) || "MetadataObjectPropertyValueCollection".equals(name);
+    }
+
+    static void preferExpandedStandardAttributes(DynamicFeatureAccess access, List<TypeItem> types)
+    {
+        if (access == null || !StandardAttributeCollections.isAccess(access))
+            return;
+
+        if (types.stream().anyMatch(StandardAttributeCollections::isComplete))
+            types.removeIf(type -> StandardAttributeCollections.COLLECTION.equals(McoreUtil.getTypeName(type))
+                && !StandardAttributeCollections.isComplete(type));
     }
 
     /** Стандартные реквизиты общего ОбъектМетаданных — объединение шаблонов платформы. */

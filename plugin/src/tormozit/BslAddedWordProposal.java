@@ -80,6 +80,8 @@ final class BslAddedWordProposal implements ICompletionProposal, ICompletionProp
     private final boolean statistical;
     /** Слово метаданных проекта: статистика выбора — проектная. */
     private final boolean projectWord;
+    /** Шаблон вставляет выражение со значением, например «Новый Структура». */
+    private boolean valueExpression;
     /** Слово провайдера литералов: живёт в его списке, вне снимка премий BSL. */
     private boolean suppliedByLiteralProvider;
     /** Слово ранжируется наравне со строками EDT: при равной премии не поднимается выше них. */
@@ -212,6 +214,17 @@ final class BslAddedWordProposal implements ICompletionProposal, ICompletionProp
     boolean isMethod()
     {
         return kind == Kind.METHOD;
+    }
+
+    BslAddedWordProposal asValueExpression()
+    {
+        valueExpression = true;
+        return this;
+    }
+
+    boolean isWithoutValue()
+    {
+        return kind == Kind.CONSTRUCTION && !valueExpression;
     }
 
     boolean isStatistical()
