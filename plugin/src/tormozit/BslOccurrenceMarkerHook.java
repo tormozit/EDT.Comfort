@@ -307,6 +307,8 @@ public final class BslOccurrenceMarkerHook implements IStartup
             String context = " editor=" + OccurrenceTrace.id(editor) + " viewer=" + OccurrenceTrace.id(currentViewer); //$NON-NLS-1$ //$NON-NLS-2$
             OccurrenceTrace.log("post-selection" + context + OccurrenceTrace.range(event.getSelection())); //$NON-NLS-1$
             OccurrenceTrace.observe(editor, currentViewer);
+            if (currentViewer != null)
+                TextEditorOccurrencesSupport.clearSearchHighlightIfSelectionEmpty(currentViewer.getTextWidget());
             SelectionChangedEvent forwarded = widen(editor, marker, event);
             OccurrenceTrace.log("stock-enter" + context + OccurrenceTrace.range(forwarded.getSelection()) //$NON-NLS-1$
                 + " enabled=" + Global.getField(marker, "isMarkOccurrences")); //$NON-NLS-1$ //$NON-NLS-2$

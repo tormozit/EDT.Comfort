@@ -848,6 +848,7 @@ public final class TextEditorOccurrencesSupport
         releaseStockSuppression();
         suppressedModel = model;
         suppressListener = TextEditorOccurrencesSupport::removeStockOccurrences;
+        logStockSuppression("search-suppression-start", model, ""); //$NON-NLS-1$ //$NON-NLS-2$
         model.addAnnotationModelListener(suppressListener);
         removeStockOccurrences(model);
     }
@@ -869,8 +870,10 @@ public final class TextEditorOccurrencesSupport
         }
         catch (RuntimeException e)
         {
+            logStockSuppression("search-suppression-scan-failed", model, " error=" + e.getClass().getName()); //$NON-NLS-1$ //$NON-NLS-2$
             return; // модель перестроилась во время обхода — снимем на следующем уведомлении
         }
+        logStockSuppression("search-suppression-scan", model, " stock=" + stock.size()); //$NON-NLS-1$ //$NON-NLS-2$
         if (stock.isEmpty())
             return;
         removingStock = true;
@@ -887,9 +890,33 @@ public final class TextEditorOccurrencesSupport
     private static void releaseStockSuppression()
     {
         if (suppressedModel != null && suppressListener != null)
+        {
+            logStockSuppression("search-suppression-stop", suppressedModel, ""); //$NON-NLS-1$ //$NON-NLS-2$
             suppressedModel.removeAnnotationModelListener(suppressListener);
+        }
         suppressedModel = null;
         suppressListener = null;
+    }
+
+    private static void logStockSuppression(String event, IAnnotationModel model, String detail)
+    {
+        Global.tempLog("bsl-occurrences", event + " model=" //$NON-NLS-1$ //$NON-NLS-2$
+            + Integer.toHexString(System.identityHashCode(model)) + detail);
+    }
+
+    /**
+     * BSL может получить новое выделение раньше отложенной обработки события StyledText.
+     * При пустом выделении снимаем подсветку поиска до того, как EDT запустит своё задание.
+     * Проверяем виджет, поскольку EDT может получить синтетическое выделение идентификатора.
+     */
+    static void clearSearchHighlightIfSelectionEmpty(StyledText text)
+    {
+        if (text == null || text.isDisposed() || activeWidget != text || suppressedModel == null)
+            return;
+        int length = text.getSelectionCount();
+        logStockSuppression("search-suppression-selection", suppressedModel, " widgetLength=" + length); //$NON-NLS-1$ //$NON-NLS-2$
+        if (length == 0)
+            deactivate();
     }
 
     private static void clearAnnotations()
@@ -1030,8 +1057,8 @@ public final class TextEditorOccurrencesSupport
         activePainter = null;
         activeViewer = null;
         activeWidget = null;
-        clearAnnotations();
         releaseStockSuppression();
+        clearAnnotations();
     }
 
     private static void deactivateIfActive(StyledText text)

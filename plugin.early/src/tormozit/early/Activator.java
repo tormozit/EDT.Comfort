@@ -86,6 +86,7 @@ public final class Activator
         PlatformDocWeaving.install(context);
         StockTimingWeaving.install(context);
         InlineDebuggerWeaving.install(context);
+        context.registerService(WeavingHook.class, new BslEditorTextDragWeaving(), null);
         BslPoolWeaving.install(context);
         ResourceAdapterWeaving.install(context);
         BslScopeWeaving.install(context);
@@ -1283,6 +1284,96 @@ public final class Activator
             mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiFunction", "apply",
                 "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", true);
         }
+    }
+
+    /**
+     * SWT проверяет исходную точку до начала жеста, EDT проверяет её ещё раз в dragStart.
+     * Обе проверки используют одну поправку для выделенного конца строки.
+     */
+    private static final class BslEditorTextDragWeaving implements WeavingHook
+    {
+        private static final String TEXT = "org/eclipse/swt/custom/StyledText"; //$NON-NLS-1$
+        private static final String SOURCE =
+            "com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor$InnerDragSourceAdapter"; //$NON-NLS-1$
+        private static final String EVENT = "(Lorg/eclipse/swt/widgets/Event;)Z"; //$NON-NLS-1$
+        private static final String POINT = "Lorg/eclipse/swt/graphics/Point;"; //$NON-NLS-1$
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            if (woven.getState() != WovenClass.TRANSFORMING)
+                return;
+            String target = woven.getClassName();
+            boolean swt = TEXT.replace('/', '.').equals(target);
+            if (!swt && !SOURCE.equals(target))
+                return;
+
+            try
+            {
+                var reader = new ClassReader(woven.getBytes());
+                var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                int[] sites = {0};
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
+                        String[] exceptions)
+                    {
+                        MethodVisitor method = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        if (swt ? !("checkDragDetect".equals(name) && EVENT.equals(descriptor)) //$NON-NLS-1$
+                            : !("isLocationSelected".equals(name) && ("(" + POINT + ")Z").equals(descriptor))) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                            return method;
+
+                        return new MethodVisitor(Opcodes.ASM9, method)
+                        {
+                            @Override
+                            public void visitMethodInsn(int opcode, String owner, String called, String desc, boolean iface)
+                            {
+                                boolean lookup = TEXT.equals(owner) && "getOffsetAtPoint".equals(called) //$NON-NLS-1$
+                                    && (swt ? "(II[IZ)I" : "(" + POINT + ")I").equals(desc); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                                if (lookup && !swt)
+                                    super.visitInsn(Opcodes.DUP2);
+                                super.visitMethodInsn(opcode, owner, called, desc, iface);
+                                if (!lookup)
+                                    return;
+                                if (swt)
+                                {
+                                    super.visitVarInsn(Opcodes.ALOAD, 0);
+                                    super.visitInsn(Opcodes.SWAP);
+                                    super.visitVarInsn(Opcodes.ALOAD, 1);
+                                    super.visitInsn(Opcodes.SWAP);
+                                }
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC, "tormozit/early/Activator", "bslTextDragOffset", //$NON-NLS-1$ //$NON-NLS-2$
+                                    "(Ljava/lang/Object;Ljava/lang/Object;I)I", false); //$NON-NLS-1$
+                                sites[0]++;
+                            }
+                        };
+                    }
+                }, 0);
+                if (sites[0] != 1)
+                {
+                    WeavingFailures.unmatched(woven, getClass());
+                    return;
+                }
+                woven.getDynamicImports().add("tormozit.early"); //$NON-NLS-1$
+                woven.setBytes(writer.toByteArray());
+            }
+            catch (Throwable failure)
+            {
+                WeavingFailures.failed(woven, getClass(), failure);
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public static int bslTextDragOffset(Object text, Object location, int offset)
+    {
+        if (offset >= 0)
+            return offset;
+        Object callback = System.getProperties().get("tormozit.bslTextDragOffset"); //$NON-NLS-1$
+        if (callback instanceof BiFunction<?, ?, ?>)
+            return ((BiFunction<Object, Object, Integer>) callback).apply(text, location);
+        return offset;
     }
 
     /** Подтверждённые отказы вплетений за время работы EDT. */

@@ -37,6 +37,26 @@ public final class PlatformDocWeaving implements WeavingHook
     private static final String BRIDGE = "tormozit/early/PlatformDocWeaving";
     private static final String STREAM = "Ljava/io/InputStream;";
     private static final String PLATFORM_MODEL_PREFIX = "platform:/plugin/com._1c.g5.v8.dt.platform_";
+    private static final Map<String, String> COLLECTION_NODE_TYPES = Map.of(
+        "HTMLCollection.type", "HTMLNode",
+        "DOMElementList.type", "DOMNode");
+    private static final Pattern COLLECTION_ELEMENT_TYPES = Pattern.compile(
+        "(<collectionElementTypes\\s[^>]*?\\btypes=\")([^\"]+)(\")");
+    private static final Pattern COLLECTION_ELEMENT_LINKS = Pattern.compile(
+        "<div[^>]*\\bid=\"collectionelems\"[^>]*><a href=\"(v8help://|(?:\\.\\./)+)SyntaxHelperContext/"
+            + "[^<]+</a>(?:, <a href=\"[^\"]+\">[^<]+</a>)*(?=<br>)");
+    private static final Pattern XDTO_CREATE_RESULT = Pattern.compile(
+        "(<methods\\s[^>]*?\\bcode=\"2390\"[^>]*?\\bretValType=\")([^\"]+)(\")");
+    private static final String CHOICE_PARAMETER_LINK_MODEL = "/types/DataCompositionChoiceParameterLink.type";
+    private static final Pattern SERVER_ENVIRONMENTS = Pattern.compile(
+        "(<(?:core:Type|contextDef|properties|methods)\\s[^>]*?\\benvironments=\"\\[)(?![^\\]]*\\bSERVER\\b)([^\\]]*)(\\]\")");
+    private static final Pattern DOM_MEMBER_ENVIRONMENTS = Pattern.compile(
+        "(<(?:properties|methods)\\s[^>]*?\\benvironments=\"\\[)(?![^\\]]*\\bTHIN_CLIENT\\b)(?=[A-Z])");
+    private static final Pattern DOM_MEMBER_PAGE = Pattern.compile(
+        "nl/(?:ru|en)/html/SyntaxHelperContext/objects/catalog63/catalog1055/"
+            + "(?:DOM|XPath)[^/]+/(?:methods|properties)/[^/]+\\.html");
+    private static final Pattern DOM_MEMBER_AVAILABILITY = Pattern.compile(
+        "(<div id=\"availability\" data-envs=\")(?![^\"]*\\bthinclient\\b)([^\"]+)(\">)([^<]+)");
     private static final String POINT_IN_TIME_REF_PAGE = "/PointInTime/properties/Ref1023.html";
     private static final Pattern POINT_IN_TIME_REF_TYPES = Pattern.compile(
         "(<properties\\s[^>]*\\bname=\"Ref\"[^>]*\\bcode=\"1023\"[^>]*>\\s*<typeContainer\\s[^>]*\\btypes=\")[^\"]+(\")");
@@ -226,19 +246,38 @@ public final class PlatformDocWeaving implements WeavingHook
             return VirtualTypeDocumentation.addToTree(stream);
         boolean selection = resource.endsWith("/DataSelection.type");
         boolean pointInTimeModel = resource.endsWith("/PointInTime.type");
-        boolean model = (pointInTimeModel || selection || resource.endsWith("/ExchangePlansManager.type"))
+        int fileStart = resource.lastIndexOf('/') + 1;
+        String file = resource.substring(fileStart);
+        String nodeType = COLLECTION_NODE_TYPES.get(file);
+        boolean choiceParameterLink = resource.endsWith(CHOICE_PARAMETER_LINK_MODEL);
+        boolean usersSeparation = file.equals("CommonAttributeUsersSeparation.type")
+            || file.equals("$Enum$CommonAttributeUsersSeparation.type");
+        boolean domModel = file.endsWith(".type") && (file.startsWith("DOM") || file.startsWith("XPath"));
+        boolean xdtoFactory = file.equals("XDTOFactory.type");
+        boolean model = (nodeType != null || pointInTimeModel || selection || choiceParameterLink || usersSeparation
+            || domModel || xdtoFactory || resource.endsWith("/ExchangePlansManager.type"))
             && resource.startsWith(PLATFORM_MODEL_PREFIX + "v");
         boolean russian = resource.startsWith("nl/ru/html/");
         String code = null;
+        VirtualTypeDocumentation collectionNode = null;
         boolean pointInTime = pointInTimeModel && model;
+        boolean domMemberPage = false;
         if (!model)
         {
             if (!russian && !resource.startsWith("nl/en/html/"))
                 return stream;
             pointInTime = resource.endsWith(POINT_IN_TIME_REF_PAGE);
-            if (!pointInTime)
+            collectionNode = switch (resource.substring("nl/ru/html/".length()))
             {
-                String file = resource.substring(resource.lastIndexOf('/') + 1);
+                case "SyntaxHelperContext/objects/catalog63/catalog1781/HTMLCollection.html" ->
+                    VirtualTypeDocumentation.HTML_NODE;
+                case "SyntaxHelperContext/objects/catalog63/catalog1055/DOMElementList.html" ->
+                    VirtualTypeDocumentation.DOM_NODE;
+                default -> null;
+            };
+            domMemberPage = DOM_MEMBER_PAGE.matcher(resource).matches();
+            if (!pointInTime && collectionNode == null && !domMemberPage)
+            {
                 code = DATA_PARAMETERS.get(file);
                 if (code == null || !resource.endsWith("/ExchangePlansManager/methods/" + file))
                     return stream;
@@ -266,8 +305,34 @@ public final class PlatformDocWeaving implements WeavingHook
         if (pointInTime)
         {
             corrected = correctPointInTimeRef(content, resource, model, russian);
-            logPointInTimeCorrection(resource, !content.equals(corrected));
+            logPlatformCorrection("platform-type-corrections.log", resource, !content.equals(corrected));
         }
+        else if (model && (choiceParameterLink || usersSeparation))
+        {
+            // В Метаданные.СвойстваОбъектов перечисление доступно на сервере, но в его типах SERVER пропущен.
+            corrected = addServerEnvironment(content);
+            if (usersSeparation)
+                logPlatformCorrection("temp-logs/common-attribute-users-separation.log", resource, !content.equals(corrected));
+        }
+        else if (model && xdtoFactory)
+            corrected = appendModelTypeReference(XDTO_CREATE_RESULT, content, resource.substring(0, fileStart),
+                "XDTODataObject");
+        else if (model && (domModel || nodeType != null))
+        {
+            corrected = domModel ? DOM_MEMBER_ENVIRONMENTS.matcher(content).replaceAll("$1THIN_CLIENT,") : content;
+            if (domModel)
+                logPlatformCorrection("temp-logs/dom-thin-client.log", resource, !content.equals(corrected));
+            if (nodeType != null)
+                corrected = appendModelTypeReference(COLLECTION_ELEMENT_TYPES, corrected,
+                    resource.substring(0, fileStart), nodeType);
+        }
+        else if (domMemberPage)
+        {
+            corrected = correctDomMemberAvailability(content, russian);
+            logPlatformCorrection("temp-logs/dom-thin-client.log", resource, !content.equals(corrected));
+        }
+        else if (collectionNode != null)
+            corrected = correctCollectionDocumentation(content, resource, collectionNode, russian);
         else
             corrected = model ? correctModel(content, selection) : correctDocumentation(content, code, russian);
         return new ByteArrayInputStream(content.equals(corrected) ? original : corrected.getBytes(utf8));
@@ -478,11 +543,23 @@ public final class PlatformDocWeaving implements WeavingHook
             + "</span>.$2");
     }
 
-    private static synchronized void logPointInTimeCorrection(String resource, boolean changed)
+    private static String correctDomMemberAvailability(String content, boolean russian)
+    {
+        return DOM_MEMBER_AVAILABILITY.matcher(content).replaceFirst(match ->
+        {
+            String description = match.group(4);
+            // В некоторых версионных бандлах страницы по пути nl/en содержат русский текст.
+            String label = russian || description.startsWith("Сервер") ? "Тонкий клиент" : "Thin client";
+            return Matcher.quoteReplacement(match.group(1) + "thinclient " + match.group(2) + match.group(3)
+                + label + ", " + description);
+        });
+    }
+
+    private static synchronized void logPlatformCorrection(String logName, String resource, boolean changed)
     {
         try
         {
-            var file = Activator.diagnosticPath("platform-type-corrections.log");
+            var file = Activator.diagnosticPath(logName);
             Files.createDirectories(file.getParent());
             Files.writeString(file, OffsetDateTime.now() + " resource=" + resource + " changed=" + changed + "\r\n",
                 StandardOpenOption.CREATE, StandardOpenOption.APPEND);
@@ -491,6 +568,65 @@ public final class PlatformDocWeaving implements WeavingHook
         {
             // Ошибка записи диагностики не должна прерывать загрузку платформы.
         }
+    }
+
+    private static String correctCollectionDocumentation(String content, String resource, VirtualTypeDocumentation node,
+        boolean russian)
+    {
+        var links = COLLECTION_ELEMENT_LINKS.matcher(content);
+        if (!links.find())
+        {
+            logCollectionDocumentation(resource, "section not matched");
+            return content;
+        }
+
+        String href = links.group(1) + node.path();
+        if (links.group().contains("\"" + href + "\""))
+        {
+            logCollectionDocumentation(resource, "already linked: " + href);
+            return content;
+        }
+
+        logCollectionDocumentation(resource, "added link: " + href);
+        String label = russian ? node.ru() : node.en();
+        return content.substring(0, links.end()) + ", <a href=\"" + href + "\">" + label + "</a>"
+            + content.substring(links.end());
+    }
+
+    private static synchronized void logCollectionDocumentation(String resource, String result)
+    {
+        try
+        {
+            var file = Activator.diagnosticPath("temp-logs/platform-collection-documentation.log");
+            Files.createDirectories(file.getParent());
+            Files.writeString(file, OffsetDateTime.now() + " resource=" + resource + " " + result
+                + System.lineSeparator(), StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        }
+        catch (IOException | RuntimeException ignored)
+        {
+            // Ошибка записи диагностики не должна прерывать загрузку справки.
+        }
+    }
+
+    private static String addServerEnvironment(String content)
+    {
+        return SERVER_ENVIRONMENTS.matcher(content).replaceAll(match ->
+        {
+            String environments = match.group(2);
+            return Matcher.quoteReplacement(match.group(1) + "SERVER"
+                + (environments.isEmpty() ? "" : "," + environments) + match.group(3));
+        });
+    }
+
+    private static String appendModelTypeReference(Pattern attribute, String content, String typeDirectory, String type)
+    {
+        return attribute.matcher(content).replaceFirst(match ->
+        {
+            String types = match.group(2);
+            StringBuilder additional = new StringBuilder();
+            appendModelType(additional, types, "core:Type " + typeDirectory, type);
+            return Matcher.quoteReplacement(match.group(1) + types + additional + match.group(3));
+        });
     }
 
     private static String correctModel(String content, boolean selection)

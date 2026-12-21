@@ -154,8 +154,6 @@ import com.e1c.g5.v8.dt.check.settings.ICheckRepository;
  */
 public final class BslQueryResultTypes implements IInvocationTypesComputerExtension
 {
-    /** Временный лог схемы запроса: какой литерал держит установку типов. */
-    private static final String QUERY_SCHEMA_LOG = "query-schema"; //$NON-NLS-1$
     /** На время {@code installTypeSystem}: число схем и их суммарные наносекунды в этом потоке. */
     private static final ThreadLocal<long[]> SCHEMA_DURING_INSTALL = new ThreadLocal<>();
 
@@ -2450,7 +2448,13 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
     }
     /** @param totals колонки итогов {@code ИТОГИ ПО} в порядке уровней */
     private record Result(List<Field> fields, boolean ordinary, boolean dropped, List<String> totals,
-        boolean columnsComplete) {}
+        boolean columnsComplete, boolean singleAutomaticColumn)
+    {
+        Result(List<Field> fields, boolean ordinary, boolean dropped, List<String> totals, boolean columnsComplete)
+        {
+            this(fields, ordinary, dropped, totals, columnsComplete, false);
+        }
+    }
     private record Shape(String kind, List<Result> results, List<String> parameterNames)
     {
         Shape(String kind, List<Result> results)
@@ -2687,13 +2691,21 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 {
                     if (!invocation.getParams().isEmpty())
                         return null;
-                    StringLiteral literal = queryLiteral(access.getSource(), invocation);
+                    int position = start(invocation);
+                    Expression text = queryTextExpression(access.getSource(), invocation, position, false);
+                    Expression replacedText = replacedTextSource(text);
+                    StringLiteral literal = queryTextLiteral(replacedText == null ? text : replacedText, false);
                     if (literal == null)
                         return null;
                     List<Result> results = originsOnly
                         ? List.of(new Result(List.of(), true, false, List.of(), false)) : query(literal);
                     if (results.isEmpty())
                         return null;
+                    if (results.stream().anyMatch(Result::singleAutomaticColumn) && (replacedText != null
+                        || hasQueryTextReplacement(access.getSource(), invocation, end(text), position)))
+                        results = results.stream().map(result -> result.singleAutomaticColumn
+                            ? new Result(result.fields, result.ordinary, result.dropped, result.totals, false) : result)
+                            .toList();
                     if (name.equals("execute") || name.equals("выполнить")) //$NON-NLS-1$ //$NON-NLS-2$
                     {
                         Result result = results.get(results.size() - 1);
@@ -2925,17 +2937,17 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             return new Shape(result.dropped ? "Undefined" : "QueryResult", List.of(result)); //$NON-NLS-1$ //$NON-NLS-2$
         }
 
-        private StringLiteral queryLiteral(Expression expression, Invocation execute)
-        {
-            return queryLiteral(expression, execute, false);
-        }
-
         private StringLiteral queryLiteral(Expression expression, Invocation execute, boolean strictQueryText)
         {
             return queryLiteral(expression, execute, start(execute), strictQueryText);
         }
 
         private StringLiteral queryLiteral(Expression expression, Invocation use, int position, boolean strictQueryText)
+        {
+            return queryTextLiteral(queryTextExpression(expression, use, position, strictQueryText), strictQueryText);
+        }
+
+        private Expression queryTextExpression(Expression expression, Invocation use, int position, boolean strictQueryText)
         {
             Variable variable = variable(expression);
             SimpleStatement creation = variable == null ? null : lastAssignment(variable, position, false, -1, false);
@@ -2955,11 +2967,19 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             {
                 SimpleStatement textAssignment = lastAssignment(variable, position, true, end(creation), strictQueryText);
                 if (textAssignment != null)
-                    return dominates(textAssignment, use)
-                        ? queryTextLiteral(textAssignment.getRight(), strictQueryText) : null;
+                    return dominates(textAssignment, use) ? textAssignment.getRight() : null;
             }
-            return creator != null && creator.getParams().size() == 1
-                ? queryTextLiteral(creator.getParams().get(0), strictQueryText) : null;
+            return creator != null && creator.getParams().size() == 1 ? creator.getParams().get(0) : null;
+        }
+
+        private Expression replacedTextSource(Expression expression)
+        {
+            if (expression instanceof Invocation call
+                && call.getMethodAccess() instanceof StaticFeatureAccess access && call.getParams().size() == 3
+                && ("СтрЗаменить".equalsIgnoreCase(access.getName()) || "StrReplace".equalsIgnoreCase(access.getName())) //$NON-NLS-1$ //$NON-NLS-2$
+                && access.getFeatureEntries().stream().noneMatch(entry -> entry.getFeature() instanceof Method))
+                return call.getParams().get(0);
+            return null;
         }
 
         /** Исходный полный текст переменной; последующие преобразования строки не вычисляем. */
@@ -3298,14 +3318,34 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 }
                 // Сохраняем место УНИЧТОЖИТЬ/ПОМЕСТИТЬ в пакете. Его колонки
                 // не равны колонкам SELECT: их здесь не подставляем.
+                boolean singleAutomaticColumn = columnsComplete && fields.size() == 1
+                    && ("Поле1".equalsIgnoreCase(fields.get(0).nameRu) || "Field1".equalsIgnoreCase(fields.get(0).name)) //$NON-NLS-1$ //$NON-NLS-2$
+                    && query instanceof QuerySchemaSelectQuery select && hasAutomaticProjection(select);
                 results.add(new Result(List.copyOf(fields),
                     query instanceof QuerySchemaSelectQuery select && select.getPlacementTable() == null,
                     query instanceof com._1c.g5.v8.dt.ql.model.QuerySchemaDropTableQuery, List.copyOf(totals),
-                    columnsComplete));
+                    columnsComplete, singleAutomaticColumn));
             }
             cached = List.copyOf(results);
             queries.put(literal, cached);
             return cached;
+        }
+
+        /** Автоколонка может пройти через ВЫБРАТЬ * из вложенного запроса. */
+        private boolean hasAutomaticProjection(QuerySchemaSelectQuery select)
+        {
+            return !select.getOperators().isEmpty() && select.getOperators().stream().allMatch(operator -> {
+                if (operator.getSelectFields().size() != 1)
+                    return false;
+                QuerySchemaExpression field = operator.getSelectFields().get(0);
+                if (!(field.getExpression() instanceof StarExpression))
+                    return field.isComputeAlias() && !(field.getExpression() instanceof CommonExpression);
+                if (operator.getSources().size() != 1)
+                    return false;
+                QuerySchemaSource source = operator.getSources().get(0);
+                return source.getJoins().isEmpty() && source.getSource() instanceof QuerySchemaNestedQuery nested
+                    && nested.getQuery() != null && hasAutomaticProjection(nested.getQuery());
+            });
         }
 
         /** EDT строит dbview результата даже для звёздочки из неизвестного источника. */
@@ -4089,16 +4129,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             throw new IllegalStateException("IDependentQuerySchemaProvider unavailable"); //$NON-NLS-1$
         if (text == null)
             return null;
-        String resourceUri = literal.eResource() == null ? "" : String.valueOf(literal.eResource().getURI()); //$NON-NLS-1$
-        com._1c.g5.v8.dt.mcore.Method owner = EcoreUtil2.getContainerOfType(literal, com._1c.g5.v8.dt.mcore.Method.class);
-        String method = owner == null || owner.getName() == null ? "" : owner.getName(); //$NON-NLS-1$
-        String thread = Thread.currentThread().getName();
-        String preview = text.length() <= 80 ? text : text.substring(0, 80);
-        preview = preview.replace('\r', ' ').replace('\n', ' ');
-        Global.tempLog(QUERY_SCHEMA_LOG, "begin resource=" + resourceUri + " method=" + method //$NON-NLS-1$ //$NON-NLS-2$
-            + " chars=" + text.length() + " text=" + preview + " thread=" + thread); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         long started = System.nanoTime();
-        boolean reloaded = false;
         try
         {
             QuerySchema schema = provider.getQuerySchema(literal,
@@ -4109,7 +4140,6 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 : (SchemaGeneration)EcoreUtil.getExistingAdapter(schema, SchemaGeneration.class);
             if (stamp != null && stamp.generation != generation)
             {
-                reloaded = true;
                 provider.unload(schema);
                 schema = provider.getQuerySchema(literal,
                     com._1c.g5.v8.dt.bsl.model.BslPackage.Literals.STRING_LITERAL__LINES,
@@ -4129,8 +4159,6 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 accounting[0]++;
                 accounting[1] += nanos;
             }
-            Global.tempLog(QUERY_SCHEMA_LOG, "end ms=" + nanos / 1_000_000L + " reloaded=" + reloaded //$NON-NLS-1$ //$NON-NLS-2$
-                + " resource=" + resourceUri + " chars=" + text.length() + " thread=" + thread); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         }
     }
 

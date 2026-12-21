@@ -441,7 +441,7 @@ final class BslQueryLiteralSupport
         }
     }
 
-    /** Хаб EDT пропускает фрагменты составного запроса (issue 373) и пустую заготовку «ВЫБРАТЬ». */
+    /** Хаб EDT пропускает фрагменты составных запросов и заготовки. */
     static void installCheckWeavingHook()
     {
         QueryLiteralWeaving.install();
@@ -505,13 +505,6 @@ final class BslQueryLiteralSupport
         return restricted;
     }
 
-    private static boolean isConcatenatedLiteral(Object object)
-    {
-        return object instanceof StringLiteral literal
-            && literal.eContainer() instanceof BinaryExpression binary
-            && binary.getOperation() == BinaryOperation.PLUS;
-    }
-
     /** Второй и третий аргументы вызовов СтрЗаменить…/StrReplace… — фрагменты поиска и замены. */
     static boolean isStringReplaceFragment(StringLiteral literal)
     {
@@ -525,11 +518,26 @@ final class BslQueryLiteralSupport
         return argument == 1 || argument == 2;
     }
 
+    private static boolean shouldSkipLiteralValidation(StringLiteral literal)
+    {
+        return isStringReplaceFragment(literal)
+            || literal.eContainer() instanceof BinaryExpression binary && binary.getOperation() == BinaryOperation.PLUS
+            || !canValidateQueryText(literal.lines(false));
+    }
+
+    private static boolean canValidateQueryText(Iterable<String> lines)
+    {
+        for (String line : lines)
+            if (line.contains(QUERY_TEMPLATE_MARKER))
+                return false;
+        return true;
+    }
+
     /** Текст читается через lines(false), как в BslQlDelegatingCheck.getQueryText. */
     private static boolean shouldSkipHubCheck(Object object)
     {
-        return isConcatenatedLiteral(object) || object instanceof StringLiteral literal
-            && (isStringReplaceFragment(literal)
+        return object instanceof StringLiteral literal
+            && (shouldSkipLiteralValidation(literal)
                 || "ВЫБРАТЬ".equalsIgnoreCase(String.join("\n", literal.lines(false)).strip())); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
@@ -1041,6 +1049,7 @@ final class BslQueryLiteralSupport
 
     private static final String[] QUERY_START_WORDS =
         { "ВЫБРАТЬ", "SELECT", "УНИЧТОЖИТЬ", "DROP" }; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+    private static final String QUERY_TEMPLATE_MARKER = ".%1"; //$NON-NLS-1$
 
     /** Предел строк литерала при разборе — защита от несбалансированных кавычек. */
     private static final int MAX_LINES = 5000;
@@ -4646,7 +4655,7 @@ final class BslQueryLiteralSupport
                 if (nodes.isEmpty() || nodes.get(0).getOffset() != openQuote
                     || closeQuote >= 0 && nodes.get(nodes.size() - 1).getEndOffset() != closeQuote + 1)
                     return null;
-                if (isConcatenatedLiteral(model) || isStringReplaceFragment(model))
+                if (shouldSkipLiteralValidation(model))
                     result.add(openQuote);
                 else if (isHubSuppressed(model, suppressionRanges))
                     suppressed.add(openQuote);

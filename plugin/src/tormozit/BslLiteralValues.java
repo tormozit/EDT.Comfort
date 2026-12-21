@@ -288,6 +288,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 Global.tempLog("bsl-literal-timing", "analysis module=" + (resource == null ? null : resource.getURI()) //$NON-NLS-1$ //$NON-NLS-2$
                     + " complete=" + complete + " thread=" + Thread.currentThread().getName() //$NON-NLS-1$ //$NON-NLS-2$
                     + " skippedWithoutContext=" + pass.skippedWithoutContext //$NON-NLS-1$
+                    + " availableActualArguments=" + pass.availableActualArguments //$NON-NLS-1$
                     + " inclusive=" + pass.timing.summary()); //$NON-NLS-1$
                 if (complete && !Thread.currentThread().isInterrupted() && !canceled.getAsBoolean()
                     && pass.unknownLiteralNeedsModules && resource != null)
@@ -297,7 +298,10 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         }
     }
 
-    private enum LiteralPhase { CONTEXT, PROVIDERS, AST_INDEX, AST_FILTER, SOURCE_METHOD, DEPENDENCY, VARIABLE_FLOW }
+    private enum LiteralPhase
+    {
+        CONTEXT, PROVIDERS, AST_INDEX, AST_FILTER, SOURCE_METHOD, DEPENDENCY, VARIABLE_FLOW, ACTUAL_ARGUMENT_TYPE
+    }
 
     /** Вложенные интервалы на проход проверки. Суммы разных этапов могут пересекаться. */
     private static final class LiteralTiming
@@ -611,6 +615,11 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         if (value.replace(',', ' ').isBlank())
             return List.of();
         Analysis analysis = analyzeLiteral(resource, literal, "", canceled, pass); //$NON-NLS-1$
+        if (!analysis.indexedOwners.isEmpty())
+            Global.tempLog("bsl-index-property-completeness", "module=" + resource.getURI() + " offset=" + offsetOf(literal) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " literal=" + value + " owners=" + analysis.indexedOwners.stream().map(McoreUtil::getTypeName).toList() //$NON-NLS-1$ //$NON-NLS-2$
+                + " incompleteProperties=" + analysis.incompleteProperties + " complete=" + analysis.hasCompleteValues() //$NON-NLS-1$ //$NON-NLS-2$
+                + " branches=" + analysis.branches); //$NON-NLS-1$
         if (container instanceof Invocation invocation
             && invocation.getMethodAccess() instanceof DynamicFeatureAccess access
             && in(access.getName(), "Сортировать", "Sort") //$NON-NLS-1$ //$NON-NLS-2$
@@ -741,6 +750,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
     public static final class Pass
     {
         private int skippedWithoutContext;
+        private int availableActualArguments;
         private final Map<EObject, List<EObject>> contents = new IdentityHashMap<>();
         /** Подмножества узлов по видам: повторные поиски не перебирают нерелевантные узлы AST. */
         private final Map<EObject, Map<List<Class<?>>, List<EObject>>> selectedContents = new IdentityHashMap<>();
@@ -2062,8 +2072,20 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         boolean pathAware;
         /** {@code СчетчикиВызовов}. */
         final Map<String, Integer> calls = new HashMap<>();
-        /** {@code КлючевыеПараметры}: типы фактических параметров для параметров вызываемого метода. */
-        final Map<FormalParam, List<TypeItem>> bindings = new IdentityHashMap<>();
+        private ArgumentBindings argumentBindings;
+
+        private record ArgumentBindings(ArgumentBindings caller, Map<FormalParam, ArgumentBinding> arguments) {}
+
+        private static final class ArgumentBinding
+        {
+            private final Expression actual;
+            private List<TypeItem> types;
+
+            private ArgumentBinding(Expression actual)
+            {
+                this.actual = actual;
+            }
+        }
         final Set<String> visitedParameters = new HashSet<>();
         final Pass pass;
 
@@ -4166,16 +4188,17 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if (!visitedParameters.add(key))
                 return;
             branch("callee:" + callee.getName()); //$NON-NLS-1$
-            Map<FormalParam, List<TypeItem>> saved = new IdentityHashMap<>(bindings);
+            ArgumentBindings caller = argumentBindings;
+            Map<FormalParam, ArgumentBinding> arguments = new IdentityHashMap<>();
             for (int i = 0; i < Math.min(actualArgs.size(), callee.getFormalParams().size()); i++)
             {
                 Expression actual = actualArgs.get(i);
-                if (i == index || isEmptyArgument(actual))
-                    continue;
-                List<TypeItem> types = typesOf(actual);
-                if (!types.isEmpty())
-                    bindings.put(callee.getFormalParams().get(i), types);
+                if (i != index && !isEmptyArgument(actual))
+                    arguments.put(callee.getFormalParams().get(i), new ArgumentBinding(actual));
             }
+            pass.availableActualArguments += arguments.size();
+            if (!arguments.isEmpty())
+                argumentBindings = new ArgumentBindings(caller, arguments);
             boolean wasFull = full;
             full = false;
             ParameterSearch savedSearch = parameterSearch;
@@ -4190,8 +4213,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             finally
             {
                 parameterSearch = savedSearch;
-                bindings.clear();
-                bindings.putAll(saved);
+                argumentBindings = caller;
                 full = full || wasFull;
             }
         }
@@ -4536,6 +4558,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             Set<Type> incompleteOwners = DynamicFeatureAccessComputerHook.incompletePropertyOwners(resolvedOwners, owner);
             boolean completeParameters = isCompleteSpreadsheetParameters(types);
             completeSpreadsheetParameters |= completeParameters;
+            // Последующие роли и штатный список не подтверждают полноту открытого получателя.
+            incompleteProperties |= !completeParameters && !incompleteOwners.isEmpty();
             boolean complete = completeParameters
                 || incompleteOwners.isEmpty() && resolvedOwners.size() == types.size() && !names.isEmpty();
             return complete && !arbitraryOwner;
@@ -4814,19 +4838,26 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             checkCanceled();
             if (expression == null)
                 return List.of();
-            if (expression instanceof StaticFeatureAccess access)
+            if (argumentBindings != null && expression instanceof StaticFeatureAccess access)
             {
                 for (FeatureEntry entry : access.getFeatureEntries())
-                    if (entry != null && entry.getFeature() instanceof Variable variable
-                        && variable instanceof FormalParam parameter && bindings.containsKey(parameter))
-                        return bindings.get(parameter);
+                    if (entry != null && entry.getFeature() instanceof FormalParam parameter)
+                    {
+                        List<TypeItem> types = actualArgumentTypes(parameter);
+                        if (types != null)
+                            return types;
+                    }
                 // Общая исходная модель метода может ещё не иметь рассчитанных FeatureEntries.
                 // Неквалифицированный параметр разрешается в его собственном методе, а не в модуле вызова.
                 Method owner = methodOf(access);
                 if (owner != null && access.getName() != null)
                     for (FormalParam parameter : owner.getFormalParams())
-                        if (access.getName().equalsIgnoreCase(parameter.getName()) && bindings.containsKey(parameter))
-                            return bindings.get(parameter);
+                        if (access.getName().equalsIgnoreCase(parameter.getName()))
+                        {
+                            List<TypeItem> types = actualArgumentTypes(parameter);
+                            if (types != null)
+                                return types;
+                        }
             }
             // Штатный вычислитель — как у колонок #876: только он отдаёт таблицу с колонками из запроса.
             TypesComputer computer = resource.getResourceServiceProvider() != null
@@ -4910,11 +4941,39 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             }
         }
 
+        private List<TypeItem> actualArgumentTypes(FormalParam parameter)
+        {
+            for (ArgumentBindings frame = argumentBindings; frame != null; frame = frame.caller())
+            {
+                ArgumentBinding binding = frame.arguments().get(parameter);
+                if (binding == null)
+                    continue;
+                if (binding.types == null)
+                {
+                    // Фактическое выражение вычисляется с привязками вызывающего метода.
+                    ArgumentBindings current = argumentBindings;
+                    long started = pass.startTiming();
+                    argumentBindings = frame.caller();
+                    try
+                    {
+                        binding.types = typesOf(binding.actual);
+                    }
+                    finally
+                    {
+                        argumentBindings = current;
+                        pass.recordTiming(LiteralPhase.ACTUAL_ARGUMENT_TYPE, started);
+                    }
+                }
+                if (!binding.types.isEmpty())
+                    return binding.types;
+            }
+            return null;
+        }
+
         List<TypeItem> typesAtParameter(FormalParam parameter)
         {
-            if (bindings.containsKey(parameter))
-                return bindings.get(parameter);
-            return variableTypesAt(parameter, endOf(parameter));
+            List<TypeItem> types = actualArgumentTypes(parameter);
+            return types != null ? types : variableTypesAt(parameter, endOf(parameter));
         }
 
         /** Типы результата вызова (у вызова EDT кладёт их в сам узел). */

@@ -1164,7 +1164,7 @@ public final class ProblemViewHook implements IStartup
                 Debug.log(msg);
                 return;
             }
-            installMarkerEventProbe(markerManager);
+            logMarkerManagers(markerManager);
             MarkerChangeTap.get().install(markerManager);
             ResultChangeGate gate = new ResultChangeGate(view, stock);
             gates.put(view, gate);
@@ -1214,26 +1214,14 @@ public final class ProblemViewHook implements IStartup
         commandService.refreshElements(ProblemViewUpdateGateHandler.COMMAND_ID, null);
     }
 
-    private static volatile boolean markerProbeInstalled;
+    private static volatile boolean markerManagersLogged;
 
-    /**
-     * Наблюдатель за событиями об изменении маркеров (issue 475): ничего не подменяет и
-     * ничего не задерживает, только пишет в журнал факт события.
-     *
-     * <p>По журналу issue 475 видно, что в {@link ResultChangeGate} за семь минут не пришло
-     * ни одного события — при том что в модуле лежала синтаксическая ошибка, а перепроверка
-     * объекта отчиталась «0 ошибок». Наблюдатель отвечает на два вопроса: рассылает ли события
-     * хоть кто-нибудь и тот ли это экземпляр менеджера маркеров, который держит панель
-     * (менеджеры — {@code IManagedService}, экземпляр сервиса и экземпляр панели могут
-     * оказаться разными, и тогда заслонка слушает не тот канал).
-     *
-     * @param viewManager менеджер маркеров, взятый из поля панели
-     */
-    private static void installMarkerEventProbe(Object viewManager)
+    /** Однократно записывает, совпадает ли менеджер маркеров панели с сервисом EDT. */
+    private static void logMarkerManagers(Object viewManager)
     {
-        if (markerProbeInstalled)
+        if (markerManagersLogged)
             return;
-        markerProbeInstalled = true;
+        markerManagersLogged = true;
         try
         {
             IMarkerManagerV2 serviceV2 = Global.getOsgiService(IMarkerManagerV2.class);
@@ -1243,14 +1231,10 @@ public final class ProblemViewHook implements IStartup
                 + (serviceV2 == viewManager ? " (тот же экземпляр)" : " (ДРУГОЙ экземпляр)") //$NON-NLS-1$ //$NON-NLS-2$
                 + ", сервис IMarkerManager " + identity(serviceV1); //$NON-NLS-1$
             Debug.log(probe);
-            if (serviceV2 != null && serviceV2 != viewManager)
-                serviceV2.addListener(new MarkerEventProbe("сервис V2")); //$NON-NLS-1$
-            if (serviceV1 != null)
-                serviceV1.addListener(new MarkerEventProbe("сервис V1")); //$NON-NLS-1$
         }
         catch (RuntimeException | LinkageError e)
         {
-            Global.logError(Debug.TAG, "наблюдатель маркеров: не установлен", e); //$NON-NLS-1$
+            Global.logError(Debug.TAG, "наблюдатель маркеров: не удалось сравнить менеджеры", e); //$NON-NLS-1$
         }
     }
 
@@ -1259,28 +1243,6 @@ public final class ProblemViewHook implements IStartup
     {
         return value == null ? "нет" //$NON-NLS-1$
             : value.getClass().getSimpleName() + "@" + Integer.toHexString(System.identityHashCode(value)); //$NON-NLS-1$
-    }
-
-    /** См. {@link #installMarkerEventProbe(Object)}. */
-    private static final class MarkerEventProbe implements IMarkerUpdateListener
-    {
-        private final String channel;
-
-        private int count;
-
-        MarkerEventProbe(String channel)
-        {
-            this.channel = channel;
-        }
-
-        @Override
-        public void handleMarkersChanged(MarkersChangedEvent event)
-        {
-            count++;
-            String msg = "наблюдатель маркеров: событие " + count + " (" + channel + "), проекты " //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + ResultChangeGate.changedProjectNames(event);
-            Debug.log(msg);
-        }
     }
 
     /**

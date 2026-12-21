@@ -13,6 +13,7 @@ import org.eclipse.jface.viewers.ISelectionChangedListener;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.custom.StyledText;
 import org.eclipse.swt.graphics.Point;
+import org.eclipse.swt.graphics.Rectangle;
 import org.eclipse.swt.internal.win32.OS;
 import org.eclipse.swt.widgets.Canvas;
 import org.eclipse.swt.widgets.Display;
@@ -37,6 +38,7 @@ import com._1c.g5.v8.dt.md.ui.editor.base.DtGranularEditorXtextEditorPage;
 
 import java.util.HashSet;
 import java.util.Set;
+import java.util.function.BiFunction;
 
 /**
  * Штатный {@code selectAndReveal}/{@code revealRange} (переход по «Иерархии вызовов», «Перейти к
@@ -99,12 +101,42 @@ public class BslEditorRevealScrollFixHook implements IStartup
             display.addFilter(SWT.Paint, BslEditorRevealScrollFixHook::beforeTextPaint);
             if ("win32".equals(SWT.getPlatform())) //$NON-NLS-1$
             {
+                System.getProperties().put("tormozit.bslTextDragOffset", //$NON-NLS-1$
+                    (BiFunction<StyledText, Object, Integer>) BslEditorRevealScrollFixHook::selectedLineEndForDrag);
                 display.addFilter(SWT.MouseDown, LineNumberDragScroll::beforeMouseDown);
                 display.addFilter(SWT.MouseMove, LineNumberDragScroll::beforeMouseMove);
             }
             for (IWorkbenchWindow window : PlatformUI.getWorkbench().getWorkbenchWindows())
                 hookWindow(window);
         });
+    }
+
+    /**
+     * Если выделен разделитель строки, StyledText с FULL_SELECTION закрашивает пространство справа.
+     * Для проверки начала перетаскивания это пространство соответствует разделителю.
+     */
+    private static int selectedLineEndForDrag(StyledText text, Object location)
+    {
+        boolean module = Boolean.TRUE.equals(text.getData(LineNumberDragScroll.BSL_MARKER));
+        if (!module)
+            return -1;
+
+        Point mouse = location instanceof Event event ? new Point(event.x, event.y) : (Point) location;
+        Point selection = text.getSelection();
+        int style = text.getStyle();
+        Rectangle area = text.getClientArea();
+        int line = text.getLineIndex(mouse.y);
+        int lineEnd = text.getOffsetAtLine(line) + text.getLine(line).length();
+        Point end = text.getLocationAtOffset(lineEnd);
+        boolean selected = (style & SWT.FULL_SELECTION) != 0 && (style & SWT.RIGHT_TO_LEFT) == 0
+            && !text.getBlockSelection() && selection.x <= lineEnd && lineEnd < selection.y
+            && mouse.x >= end.x && mouse.x >= text.getLeftMargin() && mouse.x < area.width - text.getRightMargin()
+            && mouse.y >= end.y && mouse.y >= text.getTopMargin()
+            && mouse.y < text.getLinePixel(line + 1) && mouse.y < area.height - text.getBottomMargin();
+        Global.tempLog("bsl-text-drag", (location instanceof Event ? "mouseDown" : "dragStart") + " point=" + mouse //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+            + " selection=" + selection + " style=" + style + " line=" + line + " end=" + lineEnd //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+            + " endPoint=" + end + " accepted=" + selected); //$NON-NLS-1$ //$NON-NLS-2$
+        return selected ? lineEnd : -1;
     }
 
     // =========================================================================

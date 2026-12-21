@@ -219,8 +219,15 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         System.getProperties().put("tormozit.bslValidator.missingRowMember", //$NON-NLS-1$
             (Function<Object[], String>) DynamicFeatureAccessComputerHook::missingRowMemberMessage);
         System.getProperties().put("tormozit.bslValidator.openType", //$NON-NLS-1$
-            (Function<Object[], Object>) args -> AbstractTypeMembers.validatorOpenType(
-                args[0], args[1], args[2], args[3], args[4], args.length > 5 ? args[5] : null));
+            (Function<Object[], Object>) args ->
+            {
+                String result = AbstractTypeMembers.validatorOpenType(
+                    args[0], args[1], args[2], args[3], args[4], args.length > 5 ? args[5] : null);
+                if (args[1] instanceof FeatureAccess access && traceUnknownMember(access))
+                    logUnknownMemberTrace(access, "type-filter index=" + args[3] + " types=" + args[4] //$NON-NLS-1$ //$NON-NLS-2$
+                        + " tested=" + args[0] + " returned=" + result); //$NON-NLS-1$ //$NON-NLS-2$
+                return result;
+            });
         System.getProperties().put("tormozit.bslValidator.dynamicAllowed", //$NON-NLS-1$
             (Function<Object[], Object>) DynamicFeatureAccessComputerHook::dynamicAllowed);
         System.getProperties().put("tormozit.bslValidator.preprocessorPartError", //$NON-NLS-1$
@@ -339,6 +346,15 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
      * {@code unknownLeftPart}.
      */
     private static Object dynamicAllowed(Object[] args)
+    {
+        Object result = dynamicAllowedDecision(args);
+        if (args[0] instanceof FeatureAccess access && traceUnknownMember(access))
+            logUnknownMemberTrace(access, "dynamic-allowed stock=" + args[2] + " result=" + result //$NON-NLS-1$ //$NON-NLS-2$
+                + " environments=" + args[1]); //$NON-NLS-1$
+        return result;
+    }
+
+    private static Object dynamicAllowedDecision(Object[] args)
     {
         Object value = args[2];
         boolean enabled = value instanceof Boolean flag ? flag : Integer.valueOf(1).equals(value);
@@ -870,6 +886,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             var entries = (Collection<?>) args[0];
             var access = (DynamicFeatureAccess) args[1];
             var environments = (Environments) args[2];
+            if (traceUnknownMember(access))
+                logUnknownMemberTrace(access, "stock-lookup entries=" + entries.size() + " environments=" + environments); //$NON-NLS-1$ //$NON-NLS-2$
             if (!(access.eResource() instanceof XtextResource resource) || resource.getResourceServiceProvider() == null)
                 return args;
 
@@ -939,6 +957,9 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         {
             List<?> candidates = unknownMemberReceiverTypes(access, args[1]);
             List<TypeItem> types = candidates.stream().filter(TypeItem.class::isInstance).map(TypeItem.class::cast).toList();
+            if (traceUnknownMember(access))
+                logUnknownMemberTrace(access, "unknown-left-part types=" + types.stream().map(McoreUtil::getTypeName).toList() //$NON-NLS-1$
+                    + " source=" + access.getSource().eClass().getName() + " environments=" + args[1]); //$NON-NLS-1$ //$NON-NLS-2$
             if (types.size() != candidates.size() || types.stream().noneMatch(BslLiteralValues::isColumnRow))
                 return null;
             boolean missing = BslLiteralValues.columnRowMemberMissing(access, types,
@@ -960,7 +981,31 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
     {
         if (!(args[2] instanceof FeatureAccess access))
             return fallback;
-        return unknownMemberDiagnostic(access, (String)args[0], args[3]);
+        String result = unknownMemberDiagnostic(access, (String)args[0], args[3]);
+        if (traceUnknownMember(access))
+            logUnknownMemberTrace(access, "warning-format emitted=" + (result != null)); //$NON-NLS-1$
+        return result;
+    }
+
+    /** Ограничивает временную трассировку двумя обращениями контрольного сценария. */
+    private static boolean traceUnknownMember(FeatureAccess access)
+    {
+        String member = access.getName();
+        if (!"ИмяКласса".equals(member) && !"Name".equals(member)) //$NON-NLS-1$ //$NON-NLS-2$
+            return false;
+        var resource = access.eResource();
+        if (resource == null || resource.getURI() == null)
+            return false;
+        String module = resource.getURI().toString();
+        return "ИмяКласса".equals(member) //$NON-NLS-1$
+            ? module.endsWith("/ПолнотекстовыйПоискСервер/Module.bsl") //$NON-NLS-1$
+            : module.endsWith("/ДополнительныеОтчетыИОбработкиВМоделиСервисаМанифест/Module.bsl"); //$NON-NLS-1$
+    }
+
+    private static void logUnknownMemberTrace(FeatureAccess access, String detail)
+    {
+        Global.tempLog("bsl-unknown-member-stock-path", detail + " access=" + EcoreUtil.getURI(access) //$NON-NLS-1$ //$NON-NLS-2$
+            + " member=" + access.getName()); //$NON-NLS-1$
     }
 
     /** Быстрый поиск уже не нашёл член в указанных окружениях. */
@@ -1291,7 +1336,14 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         else if (AbstractTypeMembers.ABSTRACT_TYPE.equals(name))
             incomplete = !AbstractTypeMembers.verified;
         else
-            incomplete = isOpenPropertyType(name, context) || BslLiteralValues.hasUnresolvedPropertyTemplates(type);
+        {
+            boolean open = isOpenPropertyType(name, context);
+            incomplete = open || BslLiteralValues.hasUnresolvedPropertyTemplates(type);
+            if (context instanceof FeatureAccess access && traceUnknownMember(access))
+                logUnknownMemberTrace(access, "property-owner type=" + name + " proxy=" + type.eIsProxy() //$NON-NLS-1$ //$NON-NLS-2$
+                    + " contextPresent=" + (type.getContextDef() != null) + " open=" + open //$NON-NLS-1$ //$NON-NLS-2$
+                    + " incomplete=" + incomplete); //$NON-NLS-1$
+        }
         return incomplete;
     }
 
@@ -1312,8 +1364,10 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
 
     private static boolean isOpenPropertyType(String name, EObject context)
     {
+        // Имена свойств ОбъектXDTO определяются его типом в схеме XDTO.
         if ("Structure".equals(name) || "FixedStructure".equals(name) || "FormAllItems".equals(name) //$NON-NLS-1$
             || "FormItems".equals(name) || "FormDataCollectionItem".equals(name) //$NON-NLS-1$ //$NON-NLS-2$
+            || "XDTODataObject".equals(name) //$NON-NLS-1$
             || hasRuntimeDependentMembers(name) || PlatformTemplateTypes.isTemplateName(name))
             return true;
         if (isMetadataCollection(name) || METADATA_MANAGERS.contains(name)
@@ -1782,13 +1836,20 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             // заглушка: возвращается имя из набора типов — тип пропускается.
             if ("Structure".equals(name) && typeNames instanceof java.util.Collection<?> declared //$NON-NLS-1$
                 && flaggedIsDeclaredDerivedProperty(parts, index))
+            {
+                if (access instanceof FeatureAccess feature && traceUnknownMember(feature))
+                    logUnknownMemberTrace(feature, "type-filter skipped: declared derived property"); //$NON-NLS-1$
                 for (Object candidate : declared)
                     if (candidate instanceof String text)
                         return text;
+            }
             if ("Structure".equals(name) && typeNames instanceof java.util.Collection<?> names //$NON-NLS-1$
-                && !flaggedIsMethodCall(access, parts, index))
+                && !method)
             {
                 EObject context = access instanceof EObject object ? object : null;
+                Resource resource = context == null ? null : context.eResource();
+                ResourceSet resources = resource == null ? null : resource.getResourceSet();
+                boolean trace = access instanceof FeatureAccess feature && traceUnknownMember(feature);
                 Set<String> classifiedNames = new HashSet<>();
                 List<Type> classifiedTypes = new ArrayList<>();
                 if (receiverTypes instanceof java.util.List<?> types)
@@ -1800,8 +1861,14 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                             if (candidateName != null && names.contains(candidateName)
                                 && !BslLiteralValues.isColumnRowName(candidateName))
                             {
+                                long started = trace ? System.nanoTime() : 0L;
+                                Type owner = resolvePropertyOwner(type, resources);
                                 classifiedNames.add(candidateName);
-                                classifiedTypes.add(type);
+                                classifiedTypes.add(owner);
+                                if (trace)
+                                    logUnknownMemberTrace((FeatureAccess)access, "property-owner lookup type=" + candidateName //$NON-NLS-1$
+                                        + " proxy=" + type.eIsProxy() + " resolved=" + !owner.eIsProxy() //$NON-NLS-1$ //$NON-NLS-2$
+                                        + " uri=" + EcoreUtil.getURI(type) + " elapsedUs=" + (System.nanoTime() - started) / 1_000); //$NON-NLS-1$ //$NON-NLS-2$
                             }
                         }
                 for (Type incomplete : incompletePropertyOwners(classifiedTypes, context))
@@ -1825,6 +1892,30 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             if (ABSTRACT_TYPE.equals(name))
                 return verified ? name + ".comfort-members-merged" : name; //$NON-NLS-1$
             return method ? name + ".comfort-method-checked" : name; //$NON-NLS-1$
+        }
+
+        /** Резолвер модели EDT обрабатывает ссылки на типы через getEObject. */
+        private static Type resolvePropertyOwner(Type type, ResourceSet resources)
+        {
+            if (!type.eIsProxy() || resources == null)
+                return type;
+            var uri = EcoreUtil.getURI(type);
+            if (uri.fragment() == null)
+                return type;
+            try
+            {
+                if (resources.getEObject(uri, false) instanceof Type owner && !owner.eIsProxy())
+                    return owner;
+            }
+            catch (org.eclipse.core.runtime.OperationCanceledException | java.util.concurrent.CancellationException canceled)
+            {
+                throw canceled;
+            }
+            catch (RuntimeException failure)
+            {
+                Global.tempLogException("bsl-unknown-member-stock-path", "Разрешение типа " + uri, failure); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+            return type;
         }
 
         /** Единственный найденный член помечаемой части — свойство без source, объявленное в контексте типа. */
