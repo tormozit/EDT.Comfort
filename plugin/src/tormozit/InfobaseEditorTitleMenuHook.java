@@ -137,16 +137,12 @@ public final class InfobaseEditorTitleMenuHook implements IStartup
         try
         {
             Object model = Global.call(editor, "getModel"); //$NON-NLS-1$
-            Global.tempLog(TAG, "hookEditor: model=" //$NON-NLS-1$
-                + (model == null ? "null" : model.getClass().getName())); //$NON-NLS-1$
             if (!(model instanceof InfobaseReference infobase))
                 return;
 
             // AbstractAefBoundEditor (родитель InfobaseEditor) держит готовую ScrolledForm
             // в приватном поле — тем же способом, каким этот класс уже получает поля EDT.
             Object scrolledFormField = Global.getField(editor, "scrolledForm"); //$NON-NLS-1$
-            Global.tempLog(TAG, "hookEditor: scrolledForm=" //$NON-NLS-1$
-                + (scrolledFormField == null ? "null" : scrolledFormField.getClass().getName())); //$NON-NLS-1$
             if (!(scrolledFormField instanceof ScrolledForm scrolledForm) || scrolledForm.isDisposed())
                 return;
 
@@ -154,7 +150,6 @@ public final class InfobaseEditorTitleMenuHook implements IStartup
         }
         catch (Exception e)
         {
-            Global.tempLog(TAG, "hookEditor EXCEPTION: " + e); //$NON-NLS-1$
             Global.logError(TAG, "hook editor", e); //$NON-NLS-1$
         }
     }
@@ -171,12 +166,10 @@ public final class InfobaseEditorTitleMenuHook implements IStartup
         if (head == null || head.isDisposed())
             return;
         Control titleRegion = FormHeaderTitleText.findTitleRegion(head);
-        Global.tempLog(TAG, "install: titleRegion=" + (titleRegion == null ? "null" : "found")); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         if (titleRegion == null)
             return;
         if (head.getData(KEY_INSTALLED) != null)
         {
-            Global.tempLog(TAG, "install: already installed, skip"); //$NON-NLS-1$
             return;
         }
 
@@ -184,8 +177,6 @@ public final class InfobaseEditorTitleMenuHook implements IStartup
         form.setTitleTextSelectable(true);
 
         StyledText titleText = FormHeaderTitleText.findTitleText(titleRegion);
-        Global.tempLog(TAG, "install: titleText=" + (titleText == null ? "null" //$NON-NLS-1$ //$NON-NLS-2$
-            : ("\"" + titleText.getText() + "\""))); //$NON-NLS-1$ //$NON-NLS-2$
         if (titleText == null)
             return;
 
@@ -228,11 +219,7 @@ public final class InfobaseEditorTitleMenuHook implements IStartup
             this.infobase = infobase;
             this.editor = editor;
 
-            Global.tempLog(TAG, "TitleInfobaseLink: infobase.getName()=\"" + infobase.getName() //$NON-NLS-1$
-                + "\" title=\"" + titleText.getText() + "\""); //$NON-NLS-1$ //$NON-NLS-2$
             applyLinkStyle();
-            Global.tempLog(TAG, "TitleInfobaseLink: after applyLinkStyle nameStart=" + nameStart //$NON-NLS-1$
-                + " nameLength=" + nameLength); //$NON-NLS-1$
 
             // EDT переустанавливает заголовок при обновлении модели — стиль надо вернуть
             titleText.addListener(SWT.Dispose, event -> disposeLinkColor());
@@ -244,17 +231,12 @@ public final class InfobaseEditorTitleMenuHook implements IStartup
             titleText.addListener(SWT.MouseDown, event ->
             {
                 pressedOnName = event.button == 1 && isOnName(event.x, event.y);
-                Global.tempLog(TAG, "MouseDown: x=" + event.x + " y=" + event.y //$NON-NLS-1$ //$NON-NLS-2$
-                    + " button=" + event.button + " pressedOnName=" + pressedOnName); //$NON-NLS-1$ //$NON-NLS-2$
             });
             titleText.addListener(SWT.MouseUp, event ->
             {
                 boolean click = pressedOnName && event.button == 1
                     && titleText.getSelectionCount() == 0
                     && isOnName(event.x, event.y);
-                Global.tempLog(TAG, "MouseUp: x=" + event.x + " y=" + event.y //$NON-NLS-1$ //$NON-NLS-2$
-                    + " selectionCount=" + titleText.getSelectionCount() //$NON-NLS-1$
-                    + " pressedOnName=" + pressedOnName + " click=" + click); //$NON-NLS-1$ //$NON-NLS-2$
                 pressedOnName = false;
                 if (click)
                     openInfobasesViewMenu();
@@ -397,15 +379,10 @@ public final class InfobaseEditorTitleMenuHook implements IStartup
         {
             try
             {
-                Global.tempLog(TAG, "openInfobasesViewMenu: start"); //$NON-NLS-1$
                 CommonNavigator navigator = activateInfobasesView();
-                Global.tempLog(TAG, "openInfobasesViewMenu: navigator=" //$NON-NLS-1$
-                    + (navigator == null ? "null" : navigator.getClass().getName())); //$NON-NLS-1$
                 if (navigator == null)
                     return;
                 Object commonViewer = Global.invoke(navigator, "getCommonViewer"); //$NON-NLS-1$
-                Global.tempLog(TAG, "openInfobasesViewMenu: commonViewer=" //$NON-NLS-1$
-                    + (commonViewer == null ? "null" : commonViewer.getClass().getName())); //$NON-NLS-1$
                 if (!(commonViewer instanceof CommonViewer viewer)
                     || viewer.getTree() == null || viewer.getTree().isDisposed())
                 {
@@ -414,24 +391,18 @@ public final class InfobaseEditorTitleMenuHook implements IStartup
 
                 navigator.selectReveal(new StructuredSelection(infobase));
                 boolean revealed = isInfobaseRevealed(viewer);
-                Global.tempLog(TAG, "openInfobasesViewMenu: revealed=" + revealed //$NON-NLS-1$
-                    + " selection=" + viewer.getStructuredSelection().getFirstElement()); //$NON-NLS-1$
                 if (!revealed)
                     return; // строка скрыта фильтром панели — показывать меню не для чего
 
                 Menu menu = viewer.getTree().getMenu();
-                Global.tempLog(TAG, "openInfobasesViewMenu: menu=" + (menu == null ? "null" : "found") //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    + " disposed=" + (menu != null && menu.isDisposed())); //$NON-NLS-1$
                 if (menu == null || menu.isDisposed())
                     return;
                 hookMenuClose(menu);
                 menu.setLocation(menuLocation());
                 menu.setVisible(true);
-                Global.tempLog(TAG, "openInfobasesViewMenu: menu.setVisible(true) called"); //$NON-NLS-1$
             }
             catch (Exception e)
             {
-                Global.tempLog(TAG, "openInfobasesViewMenu EXCEPTION: " + e); //$NON-NLS-1$
                 Global.logError(TAG, "open infobases view menu", e); //$NON-NLS-1$
             }
         }
@@ -500,13 +471,10 @@ public final class InfobaseEditorTitleMenuHook implements IStartup
             }
             catch (Exception e)
             {
-                Global.tempLog(TAG, "activateInfobasesView showView EXCEPTION: " + e); //$NON-NLS-1$
                 Global.logError(TAG, "show infobases view", e); //$NON-NLS-1$
                 if (view == null)
                     return null;
             }
-            Global.tempLog(TAG, "activateInfobasesView: view=" //$NON-NLS-1$
-                + (view == null ? "null" : view.getClass().getName())); //$NON-NLS-1$
             return view instanceof CommonNavigator navigator ? navigator : null;
         }
     }

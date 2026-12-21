@@ -1472,6 +1472,9 @@ final class FunctionReturnTypes
         {
             // Тип остаётся неизвестным.
         }
+        if (BslDocCommentComputedTypes.isSettingReturnTarget(target.module(), target.name()))
+            Global.tempLog("available-setting-return", "index module=" + target.module() + " type=" + type //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " reliable=" + request.reliable()); //$NON-NLS-1$
         var knownDocument = KNOWN_DOCUMENTS.get(target.module());
         if (knownDocument == null || knownDocument.get() == null)
         {
@@ -1552,6 +1555,7 @@ final class FunctionReturnTypes
                             node.getOffset() + node.getLength() - 1,
                             status -> {});
                         List<?> ready = BslDocCommentComputedTypes.readyNormalReturnTypes(method);
+                        BslDocCommentComputedTypes.traceSettingReturnSnapshot("closed-model", module, method, ready); //$NON-NLS-1$
                         if (ready == null || ready.isEmpty())
                             return null;
                         List<Object> parts = new java.util.ArrayList<>();
@@ -1963,6 +1967,7 @@ final class FunctionReturnTypes
                 continue;
             String key = request.module() + "#" + method.getName().toLowerCase(Locale.ROOT); //$NON-NLS-1$
             List<?> ready = BslDocCommentComputedTypes.readyNormalReturnTypes(method);
+            BslDocCommentComputedTypes.traceSettingReturnSnapshot("editor-model", module, method, ready); //$NON-NLS-1$
             List<Object> parts = new java.util.ArrayList<>();
             boolean unloaded = false;
             boolean complete = ready != null && !ready.isEmpty();
@@ -2139,6 +2144,9 @@ final class FunctionReturnTypes
         BslXtextEditor editor = SmartContentAssistProcessor.resolveEditorForLiteralAudit(viewer);
         State current = state(target);
         String result = injectFunctionTypeHeading(html, current, viewer, editor);
+        if (BslDocCommentComputedTypes.isSettingReturnTarget(target.module(), target.name()))
+            Global.tempLog("available-setting-return", "heading module=" + target.module() + " state=" + current //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " updated=" + !result.equals(html)); //$NON-NLS-1$
         if (browserInput)
             FUNCTION_HINTS.put(info, new FunctionHint(target, new java.lang.ref.WeakReference<>(viewer), current));
         return result.equals(html) ? info : browserInput ? IrBslHoverHtml.withHtml(info, result) : result;
@@ -2159,8 +2167,6 @@ final class FunctionReturnTypes
             + "<div class=\"infocontrol-heading\">" + functionLabel + " &lt;" + type //$NON-NLS-1$ //$NON-NLS-2$
             + "&gt; <span class=\"title\">" + HTMLPrinter.convertToHTMLContent(call.method()) + "()</span></div>" //$NON-NLS-1$ //$NON-NLS-2$
             + "<div class=\"hover-content\">" + description + "</div>"; //$NON-NLS-1$ //$NON-NLS-2$
-        Global.tempLog("reference-object-call-hint", "method=" + call.method() + " parentLink=" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            + parent.contains("<a ") + " returnLink=" + type.contains("<a ")); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         return MetadataTypeMenu.style(IrBslHoverHtml.wrapForAssistBrowser(content));
     }
 

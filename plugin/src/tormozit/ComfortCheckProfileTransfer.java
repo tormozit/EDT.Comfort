@@ -32,7 +32,6 @@ import com.e1c.g5.v8.dt.check.settings.ICheckRepository;
  */
 final class ComfortCheckProfileTransfer
 {
-    private static final String TAG = "ComfortCheckProfileTransfer"; //$NON-NLS-1$
 
     private static final String SETTINGS_FOLDER = ".settings"; //$NON-NLS-1$
 
@@ -54,13 +53,11 @@ final class ComfortCheckProfileTransfer
         IProject project = ResourcesPlugin.getWorkspace().getRoot().getProject(projectName);
         if (!project.exists() || !project.isOpen())
         {
-            Global.tempLog(TAG, "embed: проект недоступен: " + projectName); //$NON-NLS-1$
             return;
         }
         IFolder settings = project.getFolder(SETTINGS_FOLDER);
         if (!settings.exists())
         {
-            Global.tempLog(TAG, "embed: нет папки .settings в " + projectName); //$NON-NLS-1$
             return;
         }
         int n = 0;
@@ -79,9 +76,7 @@ final class ComfortCheckProfileTransfer
         }
         catch (CoreException | IOException e)
         {
-            Global.tempLogException(TAG, "embed: " + projectName, e); //$NON-NLS-1$
         }
-        Global.tempLog(TAG, "embed: проект=" + projectName + " файлов=" + n); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     /** Восстанавливает {@code .cset}-файлы из {@code props} в проект {@code projectName}. */
@@ -90,7 +85,6 @@ final class ComfortCheckProfileTransfer
         IProject project = ResourcesPlugin.getWorkspace().getRoot().getProject(projectName);
         if (!project.exists() || !project.isOpen())
         {
-            Global.tempLog(TAG, "extract: проект недоступен: " + projectName); //$NON-NLS-1$
             return;
         }
         List<Integer> indices = indices(props);
@@ -121,9 +115,7 @@ final class ComfortCheckProfileTransfer
         }
         catch (CoreException | IOException e)
         {
-            Global.tempLogException(TAG, "extract: " + projectName, e); //$NON-NLS-1$
         }
-        Global.tempLog(TAG, "extract: проект=" + projectName + " файлов=" + indices.size()); //$NON-NLS-1$ //$NON-NLS-2$
         forceReload(project);
     }
 
@@ -147,19 +139,15 @@ final class ComfortCheckProfileTransfer
         Object repository = Global.unwrapServiceProxy(Global.getOsgiService(ICheckRepository.class));
         if (repository == null)
         {
-            Global.tempLog(TAG, "forceReload: служба ICheckRepository недоступна"); //$NON-NLS-1$
             return;
         }
         Object projectSettings = Global.invoke(repository, "getProjectSettings", project); //$NON-NLS-1$
         if (projectSettings == null)
         {
-            Global.tempLog(TAG, "forceReload: getProjectSettings вернул null для " + project.getName()); //$NON-NLS-1$
             return;
         }
         Global.invoke(projectSettings, "refreshAvailableProfiles"); //$NON-NLS-1$
         Object reloaded = Global.invoke(projectSettings, "reloadFromResources"); //$NON-NLS-1$
-        Global.tempLog(TAG, "forceReload: проект=" + project.getName() //$NON-NLS-1$
-                + " reloadFromResources выполнен=" + (reloaded != null)); //$NON-NLS-1$
     }
 
     private static List<Integer> indices(Properties props)

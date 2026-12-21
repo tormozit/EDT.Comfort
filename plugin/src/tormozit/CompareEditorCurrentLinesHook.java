@@ -489,7 +489,6 @@ public final class CompareEditorCurrentLinesHook
     static void setPendingLineReveal(int lineNo, boolean oldSide)
     {
         pendingLineReveal = new PendingLineReveal(lineNo, oldSide, System.currentTimeMillis(), null, 0, 0);
-        Global.tempLog("blame-compare-reveal", "setPendingLineReveal lineNo=" + lineNo + " oldSide=" + oldSide); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
     }
 
     /**
@@ -536,8 +535,6 @@ public final class CompareEditorCurrentLinesHook
     private static void applyPendingLineRevealIfAny(TextMergeViewer viewer, StyledText leftText, StyledText rightText,
         boolean mirrored)
     {
-        Global.tempLog("blame-compare-reveal", "applyPendingLineRevealIfAny pending=" + pendingLineReveal //$NON-NLS-1$ //$NON-NLS-2$
-            + " mirrored=" + mirrored); //$NON-NLS-1$
         if (pendingLineReveal == null || leftText == null || leftText.isDisposed()
             || rightText == null || rightText.isDisposed())
             return;
@@ -581,10 +578,6 @@ public final class CompareEditorCurrentLinesHook
          */
         boolean inputBeingSet = isPaneInputBeingSet();
         boolean contentRefreshing = isCompareContentBeingRefreshed();
-        Global.tempLog("blame-compare-reveal", "scheduleApplyPendingLineReveal attempt=" + attempt //$NON-NLS-1$ //$NON-NLS-2$
-            + " reveal=" + reveal.lineNo() + " oldSide=" + reveal.oldSide() + " lineText=" + reveal.lineText() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            + " leftLines=" + leftText.getLineCount() + " rightLines=" + rightText.getLineCount() //$NON-NLS-1$ //$NON-NLS-2$
-            + " paneInputBeingSet=" + inputBeingSet + " contentRefreshing=" + contentRefreshing); //$NON-NLS-1$ //$NON-NLS-2$
         if (inputBeingSet || contentRefreshing || (textMissing && attempt < PENDING_LINE_REVEAL_MAX_ATTEMPTS))
         {
             Display display = knownText.getDisplay();
@@ -592,9 +585,6 @@ public final class CompareEditorCurrentLinesHook
                 return;
             // Внутри setInput/refresh попытку не считаем — ждём, пока они уйдут из стека.
             int nextAttempt = inputBeingSet || contentRefreshing ? attempt : attempt + 1;
-            Global.tempLog("blame-compare-reveal", "scheduleApplyPendingLineReveal DEFER attempt=" + attempt //$NON-NLS-1$ //$NON-NLS-2$
-                + " next=" + nextAttempt + " textMissing=" + textMissing //$NON-NLS-1$ //$NON-NLS-2$
-                + " paneInputBeingSet=" + inputBeingSet + " contentRefreshing=" + contentRefreshing); //$NON-NLS-1$ //$NON-NLS-2$
             display.timerExec(PENDING_LINE_REVEAL_RETRY_DELAY_MS,
                 () -> scheduleApplyPendingLineReveal(viewer, leftText, rightText, mirrored, nextAttempt));
             return;
@@ -603,15 +593,11 @@ public final class CompareEditorCurrentLinesHook
         {
             // Пока ждали setInput/refresh, ссылку переназначили на другое сравнение (или её уже
             // применил параллельный attach) — к этим полям она не относится.
-            Global.tempLog("blame-compare-reveal", "scheduleApplyPendingLineReveal ABANDON reveal=" + reveal.lineNo() //$NON-NLS-1$ //$NON-NLS-2$
-                + " pending=" + pendingLineReveal); //$NON-NLS-1$
             return;
         }
         takePendingLineReveal();
         StyledText otherText = knownText == modelLeftText ? modelRightText : modelLeftText;
         int knownLine = Math.max(0, Math.min(reveal.lineNo(), Math.max(0, knownText.getLineCount() - 1)));
-        Global.tempLog("blame-compare-reveal", "scheduleApplyPendingLineReveal APPLY knownLine=" + knownLine //$NON-NLS-1$ //$NON-NLS-2$
-            + " knownSide=" + (knownText == modelLeftText ? "left" : "right") + " knownLines=" + knownText.getLineCount()); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         activateLine(knownText, knownLine);
         if (byText != null && reveal.length() > 0
             && reveal.column() + reveal.length() <= knownText.getLine(knownLine).length())
@@ -620,8 +606,6 @@ public final class CompareEditorCurrentLinesHook
             keepSelectionThroughFocus(knownText, knownText.getOffsetAtLine(knownLine) + reveal.column(), reveal.length());
         }
         int matchedLine = CompareLineRangeMatcher.findMatchedLine(knownText, knownLine, otherText);
-        Global.tempLog("blame-compare-reveal", "scheduleApplyPendingLineReveal matchedLine=" + matchedLine //$NON-NLS-1$ //$NON-NLS-2$
-            + " knownCaret=" + lineAtCaretSafe(knownText)); //$NON-NLS-1$
         if (matchedLine >= 0)
             activateLine(otherText, matchedLine);
         syncCurrentDiff(viewer, knownText == leftText);
@@ -706,13 +690,10 @@ public final class CompareEditorCurrentLinesHook
         {
             Global.invoke(viewer, "handleSelectionChanged", mergeViewer); //$NON-NLS-1$
             Object diff = Global.getField(viewer, "fCurrentDiff"); //$NON-NLS-1$
-            Global.tempLog("blame-compare-reveal", "syncCurrentDiff side=" + (leftSide ? "left" : "right") //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " diff=" + (diff == null ? "null" : diff.getClass().getSimpleName())); //$NON-NLS-1$ //$NON-NLS-2$
         }
         catch (RuntimeException e)
         {
             // Подсветка маркера — дополнение к переходу; сам переход уже выполнен.
-            Global.tempLog("blame-compare-reveal", "syncCurrentDiff failed: " + e); //$NON-NLS-1$ //$NON-NLS-2$
         }
     }
 
@@ -788,8 +769,6 @@ public final class CompareEditorCurrentLinesHook
         if (hasPending)
             pane.setData(SAVED_POSITION_KEY, null);
         boolean restoredSaved = !hasPending && restoreSavedPosition(pane, viewer);
-        Global.tempLog("blame-compare-reveal", "attach restoredSaved=" + restoredSaved + " hasPending=" + hasPending //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            + " pending=" + pendingLineReveal + " naparnik=" + isNaparnikPreview(editorInput)); //$NON-NLS-1$ //$NON-NLS-2$
         if (!restoredSaved && !isNaparnikPreview(editorInput))
             applyPendingLineRevealIfAny(viewer, leftText, rightText, config != null && config.isMirrored());
         SourceViewer leftViewer = MergeViewerReflection.extractSourceViewer(viewer, "fLeft"); //$NON-NLS-1$
@@ -1049,7 +1028,6 @@ public final class CompareEditorCurrentLinesHook
     {
         if (!(pane.getData(SAVED_POSITION_KEY) instanceof SavedPosition saved))
             return false;
-        Global.tempLog("blame-compare-reveal", "restoreSavedPosition saved=" + saved + " pending=" + pendingLineReveal); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         pane.setData(SAVED_POSITION_KEY, null);
         applySavedPosition(saved, MergeViewerReflection.extractSourceViewer(viewer, "fLeft"), //$NON-NLS-1$
             MergeViewerReflection.extractSourceViewer(viewer, "fRight"), 0); //$NON-NLS-1$

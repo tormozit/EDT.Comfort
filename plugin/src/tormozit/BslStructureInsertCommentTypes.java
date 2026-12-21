@@ -1602,8 +1602,6 @@ public final class BslStructureInsertCommentTypes
         Invocation invocation = block == null ? null : invocationAtSource(source, block);
         boolean addition = invocation != null && invocation.getMethodAccess() instanceof DynamicFeatureAccess access
             && isColumnCollection(access.getSource()) && insertedKeyLiteral(invocation) != null;
-        Global.tempLog("bsl-column-origin", "uri=" + uri + " method=" + methodName //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            + " offset=" + source.getLocalOffset() + " loaded=" + (block != null) + " addition=" + addition); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         return addition;
     }
 
@@ -2190,8 +2188,6 @@ public final class BslStructureInsertCommentTypes
         Object result = referenceClass.getConstructor(String.class, String.class, String.class)
             .newInstance(null, html, null);
         COLLECTION_REFERENCE_HTML.put(result, html);
-        Global.tempLog("bsl-collection-type-hint", "created reference=" + System.identityHashCode(result) //$NON-NLS-1$ //$NON-NLS-2$
-            + " elements=" + elements.size()); //$NON-NLS-1$
         return result;
     }
 
@@ -2273,9 +2269,6 @@ public final class BslStructureInsertCommentTypes
         try
         {
             PropertySourceTarget exact = exactSourceTarget(property, source, module, new java.util.HashSet<>());
-            Global.tempLog("structure-property-definition", "resolve property=" + property.getName()
-                + " method=" + source.getMethodName() + " localOffset=" + source.getLocalOffset()
-                + " target=" + exact);
             if (exact == null)
                 return new PropertySourceTarget(EcoreUtil.getURI(method), -1, 0, property.getName());
             return exact.uri().equals(EcoreUtil.getURI(method))
@@ -2353,7 +2346,6 @@ public final class BslStructureInsertCommentTypes
     /** Общее открытие места создания свойства из команды и обеих подсказок. */
     static void openPropertySource(PropertySourceTarget target)
     {
-        Global.tempLog("structure-property-definition", "open target=" + target);
         IResourceServiceProvider provider = IResourceServiceProvider.Registry.INSTANCE
             .getResourceServiceProvider(target.uri().trimFragment());
         org.eclipse.xtext.ui.editor.IURIEditorOpener opener = provider == null ? null
@@ -2377,7 +2369,6 @@ public final class BslStructureInsertCommentTypes
             {
                 List<PropertySourceTarget> places = ContentAssistSessionReloader.readOnlyPeekAst(
                     textEditor.getDocument(), resource -> currentPropertySources(resource, target));
-                Global.tempLog("structure-property-definition", "current places=" + places + " target=" + target);
                 if (places == null)
                     return;
                 if (places.isEmpty())
@@ -2390,8 +2381,6 @@ public final class BslStructureInsertCommentTypes
                     return;
             }
             textEditor.selectAndReveal(current.offset(), current.length());
-            Global.tempLog("structure-property-definition", "selected="
-                + textEditor.getSelectionProvider().getSelection() + " target=" + target);
         }
     }
 
@@ -2419,8 +2408,6 @@ public final class BslStructureInsertCommentTypes
                     for (TypeSection section : comment.getReturnSection().getReturnTypes())
                         currentCommentSources(section, comment.getLineGlobalOffsets(), node, target, result);
             }
-            Global.tempLog("structure-property-definition", "comment property=" + target.propertyName()
-                + " method=" + method.getName() + " places=" + result);
         }
         finally
         {
@@ -2453,8 +2440,6 @@ public final class BslStructureInsertCommentTypes
                             target.propertyName().length()));
                 }
             }
-        Global.tempLog("structure-property-definition", "body property=" + target.propertyName()
-            + " method=" + method.getName() + " returnedVariables=" + returned.size() + " places=" + result);
         return result;
     }
 
@@ -2501,7 +2486,6 @@ public final class BslStructureInsertCommentTypes
                         }
                         catch (org.eclipse.jface.text.BadLocationException failure)
                         {
-                            Global.tempLog("structure-property-definition", "choice failed=" + failure);
                             return "Смещение " + place.offset();
                         }
                     }
@@ -3168,7 +3152,6 @@ public final class BslStructureInsertCommentTypes
                         if (earlier.contains(property) || !seen.add(property)
                             || !(property.getTypeContainer() instanceof TypeContainerRef ref))
                             continue;
-                        traceColumnTypeWrite("state", context, null, property, ref); //$NON-NLS-1$
                         addMissing(ref.getTypes(), types);
                     }
                     if (!(state.getTypes() instanceof Collection<?> live))
@@ -3459,20 +3442,8 @@ public final class BslStructureInsertCommentTypes
         for (Property property : columnsOf(List.of(item), key, context))
             if (property.getTypeContainer() instanceof TypeContainerRef ref)
             {
-                traceColumnTypeWrite("copy", context, item, property, ref); //$NON-NLS-1$
                 addMissing(ref.getTypes(), types);
             }
-    }
-
-    private static void traceColumnTypeWrite(String phase, EObject context, TypeItem copy, Property property,
-        TypeContainerRef types)
-    {
-        Global.tempLog("bsl-column-type-origin", "write phase=" + phase //$NON-NLS-1$ //$NON-NLS-2$
-            + " module=" + (context.eResource() == null ? null : context.eResource().getURI()) //$NON-NLS-1$
-            + " context=" + EcoreUtil.getURI(context) + " copy=" + BslLiteralValues.columnModelIdentity(copy) //$NON-NLS-1$ //$NON-NLS-2$
-            + " property=" + BslLiteralValues.columnModelIdentity(property) //$NON-NLS-1$
-            + " types=" + BslLiteralValues.columnModelIdentity(types) //$NON-NLS-1$
-            + " owned=" + (copy == null ? null : EcoreUtil.isAncestor(copy, property))); //$NON-NLS-1$
     }
 
     private static List<Property> columnsOf(List<TypeItem> types, String key, EObject context)
@@ -4730,11 +4701,6 @@ public final class BslStructureInsertCommentTypes
             && interactive.acceptsExpression(object))
         {
             List<TypeItem> computed = interactive.expression(object, environments, types);
-            if (interactive.receiverOnly && object == interactive.receiver)
-                Global.tempLog("assist-member-type", "expression " + object.eResource().getURI()
-                    + " offset=" + interactive.receiverStart + " environments=" + environments
-                    + " edt=" + types.stream().map(BslStructureInsertCommentTypes::moduleTypeName).toList()
-                    + " computed=" + computed.stream().map(BslStructureInsertCommentTypes::moduleTypeName).toList());
             return computed;
         }
         if (object instanceof Invocation call && call.getMethodAccess() instanceof DynamicFeatureAccess access)
@@ -4823,11 +4789,6 @@ public final class BslStructureInsertCommentTypes
             && interactive.acceptsVariable(variable, offset))
         {
             List<TypeItem> computed = interactive.variable(variable, offset, environments, types);
-            if (interactive.receiverOnly && variable instanceof com._1c.g5.v8.dt.bsl.model.FormalParam)
-                Global.tempLog("assist-member-type", "variable " + variable.eResource().getURI()
-                    + " offset=" + offset + " parameter=" + variable.getName() + " environments=" + environments
-                    + " edt=" + types.stream().map(BslStructureInsertCommentTypes::moduleTypeName).toList()
-                    + " computed=" + computed.stream().map(BslStructureInsertCommentTypes::moduleTypeName).toList());
             return computed;
         }
         return localVariableTypes(types, variable, offset, environments);
@@ -5327,19 +5288,12 @@ public final class BslStructureInsertCommentTypes
         {
             if (types.isEmpty())
                 return types;
-            RefinementTiming timing = REFINEMENT_TIMING.get();
-            long started = timing == null ? 0 : System.nanoTime();
             Method method = EcoreUtil2.getContainerOfType(read, Method.class);
             ICompositeNode node = NodeModelUtils.findActualNodeFor(read);
             if (method == null || method.eResource() == null || node == null)
                 return types;
             StatementPlan plan = statementPlan(method);
             Map<List<String>, NestedTablePath> paths = plan.nestedTablePaths.get(variable);
-            if (timing != null)
-            {
-                timing.columnLookups++;
-                timing.columnLookupNs += System.nanoTime() - started;
-            }
             if (paths == null)
                 return types;
 
@@ -5348,27 +5302,12 @@ public final class BslStructureInsertCommentTypes
             {
                 NestedTablePath path = entry.getValue();
                 boolean beforeFirstAddition = node.getOffset() < path.firstAdditionEnd();
-                long scanStarted = timing == null ? 0 : System.nanoTime();
                 List<Invocation> additions = beforeFirstAddition ? List.of()
                     : propertyColumnAdditions(path.access(), read, node.getOffset(), method,
                         environments, plan.nestedTableStatements.getOrDefault(variable, List.of()));
-                if (timing != null)
-                {
-                    if (beforeFirstAddition)
-                        timing.earlyColumnReads++;
-                    else
-                        timing.columnScans++;
-                    timing.columnScanNs += System.nanoTime() - scanStarted;
-                }
-                Global.tempLog("assist-member-type", "column additions " + method.eResource().getURI()
-                    + " method=" + method.getName() + " offset=" + node.getOffset() + " path=" + entry.getKey()
-                    + " additions=" + additions.stream().map(BslStructureInsertCommentTypes::insertedKey).toList());
                 if (!additions.isEmpty())
                 {
-                    long copyStarted = timing == null ? 0 : System.nanoTime();
                     result = rewriteTableProperty(result, entry.getKey(), 0, additions, method, read);
-                    if (timing != null)
-                        timing.columnCopyNs += System.nanoTime() - copyStarted;
                 }
             }
             return result;
@@ -5475,8 +5414,6 @@ public final class BslStructureInsertCommentTypes
             Type copy = EcoreUtil2.cloneWithProxies(table);
             if (copy.getContextDef() == null || copy.getContextDef().eContainer() != copy)
             {
-                Global.tempLog("assist-member-type", "column context " + method.eResource().getURI()
-                    + " offset=" + InteractiveTypes.position(read) + " shared=true type=" + McoreUtil.getTypeName(table));
                 return null;
             }
             for (Invocation addition : additions)
@@ -5484,11 +5421,6 @@ public final class BslStructureInsertCommentTypes
             if (BslInvocationTypeRules.isComputedUnload(table))
                 BslInvocationTypeRules.copyUnloadComposition(table, copy);
             TypeContainer columns = columnCollection(copy);
-            Global.tempLog("assist-member-type", "column context " + method.eResource().getURI()
-                + " offset=" + InteractiveTypes.position(read) + " columns=" + (columns == null ? null : columns.allTypes().stream()
-                    .filter(Type.class::isInstance).map(Type.class::cast).map(Type::getContextDef)
-                    .filter(java.util.Objects::nonNull).flatMap(context -> context.allProperties().stream())
-                    .map(Property::getName).distinct().toList()));
             return copy;
         }
 
@@ -6312,35 +6244,6 @@ public final class BslStructureInsertCommentTypes
 
     /** Область запроса редактора; потоки проверки модуля её не наследуют. */
     private static final ThreadLocal<InteractiveTypes> INTERACTIVE_TYPES = new ThreadLocal<>();
-    private static final ThreadLocal<RefinementTiming> REFINEMENT_TIMING = new ThreadLocal<>();
-
-    private static final class RefinementTiming
-    {
-        private final long started = System.nanoTime();
-        int columnLookups;
-        int earlyColumnReads;
-        int columnScans;
-        int structureReads;
-        int rowCalls;
-        long columnLookupNs;
-        long columnScanNs;
-        long columnCopyNs;
-        long structureNs;
-        long rowNs;
-
-        void log(DynamicFeatureAccess access)
-        {
-            long elapsedUs = (System.nanoTime() - started) / 1_000;
-            Global.tempLog("bsl-refinement-phases", "access=" + EcoreUtil.getURI(access)
-                + " member=" + access.getName() + " elapsedUs=" + elapsedUs
-                + " columnLookups=" + columnLookups + " columnLookupUs=" + columnLookupNs / 1_000
-                + " earlyColumnReads=" + earlyColumnReads + " columnScans=" + columnScans
-                + " columnScanUs=" + columnScanNs / 1_000 + " columnCopyUs=" + columnCopyNs / 1_000
-                + " structureReads=" + structureReads + " structureInclusiveUs=" + structureNs / 1_000
-                + " rowCalls=" + rowCalls + " rowUs=" + rowNs / 1_000
-                + " thread=" + Thread.currentThread().getName());
-        }
-    }
     private static final ThreadLocal<ExportedMemberTypesPreparation> EXPORTED_MEMBER_TYPES = new ThreadLocal<>();
 
     static boolean awaitCallingModuleTypesForMembers(URI method)
@@ -6435,7 +6338,7 @@ public final class BslStructureInsertCommentTypes
         {
             if (previous == null)
                 INTERACTIVE_TYPES.set(new InteractiveTypes(() -> Thread.currentThread().isInterrupted()));
-            return new InteractiveTypesScope(previous, access);
+            return new InteractiveTypesScope(previous);
         }
 
         var pass = (MemberRefinements)holder.getContext()
@@ -6446,7 +6349,7 @@ public final class BslStructureInsertCommentTypes
                 : new MemberRefinements.Model(resource, parse,
                     new InteractiveTypes(() -> Thread.currentThread().isInterrupted())));
         INTERACTIVE_TYPES.set(model.types());
-        return new InteractiveTypesScope(previous, access);
+        return new InteractiveTypesScope(previous);
     }
 
     private static final class MemberRefinements
@@ -6579,21 +6482,10 @@ public final class BslStructureInsertCommentTypes
     static final class InteractiveTypesScope implements AutoCloseable
     {
         private final InteractiveTypes previous;
-        private final DynamicFeatureAccess measuredAccess;
-        private final RefinementTiming previousTiming;
 
         InteractiveTypesScope(InteractiveTypes previous)
         {
-            this(previous, null);
-        }
-
-        private InteractiveTypesScope(InteractiveTypes previous, DynamicFeatureAccess measuredAccess)
-        {
             this.previous = previous;
-            this.measuredAccess = measuredAccess;
-            previousTiming = measuredAccess == null ? null : REFINEMENT_TIMING.get();
-            if (measuredAccess != null)
-                REFINEMENT_TIMING.set(new RefinementTiming());
         }
 
         @Override
@@ -6603,15 +6495,6 @@ public final class BslStructureInsertCommentTypes
                 INTERACTIVE_TYPES.remove();
             else
                 INTERACTIVE_TYPES.set(previous);
-            if (measuredAccess != null)
-            {
-                RefinementTiming timing = REFINEMENT_TIMING.get();
-                if (previousTiming == null)
-                    REFINEMENT_TIMING.remove();
-                else
-                    REFINEMENT_TIMING.set(previousTiming);
-                timing.log(measuredAccess);
-            }
         }
     }
 
@@ -6950,20 +6833,7 @@ public final class BslStructureInsertCommentTypes
             List<StructureWrite> writes = plan.structureWrites.get(variable);
             if (writes == null || types == null || types.stream().noneMatch(InteractiveTypes::mutableStructure))
                 return types;
-            RefinementTiming timing = REFINEMENT_TIMING.get();
-            long started = timing == null ? 0 : System.nanoTime();
-            try
-            {
-                return applyStructureWrites(types, variable, method, offset, from, environments, writes);
-            }
-            finally
-            {
-                if (timing != null)
-                {
-                    timing.structureReads++;
-                    timing.structureNs += System.nanoTime() - started;
-                }
-            }
+            return applyStructureWrites(types, variable, method, offset, from, environments, writes);
         }
 
         private List<TypeItem> applyStructureWrites(List<TypeItem> types, Variable variable, Method method,
@@ -7001,10 +6871,6 @@ public final class BslStructureInsertCommentTypes
                     }
                 }
             }
-            if (receiverOnly)
-                Global.tempLog("assist-member-type", "structure " + method.eResource().getURI() + " method="
-                    + method.getName() + " variable=" + variable.getName() + " offset=" + offset + " from=" + from
-                    + " writes=" + writes.size() + " visible=" + byKey.keySet());
             if (byKey.isEmpty())
                 return types;
             Map<StructureWrite, List<TypeItem>> fields = new java.util.LinkedHashMap<>();
@@ -7020,10 +6886,6 @@ public final class BslStructureInsertCommentTypes
                 }
                 StructureWrite latest = candidates.get(candidates.size() - 1);
                 fields.put(latest, valueTypes);
-                if (receiverOnly)
-                    Global.tempLog("assist-member-type", "structure field=" + latest.key() + " write=" + latest.start()
-                        + " read=" + offset + " types="
-                        + valueTypes.stream().map(BslStructureInsertCommentTypes::moduleTypeName).toList());
             }
             List<TypeItem> result = new ArrayList<>(types.size());
             for (TypeItem item : types)
@@ -7051,10 +6913,6 @@ public final class BslStructureInsertCommentTypes
                     ColumnRenames.addProperty(copy, write.key(), insertedKeyLiteral(write.call()), method,
                         true, field.getValue(), !field.getValue().isEmpty(), true);
                 }
-                if (receiverOnly)
-                    Global.tempLog("assist-member-type", "structure context " + method.eResource().getURI()
-                        + " variable=" + variable.getName() + " offset=" + offset + " properties="
-                        + copy.getContextDef().allProperties().stream().map(Property::getName).toList());
                 result.add(copy);
             }
             return result;
@@ -7271,20 +7129,7 @@ public final class BslStructureInsertCommentTypes
             if (array ? types.stream().noneMatch(type -> "Array".equals(moduleTypeName(type)))
                 : !BslQueryResultTypes.hasUnloadedRow(types))
                 return types;
-            RefinementTiming timing = REFINEMENT_TIMING.get();
-            long started = timing == null ? 0 : System.nanoTime();
-            try
-            {
-                return projectTableRows(call, owners, types, name, array);
-            }
-            finally
-            {
-                if (timing != null)
-                {
-                    timing.rowCalls++;
-                    timing.rowNs += System.nanoTime() - started;
-                }
-            }
+            return projectTableRows(call, owners, types, name, array);
         }
 
         private List<TypeItem> projectTableRows(Invocation call, List<TypeItem> owners, List<TypeItem> types,
@@ -7303,12 +7148,6 @@ public final class BslStructureInsertCommentTypes
                         if (rowHasColumns(element))
                             add(rows, List.of(element));
             }
-            if (receiverOnly)
-                Global.tempLog("assist-member-type", "row result " + call.eResource().getURI() + " offset=" + position(call)
-                    + " operation=" + name + " owners=" + owners.stream().map(BslStructureInsertCommentTypes::moduleTypeName).toList()
-                    + " rows=" + rows.stream().map(Type.class::cast).map(Type::getContextDef)
-                        .map(context -> context.allProperties().stream().filter(DerivedProperty.class::isInstance)
-                            .map(Property::getName).toList()).toList());
             if (rows.isEmpty())
                 return types;
 
@@ -7514,21 +7353,12 @@ public final class BslStructureInsertCommentTypes
             }
             List<TypeItem> result = new ArrayList<>();
             List<Invocation> localCalls = indexed.getOrDefault(method, List.of());
-            if (receiverOnly)
-                Global.tempLog("assist-member-type", "incoming " + method.eResource().getURI()
-                    + " method=" + method.getName() + " parameter=" + parameter.getName()
-                    + " index=" + index + " calls=" + localCalls.size());
             for (Invocation call : localCalls)
             {
                 check();
                 if (call.getParams().size() > index)
                 {
                     List<TypeItem> argumentTypes = expression(call.getParams().get(index), environments, null);
-                    if (receiverOnly)
-                        Global.tempLog("assist-member-type", "argument " + call.eResource().getURI()
-                            + " offset=" + position(call) + " method=" + method.getName()
-                            + " parameter=" + parameter.getName() + " environments=" + environments
-                            + " types=" + argumentTypes.stream().map(BslStructureInsertCommentTypes::moduleTypeName).toList());
                     add(result, argumentTypes);
                 }
             }
@@ -8713,8 +8543,6 @@ public final class BslStructureInsertCommentTypes
     private static final class ComfortTreeTypeSystem
         extends BslTreeTypeSystem
     {
-        /** Временный лог: какой модуль держит установку типов и сколько из этого ушло на схемы запросов. */
-        private static final String TYPE_INSTALL_LOG = "type-install"; //$NON-NLS-1$
         @Override
         public void installTypeSystem(Module module, CancelIndicator cancelIndicator)
         {
@@ -9121,9 +8949,6 @@ public final class BslStructureInsertCommentTypes
                         return null;
                     deferral.pending.put(method.getName(), ++deferral.revision);
                 }
-                Global.tempLog(TYPE_INSTALL_LOG, "assist caller deferral module=" + resource.getURI() //$NON-NLS-1$
-                    + " method=" + method.getName() + " directCallers=" + method.getCallers().size() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$
                 return method;
             }
 
@@ -9187,9 +9012,6 @@ public final class BslStructureInsertCommentTypes
                             readyForValidation = pending.isEmpty();
                         }
                     }
-                    Global.tempLog(TYPE_INSTALL_LOG, "assist callers refresh module=" + expected.getURI() //$NON-NLS-1$
-                        + " roots=" + batch.keySet() + " done=" + done + " canceled=" + monitor.isCanceled() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                        + " validationReady=" + readyForValidation); //$NON-NLS-1$
                     if (readyForValidation)
                         ContentAssistSessionReloader.deferredCallerTypesReady(doc);
                 }
@@ -9474,27 +9296,17 @@ public final class BslStructureInsertCommentTypes
          */
         private void stockInstall(Module module, CancelIndicator cancelIndicator)
         {
-            long started = System.nanoTime();
             java.util.Map<EObject, List<?>> previous = BslDocCommentComputedTypes.captureCalleeReturns(module);
-            long captured = System.nanoTime();
-            long nativeStarted = 0L;
             try
             {
+                BslDocCommentComputedTypes.traceSettingTypePass(module, "stock-before", isCanceled(cancelIndicator)); //$NON-NLS-1$
                 resetPartialMethodStates(module, cancelIndicator);
-                nativeStarted = System.nanoTime();
                 super.installTypeSystem(module, cancelIndicator);
             }
             finally
             {
-                long nativeFinished = System.nanoTime();
                 BslDocCommentComputedTypes.releaseCalleeReturns(previous);
-                Resource resource = module.eResource();
-                Global.tempLog(TYPE_INSTALL_LOG, "stock phases module=" + (resource == null ? null : resource.getURI()) //$NON-NLS-1$
-                    + " captureNs=" + (captured - started) //$NON-NLS-1$
-                    + " resetNs=" + ((nativeStarted == 0L ? nativeFinished : nativeStarted) - captured) //$NON-NLS-1$
-                    + " edtNs=" + (nativeStarted == 0L ? -1L : nativeFinished - nativeStarted) //$NON-NLS-1$
-                    + " restoreNs=" + (System.nanoTime() - nativeFinished) //$NON-NLS-1$
-                    + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$
+                BslDocCommentComputedTypes.traceSettingTypePass(module, "stock-after", isCanceled(cancelIndicator)); //$NON-NLS-1$
             }
         }
 
@@ -9527,11 +9339,6 @@ public final class BslStructureInsertCommentTypes
 
         private void installTypeSystemPass(Module module, CancelIndicator cancelIndicator)
         {
-            long nativeFinished = 0L;
-            long nativeStarted = 0L;
-            long variablesNanos = 0L;
-            long formNanos = 0L;
-            long enrichNanos = 0L;
             List<Method> affected = null;
             Method reparsed = module.eResource() instanceof BslResource resource && resource.isOnlyMethodReparse()
                 ? resource.getReparseMethod() : null;
@@ -9545,67 +9352,31 @@ public final class BslStructureInsertCommentTypes
                 if (!affected.contains(reparsed))
                     affected.add(reparsed);
             }
-            String moduleUri = module.eResource() == null ? "" : String.valueOf(module.eResource().getURI()); //$NON-NLS-1$
-            String thread = Thread.currentThread().getName();
             boolean partial = affected != null;
-            long started = System.nanoTime();
-            BslQueryResultTypes.beginSchemaAccounting();
-            Global.tempLog(TYPE_INSTALL_LOG, "begin module=" + moduleUri + " partial=" + partial //$NON-NLS-1$ //$NON-NLS-2$
-                + " rootMethod=" + (reparsed == null ? null : reparsed.getName()) //$NON-NLS-1$
-                + " partialMethods=" + (affected == null ? -1 : affected.size()) //$NON-NLS-1$
-                + " thread=" + thread); //$NON-NLS-1$
-            try
+            try (var plans = partial ? null : BslQueryResultTypes.prepareInitialEditorPlans(module, cancelIndicator))
             {
-                try (var plans = partial ? null : BslQueryResultTypes.prepareInitialEditorPlans(module, cancelIndicator))
-                {
-                    nativeStarted = System.nanoTime();
-                    stockInstall(module, cancelIndicator);
-                    nativeFinished = System.nanoTime();
-                    if (plans != null && !isCanceled(cancelIndicator))
-                        plans.completed();
-                }
-                if (isCanceled(cancelIndicator))
-                    return;
-                long stage = System.nanoTime();
-                ModuleVariableStates.fix(module);
-                variablesNanos = System.nanoTime() - stage;
-                stage = System.nanoTime();
-                if (affected == null)
-                {
-                    BslFormTypeContextEnrichment.enrichModule(module);
-                    formNanos = System.nanoTime() - stage;
-                    stage = System.nanoTime();
-                    enrich(this, module, null);
-                    enrichNanos = System.nanoTime() - stage;
-                }
-                else
-                {
-                    enrichExportModuleVariables(module);
-                    enrichNanos = System.nanoTime() - stage;
-                    for (Method method : affected)
-                    {
-                        if (isCanceled(cancelIndicator))
-                            return;
-                        stage = System.nanoTime();
-                        BslFormTypeContextEnrichment.enrichMethod(method);
-                        formNanos += System.nanoTime() - stage;
-                        stage = System.nanoTime();
-                        enrich(this, module, method);
-                        enrichNanos += System.nanoTime() - stage;
-                    }
-                }
+                stockInstall(module, cancelIndicator);
+                if (plans != null && !isCanceled(cancelIndicator))
+                    plans.completed();
             }
-            finally
+            if (isCanceled(cancelIndicator))
+                return;
+            ModuleVariableStates.fix(module);
+            if (affected == null)
             {
-                long[] schemas = BslQueryResultTypes.endSchemaAccounting();
-                Global.tempLog(TYPE_INSTALL_LOG, "end ms=" + (System.nanoTime() - started) / 1_000_000L //$NON-NLS-1$
-                    + " stockMs=" + (nativeFinished == 0L ? -1L : (nativeFinished - started) / 1_000_000L) //$NON-NLS-1$
-                    + " initialPlansUs=" + (nativeStarted == 0L ? -1L : (nativeStarted - started) / 1_000L) //$NON-NLS-1$
-                    + " nativeInstallUs=" + (nativeFinished == 0L ? -1L : (nativeFinished - nativeStarted) / 1_000L) //$NON-NLS-1$
-                    + " variableStatesUs=" + variablesNanos / 1_000L + " formContextUs=" + formNanos / 1_000L //$NON-NLS-1$ //$NON-NLS-2$
-                    + " semanticEnrichmentUs=" + enrichNanos / 1_000L //$NON-NLS-1$
-                    + " schemas=" + schemas[0] + " schemaMs=" + schemas[1] / 1_000_000L //$NON-NLS-1$ //$NON-NLS-2$
-                    + " partial=" + partial + " module=" + moduleUri + " thread=" + thread); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                BslFormTypeContextEnrichment.enrichModule(module);
+                enrich(this, module, null);
+            }
+            else
+            {
+                enrichExportModuleVariables(module);
+                for (Method method : affected)
+                {
+                    if (isCanceled(cancelIndicator))
+                        return;
+                    BslFormTypeContextEnrichment.enrichMethod(method);
+                    enrich(this, module, method);
+                }
             }
         }
 

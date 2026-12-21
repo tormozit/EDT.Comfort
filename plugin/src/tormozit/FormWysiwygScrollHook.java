@@ -55,7 +55,6 @@ import org.eclipse.ui.IStartup;
 public final class FormWysiwygScrollHook implements IStartup
 {
     /** Тема временного лога пробы. */
-    private static final String TEMP_TOPIC = "макет-прокрутка"; //$NON-NLS-1$
 
     /** Простое имя композита, в который нативный визуализатор рисует макет. */
     private static final String NATIVE_COMPOSITE = "WysiwygNativeComposite"; //$NON-NLS-1$
@@ -95,14 +94,10 @@ public final class FormWysiwygScrollHook implements IStartup
         ImageData image = formImageData(widget);
         if (image == null)
         {
-            Global.tempLog(TEMP_TOPIC, "картинка макета недоступна, курсор x=" + e.x + " y=" + e.y); //$NON-NLS-1$ //$NON-NLS-2$
             return;
         }
 
         String path = dump(image, now);
-        Global.tempLog(TEMP_TOPIC, "курсор x=" + e.x + " y=" + e.y //$NON-NLS-1$ //$NON-NLS-2$
-            + " картинка=" + image.width + "x" + image.height //$NON-NLS-1$ //$NON-NLS-2$
-            + " глубина=" + image.depth + " файл=" + path); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     /** Отрисованная визуализатором картинка формы — из представления макета. */
@@ -130,7 +125,6 @@ public final class FormWysiwygScrollHook implements IStartup
         }
         catch (Exception ex)
         {
-            Global.tempLogException(TEMP_TOPIC, "картинка макета не получена", ex); //$NON-NLS-1$
             return null;
         }
     }
@@ -151,7 +145,6 @@ public final class FormWysiwygScrollHook implements IStartup
         }
         catch (Exception ex)
         {
-            Global.tempLogException(TEMP_TOPIC, "картинка не сохранена", ex); //$NON-NLS-1$
             return "не сохранена"; //$NON-NLS-1$
         }
     }

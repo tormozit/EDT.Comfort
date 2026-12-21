@@ -360,8 +360,6 @@ public final class InfobaseSyncQuestionDialogHook implements IStartup
                         }
                     }
                 }
-            Global.tempLog("debug-session-rac", "before update application=" + application.getName() //$NON-NLS-1$ //$NON-NLS-2$
-                + " debugSessions=" + sessions.size()); //$NON-NLS-1$
             if (sessions.isEmpty())
                 return;
             if (monitor.isCanceled())
@@ -401,7 +399,6 @@ public final class InfobaseSyncQuestionDialogHook implements IStartup
         catch (Exception e)
         {
             String message = client != null ? client.redact(e.getLocalizedMessage()) : e.getLocalizedMessage();
-            Global.tempLog("debug-session-rac", "before update failed: " + message); //$NON-NLS-1$ //$NON-NLS-2$
             throw new ApplicationException("Обновление базы отменено: не удалось завершить отлаживаемые сеансы. " + message);
         }
     }
@@ -669,7 +666,6 @@ public final class InfobaseSyncQuestionDialogHook implements IStartup
                     catch (Exception e)
                     {
                         failure = client.redact(e.getLocalizedMessage());
-                        Global.tempLog("debug-session-rac", "terminate and update failed: " + failure); //$NON-NLS-1$ //$NON-NLS-2$
                     }
                     finally
                     {
@@ -685,7 +681,6 @@ public final class InfobaseSyncQuestionDialogHook implements IStartup
                                 dynamic.setEnabled(true);
                                 if (resume)
                                 {
-                                    Global.tempLog("debug-session-rac", "all non-designer sessions absent; retry update"); //$NON-NLS-1$ //$NON-NLS-2$
                                     Event selection = new Event();
                                     selection.widget = retry;
                                     selection.type = SWT.Selection;
@@ -708,7 +703,6 @@ public final class InfobaseSyncQuestionDialogHook implements IStartup
             }
             catch (Exception e)
             {
-                Global.tempLog("debug-session-rac", "prepare terminate and update failed: " + e); //$NON-NLS-1$ //$NON-NLS-2$
                 if (shell.getData(CALLER_KEY) instanceof Thread caller)
                 {
                     BackgroundUpdate background = BACKGROUND_UPDATES.remove(caller);

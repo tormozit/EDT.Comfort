@@ -278,8 +278,6 @@ public final class BslSyntaxAssist
         IInformationControlCreator creator = service instanceof BslEObjectHoverProvider hover
             ? presenter ? hover.getInformationPresenterControlCreator() : hover.getHoverControlCreator()
             : null;
-        Global.tempLog("virtual-type-hover-control", "presenter=" + presenter //$NON-NLS-1$ //$NON-NLS-2$
-            + " creator=" + (creator == null ? null : creator.getClass().getName())); //$NON-NLS-1$
         return creator;
     }
 
@@ -298,8 +296,6 @@ public final class BslSyntaxAssist
         String href = virtualTypeHref(name, version);
         Object group = href == null ? null : Global.invoke(provider, "getHoverDocumentationPages", href, language()); //$NON-NLS-1$
         List<?> pages = pagesOf(group);
-        Global.tempLog("virtual-type-documentation", "doc hover name=" + name + " version=" + version //$NON-NLS-1$ //$NON-NLS-2$
-            + " pages=" + pages.size()); //$NON-NLS-1$
         if (pages.isEmpty() || pages.get(0).getClass().getName().endsWith(".ErrorBslDocumentationPage")) //$NON-NLS-1$
             return null;
         try
@@ -311,7 +307,6 @@ public final class BslSyntaxAssist
         }
         catch (ReflectiveOperationException | LinkageError failure)
         {
-            Global.tempLogException("virtual-type-documentation", "doc hover name=" + name, failure); //$NON-NLS-1$
             return null;
         }
     }

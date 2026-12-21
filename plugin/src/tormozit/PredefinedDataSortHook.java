@@ -281,21 +281,16 @@ public final class PredefinedDataSortHook implements IStartup
     }
 
     // #region agent log — временная диагностика issue 687: «Свойства» не видят смену строки из поля фильтра
-    private static final String DIAG_TOPIC = "predefined-filter-selection"; //$NON-NLS-1$
 
     private static void installSelectionDiag(IFormPage page, TreeViewer viewer, Tree tree)
     {
-        tree.addListener(SWT.Selection, event -> Global.tempLog(DIAG_TOPIC, "SWT.Selection item=" //$NON-NLS-1$
-            + (event.item instanceof org.eclipse.swt.widgets.TreeItem item ? item.getText() : String.valueOf(event.item))
-            + " focus=" + diagFocus(tree))); //$NON-NLS-1$
+        tree.addListener(SWT.Selection, event -> {}); //$NON-NLS-1$
         viewer.addSelectionChangedListener(event ->
         {
             StringBuilder listeners = new StringBuilder();
             if (Global.getField(viewer, "selectionChangedListeners") instanceof org.eclipse.core.runtime.ListenerList<?> list) //$NON-NLS-1$
                 for (Object listener : list.getListeners())
                     listeners.append(listener.getClass().getName()).append(';');
-            Global.tempLog(DIAG_TOPIC, "selectionChanged sel=" + diagSelection(event.getSelection()) //$NON-NLS-1$
-                + " focus=" + diagFocus(tree) + " listeners=" + listeners); //$NON-NLS-1$
             tree.getDisplay().timerExec(400, () ->
             {
                 if (tree.isDisposed())
@@ -308,16 +303,9 @@ public final class PredefinedDataSortHook implements IStartup
                     if (site.getSelectionProvider() != null)
                         editorSelection = site.getSelectionProvider().getSelection();
                     windowSelection = site.getWorkbenchWindow().getSelectionService().getSelection();
-                    Global.tempLog(DIAG_TOPIC, "+400ms editorSel=" + diagSelection(editorSelection) //$NON-NLS-1$
-                        + " windowSel=" + diagSelection(windowSelection) //$NON-NLS-1$
-                        + " provider=" + (site.getSelectionProvider() != null //$NON-NLS-1$
-                            ? site.getSelectionProvider().getClass().getName() : "null") //$NON-NLS-1$
-                        + " activePart=" + site.getPage().getActivePart() //$NON-NLS-1$
-                        + " focus=" + diagFocus(tree)); //$NON-NLS-1$
                 }
                 catch (RuntimeException e)
                 {
-                    Global.tempLogException(DIAG_TOPIC, "+400ms", e); //$NON-NLS-1$
                 }
             });
         });

@@ -365,8 +365,6 @@ public final class NavigatorRecomputeChecksMenuHook implements IStartup
                     boolean wholeProject = false;
                     for (Object node : objects.toList())
                         wholeProject |= collectSearchRoots(viewer, node, roots, visited);
-                    Global.tempLog("broken-links-project", "navigator selection=" + objects.toList()
-                        + " wholeProject=" + wholeProject + " roots=" + roots);
                     if (!brokenOnly)
                         MdReferenceSupport.findReferencesInObjects(project, wholeProject ? null : roots,
                             searchScopeLabel(viewer, objects.toList()));
@@ -625,7 +623,6 @@ public final class NavigatorRecomputeChecksMenuHook implements IStartup
     private static final class RebuildDerivedData
     {
         private static final String TITLE = "Очистить кэши"; //$NON-NLS-1$
-        private static final String LOG = "navigator-rebuild-derived-data"; //$NON-NLS-1$
 
         private static MenuItem createMenuItem(Menu menu, CommonViewer viewer)
         {
@@ -641,7 +638,6 @@ public final class NavigatorRecomputeChecksMenuHook implements IStartup
                 }
                 catch (RuntimeException e)
                 {
-                    Global.tempLogException(LOG, "resolve selection", e); //$NON-NLS-1$
                     ComfortCheckRecompute.toast(TITLE, "Не удалось определить объекты для пересчёта."); //$NON-NLS-1$
                 }
             });
@@ -677,7 +673,6 @@ public final class NavigatorRecomputeChecksMenuHook implements IStartup
                     }
                     catch (ReflectiveOperationException | RuntimeException | LinkageError e)
                     {
-                        Global.tempLogException(LOG, "project=" + project.getName(), e); //$NON-NLS-1$
                         ComfortCheckRecompute.toast(TITLE,
                             "Не удалось запустить пересчёт в проекте «" + project.getName() + "»."); //$NON-NLS-1$ //$NON-NLS-2$
                     }
@@ -696,8 +691,6 @@ public final class NavigatorRecomputeChecksMenuHook implements IStartup
                 && viewer.getContentProvider() instanceof ITreeContentProvider tree)
             {
                 Object[] children = tree.getChildren(element);
-                Global.tempLog(LOG, "group=" + element.getClass().getName() //$NON-NLS-1$
-                    + " children=" + (children == null ? 0 : children.length)); //$NON-NLS-1$
                 if (children != null)
                     for (Object child : children)
                         collectRoots(child, viewer, visited, roots, projects);
@@ -709,8 +702,6 @@ public final class NavigatorRecomputeChecksMenuHook implements IStartup
             IProject project = element instanceof IProject selected ? selected
                 : resource != null ? resource.getProject() : null;
             long id = model instanceof IBmObject bm && !model.eIsProxy() ? bm.bmGetId() : IBmObject.BM_NULL_ID;
-            Global.tempLog(LOG, "selection project=" + project + " resource=" + resource //$NON-NLS-1$ //$NON-NLS-2$
-                + " type=" + (model == null ? null : model.eClass().getName()) + " id=" + id); //$NON-NLS-1$ //$NON-NLS-2$
             if (project != null && (element instanceof IProject || model instanceof Configuration))
                 projects.add(project);
             else if (project != null && id != IBmObject.BM_NULL_ID)
@@ -721,8 +712,6 @@ public final class NavigatorRecomputeChecksMenuHook implements IStartup
             throws ReflectiveOperationException
         {
             var manager = provider == null ? null : provider.get(project);
-            Global.tempLog(LOG, "rebuild project=" + project.getName() + " roots=" + roots //$NON-NLS-1$ //$NON-NLS-2$
-                + " manager=" + (manager == null ? null : manager.getClass().getName())); //$NON-NLS-1$
             if (manager == null)
                 throw new IllegalStateException("Derived data manager unavailable"); //$NON-NLS-1$
             if (roots == null)
@@ -749,7 +738,6 @@ public final class NavigatorRecomputeChecksMenuHook implements IStartup
                         for (long root : roots)
                         {
                             IBmObject object = transaction.getObjectById(root);
-                            Global.tempLog(LOG, "root id=" + root + " resolved=" + (object != null)); //$NON-NLS-1$ //$NON-NLS-2$
                             if (object != null)
                             {
                                 collectModelKeys(object, keys);
@@ -768,10 +756,7 @@ public final class NavigatorRecomputeChecksMenuHook implements IStartup
                 });
                 collected[0] = !session.isEmpty();
                 Object contexts = Global.getField(session, "attachedContexts"); //$NON-NLS-1$
-                Global.tempLog(LOG, "project=" + project.getName() + " collected=" + collected[0] //$NON-NLS-1$ //$NON-NLS-2$
-                    + " segments=" + (contexts instanceof Map<?, ?> map ? map.keySet() : "unavailable")); //$NON-NLS-1$ //$NON-NLS-2$
             }, 0L, "«" + TITLE + "»"); //$NON-NLS-1$ //$NON-NLS-2$
-            Global.tempLog(LOG, "project=" + project.getName() + " accepted=" + accepted); //$NON-NLS-1$ //$NON-NLS-2$
             if (!accepted)
                 throw new IllegalStateException("Derived data manager rejected the update"); //$NON-NLS-1$
             String message = collected[0]
@@ -811,7 +796,6 @@ public final class NavigatorRecomputeChecksMenuHook implements IStartup
             else if (object instanceof MdObject && object instanceof IBmObject bm && bm.bmIsTop()
                 && resource instanceof IFile file && "mdo".equalsIgnoreCase(file.getFileExtension())) //$NON-NLS-1$
                 folder = file.getParent();
-            Global.tempLog(LOG, "module scope resource=" + resource + " folder=" + folder); //$NON-NLS-1$ //$NON-NLS-2$
             if (resource instanceof IFile file && "bsl".equalsIgnoreCase(file.getFileExtension())) //$NON-NLS-1$
                 modules.add(file);
             if (folder == null)
@@ -834,7 +818,6 @@ public final class NavigatorRecomputeChecksMenuHook implements IStartup
         private static void collectContext(Method collect, Object manager, Object key,
             IContextCollectingSession session, IBmTransaction transaction)
         {
-            Global.tempLog(LOG, "collect key=" + key); //$NON-NLS-1$
             try
             {
                 collect.invoke(manager, key, session, transaction);

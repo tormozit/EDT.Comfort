@@ -288,25 +288,16 @@ public final class ProblemViewOpenTargetHook implements IStartup
         Function<EObject, Boolean> configuration = object -> object != null
             && MdClassPackage.Literals.CONFIGURATION.isSuperTypeOf(object.eClass());
         boolean isConfiguration = Boolean.TRUE.equals(marker.provideObject(configuration));
-        Global.tempLog("broken-links-open", "resolve marker=" + marker.getClass().getName()
-            + " check=" + marker.getCheckId() + " feature=" + marker.getFeatureId()
-            + " configuration=" + isConfiguration);
         if (!isConfiguration)
             return false;
-        Global.tempLog("broken-links-problem", "open configuration marker=" + marker.getClass().getName()
-            + " check=" + marker.getCheckId() + " feature=" + marker.getFeatureId());
-        Global.tempLog("broken-links-open", "route=configuration-text");
         Display.getDefault().asyncExec(() ->
         {
-            Global.tempLog("broken-links-open", "configuration-text begin");
             try
             {
                 ProblemViewOpenInTextEditorHandler.openMarker(marker);
-                Global.tempLog("broken-links-open", "configuration-text end");
             }
             catch (RuntimeException e)
             {
-                Global.tempLogException("broken-links-open", "configuration-text failed", e);
                 throw e;
             }
         });
@@ -439,8 +430,6 @@ public final class ProblemViewOpenTargetHook implements IStartup
                 Marker marker = resolveMarker(selected.getFirstElement());
                 if (marker == null)
                     return;
-                Global.tempLog("broken-links-problem", "menu marker=" + marker.getClass().getName()
-                    + " check=" + marker.getCheckId() + " feature=" + marker.getFeatureId());
                 Function<EObject, MdReferenceSupport.Location> resolve = object ->
                 {
                     if (object == null || !MdClassPackage.Literals.CONFIGURATION.isSuperTypeOf(object.eClass())

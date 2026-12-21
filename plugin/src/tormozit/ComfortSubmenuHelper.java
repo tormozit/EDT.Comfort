@@ -599,9 +599,6 @@ final class ComfortSubmenuHelper
                 Global.setField(item, "index", actualIndex); //$NON-NLS-1$
             updated = Integer.valueOf(actualIndex).equals(Global.getField(item, "index")); //$NON-NLS-1$
         }
-        Global.tempLog("menu-tooltip-position", "arm text=" + item.getText() //$NON-NLS-1$ //$NON-NLS-2$
-            + " storedIndex=" + previousIndex + " actualIndex=" + actualIndex //$NON-NLS-1$ //$NON-NLS-2$
-            + " updated=" + updated); //$NON-NLS-1$
     }
 
     /** Лежит ли пункт (на любой глубине вложенности) в подменю «Комфорт». */

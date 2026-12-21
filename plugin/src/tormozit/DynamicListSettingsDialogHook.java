@@ -196,7 +196,6 @@ public final class DynamicListSettingsDialogHook implements IStartup
         }
     }
 
-    private static final String TEMP_TOPIC = "dl-field-reveal"; //$NON-NLS-1$
 
     private static final int REVEAL_ATTEMPTS = 20;
 
@@ -243,8 +242,6 @@ public final class DynamicListSettingsDialogHook implements IStartup
         String[] names = request.names;
         boolean title = request.title;
         Shell existing = attr == null ? null : OPEN_BY_LIST.get(EcoreUtil.getURI(attr).toString());
-        Global.tempLog(TEMP_TOPIC, "[v10] openFieldSettings names=" + java.util.Arrays.toString(names) //$NON-NLS-1$
-            + " title=" + title + " existing=" + (existing != null && !existing.isDisposed())); //$NON-NLS-1$ //$NON-NLS-2$
         if (existing != null && !existing.isDisposed())
         {
             request.restore();
@@ -264,17 +261,14 @@ public final class DynamicListSettingsDialogHook implements IStartup
         display.timerExec(attempt == 0 ? 50 : 100, () -> {
             if (pendingReveal == null)
             {
-                Global.tempLog(TEMP_TOPIC, "openLink attempt=" + attempt + ": pendingReveal уже снят"); //$NON-NLS-1$ //$NON-NLS-2$
                 return;
             }
             if (activateSettingsLink(workbenchPage, attr))
                 return;
-            Global.tempLog(TEMP_TOPIC, "openLink attempt=" + attempt + ": ссылки нет"); //$NON-NLS-1$ //$NON-NLS-2$
             if (attempt < REVEAL_ATTEMPTS)
                 scheduleOpenLink(workbenchPage, attr, attempt + 1);
             else
             {
-                Global.tempLog(TEMP_TOPIC, "settings link not found"); //$NON-NLS-1$
                 FieldReveal request = pendingReveal;
                 pendingReveal = null;
                 request.restore();
@@ -290,7 +284,6 @@ public final class DynamicListSettingsDialogHook implements IStartup
             sheetPage == null ? null : PropertySheetUiContext.findPaletteContent(sheetPage);
         if (palette == null || palette.isDisposed())
         {
-            Global.tempLog(TEMP_TOPIC, "palette=" + (palette == null ? "null" : "disposed")); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             return false;
         }
         // Палитра перестраивается после смены выделения не сразу: пока она показывает прежний
@@ -298,8 +291,6 @@ public final class DynamicListSettingsDialogHook implements IStartup
         EObject shown = PropertySheetControlInterop.selectionEObjectForCopy(sheetPage);
         if (!sameObject(shown, attr))
         {
-            Global.tempLog(TEMP_TOPIC, "палитра показывает " //$NON-NLS-1$
-                + (shown == null ? "null" : shown.eClass().getName() + " " + Global.invoke(shown, "getName"))); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             if (pendingReveal != null)
                 pendingReveal.showList();
             return false;
@@ -310,9 +301,6 @@ public final class DynamicListSettingsDialogHook implements IStartup
         {
             org.eclipse.ui.forms.widgets.Hyperlink link = links.get(i);
             org.eclipse.swt.graphics.Rectangle bounds = link.getDisplay().map(link.getParent(), null, link.getBounds());
-            Global.tempLog(TEMP_TOPIC, "candidate #" + i + " marked=" + (link.getData(LINK_IS_DYNLIST_KEY) != null) //$NON-NLS-1$ //$NON-NLS-2$
-                + " y=" + bounds.y + " section=[" + sectionTitle(link) + "] rowLabel=[" + rowLabel(link) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + "] siblings=" + siblingTexts(link)); //$NON-NLS-1$
         }
         if (links.isEmpty())
             return false;
@@ -341,7 +329,6 @@ public final class DynamicListSettingsDialogHook implements IStartup
         }
         if (target == null)
         {
-            Global.tempLog(TEMP_TOPIC, "ссылки секции «Объект» ещё нет, ждём"); //$NON-NLS-1$
             return false;
         }
         Event wrapEvent = new Event();
@@ -349,9 +336,6 @@ public final class DynamicListSettingsDialogHook implements IStartup
         wrapSettingsHyperlink(wrapEvent);
         org.eclipse.ui.forms.events.HyperlinkEvent hyperlinkEvent =
             new org.eclipse.ui.forms.events.HyperlinkEvent(target, target.getHref(), target.getText(), 0);
-        Global.tempLog(TEMP_TOPIC, "activating link #" + links.indexOf(target) + " of " + links.size() //$NON-NLS-1$ //$NON-NLS-2$
-            + " rowLabel=[" + rowLabel(target) + "] wrapped=" + (target.getData(LINK_WRAPPED_KEY) != null) //$NON-NLS-1$ //$NON-NLS-2$
-            + " listeners=" + hyperlinkListeners(target).size()); //$NON-NLS-1$
         for (org.eclipse.ui.forms.events.IHyperlinkListener listener : hyperlinkListeners(target))
             listener.linkActivated(hyperlinkEvent);
         return true;
@@ -463,8 +447,6 @@ public final class DynamicListSettingsDialogHook implements IStartup
     {
         FieldReveal request = pendingReveal;
         pendingReveal = null;
-        Global.tempLog(TEMP_TOPIC, "consumePendingReveal request=" //$NON-NLS-1$
-            + (request == null ? "null" : java.util.Arrays.toString(request.names))); //$NON-NLS-1$
         if (request != null)
         {
             request.restore();
@@ -480,10 +462,8 @@ public final class DynamicListSettingsDialogHook implements IStartup
         display.timerExec(150, () -> {
             if (shell.isDisposed())
             {
-                Global.tempLog(TEMP_TOPIC, "reveal attempt=" + attempt + ": окно закрыто"); //$NON-NLS-1$ //$NON-NLS-2$
                 return;
             }
-            Global.tempLog(TEMP_TOPIC, "reveal attempt=" + attempt); //$NON-NLS-1$
             boolean done;
             try
             {
@@ -491,13 +471,12 @@ public final class DynamicListSettingsDialogHook implements IStartup
             }
             catch (RuntimeException | LinkageError e)
             {
-                Global.tempLogException(TEMP_TOPIC, "revealField failed", e); //$NON-NLS-1$
                 done = true;
             }
             if (!done && attempt < REVEAL_ATTEMPTS)
                 scheduleReveal(shell, request, attempt + 1);
             else if (!done)
-                Global.tempLog(TEMP_TOPIC, "reveal gave up"); //$NON-NLS-1$
+                {} //$NON-NLS-1$
         });
     }
 
@@ -510,7 +489,6 @@ public final class DynamicListSettingsDialogHook implements IStartup
         if (dialog == null
             || !(Global.getField(dialog, "context") instanceof DataCompositionSchemaControlContext context)) //$NON-NLS-1$
         {
-            Global.tempLog(TEMP_TOPIC, "  нет диалога/context, dialog=" + dialog); //$NON-NLS-1$
             return false;
         }
         com._1c.g5.v8.dt.dcs.ui.datasets.DataSets dataSets = null;
@@ -523,8 +501,6 @@ public final class DynamicListSettingsDialogHook implements IStartup
         }
         if (dataSets == null || context.getDataCompositionSchema() == null)
         {
-            Global.tempLog(TEMP_TOPIC, "  dataSets=" + (dataSets != null) + " schema=" //$NON-NLS-1$ //$NON-NLS-2$
-                + (context.getDataCompositionSchema() != null) + " pages=" + pageNames); //$NON-NLS-1$
             return false;
         }
         com._1c.g5.v8.dt.dcs.model.schema.DataCompositionSchemaDataSetField field =
@@ -539,8 +515,6 @@ public final class DynamicListSettingsDialogHook implements IStartup
                     if (contents.next() instanceof com._1c.g5.v8.dt.dcs.model.schema.DataCompositionSchemaDataSetField f)
                         paths.append(f.getDataPath()).append(',');
             }
-            Global.tempLog(TEMP_TOPIC, "  field not found " + java.util.Arrays.toString(request.names) //$NON-NLS-1$
-                + " dataSets=" + context.getDataCompositionSchema().getDataSets().size() + " paths=" + paths); //$NON-NLS-1$ //$NON-NLS-2$
             return true;
         }
         EObject owner = field.eContainer();
@@ -551,9 +525,6 @@ public final class DynamicListSettingsDialogHook implements IStartup
         if (owner != null && dataSets.getDataSetsViewer() != null && dataSets.getCurrentDataSet() != null
             && dataSets.getCurrentDataSet() != owner)
         {
-            Global.tempLog(TEMP_TOPIC, "  выбираю набор данных " //$NON-NLS-1$
-                + ((com._1c.g5.v8.dt.dcs.model.schema.DataSet) owner).getName() + ", текущий=" //$NON-NLS-1$
-                + (dataSets.getCurrentDataSet() == null ? "null" : dataSets.getCurrentDataSet().getName())); //$NON-NLS-1$
             dataSets.getDataSetsViewer().setSelection(new org.eclipse.jface.viewers.StructuredSelection(owner), true);
             return false;
         }
@@ -563,7 +534,6 @@ public final class DynamicListSettingsDialogHook implements IStartup
         Object treeViewer = fieldsViewer == null ? null : Global.invoke(fieldsViewer, "getViewer"); //$NON-NLS-1$
         if (treeViewer == null)
         {
-            Global.tempLog(TEMP_TOPIC, "  fieldsViewer=" + fieldsViewer + " treeViewer=null"); //$NON-NLS-1$ //$NON-NLS-2$
             return false;
         }
         Global.invoke(treeViewer, "setSelection", //$NON-NLS-1$
@@ -583,8 +553,6 @@ public final class DynamicListSettingsDialogHook implements IStartup
             Object gridRows = grid == null ? null : Global.invoke(grid, "getSelectionIndices"); //$NON-NLS-1$
             if (!(index instanceof Integer col) || !(gridRows instanceof int[] selected) || selected.length == 0)
             {
-                Global.tempLog(TEMP_TOPIC, "  column=" + column + " index=" + index + " grid=" + grid //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    + " rows=" + (gridRows instanceof int[] r ? java.util.Arrays.toString(r) : String.valueOf(gridRows))); //$NON-NLS-1$
                 return false;
             }
             int baseRow = java.util.Arrays.stream(selected).min().getAsInt();
@@ -594,18 +562,13 @@ public final class DynamicListSettingsDialogHook implements IStartup
             Object gridRow = dataItem == null ? null : Global.invoke(grid, "indexOf", dataItem); //$NON-NLS-1$
             if (!(gridColumn instanceof Integer cellX) || !(gridRow instanceof Integer cellY) || cellY.intValue() < 0)
             {
-                Global.tempLog(TEMP_TOPIC, "  нет ячейки сетки: col=" + col + " base=" + baseRow //$NON-NLS-1$ //$NON-NLS-2$
-                    + " dataItem=" + dataItem + " gridColumn=" + gridColumn + " gridRow=" + gridRow); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 return false;
             }
             Global.invoke(table, "setCellSelection", new org.eclipse.swt.graphics.Point(cellX.intValue(), cellY.intValue())); //$NON-NLS-1$
-            Global.tempLog(TEMP_TOPIC, "cell activated col=" + col + " gridRows=" + java.util.Arrays.toString(selected) //$NON-NLS-1$ //$NON-NLS-2$
-                + " cell=" + cellX + "," + cellY); //$NON-NLS-1$ //$NON-NLS-2$
             return true;
         }
         catch (ClassNotFoundException | RuntimeException e)
         {
-            Global.tempLogException(TEMP_TOPIC, "revealField", e); //$NON-NLS-1$
             return true;
         }
     }
@@ -880,8 +843,6 @@ public final class DynamicListSettingsDialogHook implements IStartup
     private static void onShellDetected(Shell shell, int eventType)
     {
         shell.setData(SHELL_HOOKED_KEY, Boolean.TRUE);
-        Global.tempLog(TEMP_TOPIC, "onShellDetected type=" + eventType + " pending=" + (pendingReveal != null) //$NON-NLS-1$ //$NON-NLS-2$
-            + " pendingLink=" + (pendingLink != null)); //$NON-NLS-1$
 
         // Клик, который к этому привёл, был именно по ссылке настроек динамического списка —
         // помечаем её, чтобы впредь перехватывать только эту ссылку (а не чужие «Открыть»).
@@ -935,10 +896,8 @@ public final class DynamicListSettingsDialogHook implements IStartup
         if (attrName != null)
             shell.setData(ATTR_NAME_KEY, attrName);
 
-        Global.tempLog(TEMP_TOPIC, "onDelayedSetup attr=" + attrName + " pending=" + (pendingReveal != null)); //$NON-NLS-1$ //$NON-NLS-2$
         if (listKey != null && closeDuplicateFor(listKey, shell))
         {
-            Global.tempLog(TEMP_TOPIC, "onDelayedSetup: дубль окна, закрыт"); //$NON-NLS-1$
             Shell kept = OPEN_BY_LIST.get(listKey);
             if (kept != null && !kept.isDisposed())
                 consumePendingReveal(kept);

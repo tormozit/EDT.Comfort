@@ -67,7 +67,6 @@ import com._1c.g5.v8.dt.form.ui.properties.models.EventHandlerModel;
  */
 public final class PropertySheetHandlerRenameHook implements IStartup
 {
-    private static final String LOG_TOPIC = "handler-rename-528"; //$NON-NLS-1$
 
     private static final Set<IModel> ATTACHED = Collections.newSetFromMap(new WeakHashMap<>());
 
@@ -103,7 +102,6 @@ public final class PropertySheetHandlerRenameHook implements IStartup
         if (!ATTACHED.add(model))
             return;
         String initial = currentName(model);
-        Global.tempLog(LOG_TOPIC, "attach " + model.getClass().getSimpleName() + " value=" + initial); //$NON-NLS-1$ //$NON-NLS-2$
         model.addModelListener(new CommitListener(initial));
     }
 
@@ -131,7 +129,6 @@ public final class PropertySheetHandlerRenameHook implements IStartup
             String oldName = lastName;
             String newName = currentName(model);
             lastName = newName;
-            Global.tempLog(LOG_TOPIC, "committed old=" + oldName + " new=" + newName); //$NON-NLS-1$ //$NON-NLS-2$
             if (isBlank(oldName) || isBlank(newName) || oldName.equalsIgnoreCase(newName))
                 return;
             Display display = Display.getCurrent();
@@ -185,20 +182,16 @@ public final class PropertySheetHandlerRenameHook implements IStartup
                 return;
             if (form == null)
             {
-                Global.tempLog(LOG_TOPIC, "skip: no form"); //$NON-NLS-1$
                 return;
             }
             Module module = resolveModule(form);
             if (module == null)
             {
-                Global.tempLog(LOG_TOPIC, "skip: module not resolved"); //$NON-NLS-1$
                 return;
             }
             Method oldMethod = findMethod(module, oldName);
             Method newMethod = findMethod(module, newName);
             int otherBindings = countOtherBindings(form, selection, eventName, oldName);
-            Global.tempLog(LOG_TOPIC, "check oldMethod=" + (oldMethod != null) + " newMethod=" + (newMethod != null) //$NON-NLS-1$ //$NON-NLS-2$
-                + " otherBindings=" + otherBindings + " moduleUri=" + uriOf(module)); //$NON-NLS-1$ //$NON-NLS-2$
             if (oldMethod == null || newMethod != null || otherBindings > 0)
                 return;
             Shell shell = activeShell();
@@ -210,7 +203,6 @@ public final class PropertySheetHandlerRenameHook implements IStartup
         }
         catch (RuntimeException e)
         {
-            Global.tempLog(LOG_TOPIC, "offerRename failed: " + e); //$NON-NLS-1$
         }
     }
 
@@ -276,7 +268,6 @@ public final class PropertySheetHandlerRenameHook implements IStartup
             URI targetUri = EcoreUtil.getURI(method);
             Resource resource = method.eResource();
             URI contextUri = resource != null ? resource.getURI() : null;
-            Global.tempLog(LOG_TOPIC, "rename target=" + targetUri + " context=" + contextUri); //$NON-NLS-1$ //$NON-NLS-2$
             if (contextUri == null || !contextUri.isPlatform())
                 problem = "Модуль формы не найден в рабочей области."; //$NON-NLS-1$
             IResourceServiceProvider rsp = problem == null
@@ -301,12 +292,10 @@ public final class PropertySheetHandlerRenameHook implements IStartup
         }
         catch (Exception e)
         {
-            Global.tempLog(LOG_TOPIC, "rename failed: " + e); //$NON-NLS-1$
             problem = e.getMessage() != null ? e.getMessage() : e.toString();
         }
         if (problem != null)
         {
-            Global.tempLog(LOG_TOPIC, "rename problem: " + problem); //$NON-NLS-1$
             MessageDialog.openError(shell, Global.withPluginWindowTitle("Имя обработчика"), //$NON-NLS-1$
                 "Процедура не переименована.\n" + problem); //$NON-NLS-1$
         }
@@ -330,7 +319,6 @@ public final class PropertySheetHandlerRenameHook implements IStartup
             }
         });
         RefactoringStatus status = operation.getConditionStatus();
-        Global.tempLog(LOG_TOPIC, "conditions=" + status + " validation=" + operation.getValidationStatus()); //$NON-NLS-1$ //$NON-NLS-2$
         if (status != null && status.hasFatalError())
             return status.getMessageMatchingSeverity(RefactoringStatus.FATAL);
         RefactoringStatus validation = operation.getValidationStatus();

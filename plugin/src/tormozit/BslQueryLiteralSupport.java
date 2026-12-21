@@ -3942,13 +3942,9 @@ final class BslQueryLiteralSupport
                 }
                 catch (ArrayIndexOutOfBoundsException error)
                 {
-                    Global.tempLogException("query-literal-failure", Thread.currentThread().getName() //$NON-NLS-1$
-                        + " stamp=" + stamp + " bounds=" + Arrays.deepToString(bounds), error); //$NON-NLS-1$ //$NON-NLS-2$
                     throw error;
                 }
                 LiteralFlags result = calculated;
-                Global.tempLog("query-literal-validation", "stamp=" + stamp + " literals=" + bounds.length //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    + " ready=" + (result != null) + " canceled=" + monitor.isCanceled()); //$NON-NLS-1$ //$NON-NLS-2$
                 if (!PlatformUI.isWorkbenchRunning())
                     return;
                 PlatformUI.getWorkbench().getDisplay().asyncExec(() ->
@@ -4628,14 +4624,12 @@ final class BslQueryLiteralSupport
         // Удерживаем ресурс и правило синхронизации: обход временных таблиц читает всё дерево.
         CancelIndicator cancellation = monitor::isCanceled;
         String trace = Thread.currentThread().getName();
-        Global.tempLog("query-literal-failure", trace + " read.begin"); //$NON-NLS-1$ //$NON-NLS-2$
         LiteralFlags flags = ContentAssistSessionReloader.readOnlyPeekAstLowPriority(xtext, monitor, resource -> BslNodeLookup.read(state ->
         {
             if (resource == null || !ContentAssistSessionReloader.isModelCurrent(document))
                 return null;
             Set<Integer> result = new HashSet<>();
             Set<Integer> suppressed = new HashSet<>();
-            Global.tempLog("query-literal-failure", trace + " suppression.begin resource=" + resource.getURI()); //$NON-NLS-1$ //$NON-NLS-2$
             List<BslSuppressionProvider.BslSuppressionRange> suppressionRanges = hubSuppressionRanges(resource);
             EObjectAtOffsetHelper helper = new EObjectAtOffsetHelper();
             for (int[] literal : bounds)
@@ -4645,7 +4639,6 @@ final class BslQueryLiteralSupport
                 int openQuote = literal[0];
                 int closeQuote = literal[1];
                 String literalTrace = trace + " offset=" + openQuote; //$NON-NLS-1$
-                Global.tempLog("query-literal-failure", literalTrace + " lookup.begin"); //$NON-NLS-1$ //$NON-NLS-2$
                 EObject object = BslNodeLookup.containedAt(helper, resource, openQuote + 1);
                 StringLiteral model = EcoreUtil2.getContainerOfType(object, StringLiteral.class);
                 var nodes = model == null ? List.<org.eclipse.xtext.nodemodel.INode>of()
@@ -4662,19 +4655,16 @@ final class BslQueryLiteralSupport
                 else
                 {
                     // Проверяются все видимые запросы, а не только метод под кареткой.
-                    Global.tempLog("query-literal-failure", literalTrace + " tempTables.begin"); //$NON-NLS-1$ //$NON-NLS-2$
                     BslTempTableSessions.Session computed = BslTempTableSessions.compute(model, cancellation);
                     BslTempTableSessions.Session session = computed != null ? computed : BslTempTableSessions.EMPTY;
                     if (project == null)
                         continue;
-                    Global.tempLog("query-literal-failure", literalTrace + " text.begin"); //$NON-NLS-1$ //$NON-NLS-2$
                     String text = new DefaultStringLiteralTextProvider(model).getText();
                     QueryValidation cached = ISSUES_CACHE.get(validationKey(project, session, text));
                     if (cached != null)
                         validations.put(openQuote, cached);
                     else
                     {
-                        Global.tempLog("query-literal-failure", literalTrace + " schema.begin"); //$NON-NLS-1$ //$NON-NLS-2$
                         com._1c.g5.v8.dt.ql.model.QuerySchema schema =
                             BslQueryResultTypes.literalSchema(model, cancellation);
                         if (schema != null)
@@ -4683,18 +4673,15 @@ final class BslQueryLiteralSupport
                 }
             }
             // Публикует готовые сеансы из кэша без дополнительного расчёта методов.
-            Global.tempLog("query-literal-failure", trace + " refresh.begin"); //$NON-NLS-1$ //$NON-NLS-2$
             BslTempTableSessions.refreshDocument(document, resource, new int[0], cancellation);
             return new LiteralFlags(result, suppressed, Map.of(), false);
         }, resource));
-        Global.tempLog("query-literal-failure", trace + " read.end ready=" + (flags != null)); //$NON-NLS-1$ //$NON-NLS-2$
         if (flags == null)
             return null;
         for (PendingValidation item : pending)
         {
             if (monitor.isCanceled())
                 return null;
-            Global.tempLog("query-literal-failure", trace + " validate.begin offset=" + item.openQuote()); //$NON-NLS-1$ //$NON-NLS-2$
             QueryValidation validation = validateSchema(item);
             if (validation == null)
                 continue;

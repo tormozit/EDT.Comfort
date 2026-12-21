@@ -643,13 +643,6 @@ final class DebugCollectionTableModel
         if (loggedRangeIgnore.compareAndSet(false, true))
         {
             String typeName = indexedValue.getValueTypeName();
-            Global.tempLog(DebugCollectionLoadScheduler.COLUMNS_TEMP_LOG,
-                "rowAt rangeIgnored got=" + page.length //$NON-NLS-1$
-                    + " index=" + logicalRow //$NON-NLS-1$
-                    + " type=" + typeName //$NON-NLS-1$
-                    + " first=" + (page[0] != null ? page[0].getName() : "null") //$NON-NLS-1$ //$NON-NLS-2$
-                    + " atIndex=" + (logicalRow < page.length && page[logicalRow] != null //$NON-NLS-1$
-                        ? page[logicalRow].getName() : "null")); //$NON-NLS-1$
         }
         return logicalRow >= 0 && logicalRow < page.length ? page[logicalRow] : null;
     }

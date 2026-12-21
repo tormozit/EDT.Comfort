@@ -29,7 +29,6 @@ import org.eclipse.ui.IStartup;
 public class PredefinedSelectionDialogHook implements IStartup
 {
     private static final String PATCHED_KEY = "tormozit.predefinedSelectionPatched"; //$NON-NLS-1$
-    private static final String TEMP_LOG_TOPIC = "predefined-selection-first-frame"; //$NON-NLS-1$
     private static final String DIALOG_TITLE =
             "Выбор предопределенных данных"; //$NON-NLS-1$
     private static final String DIALOG_CLASS =
@@ -60,10 +59,7 @@ public class PredefinedSelectionDialogHook implements IStartup
             // Decorations.setVisible(): SWT.Show отправляется ДО Win32 ShowWindow.
             // Дерево и кнопки JFace уже созданы. Завершаем доработку синхронно:
             // timerExec/asyncExec здесь дали бы первый кадр со штатным порядком строк.
-            Global.tempLog(TEMP_LOG_TOPIC, "before patch: shellVisible=" + shell.getVisible()); //$NON-NLS-1$
             boolean patched = tryPatch(shell);
-            Global.tempLog(TEMP_LOG_TOPIC, "after patch: patched=" + patched //$NON-NLS-1$
-                + ", shellVisible=" + shell.getVisible()); //$NON-NLS-1$
         };
 
         display.addFilter(SWT.Show, listener);
@@ -114,8 +110,6 @@ public class PredefinedSelectionDialogHook implements IStartup
         });
         if (selection != null)
             viewer.setSelection(new StructuredSelection(selection), true);
-        Global.tempLog(TEMP_LOG_TOPIC, "sorted: shellVisible=" + shell.getVisible() //$NON-NLS-1$
-            + ", roots=" + viewer.getTree().getItemCount()); //$NON-NLS-1$
 
         if (ComfortSettings.isReplaceListFiltersEnabled())
         {

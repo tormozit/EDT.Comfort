@@ -70,7 +70,6 @@ import tormozit.BslDocCommentTypeMerge;
 import tormozit.BslReferenceObjectType;
 import tormozit.ComfortCheckIds;
 import tormozit.FormItemTypes;
-import tormozit.Global;
 import tormozit.PlatformTemplateTypes;
 import tormozit.TypeDescriptionPresentationHook;
 
@@ -194,10 +193,6 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                     catch (NullPointerException failure)
                     {
                         var node = NodeModelUtils.getNode(next);
-                        Global.tempLogException("bsl-value-type-check", "module=" + module.eResource().getURI()
-                            + " line=" + (node == null ? -1 : node.getStartLine())
-                            + " offset=" + (node == null ? -1 : node.getOffset())
-                            + " statement=" + next.eClass().getName() + " environment=" + environment, failure);
                         throw failure;
                     }
                     for (var error : errors)
@@ -663,7 +658,8 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             actual = withKnownExtensions(actual);
             for (TypeItem target : expected)
                 for (TypeItem value : actual)
-                    if (BslReferenceObjectType.intersects(target, value)
+                    if (isAnyRefOf(target, value) || isAnyRefOf(value, target)
+                        || BslReferenceObjectType.intersects(target, value)
                         || PlatformTemplateTypes.isTemplateOf(value, target, context)
                         || PlatformTemplateTypes.isTemplateOf(target, value, context)
                         || FormItemTypes.isExtensionOfBase(value, target)
@@ -713,6 +709,15 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                         return true;
                 }
             return false;
+        }
+
+        /** ЛюбаяСсылка может обозначать значение любого конкретного ссылочного типа. */
+        private static boolean isAnyRefOf(TypeItem anyRef, TypeItem concrete)
+        {
+            if (!"AnyRef".equals(McoreUtil.getTypeName(anyRef))) //$NON-NLS-1$
+                return false;
+            String name = McoreUtil.getTypeName(concrete);
+            return name != null && name.indexOf('.') > 0 && McoreUtil.getTypeCategory(concrete).endsWith("Ref"); //$NON-NLS-1$
         }
 
         /** Базовый тип с единственным видом в refContextDefs сравнивается как этот вид. */

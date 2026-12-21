@@ -223,9 +223,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             {
                 String result = AbstractTypeMembers.validatorOpenType(
                     args[0], args[1], args[2], args[3], args[4], args.length > 5 ? args[5] : null);
-                if (args[1] instanceof FeatureAccess access && traceUnknownMember(access))
-                    logUnknownMemberTrace(access, "type-filter index=" + args[3] + " types=" + args[4] //$NON-NLS-1$ //$NON-NLS-2$
-                        + " tested=" + args[0] + " returned=" + result); //$NON-NLS-1$ //$NON-NLS-2$
                 return result;
             });
         System.getProperties().put("tormozit.bslValidator.dynamicAllowed", //$NON-NLS-1$
@@ -348,9 +345,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
     private static Object dynamicAllowed(Object[] args)
     {
         Object result = dynamicAllowedDecision(args);
-        if (args[0] instanceof FeatureAccess access && traceUnknownMember(access))
-            logUnknownMemberTrace(access, "dynamic-allowed stock=" + args[2] + " result=" + result //$NON-NLS-1$ //$NON-NLS-2$
-                + " environments=" + args[1]); //$NON-NLS-1$
         return result;
     }
 
@@ -886,8 +880,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             var entries = (Collection<?>) args[0];
             var access = (DynamicFeatureAccess) args[1];
             var environments = (Environments) args[2];
-            if (traceUnknownMember(access))
-                logUnknownMemberTrace(access, "stock-lookup entries=" + entries.size() + " environments=" + environments); //$NON-NLS-1$ //$NON-NLS-2$
             if (!(access.eResource() instanceof XtextResource resource) || resource.getResourceServiceProvider() == null)
                 return args;
 
@@ -909,10 +901,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                     && (sourceTypes.stream().allMatch(DynamicFeatureAccessComputerHook::isClosedPropertyOwner)
                         || sourceTypes.stream().anyMatch(BslLiteralValues::isColumnRow)
                             && BslLiteralValues.columnRowMemberMissing(part, sourceTypes, environments));
-                if (sourceTypes.stream().anyMatch(type -> "FormDataCollectionItem".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
-                    Global.tempLog("form-collection-comment", "property lookup context=" + EcoreUtil.getURI(part) //$NON-NLS-1$ //$NON-NLS-2$
-                        + " member=" + part.getName() + " receiver=" + describeMemberTypes(sourceTypes) //$NON-NLS-1$ //$NON-NLS-2$
-                        + " closed=" + closed); //$NON-NLS-1$
                 if (!closed)
                     continue;
                 if (part == access || !hasResolvedMember(members.getLastObject(part, environments, true)))
@@ -957,9 +945,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         {
             List<?> candidates = unknownMemberReceiverTypes(access, args[1]);
             List<TypeItem> types = candidates.stream().filter(TypeItem.class::isInstance).map(TypeItem.class::cast).toList();
-            if (traceUnknownMember(access))
-                logUnknownMemberTrace(access, "unknown-left-part types=" + types.stream().map(McoreUtil::getTypeName).toList() //$NON-NLS-1$
-                    + " source=" + access.getSource().eClass().getName() + " environments=" + args[1]); //$NON-NLS-1$ //$NON-NLS-2$
             if (types.size() != candidates.size() || types.stream().noneMatch(BslLiteralValues::isColumnRow))
                 return null;
             boolean missing = BslLiteralValues.columnRowMemberMissing(access, types,
@@ -982,30 +967,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         if (!(args[2] instanceof FeatureAccess access))
             return fallback;
         String result = unknownMemberDiagnostic(access, (String)args[0], args[3]);
-        if (traceUnknownMember(access))
-            logUnknownMemberTrace(access, "warning-format emitted=" + (result != null)); //$NON-NLS-1$
         return result;
-    }
-
-    /** Ограничивает временную трассировку двумя обращениями контрольного сценария. */
-    private static boolean traceUnknownMember(FeatureAccess access)
-    {
-        String member = access.getName();
-        if (!"ИмяКласса".equals(member) && !"Name".equals(member)) //$NON-NLS-1$ //$NON-NLS-2$
-            return false;
-        var resource = access.eResource();
-        if (resource == null || resource.getURI() == null)
-            return false;
-        String module = resource.getURI().toString();
-        return "ИмяКласса".equals(member) //$NON-NLS-1$
-            ? module.endsWith("/ПолнотекстовыйПоискСервер/Module.bsl") //$NON-NLS-1$
-            : module.endsWith("/ДополнительныеОтчетыИОбработкиВМоделиСервисаМанифест/Module.bsl"); //$NON-NLS-1$
-    }
-
-    private static void logUnknownMemberTrace(FeatureAccess access, String detail)
-    {
-        Global.tempLog("bsl-unknown-member-stock-path", detail + " access=" + EcoreUtil.getURI(access) //$NON-NLS-1$ //$NON-NLS-2$
-            + " member=" + access.getName()); //$NON-NLS-1$
     }
 
     /** Быстрый поиск уже не нашёл член в указанных окружениях. */
@@ -1036,9 +998,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                     if (receiverTypes.size() != types.size()
                         || !BslLiteralValues.columnRowMemberMissing(dynamic, receiverTypes, environments))
                         return null;
-                    if (receiverTypes.stream().anyMatch(type -> "FormDataCollectionItem".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
-                        Global.tempLog("form-collection-comment", "property warning context=" + EcoreUtil.getURI(dynamic) //$NON-NLS-1$ //$NON-NLS-2$
-                            + " member=" + dynamic.getName()); //$NON-NLS-1$
                     return formatUnknownMemberMessage(dynamic, message, receiverTypes);
                 }
                 return refinedUnknownMemberDiagnostic(dynamic, message, environments, receiverTypes);
@@ -1052,7 +1011,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         }
         catch (RuntimeException | LinkageError failure)
         {
-            Global.tempLogException("bsl-missing-member-refinement", "Уточнение неизвестного члена", failure); //$NON-NLS-1$ //$NON-NLS-2$
             return null;
         }
     }
@@ -1067,11 +1025,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             boolean found = BslStructureInsertCommentTypes.interactiveMemberExists(access, refined, environments);
             boolean complete = !found && refinedMemberListComplete(access, refined, environments);
             long elapsedUs = (System.nanoTime() - start) / 1_000;
-            Global.tempLog("bsl-missing-member-refinement", "access=" + EcoreUtil.getURI(access) //$NON-NLS-1$ //$NON-NLS-2$
-                + " member=" + access.getName() + " environments=" + environments //$NON-NLS-1$ //$NON-NLS-2$
-                + " fast=" + fastTypes.stream().map(McoreUtil::getTypeName).toList() //$NON-NLS-1$
-                + " refined=" + refined.stream().map(McoreUtil::getTypeName).toList() //$NON-NLS-1$
-                + " found=" + found + " complete=" + complete + " elapsedUs=" + elapsedUs); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             return complete ? formatUnknownMemberMessage(access, message, refined) : null;
         }
     }
@@ -1339,10 +1292,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         {
             boolean open = isOpenPropertyType(name, context);
             incomplete = open || BslLiteralValues.hasUnresolvedPropertyTemplates(type);
-            if (context instanceof FeatureAccess access && traceUnknownMember(access))
-                logUnknownMemberTrace(access, "property-owner type=" + name + " proxy=" + type.eIsProxy() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " contextPresent=" + (type.getContextDef() != null) + " open=" + open //$NON-NLS-1$ //$NON-NLS-2$
-                    + " incomplete=" + incomplete); //$NON-NLS-1$
         }
         return incomplete;
     }
@@ -1811,10 +1760,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             if (columnCarrier(name) && typeNames instanceof Collection<?> names && names.contains(name) && !method)
             {
                 boolean closed = columnParentClosed(parts, index, row, receiverTypes);
-                if ("FormDataCollectionItem".equals(name) && access instanceof FeatureAccess feature) //$NON-NLS-1$
-                    Global.tempLog("form-collection-comment", "property validation context=" + EcoreUtil.getURI(feature) //$NON-NLS-1$ //$NON-NLS-2$
-                        + " member=" + feature.getName() + " receiver=" + names //$NON-NLS-1$ //$NON-NLS-2$
-                        + " closed=" + closed); //$NON-NLS-1$
                 if (closed)
                     return name + ".comfort-columns-closed"; //$NON-NLS-1$
             }
@@ -1837,8 +1782,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             if ("Structure".equals(name) && typeNames instanceof java.util.Collection<?> declared //$NON-NLS-1$
                 && flaggedIsDeclaredDerivedProperty(parts, index))
             {
-                if (access instanceof FeatureAccess feature && traceUnknownMember(feature))
-                    logUnknownMemberTrace(feature, "type-filter skipped: declared derived property"); //$NON-NLS-1$
                 for (Object candidate : declared)
                     if (candidate instanceof String text)
                         return text;
@@ -1849,7 +1792,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 EObject context = access instanceof EObject object ? object : null;
                 Resource resource = context == null ? null : context.eResource();
                 ResourceSet resources = resource == null ? null : resource.getResourceSet();
-                boolean trace = access instanceof FeatureAccess feature && traceUnknownMember(feature);
                 Set<String> classifiedNames = new HashSet<>();
                 List<Type> classifiedTypes = new ArrayList<>();
                 if (receiverTypes instanceof java.util.List<?> types)
@@ -1861,14 +1803,9 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                             if (candidateName != null && names.contains(candidateName)
                                 && !BslLiteralValues.isColumnRowName(candidateName))
                             {
-                                long started = trace ? System.nanoTime() : 0L;
                                 Type owner = resolvePropertyOwner(type, resources);
                                 classifiedNames.add(candidateName);
                                 classifiedTypes.add(owner);
-                                if (trace)
-                                    logUnknownMemberTrace((FeatureAccess)access, "property-owner lookup type=" + candidateName //$NON-NLS-1$
-                                        + " proxy=" + type.eIsProxy() + " resolved=" + !owner.eIsProxy() //$NON-NLS-1$ //$NON-NLS-2$
-                                        + " uri=" + EcoreUtil.getURI(type) + " elapsedUs=" + (System.nanoTime() - started) / 1_000); //$NON-NLS-1$ //$NON-NLS-2$
                             }
                         }
                 for (Type incomplete : incompletePropertyOwners(classifiedTypes, context))
@@ -1913,7 +1850,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             }
             catch (RuntimeException failure)
             {
-                Global.tempLogException("bsl-unknown-member-stock-path", "Разрешение типа " + uri, failure); //$NON-NLS-1$ //$NON-NLS-2$
             }
             return type;
         }
@@ -3041,7 +2977,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
          */
     private static final class UnreadyCommonModule
     {
-        private static final String LOG = "module-context-wait"; //$NON-NLS-1$
         private static final long LIMIT_MS = 3 * 60 * 1000L;
         private static final int MAX_HOLDS = 2;
         private static final Map<IProject, Pending> PENDING = new ConcurrentHashMap<>();
@@ -3066,13 +3001,11 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             URI uri = resource == null ? null : resource.getURI();
             if (uri != null && ATTEMPTS.getOrDefault(uri, 0) >= MAX_HOLDS)
             {
-                Global.tempLog(LOG, "give up modules=" + moduleNames + " caller=" + uri); //$NON-NLS-1$ //$NON-NLS-2$
                 return false;
             }
             IProject project = projectOf(uri);
             if (project == null || uri == null)
             {
-                Global.tempLog(LOG, "hold without recheck modules=" + moduleNames + " uri=" + uri); //$NON-NLS-1$ //$NON-NLS-2$
                 return true;
             }
             Pending pending = null;
@@ -3098,17 +3031,13 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             }
             if (pending == null)
             {
-                Global.tempLog(LOG, "hold dropped modules=" + moduleNames + " caller=" + uri); //$NON-NLS-1$ //$NON-NLS-2$
                 return true;
             }
-            if (added)
-                Global.tempLog(LOG, "hold modules=" + moduleNames + " caller=" + uri); //$NON-NLS-1$ //$NON-NLS-2$
             ensureJob(project);
             return true;
             }
             catch (RuntimeException | LinkageError failure)
             {
-                Global.tempLog(LOG, "hold failed " + failure); //$NON-NLS-1$
                 return false;
             }
         }
@@ -3128,8 +3057,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                     continue;
                 String moduleName = name.substring("CommonModule.".length()); //$NON-NLS-1$
                 SEEN.put(moduleName, Long.valueOf(System.currentTimeMillis()));
-                if (REPORTED.add(moduleName))
-                    Global.tempLog(LOG, "unprepared module=" + moduleName + " reason=" + reason); //$NON-NLS-1$ //$NON-NLS-2$
                 names.add(moduleName);
             }
             return names;
@@ -3262,8 +3189,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 }
             }
             boolean expired = System.currentTimeMillis() - started > LIMIT_MS;
-            Global.tempLog(LOG, "tick ready=" + ready + " expired=" + expired //$NON-NLS-1$ //$NON-NLS-2$
-                + " polls=" + polls + " modules=" + targets + " callers=" + callers.size()); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             if (!ready && !expired)
             {
                 synchronized (pending)
@@ -3289,8 +3214,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             {
                 if (pending.closed)
                     return;
-                Global.tempLog(LOG, "tick deferred: set grew modules=" + pending.targets.size() //$NON-NLS-1$
-                    + " callers=" + pending.callers.size()); //$NON-NLS-1$
                 reschedule(project, 2);
                 return;
             }
@@ -3308,15 +3231,12 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 IBslDeepAnalisysService service = Global.getOsgiService(IBslDeepAnalisysService.class);
                 if (service == null)
                 {
-                    Global.tempLog(LOG, "recheck skipped: no deep analysis service"); //$NON-NLS-1$
                     return;
                 }
                 service.scheduleDeepAnalisys(project, callers);
-                Global.tempLog(LOG, "recheck scheduled callers=" + callers.size() + " ready=" + ready); //$NON-NLS-1$ //$NON-NLS-2$
             }
             catch (RuntimeException | LinkageError failure)
             {
-                Global.tempLog(LOG, "recheck failed " + failure); //$NON-NLS-1$
             }
         }
 
@@ -3336,7 +3256,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         private static void logTimeout(Set<String> modules)
         {
             String message = "Таймаут подготовки общего модуля (3 мин): " + String.join(", ", modules); //$NON-NLS-1$ //$NON-NLS-2$
-            Global.tempLog(LOG, "timeout " + message); //$NON-NLS-1$
             try
             {
                 Bundle bundle = FrameworkUtil.getBundle(DynamicFeatureAccessComputerHook.class);
@@ -3346,7 +3265,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             }
             catch (RuntimeException | LinkageError failure)
             {
-                Global.tempLog(LOG, "platform log failed " + failure); //$NON-NLS-1$
             }
         }
 
@@ -3361,7 +3279,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 Configuration configuration = v8 instanceof IConfigurationAware aware ? aware.getConfiguration() : null;
                 if (configuration == null)
                 {
-                    Global.tempLog(LOG, probe + " configuration unavailable"); //$NON-NLS-1$
                     return true;
                 }
                 CommonModule common = null;
@@ -3375,14 +3292,11 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 }
                 if (common == null)
                 {
-                    Global.tempLog(LOG, probe + " metadata not found"); //$NON-NLS-1$
                     return false;
                 }
                 Module module = common.getModule();
                 if (module == null || module.eIsProxy())
                 {
-                    Global.tempLog(LOG, probe + " module unavailable uri=" //$NON-NLS-1$
-                        + (module == null ? null : EcoreUtil.getURI(module)));
                     return true;
                 }
                 Resource resource = module.eResource();
@@ -3397,16 +3311,12 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                         break;
                     }
                 }
-                Global.tempLog(LOG, probe + " uri=" + uri + " parsed=" + (parse != null) //$NON-NLS-1$ //$NON-NLS-2$
-                    + " syntaxErrors=" + (parse == null ? "unknown" : parse.hasSyntaxErrors()) //$NON-NLS-1$ //$NON-NLS-2$
-                    + " hasExports=" + exports); //$NON-NLS-1$
                 if (!exports)
                     return false;
                 return indexEmpty(project, uri);
             }
             catch (RuntimeException | LinkageError failure)
             {
-                Global.tempLogException(LOG, probe + " failed", failure); //$NON-NLS-1$
                 return true;
             }
         }
@@ -3419,14 +3329,11 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             IBmModelManager models = Global.getOsgiService(IBmModelManager.class);
             if (naming == null || models == null)
             {
-                Global.tempLog(LOG, "index probe uri=" + uri + " naming=" + (naming != null) //$NON-NLS-1$ //$NON-NLS-2$
-                    + " models=" + (models != null)); //$NON-NLS-1$
                 return true;
             }
             String fqn = naming.getDependentObjectFqnAsString(uri, BslIndexPackage.Literals.MODULE_CONTEXT_DEF_INDEX);
             if (fqn == null || fqn.isEmpty())
             {
-                Global.tempLog(LOG, "index probe uri=" + uri + " fqn missing"); //$NON-NLS-1$ //$NON-NLS-2$
                 return true;
             }
             String probe = "index probe project=" + project.getName() + " uri=" + uri + " fqn=" + fqn; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
@@ -3435,18 +3342,12 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 Object found = transaction.getTopObjectByFqn(fqn);
                 if (!(found instanceof ModuleContextDefIndex index))
                 {
-                    Global.tempLog(LOG, probe + " index=" + (found == null ? null : found.getClass().getName())); //$NON-NLS-1$
                     return Boolean.TRUE;
                 }
                 BslContextDef context = index.getContextDef();
                 boolean membersEmpty = index.getMethods().isEmpty() && index.getProperties().isEmpty();
-                Global.tempLog(LOG, probe + " indexProxy=" + index.eIsProxy() + " context=" //$NON-NLS-1$ //$NON-NLS-2$
-                    + (context == null ? "missing" : context.eIsProxy() ? EcoreUtil.getURI(context) : "present") //$NON-NLS-1$ //$NON-NLS-2$
-                    + " membersEmpty=" + membersEmpty); //$NON-NLS-1$
                 return membersEmpty;
             });
-            if (empty == null)
-                Global.tempLog(LOG, probe + " no read transaction result"); //$NON-NLS-1$
             return empty == null || empty.booleanValue();
         }
 

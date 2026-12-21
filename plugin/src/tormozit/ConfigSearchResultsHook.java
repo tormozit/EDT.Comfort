@@ -3816,11 +3816,6 @@ public final class ConfigSearchResultsHook implements IStartup
             }
             boolean opened = GoToDefinition.openMdObjectViaOpenHelper(mdObject,
                 fullName, workbenchPage, new StructuredSelection(matchedObject));
-            Global.tempLog("dcs-cell-dialog", "open fullName=" + fullName + " opened=" + opened //$NON-NLS-1$ //$NON-NLS-2$
-                + " spreadsheet=" + insideSpreadsheet + " activePart=" //$NON-NLS-1$
-                + (workbenchPage.getActivePart() != null ? workbenchPage.getActivePart().getClass().getSimpleName() : null)
-                + " activeEditor=" + (workbenchPage.getActiveEditor() != null //$NON-NLS-1$
-                    ? workbenchPage.getActiveEditor().getTitle() : null));
             if (!opened)
                 return false;
 
@@ -3844,7 +3839,6 @@ public final class ConfigSearchResultsHook implements IStartup
         }
         catch (Throwable t)
         {
-            Global.tempLog("dcs-cell-dialog", "openTextModelMatch failed " + t); //$NON-NLS-1$ //$NON-NLS-2$
             return false;
         }
         finally
@@ -3931,20 +3925,13 @@ public final class ConfigSearchResultsHook implements IStartup
                     if (attempt < 10)
                         scheduleDcsSettingsReveal(workbenchPage, matchedObject, match, attempt + 1);
                     else
-                        Global.tempLog("dcs-cell-dialog", "dcs editor not found activeEditor=" //$NON-NLS-1$ //$NON-NLS-2$
-                            + (workbenchPage.getActiveEditor() != null
-                                ? workbenchPage.getActiveEditor().getClass().getName() : null));
+                        {}
                     return;
                 }
-                Global.tempLog("dcs-cell-dialog", "reveal attempt=" + attempt + " leaf=" //$NON-NLS-1$ //$NON-NLS-2$
-                    + matchedObject.eClass().getName() + " proxy=" + matchedObject.eIsProxy() //$NON-NLS-1$
-                    + " container=" + (matchedObject.eContainer() != null //$NON-NLS-1$
-                        ? matchedObject.eContainer().eClass().getName() : null));
                 revealInDcsSettings(dcsEditor, matchedObject, match);
             }
             catch (Throwable t)
             {
-                Global.tempLog("dcs-cell-dialog", "reveal failed " + t); //$NON-NLS-1$ //$NON-NLS-2$
             }
         });
     }
@@ -4029,32 +4016,14 @@ public final class ConfigSearchResultsHook implements IStartup
             org.eclipse.jface.viewers.ISelectionProvider provider = part != null && part.getSite() != null
                 ? part.getSite().getSelectionProvider() : null;
             Control focus = Display.getDefault().getFocusControl();
-            Global.tempLog("moxel-cell-reveal", stage + " cell=" + rowCol[0] + "," + rowCol[1] //$NON-NLS-1$ //$NON-NLS-2$
-                + " activePart=" + (part != null ? part.getClass().getName() : null) //$NON-NLS-1$
-                + " focus=" + (focus != null ? focus.getClass().getName() : null) //$NON-NLS-1$
-                + " focusIsMoxel=" + (focus == moxelControl) //$NON-NLS-1$
-                + " siteProvider=" + (provider != null ? provider.getClass().getName() : null) //$NON-NLS-1$
-                + " siteSelection=" + describeSelection(provider != null ? provider.getSelection() : null) //$NON-NLS-1$
-                + " moxelSelection=" + describeSelection(Global.invoke(moxelControl, "getSelection"))); //$NON-NLS-1$ //$NON-NLS-2$
             // Что показывает сама панель «Свойства»: страница какой части и пустая ли она.
             org.eclipse.ui.IViewPart sheet = workbenchPage.findView(IPageLayout.ID_PROP_SHEET);
             Object sheetPage = sheet != null ? Global.invoke(sheet, "getCurrentPage") : null; //$NON-NLS-1$
             Object contributor = sheet != null ? Global.invoke(sheet, "getCurrentContributingPart") : null; //$NON-NLS-1$
             Object sheetControl = sheetPage != null ? Global.invoke(sheetPage, "getControl") : null; //$NON-NLS-1$
-            Global.tempLog("moxel-cell-reveal", stage + " sheet=" + (sheet != null ? sheet.getClass().getName() : null) //$NON-NLS-1$ //$NON-NLS-2$
-                + " visible=" + (sheet != null && workbenchPage.isPartVisible(sheet)) //$NON-NLS-1$
-                + " pinned=" + (sheet != null ? Global.invoke(sheet, "isPinned") : null) //$NON-NLS-1$ //$NON-NLS-2$
-                + " page=" + (sheetPage != null ? sheetPage.getClass().getName() : null) //$NON-NLS-1$
-                + " contributor=" + (contributor != null ? contributor.getClass().getName() : null) //$NON-NLS-1$
-                + " control=" + (sheetControl != null ? sheetControl.getClass().getName() : null) //$NON-NLS-1$
-                + " children=" + (sheetControl instanceof Composite composite //$NON-NLS-1$
-                    ? composite.getChildren().length : -1)
-                + " pageSelection=" + describeSelection(sheetPage != null //$NON-NLS-1$
-                    ? Global.getField(sheetPage, "selection") : null)); //$NON-NLS-1$
         }
         catch (Throwable t)
         {
-            Global.tempLog("moxel-cell-reveal", stage + " failed " + t); //$NON-NLS-1$ //$NON-NLS-2$
         }
     }
 
@@ -4108,11 +4077,6 @@ public final class ConfigSearchResultsHook implements IStartup
                 // Вхождение в тексте самой ячейки (не рисунка в ней): поле «Текст» панели «Свойства».
                 // Только после выделения ячейки — до него панель показывает свойства прежней.
                 EObject textHolder = matchedObject.eContainer();
-                Global.tempLog("moxel-cell-reveal", "leaf=" + matchedObject.eClass().getName() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " holder=" + (textHolder != null ? textHolder.eClass().getName() : null) //$NON-NLS-1$
-                    + " holderFeature=" + (textHolder != null ? featureName(textHolder.eContainingFeature()) : null) //$NON-NLS-1$
-                    + " owner=" + (textHolder != null && textHolder.eContainer() != null //$NON-NLS-1$
-                        ? textHolder.eContainer().eClass().getName() : null));
                 if (matchedObject.eContainer() != null && matchedObject.eContainer().eContainer() instanceof Cell
                     && "text".equals(featureName(matchedObject.eContainer().eContainingFeature()))) //$NON-NLS-1$
                     PropertyFieldFocus.scheduleShown(workbenchPage, "CellsProperties", "text", matchRange); //$NON-NLS-1$ //$NON-NLS-2$
@@ -4378,12 +4342,9 @@ public final class ConfigSearchResultsHook implements IStartup
             String featureName = findRowFeatureName(matchedObject, rowType, matchFeature);
 
             Integer column = resolveDcsColumnIndex(page, pageClassName, featureName);
-            Global.tempLog("dcs-cell-dialog", "page=" + page.getClass().getSimpleName() + " feature=" + featureName //$NON-NLS-1$ //$NON-NLS-2$
-                + " column=" + column + " cellText=" + (cellText != null)); //$NON-NLS-1$ //$NON-NLS-2$
             scheduleSelectRowAndCell(viewerObj, rowObject, column, cellText, 0);
             return;
         }
-        Global.tempLog("dcs-cell-dialog", "page not found " + pageClassName); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     /** Текст многоязычной строки ячейки и диапазон вхождения в нём. */
@@ -4445,13 +4406,8 @@ public final class ConfigSearchResultsHook implements IStartup
             Object itemCount = tableExObj != null ? Global.invoke(tableExObj, "getItemCount") : null; //$NON-NLS-1$
             Object isDisposed = tableExObj != null ? Global.invoke(tableExObj, "isDisposed") : null; //$NON-NLS-1$
             Object inputObj = Global.invoke(viewerObj, "getInput"); //$NON-NLS-1$
-            Global.tempLog("dcs-cell-dialog", "row not selected items=" + itemCount + " disposed=" + isDisposed //$NON-NLS-1$ //$NON-NLS-2$
-                + " input=" + (inputObj != null ? inputObj.getClass().getSimpleName() : null) //$NON-NLS-1$
-                + " element=" + selectionElement.getClass().getSimpleName()); //$NON-NLS-1$
             return;
         }
-        Global.tempLog("dcs-cell-dialog", "row selected index=" + selectionIndices[0] + " attempt=" + attempt //$NON-NLS-1$ //$NON-NLS-2$
-            + " column=" + column); //$NON-NLS-1$
         if (column != null)
         {
             Point cell = new Point(column.intValue(), selectionIndices[0]);
@@ -4489,12 +4445,6 @@ public final class ConfigSearchResultsHook implements IStartup
                 Object cellEditor = Global.getField(viewer.getColumnViewerEditor(), "cellEditor"); //$NON-NLS-1$
                 Object editControl = cellEditor != null ? Global.getField(cellEditor, "editControl") : null; //$NON-NLS-1$
                 Object openButton = editControl != null ? Global.invoke(editControl, "getOpenButton") : null; //$NON-NLS-1$
-                Global.tempLog("dcs-cell-dialog", "cellEditor=" //$NON-NLS-1$ //$NON-NLS-2$
-                    + (cellEditor != null ? cellEditor.getClass().getName() : null)
-                    + " openButton=" + (openButton != null ? openButton.getClass().getName() : null) //$NON-NLS-1$
-                    + (openButton instanceof org.eclipse.swt.widgets.Button b && !b.isDisposed()
-                        ? " visible=" + b.isVisible() + " enabled=" + b.isEnabled() : "") //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    + " editorActive=" + viewer.isCellEditorActive()); //$NON-NLS-1$
                 if (!(openButton instanceof org.eclipse.swt.widgets.Button button) || button.isDisposed()
                     || !button.isVisible() || !button.isEnabled())
                     return;
@@ -4504,7 +4454,6 @@ public final class ConfigSearchResultsHook implements IStartup
             }
             catch (Throwable t)
             {
-                Global.tempLog("dcs-cell-dialog", "failed " + t); //$NON-NLS-1$ //$NON-NLS-2$
             }
         });
     }
@@ -4538,8 +4487,6 @@ public final class ConfigSearchResultsHook implements IStartup
             text.setSelection(cellText.offset(), end);
             text.showSelection();
         }
-        Global.tempLog("dcs-cell-dialog", "selected in " + field.getClass().getSimpleName() //$NON-NLS-1$ //$NON-NLS-2$
-            + " attempt=" + attempt); //$NON-NLS-1$
     }
 
     /** Видимое поле ввода ({@code Text} / {@code StyledText}) с точно таким текстом. */
@@ -6045,8 +5992,6 @@ public final class ConfigSearchResultsHook implements IStartup
             return;
         if (openNestedMdObjectMemberMatch(object, page, feature, null))
             return;
-        Global.tempLog("broken-links-project", "open property uri=" + EcoreUtil.getURI(object)
-            + " class=" + object.eClass().getName() + " feature=" + feature.getName());
         if (openChildFormPropertyMatch(object, page, feature, null))
             return;
         if (isInsideForm(object) && FormEditorHook.openFormElement(page, object) != null)
@@ -6058,7 +6003,6 @@ public final class ConfigSearchResultsHook implements IStartup
             }
             catch (Exception error)
             {
-                Global.tempLog("broken-links-project", "open form property failed " + error);
             }
             return;
         }
@@ -6074,8 +6018,6 @@ public final class ConfigSearchResultsHook implements IStartup
         catch (Exception error)
         {
             PropertyFieldFocus.cancel();
-            Global.tempLog("broken-links-project", "open property failed uri=" + EcoreUtil.getURI(object)
-                + " feature=" + feature.getName() + " error=" + error);
         }
     }
 
@@ -6113,9 +6055,6 @@ public final class ConfigSearchResultsHook implements IStartup
             if (pageId == null)
                 return false;
             IEditorPart editor = helper.openEditor(top);
-            Global.tempLog("broken-links-project", "open page uri=" + EcoreUtil.getURI(object)
-                + " feature=" + feature.getName() + " page=" + pageId
-                + " editor=" + (editor != null ? editor.getClass().getName() : null));
             if (!(editor instanceof DtGranularEditor<?> granular))
                 return false;
             activateEditorPage(granular, pageId, feature, 0);
@@ -6123,8 +6062,6 @@ public final class ConfigSearchResultsHook implements IStartup
         }
         catch (Exception error)
         {
-            Global.tempLog("broken-links-project", "open page failed uri=" + EcoreUtil.getURI(object)
-                + " feature=" + feature.getName() + " error=" + error);
             return false;
         }
     }
@@ -6158,13 +6095,9 @@ public final class ConfigSearchResultsHook implements IStartup
             Object field = scene != null ? PropertyFieldFocus.findFieldComponent(scene, List.of(feature)) : null;
             focused = field != null && AefFieldFocus.focusComponent(scene, field);
         }
-        Global.tempLog("broken-links-project", "focus editor page=" + pageId + " feature=" + feature.getName()
-            + " selected=" + selected + " focused=" + focused + " attempt=" + attempt);
         int fieldAttempts = selected ? fieldAttempt + 1 : 0;
         if (focused || attempt >= 40 || fieldAttempts >= PAGE_FIELD_ATTEMPTS)
         {
-            Global.tempLog("broken-links-project", "activate page=" + pageId + " selected=" + selected
-                + " attempt=" + attempt + " fieldAttempts=" + fieldAttempts);
             return;
         }
         Display display = Display.getDefault();
@@ -8477,8 +8410,6 @@ public final class ConfigSearchResultsHook implements IStartup
         }
         catch (Exception error)
         {
-            Global.tempLog("broken-links-project", "property path failed uri=" + EcoreUtil.getURI(leaf)
-                + " feature=" + feature + " error=" + error);
             return null;
         }
     }

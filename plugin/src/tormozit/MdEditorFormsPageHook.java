@@ -340,7 +340,6 @@ public final class MdEditorFormsPageHook implements IStartup
             item.addListener(SWT.Selection, event ->
             {
                 BasicForm form = selectedForm(table, icons);
-                Global.tempLog("formsOpenModule", "click form=" + (form == null ? "null" : form.getName())); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 AbstractForm formModel = formWithModule(form);
                 if (formModel == null)
                     return;
@@ -349,12 +348,9 @@ public final class MdEditorFormsPageHook implements IStartup
                     // Так EDT открывает модуль формы в AbstractGotoEventHandlerHandler.
                     IEditorPart opened = new OpenHelper().openEditor(formModel,
                         MdClassPackage.Literals.ABSTRACT_FORM__MODULE);
-                    Global.tempLog("formsOpenModule", "opened=" + //$NON-NLS-1$ //$NON-NLS-2$
-                        (opened == null ? "null" : opened.getClass().getName())); //$NON-NLS-1$
                 }
                 catch (RuntimeException e)
                 {
-                    Global.tempLogException("formsOpenModule", "open form module", e); //$NON-NLS-1$ //$NON-NLS-2$
                     Global.logError(TAG, "open form module", e); //$NON-NLS-1$
                 }
             });

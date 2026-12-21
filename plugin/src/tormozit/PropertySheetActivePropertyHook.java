@@ -1240,7 +1240,6 @@ public class PropertySheetActivePropertyHook implements IStartup
         private static final int TIMEOUT_MS = 6000;
         /** Сколько ввод должен продержаться в поле, чтобы переход считался состоявшимся. */
         private static final int SETTLE_MS = 1200;
-        private static final String LOG_TOPIC = "property-activation"; //$NON-NLS-1$
 
         private static Target target;
         private static IWorkbenchPage workbenchPage;
@@ -1286,7 +1285,6 @@ public class PropertySheetActivePropertyHook implements IStartup
             shell = display.getActiveShell();
             Object mine = new Object();
             token = mine;
-            Global.tempLog(LOG_TOPIC, "request range=" + (range != null ? range[0] + "+" + range[1] : null)); //$NON-NLS-1$ //$NON-NLS-2$
             schedule(display, mine);
         }
 
@@ -1365,8 +1363,6 @@ public class PropertySheetActivePropertyHook implements IStartup
             // Ввода в поле нет: первая активация либо EDT увела его при дозаполнении панели.
             stableSince = 0;
             boolean focused = AefFieldFocus.focusComponent(scene, field);
-            Global.tempLog(LOG_TOPIC, "focus field=" + field.getClass().getSimpleName() + " focused=" + focused //$NON-NLS-1$ //$NON-NLS-2$
-                + " ms=" + (now - startedAt)); //$NON-NLS-1$
             if (focused)
             {
                 stableSince = now;
@@ -1380,13 +1376,10 @@ public class PropertySheetActivePropertyHook implements IStartup
         {
             boolean selected = AefFieldFocus.selectRangeInFocusedField(scene, field, range[0], range[1]);
             selectedField = field;
-            Global.tempLog(LOG_TOPIC, "select field=" + field.getClass().getSimpleName() + " selected=" + selected //$NON-NLS-1$ //$NON-NLS-2$
-                + " ms=" + (System.currentTimeMillis() - startedAt)); //$NON-NLS-1$
         }
 
         private static void finish(String reason)
         {
-            Global.tempLog(LOG_TOPIC, "finish " + reason + " ms=" + (System.currentTimeMillis() - startedAt)); //$NON-NLS-1$ //$NON-NLS-2$
             target = null;
             token = null;
             workbenchPage = null;

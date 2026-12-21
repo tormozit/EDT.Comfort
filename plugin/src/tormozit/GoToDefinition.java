@@ -694,10 +694,6 @@ public class GoToDefinition extends AbstractHandler
         if (declarationLine0 >= 0)
             targetLine0 = missingMethodLine ? Math.max(endLine0, declarationLine0) : (int)methodLine0;
 
-        Global.tempLog("go-to-module-line", "file=" + file.getFullPath() + " moduleLine=" + r.line //$NON-NLS-1$
-            + " column=" + r.column + " method=" + r.method + " methodOffset=" + r.offset //$NON-NLS-1$
-            + " declarationLine=" + (declarationLine0 + 1) + " missingMethodLine=" + missingMethodLine //$NON-NLS-1$
-            + " endLine=" + (endLine0 + 1) + " targetLine=" + (targetLine0 + 1)); //$NON-NLS-1$
 
         try
         {
@@ -717,7 +713,6 @@ public class GoToDefinition extends AbstractHandler
         }
         catch (BadLocationException e)
         {
-            Global.tempLog("go-to-module-line", "selectAndReveal failed: " + e); //$NON-NLS-1$
             Global.log("GoToDefinition: selectAndReveal(" + targetLine0 + "): " + e); //$NON-NLS-1$ //$NON-NLS-2$
             return false; 
         }

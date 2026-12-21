@@ -70,7 +70,6 @@ final class DtGranularEditorHook
     private static final String PROJECT_CONTEXT =
         "com._1c.g5.v8.dt.internal.core.operations.ProjectOperationApi$1$1"; //$NON-NLS-1$
     private static final Version ASYNC_INITIALIZATION_VERSION = Version.valueOf("30.0.1.v202605050943"); //$NON-NLS-1$
-    private static final String INIT_LOG = "granular-editor-initialization"; //$NON-NLS-1$
 
     private static final AtomicBoolean weavingHookInstalled = new AtomicBoolean();
     private static final ThreadLocal<IEditingContext> initializedContext = new ThreadLocal<>();
@@ -168,9 +167,6 @@ final class DtGranularEditorHook
             return false;
         Composite container = (Composite)arguments[1];
         var input = editor.getEditorInput();
-        Global.tempLog(INIT_LOG, "editor=" + arguments[2] + " context="
-            + (context == null ? "null" : context.getClass().getName()) + " container="
-            + (container != null) + " thread=" + Thread.currentThread().getName());
         if (container != null && container.isDisposed())
             return true;
         if (container == null || context == null || !PROJECT_CONTEXT.equals(context.getClass().getName())
@@ -181,7 +177,6 @@ final class DtGranularEditorHook
         Object key = Global.getField(context, "val$key"); //$NON-NLS-1$
         Object delegate = Global.getField(context, "modelEditingContext"); //$NON-NLS-1$
         boolean canDispose = registry instanceof Map<?, ?> && delegate instanceof IEditingContext;
-        Global.tempLog(INIT_LOG, "editor=" + arguments[2] + " context cleanup available=" + canDispose);
         if (!canDispose)
             return false;
         String owner = MessageFormat.format("EditingContext for editor: {0} with input {1}", arguments[2], //$NON-NLS-1$
@@ -203,7 +198,6 @@ final class DtGranularEditorHook
         {
             // Штатный ProjectOperationApi$1$1.dispose удаляет запись только по ключу.
             // При повторном открытии за этим ключом уже может быть контекст нового редактора.
-            Global.tempLog(INIT_LOG, "discarded context registry entry=" + registry.remove(key, oldContext));
         }
     }
 
@@ -249,9 +243,7 @@ final class DtGranularEditorHook
                 if (abandoned.get())
                     return;
                 long started = System.nanoTime();
-                Global.tempLog(INIT_LOG, "waiting " + owner + " thread=" + Thread.currentThread().getName());
                 context.initialize(owner);
-                Global.tempLog(INIT_LOG, "ready " + owner + " elapsedMs=" + (System.nanoTime() - started) / 1_000_000);
                 if (!abandoned.get() && !display.isDisposed())
                     display.asyncExec(this::continueOnUi);
                 else
@@ -259,7 +251,6 @@ final class DtGranularEditorHook
             }
             catch (RuntimeException | LinkageError failure)
             {
-                Global.tempLogException(INIT_LOG, "initialization failed " + owner, failure);
                 abandon();
                 if (!display.isDisposed())
                     display.asyncExec(this::closeIfCurrent);
@@ -275,8 +266,6 @@ final class DtGranularEditorHook
         {
             boolean current = !container.isDisposed() && editor.getApiEditingContext() == context
                 && editor.getEditorInput() == input && input.exists();
-            Global.tempLog(INIT_LOG, "continue " + owner + " current=" + current
-                + " abandoned=" + abandoned.get() + " thread=" + Thread.currentThread().getName());
             if (!current || abandoned.get() || context.isDisposed())
             {
                 abandon();
@@ -308,7 +297,6 @@ final class DtGranularEditorHook
         {
             if (!abandoned.compareAndSet(false, true))
                 return;
-            Global.tempLog(INIT_LOG, "discarding editor initialization " + owner);
             backgroundDone.thenRun(() ->
             {
                 Job disposal = Job.create("Освободить контекст редактора", (ICoreRunnable) monitor -> dispose.run());
@@ -329,14 +317,12 @@ final class DtGranularEditorHook
             {
                 Version version = wovenClass.getBundleWiring().getBundle().getVersion();
                 boolean asyncInitialization = ASYNC_INITIALIZATION_VERSION.equals(version);
-                Global.tempLog(INIT_LOG, "weaving md.ui=" + version + " async=" + asyncInitialization);
                 byte[] transformed = transform(wovenClass.getBytes(), asyncInitialization);
                 if (transformed != null)
                     wovenClass.setBytes(transformed);
             }
             catch (Throwable failure)
             {
-                Global.tempLogException(INIT_LOG, "weaving failed", failure);
             }
         }
     }

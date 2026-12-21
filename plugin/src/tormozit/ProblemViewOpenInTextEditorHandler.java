@@ -177,9 +177,6 @@ public class ProblemViewOpenInTextEditorHandler extends AbstractHandler
         Display.getDefault().asyncExec(() ->
         {
             int[] range = findReferenceRange(document.get(), reference);
-            Global.tempLog("broken-links-problem", "reveal property=" + reference.property()
-                + " index=" + reference.index() + " reference=" + reference.value()
-                + " offset=" + (range != null ? range[0] : -1));
             if (range != null)
                 textEditor.selectAndReveal(range[0], range[1]);
         });

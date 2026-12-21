@@ -7,7 +7,6 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -55,7 +54,6 @@ record RacSessionClient(IProject project, InfobaseReference infobase, String add
         int clusterPort = serverAddress.getPort() < 0 ? 1541 : serverAddress.getPort();
         String executable = racExecutable();
         Database database = null;
-        Global.tempLog("debug-session-rac", "delete all requested base=" + reference + " server=" + server.getServer()); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         for (Map<String, String> clusterRow : records(run(executable, List.of("cluster", "list"), monitor), "cluster")) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         {
             if (!serverAddress.getHost().equalsIgnoreCase(clusterRow.get("host")) //$NON-NLS-1$
@@ -90,11 +88,9 @@ record RacSessionClient(IProject project, InfobaseReference infobase, String add
                 throw new IOException("RAS не передал тип приложения сеанса. Нельзя исключить конфигуратор; удаление отменено.");
             if (isDesigner(row))
             {
-                Global.tempLog("debug-session-rac", "batch preserve designer data=" + redact(row.toString())); //$NON-NLS-1$ //$NON-NLS-2$
                 continue;
             }
             targets.add(new Session(UUID.fromString(row.get("session")), new BigDecimal(row.get("session-id")))); //$NON-NLS-1$ //$NON-NLS-2$
-            Global.tempLog("debug-session-rac", "batch session before terminate data=" + redact(row.toString())); //$NON-NLS-1$ //$NON-NLS-2$
         }
         for (Session session : targets)
             terminateAndVerify(executable, database.cluster(), session.uuid(), session.number(), monitor);
@@ -105,12 +101,10 @@ record RacSessionClient(IProject project, InfobaseReference infobase, String add
             if (row.get("app-id") == null || row.get("app-id").isBlank()) //$NON-NLS-1$ //$NON-NLS-2$
                 throw new IOException("RAS не передал тип приложения оставшегося сеанса. Обновление не запущено.");
             if (isDesigner(row))
-                Global.tempLog("debug-session-rac", "batch designer remains data=" + redact(row.toString())); //$NON-NLS-1$ //$NON-NLS-2$
+                {} //$NON-NLS-1$ //$NON-NLS-2$
             else
                 blockers++;
         }
-        Global.tempLog("debug-session-rac", "batch verification base=" + database.uuid() //$NON-NLS-1$ //$NON-NLS-2$
-            + " deleted=" + targets.size() + " remainingNonDesigner=" + blockers); //$NON-NLS-1$ //$NON-NLS-2$
         if (blockers > 0)
             throw new IOException("В базе «" + reference + "» остаются сеансы, кроме конфигуратора: " + blockers
                 + ". Возможно, появились новые подключения. Обновление не запущено.");
@@ -127,7 +121,6 @@ record RacSessionClient(IProject project, InfobaseReference infobase, String add
 
     void delete(UUID session, BigDecimal number, IProgressMonitor monitor) throws Exception
     {
-        Global.tempLog("debug-session-rac", "delete requested session=" + session + " number=" + number); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         String executable = racExecutable();
         List<String> clusters = new ArrayList<>();
         for (Map<String, String> row : records(run(executable, List.of("cluster", "list"), monitor), "cluster")) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
@@ -140,8 +133,6 @@ record RacSessionClient(IProject project, InfobaseReference infobase, String add
             {
                 if (!session.toString().equalsIgnoreCase(row.get("session"))) //$NON-NLS-1$
                     continue;
-                Global.tempLog("debug-session-rac", "session before terminate cluster=" + candidate //$NON-NLS-1$ //$NON-NLS-2$
-                    + " data=" + redact(row.toString())); //$NON-NLS-1$
                 String actualNumber = row.get("session-id"); //$NON-NLS-1$
                 if (actualNumber == null || number.compareTo(new BigDecimal(actualNumber)) != 0)
                     throw new IOException("UUID найден, но номер сеанса в RAS отличается от номера в EDT. Удаление отменено.");
@@ -167,15 +158,12 @@ record RacSessionClient(IProject project, InfobaseReference infobase, String add
         try
         {
             run(executable, terminate, monitor);
-            Global.tempLog("debug-session-rac", "terminate accepted session=" + session + " cluster=" + foundCluster); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         }
         catch (IOException e)
         {
             // Процесс может не выйти вовремя уже после удаления. Результат устанавливаем
             // отдельным запросом к RAS, повторную команду удаления не отправляем.
             terminateFailure = e;
-            Global.tempLog("debug-session-rac", "terminate command failed; checking session=" + session //$NON-NLS-1$ //$NON-NLS-2$
-                + " error=" + redact(e.toString())); //$NON-NLS-1$
         }
         while (true)
         {
@@ -195,12 +183,8 @@ record RacSessionClient(IProject project, InfobaseReference infobase, String add
                     remaining = row;
             if (remaining == null)
             {
-                Global.tempLog("debug-session-rac", "session deletion verified: UUID absent session=" + session //$NON-NLS-1$ //$NON-NLS-2$
-                    + " cluster=" + foundCluster + " sessionsAfter=" + after.size()); //$NON-NLS-1$ //$NON-NLS-2$
                 return;
             }
-            Global.tempLog("debug-session-rac", "session still present cluster=" + foundCluster //$NON-NLS-1$ //$NON-NLS-2$
-                + " data=" + redact(remaining.toString())); //$NON-NLS-1$
             if (terminateFailure != null || System.nanoTime() >= verificationDeadline)
             {
                 String detail = terminateFailure != null
@@ -217,7 +201,6 @@ record RacSessionClient(IProject project, InfobaseReference infobase, String add
     /** Штатное отключение всех предметов выбранного сеанса до завершения через RAS. */
     private static void disconnectSession(UUID uuid, BigDecimal number, IProgressMonitor monitor) throws Exception
     {
-        Global.tempLog("debug-session-rac", "disconnect requested session=" + uuid); //$NON-NLS-1$ //$NON-NLS-2$
         DebugPlugin debug = DebugPlugin.getDefault();
         if (debug == null)
             throw new IOException("Не удалось получить модель отладки для отключения сеанса.");
@@ -240,15 +223,11 @@ record RacSessionClient(IProject project, InfobaseReference infobase, String add
                             throw new OperationCanceledException();
                         if (thread.isTerminated() || thread.isDisconnected())
                             continue;
-                        Global.tempLog("debug-session-rac", "disconnect target session=" + uuid //$NON-NLS-1$ //$NON-NLS-2$
-                            + " target=" + thread.getRuntimeDebugTarget()); //$NON-NLS-1$
                         thread.disconnect();
                         disconnected++;
                     }
                 }
             }
-        Global.tempLog("debug-session-rac", "disconnect completed session=" + uuid //$NON-NLS-1$ //$NON-NLS-2$
-            + " targets=" + disconnected); //$NON-NLS-1$
     }
 
     /** Та же установка конфигуратора приложения, что используется при подключении ИР. */
@@ -259,7 +238,6 @@ record RacSessionClient(IProject project, InfobaseReference infobase, String add
             || !"file".equalsIgnoreCase(installation.getLocation().getScheme())) //$NON-NLS-1$
             throw new IOException("Не удалось определить локальный каталог конфигуратора приложения.");
         Path executable = Path.of(installation.getLocation()).resolve("rac.exe"); //$NON-NLS-1$
-        Global.tempLog("debug-session-rac", "rac from designer=" + executable); //$NON-NLS-1$ //$NON-NLS-2$
         if (!Files.isRegularFile(executable))
             throw new IOException("В каталоге конфигуратора приложения не найдена утилита RAC: " + executable);
         return executable.toString();
@@ -298,12 +276,9 @@ record RacSessionClient(IProject project, InfobaseReference infobase, String add
         for (String argument : arguments)
             logged.add(argument.startsWith("--cluster-pwd=") ? "--cluster-pwd=***" : argument); //$NON-NLS-1$ //$NON-NLS-2$
         long timeoutSeconds = "session".equals(arguments.get(0)) && "terminate".equals(arguments.get(1)) ? 60 : 30; //$NON-NLS-1$ //$NON-NLS-2$
-        Global.tempLog("debug-session-rac", "start " + logged + " ras=" + address //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            + " timeoutSeconds=" + timeoutSeconds); //$NON-NLS-1$
         Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
         long started = System.nanoTime();
         String processTag = "pid=" + process.pid() + " command=" + arguments.get(0) + "/" + arguments.get(1); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-        Global.tempLog("debug-session-rac", "process started " + processTag); //$NON-NLS-1$ //$NON-NLS-2$
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         AtomicReference<IOException> readFailure = new AtomicReference<>();
         AtomicBoolean truncated = new AtomicBoolean();
@@ -311,7 +286,6 @@ record RacSessionClient(IProject project, InfobaseReference infobase, String add
         AtomicLong bytesRead = new AtomicLong();
         Thread reader = new Thread(() ->
         {
-            Global.tempLog("debug-session-rac", "output reader started " + processTag); //$NON-NLS-1$ //$NON-NLS-2$
             try (var stream = process.getInputStream())
             {
                 byte[] buffer = new byte[8192];
@@ -323,15 +297,12 @@ record RacSessionClient(IProject project, InfobaseReference infobase, String add
                     if (count > remaining)
                         truncated.set(true);
                     long total = bytesRead.addAndGet(count);
-                    Global.tempLog("debug-session-rac", "output chunk " + processTag + " bytes=" + count + " total=" + total); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
                 }
                 outputEof.set(true);
-                Global.tempLog("debug-session-rac", "output EOF " + processTag + " total=" + bytesRead.get()); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             }
             catch (IOException e)
             {
                 readFailure.set(e);
-                Global.tempLog("debug-session-rac", "output failed " + processTag + " error=" + redact(e.toString())); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             }
         }, "Comfort RAC output"); //$NON-NLS-1$
         reader.setDaemon(true);
@@ -339,26 +310,16 @@ record RacSessionClient(IProject project, InfobaseReference infobase, String add
         try
         {
             process.getOutputStream().close();
-            Global.tempLog("debug-session-rac", "stdin closed " + processTag); //$NON-NLS-1$ //$NON-NLS-2$
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
             while (!process.waitFor(100, TimeUnit.MILLISECONDS))
             {
-                Global.tempLog("debug-session-rac", "wait " + processTag //$NON-NLS-1$ //$NON-NLS-2$
-                    + " elapsedMs=" + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) //$NON-NLS-1$
-                    + " alive=" + process.isAlive() + " reader=" + reader.getState() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " bytes=" + bytesRead.get() + " eof=" + outputEof.get() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " cpuMs=" + process.info().totalCpuDuration().map(Duration::toMillis).orElse(-1L)); //$NON-NLS-1$
                 if (monitor.isCanceled())
                     throw new OperationCanceledException();
                 if (System.nanoTime() >= deadline)
                     throw new IOException("Процесс RAC не завершился за " + timeoutSeconds + " секунд. "
                         + "RAS мог уже выполнить команду удаления. Проверьте наличие сеанса перед повтором.");
             }
-            Global.tempLog("debug-session-rac", "process exited " + processTag + " exit=" + process.exitValue() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " elapsedMs=" + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)); //$NON-NLS-1$
             reader.join(5000);
-            Global.tempLog("debug-session-rac", "reader joined " + processTag + " alive=" + reader.isAlive() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " bytes=" + bytesRead.get() + " eof=" + outputEof.get()); //$NON-NLS-1$ //$NON-NLS-2$
             if (reader.isAlive())
                 throw new IOException("Не удалось получить полный ответ RAC.");
             if (readFailure.get() != null)
@@ -377,7 +338,6 @@ record RacSessionClient(IProject project, InfobaseReference infobase, String add
             {
                 result = new String(bytes, Charset.forName("IBM866")); //$NON-NLS-1$
             }
-            Global.tempLog("debug-session-rac", "exit=" + process.exitValue() + " bytes=" + bytes.length); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             if (process.exitValue() != 0)
                 throw new IOException("RAC: " + redact(result.strip())); //$NON-NLS-1$
             return result;
@@ -386,7 +346,6 @@ record RacSessionClient(IProject project, InfobaseReference infobase, String add
         {
             if (process.isAlive())
             {
-                Global.tempLog("debug-session-rac", "destroy process " + processTag); //$NON-NLS-1$ //$NON-NLS-2$
                 process.destroyForcibly();
             }
         }

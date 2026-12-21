@@ -351,7 +351,6 @@ public final class RefactoringPreviewHook
             // Меняем представление статуса. Мастер EDT сохраняет исходные проблемы удаления.
             if (!Global.invokeVoid(pane, "setStatus", displayStatus)) //$NON-NLS-1$
             {
-                Global.tempLog("form-attribute-delete", "failed to display reference summary");
                 return;
             }
             if (state == null)
@@ -415,8 +414,6 @@ public final class RefactoringPreviewHook
                     Global.invokeVoid(display, "clearModal", shell); //$NON-NLS-1$
                 }
                 Shell workbenchShell = page.getWorkbenchWindow().getShell();
-                Global.tempLog("form-attribute-delete", "search targets=" + targets.size() + " automatic=" + automatic
-                    + " wizardVisible=" + shell.isVisible() + " wizardModal=" + ((shell.getStyle() & modal) != 0));
                 if (!workbenchShell.isDisposed())
                     workbenchShell.setActive();
 
@@ -433,7 +430,6 @@ public final class RefactoringPreviewHook
                 EObject metadata = searchTarget(target.problem());
                 if (metadata == null)
                 {
-                    Global.tempLog("form-attribute-delete", "search target unavailable=" + target.uri());
                     ToastNotification.show("Найти ссылки", "Объект метаданных недоступен.");
                     return false;
                 }
@@ -447,12 +443,10 @@ public final class RefactoringPreviewHook
                 context.addVariable(ISources.ACTIVE_MENU_SELECTION_NAME, selection);
                 handlers.executeCommandInContext(
                     new ParameterizedCommand(commands.getCommand(FIND_REFERENCES), null), null, context);
-                Global.tempLog("form-attribute-delete", "search started target=" + target.uri());
                 return true;
             }
             catch (Exception error)
             {
-                Global.tempLog("form-attribute-delete", "search failed target=" + target.uri() + " error=" + error);
                 ToastNotification.show("Найти ссылки", "Не удалось запустить поиск ссылок на «"
                     + MdReferenceSupport.localized(target.uri()) + "».");
                 return false;
@@ -1091,13 +1085,6 @@ public final class RefactoringPreviewHook
             }
             interaction.install();
             interaction.restoreColumnWidths(initialWidths, true);
-            logColumnWidths("initial: storedFill=" + settings.get(KEY_COLUMNS_FILL) //$NON-NLS-1$
-                + ", restored=" + java.util.Arrays.toString(initialWidths)); //$NON-NLS-1$
-            table.addListener(SWT.Resize, event -> logColumnWidths("tableResize")); //$NON-NLS-1$
-            for (TableColumn column : table.getColumns())
-                column.addListener(SWT.Resize,
-                    event -> logColumnWidths("columnResize: " + table.indexOf(column))); //$NON-NLS-1$
-            table.getDisplay().asyncExec(() -> logColumnWidths("afterLayout")); //$NON-NLS-1$
             interaction.enableHeaderSort(settings);
             BslOccurrenceContextResolver.applyColumnHeaderTooltips(interaction, parentColumn,
                 parentTypeColumn, syntaxColumn);
@@ -2012,25 +1999,10 @@ public final class RefactoringPreviewHook
         {
             if (table == null || table.isDisposed())
                 return;
-            logColumnWidths("save"); //$NON-NLS-1$
             TableColumn[] columns = table.getColumns();
             String[] keys = widthKeys();
             FormTableColumnState.saveOrderAndWidths(dialogSettings(), KEY_COL_ORDER, KEY_COLUMNS_FILL,
                 interaction != null && interaction.isColumnsExactFill(), keys, columns, table);
-        }
-
-        private void logColumnWidths(String phase)
-        {
-            if (table.isDisposed())
-                return;
-            int[] widths = new int[table.getColumnCount()];
-            int total = 0;
-            for (int i = 0; i < widths.length; i++)
-                total += widths[i] = table.getColumn(i).getWidth();
-            Global.tempLog("refactoring-preview-widths", phase + ", section=" + dialogSettings().getName() //$NON-NLS-1$ //$NON-NLS-2$
-                + ", client=" + table.getClientArea() + ", total=" + total //$NON-NLS-1$ //$NON-NLS-2$
-                + ", widths=" + java.util.Arrays.toString(widths) //$NON-NLS-1$
-                + ", fill=" + (interaction != null && interaction.isColumnsExactFill())); //$NON-NLS-1$
         }
 
         private IDialogSettings dialogSettings()
@@ -2110,7 +2082,6 @@ public final class RefactoringPreviewHook
         /** Набор изменений мастер может подставить в страницу уже после её показа — ждём с повторами. */
         private static final int MARKS_RETRY_DELAY_MS = 300;
         private static final int MARKS_MAX_ATTEMPTS = 20;
-        private static final String TEMP_LOG_TOPIC = "refactoring-preview-marks"; //$NON-NLS-1$
 
         private Marks()
         {
@@ -2158,7 +2129,6 @@ public final class RefactoringPreviewHook
             }
             catch (RuntimeException e)
             {
-                Global.tempLogException(TEMP_LOG_TOPIC, "applyMarks", e); //$NON-NLS-1$
             }
             return true;
         }
@@ -2261,7 +2231,6 @@ public final class RefactoringPreviewHook
             }
             catch (Exception e)
             {
-                Global.tempLogException(TEMP_LOG_TOPIC, "getCurrentContent " + change.getName(), e); //$NON-NLS-1$
             }
             if (key != null)
                 contentCache.put(key, content);

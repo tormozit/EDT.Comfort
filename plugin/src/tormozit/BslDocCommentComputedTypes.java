@@ -628,19 +628,7 @@ public final class BslDocCommentComputedTypes
             CachedReturn cached = local ? null : typeCacheByKey.get(key);
             types = local ? owned.types : cached == null ? null : cached.types(build);
         }
-        traceReturnTypes("read", method, build, local, types); //$NON-NLS-1$
         return types;
-    }
-
-    private static void traceReturnTypes(String phase, EObject method, boolean build, boolean local, List<?> types)
-    {
-        if (!(method instanceof Method source) || !("ТаблицаНаборовСимволов".equalsIgnoreCase(source.getName()) //$NON-NLS-1$
-            || "ОписаниеУзла".equalsIgnoreCase(source.getName()))) //$NON-NLS-1$
-            return;
-        Global.tempLog("bsl-doc-return-cache", phase + " method=" + EcoreUtil.getURI(source) //$NON-NLS-1$ //$NON-NLS-2$
-            + " build=" + build + " local=" + local + " model=" + System.identityHashCode(source.eResource()) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            + " typesId=" + System.identityHashCode(types) + " count=" + (types == null ? 0 : types.size()) //$NON-NLS-1$ //$NON-NLS-2$
-            + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$
     }
 
     /**
@@ -1426,6 +1414,152 @@ public final class BslDocCommentComputedTypes
         }
     }
 
+    // #region agent log
+    private static final String SETTING_RETURN_LOG = "available-setting-return"; //$NON-NLS-1$
+    private static final String SETTING_RETURN_FUNCTION = "НайтиДоступнуюНастройку"; //$NON-NLS-1$
+
+    static boolean isSettingReturnTarget(URI uri, String name)
+    {
+        return SETTING_RETURN_FUNCTION.equalsIgnoreCase(name) && isSettingModule(uri);
+    }
+
+    private static boolean isSettingModule(URI uri)
+    {
+        return uri != null && uri.segmentCount() >= 2
+            && "ОтчетыКлиентСервер".equalsIgnoreCase(uri.segment(uri.segmentCount() - 2)); //$NON-NLS-1$
+    }
+
+    private static boolean isSettingHelper(String name)
+    {
+        return "НайтиДоступноеПолеКД".equalsIgnoreCase(name) //$NON-NLS-1$
+            || "НайтиДоступныйПараметрКД".equalsIgnoreCase(name); //$NON-NLS-1$
+    }
+
+    private static boolean isSettingMethod(String name)
+    {
+        return SETTING_RETURN_FUNCTION.equalsIgnoreCase(name) || isSettingHelper(name);
+    }
+
+    static void traceSettingTypePass(Module module, String phase, boolean canceled)
+    {
+        if (!(module.eResource() instanceof BslResource resource) || !isSettingModule(resource.getURI()))
+            return;
+        try
+        {
+            Method reparsed = resource.isOnlyMethodReparse() ? resource.getReparseMethod() : null;
+            List<String> methods = new ArrayList<>();
+            for (Method method : module.allMethods())
+            {
+                if (!(method instanceof com._1c.g5.v8.dt.bsl.model.Function function)
+                    || !isSettingMethod(method.getName()))
+                    continue;
+                var collector = function.getFinalReturnState();
+                var provider = collector == null ? null : collector.get(TypeSystemMode.NORMAL);
+                List<String> states = new ArrayList<>();
+                if (provider != null)
+                    for (var state : provider.getLastState())
+                    {
+                        states.add(settingReturnState(state));
+                        if (state instanceof VariableTreeTypeStateWithSubStates composite)
+                            for (VariableTreeTypeState subState : composite.getAllSubStates())
+                                states.add(settingReturnState(subState));
+                    }
+                methods.add(method.getName() + " model@" + diagId(method) + " normal=" //$NON-NLS-1$ //$NON-NLS-2$
+                    + settingReturnTypes(readyNormalReturnTypes(method)) + " states=" + states); //$NON-NLS-1$
+            }
+            Global.tempLog(SETTING_RETURN_LOG, phase + " module=" + resource.getURI() + " resource@" + diagId(resource) //$NON-NLS-1$ //$NON-NLS-2$
+                + " partial=" + resource.isOnlyMethodReparse() + " reparsed=" + (reparsed == null ? "-" : reparsed.getName()) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " canceled=" + canceled + " methods=" + methods); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+        catch (RuntimeException error)
+        {
+            Global.tempLogException(SETTING_RETURN_LOG, phase, error);
+        }
+    }
+
+    public static boolean traceSkipReturnDepend(Object creator, Object state, Object expression, List<?> dependencies)
+    {
+        boolean skip = skipReturnDepend(creator, state, expression);
+        traceSettingReturn(creator, state, expression, dependencies, skip ? "comment" : "before"); //$NON-NLS-1$ //$NON-NLS-2$
+        return skip;
+    }
+
+    public static void traceSettingReturn(Object creator, Object state, Object expression, List<?> dependencies,
+        String phase)
+    {
+        if (!(expression instanceof Expression value) || !(value.eContainer() instanceof ReturnStatement ret)
+            || !(org.eclipse.xtext.EcoreUtil2.getContainerOfType(ret, Method.class)
+                instanceof com._1c.g5.v8.dt.bsl.model.Function function)
+            || function.eResource() == null || !isSettingModule(function.eResource().getURI())
+            || !isSettingMethod(function.getName()))
+            return;
+        try
+        {
+            INode node = NodeModelUtils.findActualNodeFor(ret);
+            List<String> sources = new ArrayList<>();
+            for (Object dependency : dependencies)
+                if (dependency instanceof VariableTreeTypeState source)
+                    sources.add(settingReturnState(source));
+            Global.tempLog(SETTING_RETURN_LOG, phase + " module=" + function.eResource().getURI() //$NON-NLS-1$
+                + " function=" + function.getName() + " model@" + diagId(function) //$NON-NLS-1$ //$NON-NLS-2$
+                + " mode=" + Global.getField(creator, "mode") + " line=" + (node == null ? -1 : node.getStartLine()) //$NON-NLS-1$
+                + " return=" + (node == null ? value.eClass().getName() : node.getText().strip()) //$NON-NLS-1$
+                + " cachedExpression=" + settingReturnTypes(value.getRetValTypes()) //$NON-NLS-1$
+                + " dependencies=" + sources + " returnState=" + settingReturnState(state)); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+        catch (RuntimeException error)
+        {
+            Global.tempLogException(SETTING_RETURN_LOG, phase, error);
+        }
+    }
+
+    private static String settingReturnState(Object state)
+    {
+        if (!(state instanceof VariableTreeTypeState tree))
+            return String.valueOf(state);
+        EObject semantic = tree.getSemanticObject();
+        String name = semantic instanceof Method method ? method.getName()
+            : semantic instanceof Variable variable ? variable.getName()
+                : semantic == null ? "" : semantic.eClass().getName(); //$NON-NLS-1$
+        return "@" + diagId(tree) + ":" + name + settingReturnTypes(tree.getTypes()); //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
+    private static String settingReturnTypes(Iterable<?> types)
+    {
+        if (types == null)
+            return "unavailable"; //$NON-NLS-1$
+        List<String> names = new ArrayList<>();
+        var iterator = types instanceof org.eclipse.emf.ecore.util.InternalEList<?> items
+            ? items.basicIterator() : types.iterator();
+        while (iterator.hasNext())
+        {
+            if (iterator.next() instanceof TypeItem type)
+                names.add(type.eIsProxy() ? String.valueOf(((org.eclipse.emf.ecore.InternalEObject)type).eProxyURI())
+                    : FunctionReturnTypes.typeName(type));
+        }
+        return names.toString();
+    }
+
+    static void traceSettingReturnSnapshot(String source, Module module, Method method, List<?> ready)
+    {
+        if (module.eResource() == null || !isSettingReturnTarget(module.eResource().getURI(), method.getName()))
+            return;
+        try
+        {
+            List<String> helpers = new ArrayList<>();
+            for (Method helper : module.allMethods())
+                if (isSettingHelper(helper.getName()))
+                    helpers.add(helper.getName() + "=" + settingReturnTypes(readyNormalReturnTypes(helper))); //$NON-NLS-1$
+            Global.tempLog(SETTING_RETURN_LOG, source + " module=" + module.eResource().getURI() //$NON-NLS-1$
+                + " model@" + diagId(method) + " normal=" + settingReturnTypes(ready) + " helpers=" + helpers); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        }
+        catch (RuntimeException error)
+        {
+            Global.tempLogException(SETTING_RETURN_LOG, source, error);
+        }
+    }
+    // #endregion
+
     /**
      * Тот же признак замещения, что у {@link #skipReturnDepend}: единственный {@code Возврат}
      * с боковым комментарием и флажок «Перезаписывать типы документирующим комментарием»
@@ -1499,9 +1633,6 @@ public final class BslDocCommentComputedTypes
     /** Разбор секции «Возвращаемое значение» со знаком %: повторный вход из этого же разбора пропускается. */
     private static final ThreadLocal<Boolean> READING_EXCLUSIVE_RETURN = new ThreadLocal<>();
 
-    /** Уже записанные функции, у которых комментарий заместил тип выражения возврата. */
-    private static final java.util.Set<String> LOGGED_RETURN_REPLACE = java.util.concurrent.ConcurrentHashMap.newKeySet();
-
     /**
      * Секция «Возвращаемое значение» непуста и включена опция «Перезаписывать типы
      * документирующим комментарием». Тогда тип выражения {@code Возврат} не добавляется —
@@ -1514,11 +1645,6 @@ public final class BslDocCommentComputedTypes
         Collection<?> types = methodReturnCommentTypes(function);
         if (types == null || types.isEmpty())
             return false;
-        Resource resource = function.eResource();
-        String key = (resource == null || resource.getURI() == null ? "" : resource.getURI().toString()) //$NON-NLS-1$
-            + "|" + function.getName(); //$NON-NLS-1$
-        if (LOGGED_RETURN_REPLACE.add(key))
-            Global.tempLog("return-replace", function.getName() + " comment replaces return expression"); //$NON-NLS-1$ //$NON-NLS-2$
         return true;
     }
 
@@ -2185,10 +2311,6 @@ public final class BslDocCommentComputedTypes
             return false;
         var target = definitions.get(definitions.size() - 1);
         var fields = target.getFieldDefinitionExtension();
-        if (context instanceof Method method && "ТаблицаНаборовСимволов".equalsIgnoreCase(method.getName())) //$NON-NLS-1$
-            Global.tempLog("bsl-doc-return-cache", "extension fields method=" + EcoreUtil.getURI(method) //$NON-NLS-1$ //$NON-NLS-2$
-                + " type=" + target.getTypeName() + " declared=" //$NON-NLS-1$ //$NON-NLS-2$
-                + fields.stream().map(TypeSection.FieldDefinition::getName).toList());
         return !fields.isEmpty();
     }
 
@@ -2490,7 +2612,6 @@ public final class BslDocCommentComputedTypes
                     changedSources.put(org.eclipse.emf.ecore.util.EcoreUtil.getURI(method), types);
                 }
                 putVersion(method, label, key, types, build, hash, EcoreUtil.getURI(method));
-                traceReturnTypes("write", method, build, true, types); //$NON-NLS-1$
             }
             if (!changed.isEmpty())
             {
@@ -3851,8 +3972,6 @@ public final class BslDocCommentComputedTypes
         INode node = NodeModelUtils.findActualNodeFor(statement);
         int lastStart = positions.get(positions.size() - 1);
         int end = node == null ? lastStart : node.getTotalEndOffset() - 1;
-        Global.tempLog("bsl-1195-type-branches", "positions=" + positions + ", end=" + end //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            + ", predicates=" + predicates.size()); //$NON-NLS-1$
         if (end <= lastStart + 1)
             return positions;
 
@@ -4161,13 +4280,30 @@ public final class BslDocCommentComputedTypes
                             visitVarInsn(Opcodes.ALOAD, 0);
                             visitVarInsn(Opcodes.ALOAD, 1);
                             visitVarInsn(Opcodes.ALOAD, 2);
-                            visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL, "skipReturnDepend", //$NON-NLS-1$
-                                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z", false); //$NON-NLS-1$
+                            visitVarInsn(Opcodes.ALOAD, 3);
+                            visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL, "traceSkipReturnDepend", //$NON-NLS-1$
+                                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/util/List;)Z", false); //$NON-NLS-1$
                             visitJumpInsn(Opcodes.IFEQ, proceed);
-                            visitInsn(Opcodes.RETURN);
+                            super.visitInsn(Opcodes.RETURN);
                             visitLabel(proceed);
                             visitFrame(Opcodes.F_SAME, 0, null, 0, null);
                             touched.set(true);
+                        }
+
+                        @Override
+                        public void visitInsn(int opcode)
+                        {
+                            if (opcode == Opcodes.RETURN)
+                            {
+                                visitVarInsn(Opcodes.ALOAD, 0);
+                                visitVarInsn(Opcodes.ALOAD, 1);
+                                visitVarInsn(Opcodes.ALOAD, 2);
+                                visitVarInsn(Opcodes.ALOAD, 3);
+                                visitLdcInsn("after"); //$NON-NLS-1$
+                                visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL, "traceSettingReturn", //$NON-NLS-1$
+                                    "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/util/List;Ljava/lang/String;)V", false); //$NON-NLS-1$
+                            }
+                            super.visitInsn(opcode);
                         }
                     };
                 if (mv != null && "doInternalProcess".equals(name) //$NON-NLS-1$

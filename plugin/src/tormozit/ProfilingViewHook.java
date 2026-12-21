@@ -231,7 +231,6 @@ public final class ProfilingViewHook implements IStartup
         }
         catch (ReflectiveOperationException | RuntimeException e)
         {
-            Global.tempLog("profiling-view", "Установка доработок панели: " + e); //$NON-NLS-1$ //$NON-NLS-2$
         }
     }
 
@@ -351,7 +350,6 @@ public final class ProfilingViewHook implements IStartup
             event.gc.drawImage(icon, event.x + Math.max(0, (event.width - bounds.width) / 2),
                     event.y + Math.max(0, (event.height - bounds.height) / 2));
         });
-        Global.tempLog("profiling-view", "Значки статуса рисуются только в своей колонке"); //$NON-NLS-1$ //$NON-NLS-2$
         table.setColumnOrder(TargetColumns.VISUAL_ORDER);
         Field sortField = fieldHandle(stockComparator, "propertyIndex"); //$NON-NLS-1$
         Field directionField = fieldHandle(stockComparator, "descending"); //$NON-NLS-1$
@@ -380,7 +378,6 @@ public final class ProfilingViewHook implements IStartup
                 }
                 catch (ReflectiveOperationException e)
                 {
-                    Global.tempLog("profiling-view", "Сортировка замера: " + e); //$NON-NLS-1$ //$NON-NLS-2$
                     return 0;
                 }
             }
@@ -402,7 +399,6 @@ public final class ProfilingViewHook implements IStartup
                 }
                 catch (ReflectiveOperationException ex)
                 {
-                    Global.tempLog("profiling-view", "Сортировка колонки: " + ex); //$NON-NLS-1$ //$NON-NLS-2$
                 }
             });
         }
@@ -804,7 +800,6 @@ public final class ProfilingViewHook implements IStartup
         }
         catch (ReflectiveOperationException | ClassCastException e)
         {
-            Global.tempLog("profiling-view", "Поиск модулей замера: " + e); //$NON-NLS-1$ //$NON-NLS-2$
             locator = null;
         }
         IBslModuleLocator moduleLocator = locator;
@@ -954,8 +949,6 @@ public final class ProfilingViewHook implements IStartup
         {
             if (monitor.isCanceled())
                 break;
-            Global.tempLog("profiling-view", "Расширение замера: " + group.getKey() //$NON-NLS-1$ //$NON-NLS-2$
-                    + ", строк=" + group.getValue().size()); //$NON-NLS-1$
             Path directory = null;
             try
             {
@@ -970,15 +963,11 @@ public final class ProfilingViewHook implements IStartup
                 }
                 if (project == null)
                 {
-                    Global.tempLog("profiling-view", "Не определён проект расширения " //$NON-NLS-1$ //$NON-NLS-2$
-                            + group.getKey());
                     continue;
                 }
                 InfobaseReference infobase = profilingInfobase(project, result);
                 if (infobase == null)
                 {
-                    Global.tempLog("profiling-view", "Не определена база замера: " //$NON-NLS-1$ //$NON-NLS-2$
-                            + group.getKey() + ", проект=" + project.getName()); //$NON-NLS-1$
                     continue;
                 }
                 Collection<?> connections = DesignerSessionPoolAccessor.getInstance()
@@ -988,8 +977,6 @@ public final class ProfilingViewHook implements IStartup
                     if (Boolean.TRUE.equals(invokeDesignerMethod(connection, "isAlive", //$NON-NLS-1$
                             new Class<?>[0])))
                         active.add(connection);
-                Global.tempLog("profiling-view", "Найдено действующих соединений агента: " //$NON-NLS-1$ //$NON-NLS-2$
-                        + active.size() + ", расширение=" + group.getKey()); //$NON-NLS-1$
                 if (active.size() != 1)
                     continue;
                 directory = Path.of("C:\\VC\\EDT.Comfort", ".tmp", "profiling-extensions", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
@@ -1038,18 +1025,12 @@ public final class ProfilingViewHook implements IStartup
                                 text.get(index).strip()));
                     }
                 }
-                Global.tempLog("profiling-view", "Загружено строк расширения " //$NON-NLS-1$ //$NON-NLS-2$
-                        + group.getKey() + ": " + group.getValue().stream() //$NON-NLS-1$
-                                .filter(found::containsKey).count());
             }
             catch (Exception e)
             {
                 Throwable cause = e;
                 while (cause != null)
                 {
-                    Global.tempLog("profiling-view", "Выгрузка расширения " //$NON-NLS-1$ //$NON-NLS-2$
-                            + group.getKey() + ": " + cause.getClass().getName() //$NON-NLS-1$
-                            + ": " + cause.getMessage()); //$NON-NLS-1$
                     cause = cause.getCause();
                 }
             }
@@ -1325,7 +1306,6 @@ public final class ProfilingViewHook implements IStartup
         }
         catch (ReflectiveOperationException e)
         {
-            Global.tempLog("profiling-view", "Заполнение строки расширения: " + e); //$NON-NLS-1$ //$NON-NLS-2$
         }
     }
 
@@ -1354,7 +1334,6 @@ public final class ProfilingViewHook implements IStartup
             }
             catch (ReflectiveOperationException e)
             {
-                Global.tempLog("profiling-view", "Исправление имени модуля: " + e); //$NON-NLS-1$ //$NON-NLS-2$
             }
         }
         return changed;
@@ -1367,8 +1346,6 @@ public final class ProfilingViewHook implements IStartup
             @Override
             protected org.eclipse.core.runtime.IStatus run(IProgressMonitor monitor)
             {
-                Global.tempLog("profiling-view", "Сохранение дополненных строк замера " //$NON-NLS-1$ //$NON-NLS-2$
-                        + result.getUuid());
                 try
                 {
                     Object service = Global.unwrapServiceProxy(
@@ -1385,13 +1362,9 @@ public final class ProfilingViewHook implements IStartup
                             || !Files.isDirectory(location.resolve(result.getName())))
                         throw new IllegalStateException("Каталог замера недоступен"); //$NON-NLS-1$
                     store.saveResult(result, location);
-                    Global.tempLog("profiling-view", "Дополненный замер сохранён: " //$NON-NLS-1$ //$NON-NLS-2$
-                            + result.getUuid());
                 }
                 catch (Exception e)
                 {
-                    Global.tempLogException("profiling-view", //$NON-NLS-1$
-                            "Не удалось сохранить дополненный замер " + result.getUuid(), e); //$NON-NLS-1$
                 }
                 return org.eclipse.core.runtime.Status.OK_STATUS;
             }
@@ -1407,12 +1380,11 @@ public final class ProfilingViewHook implements IStartup
             paths.sorted(Comparator.reverseOrder()).forEach(path ->
             {
                 try { Files.deleteIfExists(path); }
-                catch (Exception e) { Global.tempLog("profiling-view", "Очистка выгрузки: " + e); } //$NON-NLS-1$ //$NON-NLS-2$
+                catch (Exception e) {  } //$NON-NLS-1$ //$NON-NLS-2$
             });
         }
         catch (Exception e)
         {
-            Global.tempLog("profiling-view", "Очистка выгрузки: " + e); //$NON-NLS-1$ //$NON-NLS-2$
         }
     }
 
@@ -1456,7 +1428,6 @@ public final class ProfilingViewHook implements IStartup
         }
         catch (Exception e)
         {
-            Global.tempLog("profiling-view", "Проверка строки замера: " + e); //$NON-NLS-1$ //$NON-NLS-2$
             return Actuality.MISSING;
         }
     }
@@ -1518,7 +1489,6 @@ public final class ProfilingViewHook implements IStartup
         }
         catch (ReflectiveOperationException e)
         {
-            Global.tempLog("profiling-view", "Текущий замер: " + e); //$NON-NLS-1$ //$NON-NLS-2$
             return null;
         }
     }
@@ -1569,11 +1539,9 @@ public final class ProfilingViewHook implements IStartup
                 return;
             RowState row = state.byResult.get(state.currentId);
             if (row != null && row.rowKey != null)
-                Global.tempLog("profiling-filter", "Восстановление строки: ключ=" //$NON-NLS-1$ //$NON-NLS-2$
-                        + row.rowKey.hashCode() + ", найдена=" //$NON-NLS-1$
-                        + selectRow(viewer, row.rowKey));
+                {}
             else
-                Global.tempLog("profiling-filter", "Восстановление строки: ключ отсутствует"); //$NON-NLS-1$ //$NON-NLS-2$
+                {} //$NON-NLS-1$ //$NON-NLS-2$
         });
         for (String name : new String[] { "groupModules", "showClientAction", //$NON-NLS-1$ //$NON-NLS-2$
                 "showServerAction", "showMobileManagedServerAction" }) //$NON-NLS-1$ //$NON-NLS-2$
@@ -1599,17 +1567,11 @@ public final class ProfilingViewHook implements IStartup
         if (viewer.getSelection() instanceof IStructuredSelection selection && !selection.isEmpty())
         {
             row.rowKey = key(selection.getFirstElement());
-            Global.tempLog("profiling-filter", "Запомнена строка: ключ=" //$NON-NLS-1$ //$NON-NLS-2$
-                    + (row.rowKey != null ? row.rowKey.hashCode() : 0));
             TableItem[] selectedItems = table.getSelection();
             if (selectedItems.length > 0)
             {
                 TableColumn clean = columnById(table, 5);
                 TableColumn average = columnById(table, 11);
-                Global.tempLog("profiling-view", "Границы выбранной строки: чистое=" //$NON-NLS-1$ //$NON-NLS-2$
-                        + selectedItems[0].getBounds(table.indexOf(clean)) + ", среднее=" //$NON-NLS-1$
-                        + selectedItems[0].getBounds(table.indexOf(average)) + ", ширины=" //$NON-NLS-1$
-                        + clean.getWidth() + "/" + average.getWidth()); //$NON-NLS-1$
             }
         }
     }
@@ -1651,7 +1613,6 @@ public final class ProfilingViewHook implements IStartup
         }
         catch (ReflectiveOperationException e)
         {
-            Global.tempLog("profiling-view", "Восстановление состояния замера: " + e); //$NON-NLS-1$ //$NON-NLS-2$
         }
         finally
         {
@@ -1701,7 +1662,6 @@ public final class ProfilingViewHook implements IStartup
             }
             catch (ReflectiveOperationException | ClassCastException e)
             {
-                Global.tempLog("profiling-view", "Режим замера: " + e); //$NON-NLS-1$ //$NON-NLS-2$
             }
         }
         return checked;
@@ -1816,8 +1776,6 @@ public final class ProfilingViewHook implements IStartup
                 previous.cancel();
             SmartMatcher requested = new SmartMatcher(text);
             long started = System.nanoTime();
-            Global.tempLog("profiling-filter", "Запрос: строк=" + rows.size() //$NON-NLS-1$ //$NON-NLS-2$
-                    + ", длина=" + text.length()); //$NON-NLS-1$
             Job job = new Job("Фильтр замеров производительности") //$NON-NLS-1$
             {
                 @Override
@@ -1853,7 +1811,6 @@ public final class ProfilingViewHook implements IStartup
                         }
                         catch (ReflectiveOperationException ex)
                         {
-                            Global.tempLog("profiling-view", "Отбор по режиму: " + ex); //$NON-NLS-1$ //$NON-NLS-2$
                             return org.eclipse.core.runtime.Status.CANCEL_STATUS;
                         }
                         if (!visible)
@@ -1868,8 +1825,6 @@ public final class ProfilingViewHook implements IStartup
                     if (comparator != null)
                         found.sort((left, right) -> comparator.compare(null, left, right));
                     long scanned = System.nanoTime();
-                    Global.tempLog("profiling-filter", "Найдено=" + found.size() //$NON-NLS-1$ //$NON-NLS-2$
-                            + ", расчёт мс=" + (scanned - started) / 1_000_000); //$NON-NLS-1$
                     table.getDisplay().asyncExec(() ->
                     {
                         if (table.isDisposed()
@@ -1881,8 +1836,6 @@ public final class ProfilingViewHook implements IStartup
                         table.setData("profiling.filterInput", displayed); //$NON-NLS-1$
                         long inputStarted = System.nanoTime();
                         viewer.setInput(displayed);
-                        Global.tempLog("profiling-filter", "Очистка таблицы мс=" //$NON-NLS-1$ //$NON-NLS-2$
-                                + (System.nanoTime() - inputStarted) / 1_000_000);
                         Runnable append = new Runnable()
                         {
                             private int offset;
@@ -1911,8 +1864,6 @@ public final class ProfilingViewHook implements IStartup
                                     }
                                     catch (RuntimeException ex)
                                     {
-                                        Global.tempLog("profiling-filter", "Ошибка порции " //$NON-NLS-1$ //$NON-NLS-2$
-                                                + offset + ".." + end + ": " + ex); //$NON-NLS-1$ //$NON-NLS-2$
                                         throw ex;
                                     }
                                     finally
@@ -1921,12 +1872,6 @@ public final class ProfilingViewHook implements IStartup
                                     }
                                 }
                                 long redrawFinished = System.nanoTime();
-                                Global.tempLog("profiling-filter", "Порция: " + offset + ".." + end //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                                        + ", добавление мс=" //$NON-NLS-1$
-                                        + (addFinished - batchStarted) / 1_000_000
-                                        + ", перерисовка мс=" //$NON-NLS-1$
-                                        + (redrawFinished - addFinished) / 1_000_000
-                                        + ", ожидание мс=" + queueWait / 1_000_000); //$NON-NLS-1$
                                 offset = end;
                                 previousFinished = System.nanoTime();
                                 if (offset < found.size())
@@ -1934,9 +1879,6 @@ public final class ProfilingViewHook implements IStartup
                                 else
                                 {
                                     restoreSelectedRow(table);
-                                    Global.tempLog("profiling-filter", "Отображено=" + found.size() //$NON-NLS-1$ //$NON-NLS-2$
-                                            + ", всего мс=" //$NON-NLS-1$
-                                            + (System.nanoTime() - started) / 1_000_000);
                                 }
                             }
                         };
@@ -2029,7 +1971,6 @@ public final class ProfilingViewHook implements IStartup
                 }
                 catch (ReflectiveOperationException e)
                 {
-                    Global.tempLog("profiling-footer", "Отбор строки: " + e); //$NON-NLS-1$ //$NON-NLS-2$
                     return;
                 }
                 calls += line.getFrequency();
@@ -2040,9 +1981,6 @@ public final class ProfilingViewHook implements IStartup
                     serverCalls += line.getServerCallSignal().getValue();
             }
         }
-        Global.tempLog("profiling-footer", "Выделено=" + table.getSelectionCount() //$NON-NLS-1$ //$NON-NLS-2$
-                + ", вызовов=" + calls + ", полное нс=" + full //$NON-NLS-1$ //$NON-NLS-2$
-                + ", чистое нс=" + clean + ", процент=" + cleanPercent); //$NON-NLS-1$ //$NON-NLS-2$
         gc.setBackground(footer.getBackground());
         gc.fillRectangle(footer.getClientArea());
         gc.setForeground(footer.getDisplay().getSystemColor(SWT.COLOR_WIDGET_NORMAL_SHADOW));

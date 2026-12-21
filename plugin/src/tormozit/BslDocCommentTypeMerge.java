@@ -261,10 +261,6 @@ public final class BslDocCommentTypeMerge
             Object ownerUri = owner != null ? EcoreUtil.getURI(owner) : Global.getField(comment, "methodURI"); //$NON-NLS-1$
             if (!uri.equals(ownerUri))
                 return target;
-            if (target instanceof com._1c.g5.v8.dt.bsl.model.Method method
-                && "ТаблицаНаборовСимволов".equalsIgnoreCase(method.getName())) //$NON-NLS-1$
-                Global.tempLog("bsl-doc-return-cache", "self link skipped method=" + key //$NON-NLS-1$ //$NON-NLS-2$
-                    + " visited=" + visited.size() + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$ //$NON-NLS-2$
             return null;
         }
         catch (Throwable t)
@@ -508,13 +504,11 @@ public final class BslDocCommentTypeMerge
                     || element.eIsProxy() || !"FormDataCollectionItem".equals(element.getName()) //$NON-NLS-1$
                     || element.getContextDef() == null)
                 {
-                    Global.tempLog("form-collection-comment", trace + " element unavailable"); //$NON-NLS-1$ //$NON-NLS-2$
                     return null;
                 }
                 List<Property> missing = missingDocumentedFields(documented, element);
                 if (missing.isEmpty())
                 {
-                    Global.tempLog("form-collection-comment", trace + " element already contains documented fields"); //$NON-NLS-1$ //$NON-NLS-2$
                     return null;
                 }
 
@@ -524,13 +518,10 @@ public final class BslDocCommentTypeMerge
                 elementCopy.eAdapters().add(new DocumentedCollectionElement());
                 var elements = McoreFactory.eINSTANCE.createTypeContainerDef();
                 elements.getTypes().add(elementCopy);
-                Global.tempLog("form-collection-comment", trace + " element=" + elementCopy.getName() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " added=" + missing.stream().map(Property::getName).toList()); //$NON-NLS-1$
                 return elements;
             }
             catch (RuntimeException | LinkageError failure)
             {
-                Global.tempLogException("form-collection-comment", trace, failure); //$NON-NLS-1$
                 return null;
             }
         }

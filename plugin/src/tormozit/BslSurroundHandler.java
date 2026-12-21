@@ -131,13 +131,10 @@ final class BslSurroundHandler
             BslEditorFoldingHook.replaceSurroundedText(viewer, doc, offset, length, replacement,
                 bodyOffset, selected.length(), shiftBody);
 
-            int topBeforeReveal = viewer.getTopIndex();
             viewer.revealRange(cursorPos, 0);
             viewer.setSelectedRange(cursorPos, 0);
             viewer.getSelectionProvider().setSelection(
                 new org.eclipse.jface.text.TextSelection(cursorPos, 0));
-            Global.tempLog("bsl-surround-folding", "caret offset=" + cursorPos + " line=" + doc.getLineOfOffset(cursorPos) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " topBeforeReveal=" + topBeforeReveal + " top=" + viewer.getTopIndex()); //$NON-NLS-1$ //$NON-NLS-2$
         }
         catch (BadLocationException e)
         {

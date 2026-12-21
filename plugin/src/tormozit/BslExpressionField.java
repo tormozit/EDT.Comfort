@@ -89,9 +89,8 @@ public final class BslExpressionField
      * виджета ничего не делает.
      *
      * @param viewer встроенный редактор поля
-     * @param logTopic тема временного лога вызывающего ({@code Global.tempLog})
      */
-    public static void attach(SourceViewer viewer, String logTopic)
+    public static void attach(SourceViewer viewer)
     {
         if (viewer == null)
             return;
@@ -102,7 +101,6 @@ public final class BslExpressionField
             return;
         text.setData(INSTALLED_KEY, Boolean.TRUE);
         text.setData(FIELD_KEY, Boolean.TRUE);
-        text.setData(FIELD_KEY + ".logTopic", logTopic); //$NON-NLS-1$
         text.setData(VIEWER_KEY, viewer);
         text.addListener(SWT.FocusIn, e -> lastFocusedField = text);
         text.addDisposeListener(e ->
@@ -110,7 +108,7 @@ public final class BslExpressionField
             if (lastFocusedField == text)
                 lastFocusedField = null;
         });
-        wireKeys(text, viewer, logTopic);
+        wireKeys(text, viewer);
         wireLinkedModeFocusOwner(text, viewer);
         wirePopupFocusReturn(text, viewer);
         wireParamHintBounds(text, viewer);
@@ -208,23 +206,17 @@ public final class BslExpressionField
      * Не отбирает фокус у другого {@link BslExpressionField} и не восстанавливает поле,
      * которое не было последним активным.
      */
-    static void restoreFocus(StyledText text, SourceViewer viewer, String logTopic)
+    static void restoreFocus(StyledText text, SourceViewer viewer)
     {
         if (text == null || text.isDisposed())
             return;
         Display display = text.getDisplay();
         if (display == null || display.isDisposed())
             return;
-        String role = String.valueOf(text.getData("tormozit.bpFieldRole")); //$NON-NLS-1$
         if (lastFocusedField != null && lastFocusedField != text)
         {
-            log(logTopic, "restore-focus skip not-last role=" + role //$NON-NLS-1$
-                    + " last=" + describeFocus(lastFocusedField)); //$NON-NLS-1$
             return;
         }
-        log(logTopic, "restore-focus schedule role=" + role //$NON-NLS-1$
-                + " widget=" + describeFocus(text) //$NON-NLS-1$
-                + " stack=" + focusStack(12)); //$NON-NLS-1$
         display.asyncExec(() ->
         {
             if (text.isDisposed())
@@ -234,41 +226,27 @@ public final class BslExpressionField
             long sinceClick = System.currentTimeMillis() - lastForeignClickAt;
             if (sinceClick < FOREIGN_CLICK_GRACE_MS)
             {
-                log(logTopic, "restore-focus skip foreignClick-async role=" + role //$NON-NLS-1$
-                        + " sinceClick=" + sinceClick); //$NON-NLS-1$
                 return;
             }
             if (isAssistShowing(viewer))
             {
-                log(logTopic, "restore-focus skip popup role=" + role); //$NON-NLS-1$
                 return;
             }
             Control focus = display.getFocusControl();
-            String before = describeFocus(focus);
             if (text.isFocusControl())
             {
-                log(logTopic, "restore-focus skip already role=" + role //$NON-NLS-1$
-                        + " before=" + before); //$NON-NLS-1$
                 return;
             }
             // Другое поле BSL уже в фокусе — не перетягиваем (два поля в одном диалоге).
             if (isFieldWidget(focus) && focus != text)
             {
-                log(logTopic, "restore-focus skip other-field role=" + role //$NON-NLS-1$
-                        + " before=" + before); //$NON-NLS-1$
                 return;
             }
             if (lastFocusedField != null && lastFocusedField != text)
             {
-                log(logTopic, "restore-focus skip not-last-async role=" + role //$NON-NLS-1$
-                        + " last=" + describeFocus(lastFocusedField)); //$NON-NLS-1$
                 return;
             }
-            boolean ok = text.setFocus();
-            log(logTopic, "restore-focus APPLY role=" + role //$NON-NLS-1$
-                    + " ok=" + ok + " before=" + before //$NON-NLS-1$ //$NON-NLS-2$
-                    + " after=" + describeFocus(display.getFocusControl()) //$NON-NLS-1$
-                    + " stack=" + focusStack(12)); //$NON-NLS-1$
+            text.setFocus();
         });
     }
 
@@ -320,7 +298,7 @@ public final class BslExpressionField
         });
     }
 
-    private static void wireKeys(StyledText text, SourceViewer viewer, String logTopic)
+    private static void wireKeys(StyledText text, SourceViewer viewer)
     {
         Display display = text.getDisplay();
         if (display == null || display.isDisposed())
@@ -333,11 +311,9 @@ public final class BslExpressionField
             if (text.isDisposed() || !isAssistShowing(viewer))
                 return;
             event.doit = false;
-            boolean inserted = insertSelectedProposal(viewer, logTopic);
+            boolean inserted = insertSelectedProposal(viewer);
             if (inserted)
                 insertedAt[0] = System.currentTimeMillis();
-            log(logTopic, "enter-traverse inserted=" + inserted //$NON-NLS-1$
-                + " focus=" + describeFocus(display.getFocusControl())); //$NON-NLS-1$
         };
         Listener paramHintKey = event ->
         {
@@ -350,8 +326,7 @@ public final class BslExpressionField
             event.doit = false;
             event.type = SWT.None;
             ParamHintHtmlModifier.dismissAllVisible();
-            boolean opened = ParamHintHtmlModifier.tryOpenParamHintForViewer(viewer);
-            log(logTopic, "ctrlShiftSpace opened=" + opened); //$NON-NLS-1$
+            ParamHintHtmlModifier.tryOpenParamHintForViewer(viewer);
         };
         Listener swallowEnter = event ->
         {
@@ -377,19 +352,16 @@ public final class BslExpressionField
             if (!isCallProposalJustApplied() && linked)
             {
                 insertedAt[0] = 0L;
-                log(logTopic, "enter-key kept: linked non-call"); //$NON-NLS-1$
                 return;
             }
             insertedAt[0] = 0L;
             event.doit = false;
             event.type = SWT.None;
-            log(logTopic, "enter-key swallowed call=" //$NON-NLS-1$
-                    + isCallProposalJustApplied() + " linked=" + linked); //$NON-NLS-1$
         };
         display.addFilter(SWT.Traverse, enterTraverse);
         display.addFilter(SWT.KeyDown, paramHintKey);
         display.addFilter(SWT.KeyDown, swallowEnter);
-        Listener escGuard = event -> handleEscapeAgainstDialogClose(event, text, viewer, logTopic);
+        Listener escGuard = event -> handleEscapeAgainstDialogClose(event, text, viewer);
         display.addFilter(SWT.Traverse, escGuard);
         display.addFilter(SWT.KeyDown, escGuard);
         text.addDisposeListener(e ->
@@ -409,7 +381,7 @@ public final class BslExpressionField
      * диалог ({@code PreferenceDialog} закрывается по {@link SWT#TRAVERSE_ESCAPE}).
      */
     private static void handleEscapeAgainstDialogClose(Event event,
-            StyledText text, SourceViewer viewer, String logTopic)
+            StyledText text, SourceViewer viewer)
     {
         if (text == null || text.isDisposed())
             return;
@@ -460,13 +432,10 @@ public final class BslExpressionField
         // открыт, Esc убирает только его.
         else if (paramHint)
             ParamHintHtmlModifier.dismissAllVisible();
-        log(logTopic, "esc-guard assist=" + assist + " hint=" + paramHint //$NON-NLS-1$ //$NON-NLS-2$
-                + " popup=" + onOwnPopup //$NON-NLS-1$
-                + " traverse=" + escapeTraverse); //$NON-NLS-1$
-        restoreFocus(text, viewer, logTopic);
+        restoreFocus(text, viewer);
     }
 
-    private static boolean insertSelectedProposal(SourceViewer viewer, String logTopic)
+    private static boolean insertSelectedProposal(SourceViewer viewer)
     {
         ContentAssistant assistant = ContentAssistPatcher.getContentAssistant(viewer);
         if (assistant == null)
@@ -480,7 +449,6 @@ public final class BslExpressionField
         }
         catch (RuntimeException e)
         {
-            log(logTopic, "insertSelected failed " + e.getMessage()); //$NON-NLS-1$
             return false;
         }
     }
@@ -515,8 +483,6 @@ public final class BslExpressionField
         Display display = text.getDisplay();
         if (display == null || display.isDisposed())
             return;
-        // topic с attach — в data, чтобы Dispose-фильтр логировал в ту же тему
-        String logTopic = (String) text.getData(FIELD_KEY + ".logTopic"); //$NON-NLS-1$
         long[] foreignClickAt = { 0L };
         Listener mouse = event ->
         {
@@ -537,26 +503,16 @@ public final class BslExpressionField
             // Дочерние окна workbench принадлежат разным панелям, включая обычные подсказки.
             if (!proposal && !paramHint)
                 return;
-            String role = String.valueOf(text.getData("tormozit.bpFieldRole")); //$NON-NLS-1$
             long sinceClick = System.currentTimeMillis() - foreignClickAt[0];
             if (sinceClick < FOREIGN_CLICK_GRACE_MS)
             {
-                log(logTopic, "popupGone skip foreignClick role=" + role //$NON-NLS-1$
-                        + " sinceClick=" + sinceClick); //$NON-NLS-1$
                 return;
             }
             if (lastFocusedField != null && lastFocusedField != text)
             {
-                log(logTopic, "popupGone skip not-last role=" + role //$NON-NLS-1$
-                        + " last=" + describeFocus(lastFocusedField)); //$NON-NLS-1$
                 return;
             }
-            log(logTopic, "popupGone → restoreFocus role=" + role //$NON-NLS-1$
-                    + " popupShell=" + shell.getClass().getSimpleName() //$NON-NLS-1$
-                    + "@" + Integer.toHexString(System.identityHashCode(shell)) //$NON-NLS-1$
-                    + " focusNow=" + describeFocus(display.getFocusControl()) //$NON-NLS-1$
-                    + " stack=" + focusStack(12)); //$NON-NLS-1$
-            restoreFocus(text, viewer, logTopic);
+            restoreFocus(text, viewer);
         };
         display.addFilter(SWT.MouseDown, mouse);
         display.addFilter(SWT.Dispose, popupGone);
@@ -607,36 +563,5 @@ public final class BslExpressionField
         return false;
     }
 
-    private static void log(String topic, String message)
-    {
-        if (topic != null && !topic.isEmpty())
-            Global.tempLog(topic, message);
-    }
 
-    private static String focusStack(int maxFrames)
-    {
-        StackTraceElement[] frames = new Throwable().getStackTrace();
-        StringBuilder sb = new StringBuilder();
-        int taken = 0;
-        for (StackTraceElement frame : frames)
-        {
-            String cn = frame.getClassName();
-            if (cn.startsWith("java.") || cn.startsWith("javax.") //$NON-NLS-1$ //$NON-NLS-2$
-                    || cn.startsWith("sun.") || cn.startsWith("jdk.") //$NON-NLS-1$ //$NON-NLS-2$
-                    || cn.contains("BslExpressionField.focusStack") //$NON-NLS-1$
-                    || cn.contains("BslExpressionField.log")) //$NON-NLS-1$
-                continue;
-            if (sb.length() > 0)
-                sb.append(" <- "); //$NON-NLS-1$
-            String simple = cn;
-            int dot = cn.lastIndexOf('.');
-            if (dot >= 0)
-                simple = cn.substring(dot + 1);
-            sb.append(simple).append('.').append(frame.getMethodName())
-                    .append(':').append(frame.getLineNumber());
-            if (++taken >= maxFrames)
-                break;
-        }
-        return sb.length() == 0 ? "-" : sb.toString(); //$NON-NLS-1$
-    }
 }

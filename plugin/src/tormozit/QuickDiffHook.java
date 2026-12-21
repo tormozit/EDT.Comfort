@@ -1602,40 +1602,28 @@ public final class QuickDiffHook implements IStartup
                         : PlatformUI.getWorkbench().getActiveWorkbenchWindow().getActivePage();
                     String current = currentText();
                     String reference = referenceText();
-                    Global.tempLog("quick-diff-compare", "click line=" + (line + 1) //$NON-NLS-1$ //$NON-NLS-2$
-                        + " dirty=" + (editor != null && editor.isDirty()) //$NON-NLS-1$
-                        + " file=" + (file != null ? file.getFullPath() : null) //$NON-NLS-1$
-                        + " currentLength=" + (current != null ? current.length() : -1) //$NON-NLS-1$
-                        + " referenceLength=" + (reference != null ? reference.length() : -1) //$NON-NLS-1$
-                        + " referenceEqualsCurrent=" + (reference != null && reference.equals(current))); //$NON-NLS-1$
                     if (reference != null && !reference.equals(current) && hasGitMapping(file)
                         && openReferenceCompare(file, line, current, reference))
                     {
-                        Global.tempLog("quick-diff-compare", "route=git-quick-diff-reference"); //$NON-NLS-1$ //$NON-NLS-2$
                         return;
                     }
                     if (openGitCompare(file, page, line))
                     {
-                        Global.tempLog("quick-diff-compare", "route=git-index requested"); //$NON-NLS-1$ //$NON-NLS-2$
                         return;
                     }
                     if (openLocalHistoryCompare(file, page, line))
                     {
-                        Global.tempLog("quick-diff-compare", "route=local-history"); //$NON-NLS-1$ //$NON-NLS-2$
                         return;
                     }
                     if (openReferenceCompare(file, line, current, reference))
                     {
-                        Global.tempLog("quick-diff-compare", "route=quick-diff-reference"); //$NON-NLS-1$ //$NON-NLS-2$
                         return;
                     }
-                    Global.tempLog("quick-diff-compare", "route=none"); //$NON-NLS-1$ //$NON-NLS-2$
                     ToastNotification.show("Сравнить",
                         "Нет исходной версии для сравнения", 4000); //$NON-NLS-1$
                 }
                 catch (Exception e)
                 {
-                    Global.tempLogException("quick-diff-compare", "click failed", e); //$NON-NLS-1$ //$NON-NLS-2$
                     Global.log("QuickDiffHover.compare: " + e); //$NON-NLS-1$
                     ToastNotification.show("Сравнить",
                         "Не удалось открыть сравнение: " + e.getMessage(), 5000); //$NON-NLS-1$
@@ -1824,7 +1812,6 @@ public final class QuickDiffHook implements IStartup
         }
         catch (Exception e)
         {
-            Global.tempLogException("quick-diff-compare", "git-index request failed", e); //$NON-NLS-1$ //$NON-NLS-2$
             Global.log("QuickDiffHover.openGitCompare: " + e); //$NON-NLS-1$
             return false;
         }

@@ -229,7 +229,6 @@ public final class ExceptionSelectionDialogHook implements IStartup
         shadow.setBounds(0, 0, 0, 0);
         shadow.setText(initial != null ? initial : ""); //$NON-NLS-1$
         parent.getShell().setData(SHADOW_PATTERN_KEY, shadow);
-        Global.tempLog("exception-selection-dialog", "shadowPattern: parent=" + parent.getClass().getName()); //$NON-NLS-1$ //$NON-NLS-2$
         return shadow;
     }
 
@@ -249,8 +248,6 @@ public final class ExceptionSelectionDialogHook implements IStartup
                 boolean withoutFilter = catchAll != null && !catchAll.isDisposed() && catchAll.getSelection();
                 boolean hasFilter = !shadowPattern.getText().isBlank();
                 ok.setEnabled(withoutFilter || hasFilter);
-                Global.tempLog("exception-selection-dialog", "validate: withoutFilter=" + withoutFilter //$NON-NLS-1$ //$NON-NLS-2$
-                        + ", hasFilter=" + hasFilter + ", okEnabled=" + ok.getEnabled()); //$NON-NLS-1$ //$NON-NLS-2$
             };
             shadowPattern.addModifyListener(e -> update.run());
             if (catchAll != null)

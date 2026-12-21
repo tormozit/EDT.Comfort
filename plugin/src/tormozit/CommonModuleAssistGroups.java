@@ -100,7 +100,6 @@ final class CommonModuleAssistGroups
         }
         catch (org.eclipse.jface.text.BadLocationException e)
         {
-            Global.tempLog("common-module-group-hint", "region error " + e); //$NON-NLS-1$ //$NON-NLS-2$
             return null;
         }
     }
@@ -117,7 +116,6 @@ final class CommonModuleAssistGroups
                 return null;
             String word = document.get(region.getOffset(), region.getLength());
             String info = groupWords(resource, region.getOffset()).get(word);
-            Global.tempLog("common-module-group-hint", "hover word=" + word + " found=" + (info != null)); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             return info == null ? null : new BslEditorHoverHook.ContentHover(info,
                 parent -> new org.eclipse.jface.text.DefaultInformationControl(parent));
         });

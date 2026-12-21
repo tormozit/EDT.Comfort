@@ -7395,8 +7395,6 @@ public final class ParamHintHtmlModifier
                 {
                     sb.append(collectionHtml);
                     count++;
-                    Global.tempLog("bsl-collection-type-hint", "rendered reference=" //$NON-NLS-1$ //$NON-NLS-2$
-                        + System.identityHashCode(typeRef));
                     continue;
                 }
                 String href = asString(Global.invoke(typeRef, "getHref")); //$NON-NLS-1$
@@ -8991,20 +8989,17 @@ public final class ParamHintHtmlModifier
                 String kept = keptKey(ctx);
                 Map<String, ParamInfo> ready = kept != null ? RESULTS.get(kept) : null;
                 ParamInfo info = ready != null ? ready.get(paramName.toLowerCase(Locale.ROOT)) : null;
-                log("noSource kept=" + kept + " param=" + paramName + " info=" + info); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 return info;
             }
             URI uri = origin.trimFragment();
             // Пакетно связанный ресурс — модель самого редактора: типы уже рассчитаны штатно.
             if (resource instanceof BslResource bsl && bsl.isLinkedBatch() && BslCallingModules.names(source).isEmpty())
             {
-                log("skip linkedBatch uri=" + uri + " method=" + source.getName() + " param=" + paramName); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 return null;
             }
             IFile file = ForeignModuleModel.fileOf(uri);
             if (file == null)
             {
-                log("skip noFile uri=" + uri); //$NON-NLS-1$
                 return null;
             }
             IXtextDocument document = ForeignModuleModel.openDocument(file);
@@ -9015,17 +9010,12 @@ public final class ParamHintHtmlModifier
             if (ready != null)
             {
                 ParamInfo info = ready.get(paramName.toLowerCase(Locale.ROOT));
-                log("ready key=" + key + " param=" + paramName + " info=" + info); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 return info;
             }
             if (PENDING.add(key))
             {
-                log("schedule key=" + key + " param=" + paramName //$NON-NLS-1$ //$NON-NLS-2$
-                    + " openEditor=" + (document != null)); //$NON-NLS-1$
                 schedule(key, uri, file, methodName, document, ctx.browser, ctx.pages);
             }
-            else
-                log("pending key=" + key + " param=" + paramName); //$NON-NLS-1$ //$NON-NLS-2$
             return null;
         }
 
@@ -9070,17 +9060,12 @@ public final class ParamHintHtmlModifier
                     }
                     catch (Throwable error)
                     {
-                        log("error key=" + key + " " + error); //$NON-NLS-1$ //$NON-NLS-2$
                     }
                     finally
                     {
                         RESULTS.put(key, types != null ? types : Collections.emptyMap());
                         PENDING.remove(key);
                     }
-                    log("done key=" + key + " source=" + source //$NON-NLS-1$ //$NON-NLS-2$
-                        + " thread=" + Thread.currentThread().getName() //$NON-NLS-1$
-                        + " ms=" + (System.nanoTime() - start) / 1_000_000L //$NON-NLS-1$
-                        + " types=" + types); //$NON-NLS-1$
                     refresh(key, browser, pages);
                     BslExpectedTypePremiums.hoverReceiverTargetReady(uri);
                     Display display = Display.getDefault();
@@ -9191,20 +9176,17 @@ public final class ParamHintHtmlModifier
             Display display = browser != null && !browser.isDisposed() ? browser.getDisplay() : null;
             if (display == null || display.isDisposed())
             {
-                log("refresh skip noBrowser key=" + key); //$NON-NLS-1$
                 return;
             }
             display.asyncExec(() -> {
                 if (browser.isDisposed() || !browser.isVisible())
                 {
-                    log("refresh skip hidden key=" + key); //$NON-NLS-1$
                     return;
                 }
                 HoverContext now = resolveHoverContext(browser);
                 if (now == null || now.pages != pages || now.pageIndex < 0
                     || now.pageIndex >= now.pages.size())
                 {
-                    log("refresh skip otherCall key=" + key); //$NON-NLS-1$
                     return;
                 }
                 int desired = now.currentArgIndex >= 0 ? now.currentArgIndex : now.paramIndex;
@@ -9212,19 +9194,12 @@ public final class ParamHintHtmlModifier
                 int formalCount = params instanceof List<?> list ? list.size() : 0;
                 if (desired < 0 || desired >= formalCount)
                 {
-                    log("refresh skip virtual key=" + key + " arg=" + desired); //$NON-NLS-1$ //$NON-NLS-2$
                     return;
                 }
                 browser.setData(CURRENT_PARAM_INDEX_MARK, Integer.valueOf(desired));
-                boolean shown = showPageKeepingCurrentBounds(now.parametersHover, now.pages,
+                showPageKeepingCurrentBounds(now.parametersHover, now.pages,
                     now.pageIndex, desired);
-                log("refresh key=" + key + " arg=" + desired + " shown=" + shown); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             });
-        }
-
-        /** Временный лог (снять после подтверждения). */
-        private static void log(String text)
-        {
         }
     }
 

@@ -66,7 +66,6 @@ public final class BslExpectedTypeQuickFix
             + "при необходимости создаётся боковой комментарий.";
 
     private static final String CHECK_ID = ComfortCheckIds.BSL_VALUE_TYPE;
-    private static final String LOG_TOPIC = "expected-type-quick-fix"; //$NON-NLS-1$
     private static final String CHECK_BUNDLE = "tormozit.comfort.checks"; //$NON-NLS-1$
     private static final String FIX_MODEL_BUNDLE = "com.e1c.g5.v8.dt.bsl.check"; //$NON-NLS-1$
     private static final String FIX_MODEL_API =
@@ -115,13 +114,10 @@ public final class BslExpectedTypeQuickFix
         {
             Target target = ContentAssistSessionReloader.readOnlyPeekAst(xtext,
                 resource -> resource != null && isThisCheck(issue, resource) ? locate(issue, resource) : null);
-            Global.tempLog(LOG_TOPIC, context + " target=" + (target == null ? null
-                : target.uri() + "@" + target.offset() + "+" + target.length())); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             return target;
         }
         catch (RuntimeException e)
         {
-            Global.tempLog(LOG_TOPIC, context + " error=" + e); //$NON-NLS-1$
             return null;
         }
     }
@@ -235,8 +231,6 @@ public final class BslExpectedTypeQuickFix
         if (!(element.eContainer() instanceof Invocation invocation))
             return null;
         int index = invocation.getParams().indexOf(element);
-        Global.tempLog(LOG_TOPIC, "expression=" + element.eClass().getName() + " argumentIndex=" + index
-            + " call=" + EcoreUtil.getURI(invocation)); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         if (index < 0)
             return null;
         FeatureAccess access = invocation.getMethodAccess();

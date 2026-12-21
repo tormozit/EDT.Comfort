@@ -1103,7 +1103,6 @@ public final class MdEventHandlersPageHook implements IStartup
         // Пометки подписок и переключатель «Только помеченные»
         // =========================================================================
 
-        private static final String MARKS_LOG = "eventSubscriptionMarks"; //$NON-NLS-1$
 
         /** Изменение источника подписки: добавить тип ({@code typeToAdd != null}) или убрать типы объекта. */
         private record SourceChange(EventSubscription subscription, TypeItem typeToAdd)
@@ -1218,7 +1217,6 @@ public final class MdEventHandlersPageHook implements IStartup
             if (new HashSet<>(updated).equals(new HashSet<>(filterSources)))
                 return;
             filterSources = updated;
-            Global.tempLog(MARKS_LOG, "источники отбора пересчитаны: " + filterSources.size()); //$NON-NLS-1$
             configureObjectFilter(embeddedEditor, true);
         }
 
@@ -1265,7 +1263,6 @@ public final class MdEventHandlersPageHook implements IStartup
             Tree tree = viewer.getTree();
             if ((tree.getStyle() & SWT.CHECK) == 0)
             {
-                Global.tempLog(MARKS_LOG, "дерево создано без SWT.CHECK — подмена стиля не сработала"); //$NON-NLS-1$
                 return;
             }
 
@@ -1277,10 +1274,9 @@ public final class MdEventHandlersPageHook implements IStartup
             {
                 boolean injected = EventHandlersFilterHook.injectStyledStringProvider(delegating,
                     new MarkLabels(delegating.getStyledStringProvider(), this::scheduleSyncChecks));
-                Global.tempLog(MARKS_LOG, "label provider injected=" + injected); //$NON-NLS-1$
             }
             else
-                Global.tempLog(MARKS_LOG, "label provider не Delegating: " + raw); //$NON-NLS-1$
+                {} //$NON-NLS-1$
 
             tree.addListener(SWT.Selection, e ->
             {
@@ -1406,7 +1402,6 @@ public final class MdEventHandlersPageHook implements IStartup
             sourceViewer = findSourceViewer();
             if (sourceViewer == null || (sourceViewer.getTree().getStyle() & SWT.CHECK) == 0)
             {
-                Global.tempLog(MARKS_LOG, "список источников не найден или без SWT.CHECK: " + sourceViewer); //$NON-NLS-1$
                 return;
             }
             Tree tree = sourceViewer.getTree();
@@ -1512,8 +1507,6 @@ public final class MdEventHandlersPageHook implements IStartup
                 IBmModel model = models != null ? models.getModel(definedType) : null;
                 if (model == null)
                     throw new IllegalStateException("BM-модель определяемого типа не найдена"); //$NON-NLS-1$
-                Global.tempLog(MARKS_LOG, "определяемый тип " + definedType.getName() //$NON-NLS-1$
-                    + (typeToAdd != null ? ": добавить " + typeToAdd.getName() : ": убрать типы объекта")); //$NON-NLS-1$ //$NON-NLS-2$
                 model.execute(new AbstractBmTask<Void>("comfort.definedTypeMarks") //$NON-NLS-1$
                 {
                     @Override
@@ -1539,7 +1532,6 @@ public final class MdEventHandlersPageHook implements IStartup
             }
             catch (RuntimeException e)
             {
-                Global.tempLog(MARKS_LOG, "ошибка записи определяемого типа: " + e); //$NON-NLS-1$
                 Global.logError(TAG, "apply defined type change", e); //$NON-NLS-1$
                 Display display = Display.getDefault();
                 if (!display.isDisposed())
@@ -1632,12 +1624,10 @@ public final class MdEventHandlersPageHook implements IStartup
 
         private String topKey;
 
-        private static final String STATE_LOG = "eventhandlers-tree-state"; //$NON-NLS-1$
 
         /** Безусловная диагностика состояния дерева (временная, по правилам репозитория). */
         private static void stateLog(String message)
         {
-            Global.tempLog(STATE_LOG, message);
         }
 
         private static List<String> selectionKeys(Tree tree)
@@ -1959,7 +1949,6 @@ public final class MdEventHandlersPageHook implements IStartup
             Object client = section != null ? Global.invoke(section, "getTextClient") : null; //$NON-NLS-1$
             if (!(client instanceof ToolBar bar) || bar.isDisposed())
             {
-                Global.tempLog(MARKS_LOG, "панель дерева не найдена: " + client); //$NON-NLS-1$
                 return;
             }
             ToolItem item = new ToolItem(bar, SWT.CHECK);
@@ -2091,7 +2080,6 @@ public final class MdEventHandlersPageHook implements IStartup
                 IBmModel model = models != null ? models.getModel(first) : null;
                 if (model == null)
                     throw new IllegalStateException("BM-модель подписки не найдена"); //$NON-NLS-1$
-                Global.tempLog(MARKS_LOG, "запись: " + changes.size() + " подписок"); //$NON-NLS-1$ //$NON-NLS-2$
                 model.execute(new AbstractBmTask<Void>("comfort.eventSubscriptionMarks") //$NON-NLS-1$
                 {
                     @Override
@@ -2114,7 +2102,6 @@ public final class MdEventHandlersPageHook implements IStartup
                             }
                             else
                                 source.getTypes().removeIf(t -> producedTypes.stream().anyMatch(p -> sameType(t, p)));
-                            Global.tempLog(MARKS_LOG, "изменена подписка " + subscription.getName()); //$NON-NLS-1$
                         }
                         return null;
                     }
@@ -2122,7 +2109,6 @@ public final class MdEventHandlersPageHook implements IStartup
             }
             catch (RuntimeException e)
             {
-                Global.tempLog(MARKS_LOG, "ошибка записи: " + e);  //$NON-NLS-1$
                 Global.logError(TAG, "apply subscription marks", e); //$NON-NLS-1$
                 Display display = Display.getDefault();
                 if (!display.isDisposed())

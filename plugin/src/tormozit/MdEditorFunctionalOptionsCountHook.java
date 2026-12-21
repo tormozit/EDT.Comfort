@@ -633,7 +633,6 @@ public final class MdEditorFunctionalOptionsCountHook implements IStartup
                 index.lastFoListSig = sig;
                 if (!sameLeft || !listChanged)
                     return;
-                Global.tempLog("fo-count", "list-watch rebuild left=" + leftKey + " sig=" + sig); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 selectFirstAdded(foListViewer, previousSig);
                 requestRebuild(contentViewer.getTree(), configuration, index, contentViewer);
             });
@@ -727,8 +726,6 @@ public final class MdEditorFunctionalOptionsCountHook implements IStartup
                 if ("eventReceived".equals(name) && args != null && args.length == 1) //$NON-NLS-1$
                 {
                     Object event = args[0];
-                    Global.tempLog("fo-count", "aef " //$NON-NLS-1$ //$NON-NLS-2$
-                        + (event == null ? "null" : event.getClass().getName())); //$NON-NLS-1$
                     if (isFoContentChangeEvent(event)
                         || isFoListTreeRefresh(event, index, viewer))
                         requestRebuild(tree, configuration, index, viewer);

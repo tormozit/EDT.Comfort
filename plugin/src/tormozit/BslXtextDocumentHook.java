@@ -2122,7 +2122,6 @@ public final class BslXtextDocumentHook implements IStartup
     private static final class StateValidationAfterSave
         implements IElementStateListener, IElementStateListenerExtension
     {
-        private static final String TOPIC = "save-state-validation"; //$NON-NLS-1$
         private static final java.util.Map<IDocumentProvider, Boolean> LISTENED =
             new java.util.WeakHashMap<>();
         private static java.lang.ref.WeakReference<BslXtextEditor> saving =
@@ -2182,15 +2181,12 @@ public final class BslXtextDocumentHook implements IStartup
             if (busy != null)
             {
                 // #region agent log
-                Global.tempLog(TOPIC, why + " skip busy=" + busy + " file=" + file.getName()); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 // #endregion
                 return;
             }
             long started = System.nanoTime();
             boolean ok = bsl.validateEditorInputState();
             // #region agent log
-            Global.tempLog(TOPIC, why + " validated ok=" + ok + " ms=" //$NON-NLS-1$ //$NON-NLS-2$
-                + (System.nanoTime() - started) / 1_000_000 + " file=" + file.getName()); //$NON-NLS-1$
             // #endregion
         }
 

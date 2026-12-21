@@ -333,8 +333,6 @@ final class BslAddedWordProposal implements ICompletionProposal, ICompletionProp
                     bodyLine = bodyLine.substring(indent.length());
                 body.append('\t').append(bodyLine);
             }
-            Global.tempLog("added-word-surround", "word=" + word + " lines=" + bodyLines.length //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " baseIndent=" + indent.length() + " addedIndent=TAB"); //$NON-NLS-1$ //$NON-NLS-2$
             result = result.replace(CENTER, body.toString());
         }
         else
@@ -398,10 +396,6 @@ final class BslAddedWordProposal implements ICompletionProposal, ICompletionProp
             result.insert(0, ' ');
             caretOut++;
         }
-        Global.tempLog("added-word-insert", "word=" + word + " from=" + from + " to=" + to //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
-            + " sourceLength=" + sourceLength + " normalizedLength=" + text.length() //$NON-NLS-1$ //$NON-NLS-2$
-            + " lines=" + lines.length + " resultLength=" + result.length() + " caret=" + caretOut //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            + " paddedAfterEquals=" + paddedAfterEquals); //$NON-NLS-1$
         try
         {
             document.replace(from, to - from, result.toString());
@@ -671,7 +665,6 @@ final class BslAddedWordProposal implements ICompletionProposal, ICompletionProp
         }
         if (additionalInfo != null)
         {
-            Global.tempLog("common-module-group-hint", "side word=" + word); //$NON-NLS-1$ //$NON-NLS-2$
             return additionalInfo;
         }
         if (!inferredTypes.isEmpty())

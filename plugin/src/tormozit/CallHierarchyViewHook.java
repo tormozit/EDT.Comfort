@@ -266,8 +266,6 @@ public final class CallHierarchyViewHook implements IStartup
                         return;
                     boolean patched = finder instanceof IReferenceFinder referenceFinder
                         && Global.setFieldForce(query, "finder", new LocalMethodReferenceFinder(referenceFinder)); //$NON-NLS-1$
-                    Global.tempLog("callHierarchy-scope", "install patched=" + patched //$NON-NLS-1$ //$NON-NLS-2$
-                        + " finder=" + (finder == null ? "null" : finder.getClass().getName())); //$NON-NLS-1$ //$NON-NLS-2$
                 }
             });
         }
@@ -326,9 +324,7 @@ public final class CallHierarchyViewHook implements IStartup
                 catch (RuntimeException error)
                 {
                     // Если модель недоступна, сохраняем штатный поиск, а не теряем результаты.
-                    Global.tempLog("callHierarchy-scope", "resolve failed target=" + targetUri + " error=" + error); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 }
-                Global.tempLog("callHierarchy-scope", "target=" + targetUri + " local=" + local); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 if (local)
                     localTargets.computeIfAbsent(targetUri.trimFragment(), uri -> new ArrayList<>()).add(targetUri);
                 else
@@ -353,8 +349,6 @@ public final class CallHierarchyViewHook implements IStartup
         public void findReferences(Iterable<URI> targetUris, IAcceptor<IReferenceDescription> acceptor,
             IProgressMonitor monitor)
         {
-            Global.tempLog("callHierarchy-scope", "fullText globalTargets=" //$NON-NLS-1$ //$NON-NLS-2$
-                + (globalTargets == null ? "unclassified" : globalTargets.size())); //$NON-NLS-1$
             try
             {
                 if (delegate instanceof IFullTextSearchResultReferenceFinder fullTextFinder
@@ -1056,8 +1050,6 @@ public final class CallHierarchyViewHook implements IStartup
                 Object description = Global.invoke(event, "getReferenceDescription"); //$NON-NLS-1$
                 if (!(description instanceof IReferenceDescription ref))
                     return;
-                Global.tempLog("callHierarchy", "added source=" + ref.getSourceEObjectUri() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " target=" + ref.getTargetEObjectUri() + " index=" + ref.getIndexInList()); //$NON-NLS-1$ //$NON-NLS-2$
             }
             catch (RuntimeException ignored)
             {
@@ -1103,12 +1095,6 @@ public final class CallHierarchyViewHook implements IStartup
                         acceptedCount++;
                 }
                 // Одно вхождение — собственное объявление метода (не вызов).
-                if (textCount > acceptedCount + 1)
-                {
-                    Global.tempLog("callHierarchy", //$NON-NLS-1$
-                        "MISMATCH module=" + moduleUri + " method=" + name //$NON-NLS-1$ //$NON-NLS-2$
-                            + " textOccurrences=" + textCount + " acceptedFromModule=" + acceptedCount); //$NON-NLS-1$ //$NON-NLS-2$
-                }
             }
             catch (RuntimeException ignored)
             {

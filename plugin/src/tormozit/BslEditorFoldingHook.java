@@ -315,7 +315,7 @@ public final class BslEditorFoldingHook
             boolean replacingPreviews = transferring && waiting.hasPreviews();
             Point selection = transferring ? waiting.selectionForPublish(source) : null;
             TransferViewport viewport = transferring
-                ? new TransferViewport(source, false, "bsl-fold-transfer") : null; //$NON-NLS-1$
+                ? new TransferViewport(source, false) : null;
             try
             {
                 if (replacingPreviews)
@@ -331,8 +331,6 @@ public final class BslEditorFoldingHook
             }
             catch (ReflectiveOperationException | RuntimeException e)
             {
-                if (replacingPreviews)
-                    Global.tempLogException("bsl-fold-transfer", "replace previews", e); //$NON-NLS-1$ //$NON-NLS-2$
             }
             finally
             {
@@ -377,9 +375,7 @@ public final class BslEditorFoldingHook
             if (deletions.length != 0 || !additions.isEmpty() || !modified.isEmpty())
                 model.modifyAnnotations(deletions, additions, modified.toArray(Annotation[]::new));
             waiting.published = List.copyOf(transferred);
-            int visible = ensureFoldProjection(source, transferred, "publish"); //$NON-NLS-1$
-            Global.tempLog("bsl-fold-transfer", "publish matched=" + transferred.size() + "/" + wanted.size() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " additions=" + additions.size() + " modified=" + modified.size() + " visibleBeforeRepair=" + visible); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            ensureFoldProjection(source, transferred);
             waiting.releasePending();
         }
 
@@ -465,7 +461,6 @@ public final class BslEditorFoldingHook
     /** Перенос состояния групп, целиком входящих в исходное выделение. */
     private static final class DragFolding
     {
-        private static final String TOPIC = "bsl-drag-folding"; //$NON-NLS-1$
         private static final ThreadLocal<DragFolding> active = new ThreadLocal<>();
 
         private final WeakReference<ProjectionViewer> source;
@@ -498,7 +493,6 @@ public final class BslEditorFoldingHook
             }
             catch (BadLocationException | RuntimeException e)
             {
-                Global.tempLogException(TOPIC, phase, e);
             }
         }
 
@@ -512,8 +506,6 @@ public final class BslEditorFoldingHook
                 ? snapshotFolds(viewer, range) : Map.of();
             if (!states.isEmpty())
                 active.set(new DragFolding(viewer, text, states));
-            Global.tempLog(TOPIC, "start offset=" + range.x + " length=" + range.y //$NON-NLS-1$ //$NON-NLS-2$
-                + " accepted=" + event.doit + " folds=" + states); //$NON-NLS-1$ //$NON-NLS-2$
         }
 
         private static void beforeDrop(ProjectionViewer viewer, String text)
@@ -524,15 +516,12 @@ public final class BslEditorFoldingHook
             StyledText widget = viewer.getTextWidget();
             if (widget == null || widget.isDisposed() || !viewer.isProjectionMode())
                 return;
-            drag.viewport = new TransferViewport(viewer, true, TOPIC);
-            Global.tempLog(TOPIC, "drop redraw held"); //$NON-NLS-1$
+            drag.viewport = new TransferViewport(viewer, true);
         }
 
         private static void drop(ProjectionViewer viewer, int offset, String text) throws BadLocationException
         {
             DragFolding drag = active.get();
-            Global.tempLog(TOPIC, "drop offset=" + offset + " length=" + text.length() //$NON-NLS-1$ //$NON-NLS-2$
-                + " snapshot=" + (drag != null)); //$NON-NLS-1$
             if (drag == null || drag.destination != null || !drag.text.equals(text))
                 return;
             IDocument doc = viewer.getDocument();
@@ -545,7 +534,6 @@ public final class BslEditorFoldingHook
         private static void finish(ProjectionViewer source, DragSourceEvent event) throws BadLocationException
         {
             DragFolding drag = active.get();
-            Global.tempLog(TOPIC, "finish detail=" + event.detail + " snapshot=" + (drag != null)); //$NON-NLS-1$ //$NON-NLS-2$
             if (drag == null || drag.source.get() != source)
                 return;
             try
@@ -560,13 +548,9 @@ public final class BslEditorFoldingHook
                     || viewer.getTextWidget() == null || viewer.getTextWidget().isDisposed() || position.isDeleted()
                     || position.getLength() != drag.text.length()
                     || !drag.text.equals(doc.get(position.getOffset(), position.getLength())))
-                {
-                    Global.tempLog(TOPIC, "finish invalid destination offset=" + position.getOffset() //$NON-NLS-1$
-                        + " length=" + position.getLength() + " deleted=" + position.isDeleted()); //$NON-NLS-1$ //$NON-NLS-2$
                     return;
-                }
-                scheduleTransferredFolds(viewer, doc, position.getOffset(), drag.text, drag.states, TOPIC);
-                selectTransferredRange(viewer, drag.viewport, position.getOffset(), position.getLength(), TOPIC);
+                scheduleTransferredFolds(viewer, doc, position.getOffset(), drag.text, drag.states);
+                selectTransferredRange(viewer, drag.viewport, position.getOffset(), position.getLength());
             }
             finally
             {
@@ -592,10 +576,7 @@ public final class BslEditorFoldingHook
             finally
             {
                 if (drag.viewport != null)
-                {
                     drag.viewport.close();
-                    Global.tempLog(TOPIC, "drop redraw released"); //$NON-NLS-1$
-                }
             }
         }
 
@@ -614,11 +595,9 @@ public final class BslEditorFoldingHook
         private final int vertical;
         private final int horizontal;
         private final boolean reversed;
-        private final String topic;
 
-        TransferViewport(ProjectionViewer viewer, boolean documentWillChange, String topic)
+        TransferViewport(ProjectionViewer viewer, boolean documentWillChange)
         {
-            this.topic = topic;
             StyledText control = viewer.getTextWidget();
             IDocument doc = viewer.getDocument();
             widget = new WeakReference<>(control);
@@ -645,7 +624,6 @@ public final class BslEditorFoldingHook
             }
             catch (BadLocationException e)
             {
-                Global.tempLogException(topic, "track viewport", e); //$NON-NLS-1$
                 return false;
             }
         }
@@ -685,13 +663,9 @@ public final class BslEditorFoldingHook
                 if (control.getHorizontalPixel() != horizontal)
                     control.setHorizontalPixel(horizontal);
                 BslEditorRevealScrollFixHook.rememberTransferScroll(control);
-                Global.tempLog(topic, "view selection=" + selection + " actual=" + viewer.getSelectedRange() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " beforeVertical=" + vertical + " vertical=" + control.getTopPixel() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " beforeHorizontal=" + horizontal + " horizontal=" + control.getHorizontalPixel()); //$NON-NLS-1$ //$NON-NLS-2$
             }
             catch (BadLocationException | RuntimeException e)
             {
-                Global.tempLogException(topic, "restore viewport", e); //$NON-NLS-1$
             }
         }
 
@@ -740,7 +714,7 @@ public final class BslEditorFoldingHook
     private static final String PENDING_FOLDS = "tormozit.transferredFolds.pending"; //$NON-NLS-1$
 
     private static void selectTransferredRange(ProjectionViewer viewer, TransferViewport viewport, int offset,
-        int length, String topic)
+        int length)
     {
         Point selection = new Point(offset, length);
         if (viewport == null)
@@ -748,7 +722,7 @@ public final class BslEditorFoldingHook
         viewport.restore(viewer, selection, true);
         if (selection.equals(viewer.getSelectedRange())
             && viewer.getTextWidget().getData(PENDING_FOLDS) instanceof PendingFolds waiting)
-            waiting.rememberSelection(viewer, selection, topic);
+            waiting.rememberSelection(viewer, selection);
     }
 
     static void beforeTransferPaint(StyledText widget)
@@ -775,7 +749,6 @@ public final class BslEditorFoldingHook
         return states;
     }
 
-    private static final String SURROUND_FOLDING_TOPIC = "bsl-surround-folding"; //$NON-NLS-1$
     private static final Consumer<Boolean> NO_SURROUND_FOLDS = replaced -> {};
 
     static void replaceSurroundedText(ITextViewer viewer, IDocument doc, int offset, int length, String replacement,
@@ -817,10 +790,7 @@ public final class BslEditorFoldingHook
             }
             Map<Fold, FoldState> original = snapshotFolds(viewer, new Point(from, to - from));
             if (original.isEmpty())
-            {
-                Global.tempLog(SURROUND_FOLDING_TOPIC, "surround offset=" + offset + " folds=0"); //$NON-NLS-1$ //$NON-NLS-2$
                 return NO_SURROUND_FOLDS;
-            }
 
             var coordinates = SurroundCoordinates.map(doc.get(from, to - from), offset - from, end - from,
                 replacement, bodyOffset, indent, blankSuffix && lineEnd == doc.getLength());
@@ -832,27 +802,24 @@ public final class BslEditorFoldingHook
                     if (start >= 0 && stop > start)
                         mapped.put(new Fold(start, stop - start, fold.type), state.map(coordinates::at));
                 });
-            Global.tempLog(SURROUND_FOLDING_TOPIC, "surround offset=" + offset + " indent=" + indent //$NON-NLS-1$ //$NON-NLS-2$
-                + " mapped=" + mapped.size() + "/" + original.size()); //$NON-NLS-1$ //$NON-NLS-2$
             if (mapped.isEmpty())
                 return NO_SURROUND_FOLDS;
 
             // Правка имени области или условия сдвигает позицию тела вместе со свёртками.
             String body = replacement.substring(bodyOffset, bodyOffset + coordinates.length);
-            TransferViewport viewport = new TransferViewport(viewer, true, SURROUND_FOLDING_TOPIC);
+            TransferViewport viewport = new TransferViewport(viewer, true);
             return replaced -> {
                 try
                 {
                     if (replaced)
                     {
                         Point selection = viewer.getSelectedRange();
-                        scheduleTransferredFolds(viewer, doc, offset + bodyOffset, body, mapped, SURROUND_FOLDING_TOPIC);
+                        scheduleTransferredFolds(viewer, doc, offset + bodyOffset, body, mapped);
                         viewport.restore(viewer, selection, false);
                     }
                 }
                 catch (BadLocationException | RuntimeException e)
                 {
-                    Global.tempLogException(SURROUND_FOLDING_TOPIC, "restore surround", e); //$NON-NLS-1$
                 }
                 finally
                 {
@@ -862,7 +829,6 @@ public final class BslEditorFoldingHook
         }
         catch (BadLocationException | RuntimeException e)
         {
-            Global.tempLogException(SURROUND_FOLDING_TOPIC, "prepare surround", e); //$NON-NLS-1$
             return NO_SURROUND_FOLDS;
         }
     }
@@ -929,7 +895,7 @@ public final class BslEditorFoldingHook
     }
 
     private static void scheduleTransferredFolds(ProjectionViewer viewer, IDocument doc, int offset,
-        String text, Map<Fold, FoldState> states, String topic) throws BadLocationException
+        String text, Map<Fold, FoldState> states) throws BadLocationException
     {
         var widget = viewer.getTextWidget();
         if (viewer.getDocument() != doc || widget == null || widget.isDisposed())
@@ -944,12 +910,10 @@ public final class BslEditorFoldingHook
             widget.setData(PENDING_FOLDS, waiting);
             widget.addDisposeListener(event -> waiting.dispose());
         }
-        var pending = new Pending(new WeakReference<>(doc), position, text, new HashMap<>(states), new HashMap<>(), topic);
+        var pending = new Pending(new WeakReference<>(doc), position, text, new HashMap<>(states), new HashMap<>());
         waiting.add(pending, doc);
         pending.showPreviews(viewer);
-        int visible = ensureFoldProjection(viewer, pending.previews.values(), "before redraw"); //$NON-NLS-1$
-        Global.tempLog(topic, "pending offset=" + offset + " length=" + text.length() //$NON-NLS-1$ //$NON-NLS-2$
-            + " visibleBeforeRepair=" + visible); //$NON-NLS-1$
+        ensureFoldProjection(viewer, pending.previews.values());
         synchronized (updates)
         {
             for (FoldingUpdate update : updates.values())
@@ -980,30 +944,24 @@ public final class BslEditorFoldingHook
      * Событие модели аннотаций может стоять в очереди JFace. Проверяем фактическую проекцию,
      * пока редактор ещё не нарисовал строки, которые уже помечены свёрнутыми.
      */
-    private static int ensureFoldProjection(ProjectionViewer viewer, Collection<ProjectionAnnotation> folds, String phase)
+    private static void ensureFoldProjection(ProjectionViewer viewer, Collection<ProjectionAnnotation> folds)
     {
         if (folds.isEmpty() || !viewer.isProjectionMode())
-            return 0;
-        String topic = "bsl-fold-transfer"; //$NON-NLS-1$
+            return;
         try
         {
             int visible = visibleFoldBodies(viewer, folds);
             if (visible == 0)
-                return 0;
-            Global.tempLog(topic, "rebuild projection phase=" + phase + " folds=" + folds.size() + " visible=" + visible); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                return;
             Point selection = viewer.getSelectedRange();
-            try (var viewport = new TransferViewport(viewer, false, topic))
+            try (var viewport = new TransferViewport(viewer, false))
             {
                 viewer.reinitializeProjection();
                 viewport.restore(viewer, selection, false);
             }
-            Global.tempLog(topic, "projection rebuilt phase=" + phase + " visible=" + visibleFoldBodies(viewer, folds)); //$NON-NLS-1$ //$NON-NLS-2$
-            return visible;
         }
         catch (BadLocationException | RuntimeException e)
         {
-            Global.tempLogException(topic, phase, e);
-            return -1;
         }
     }
 
@@ -1102,7 +1060,6 @@ public final class BslEditorFoldingHook
             }
             catch (BadLocationException e)
             {
-                Global.tempLogException("bsl-fold-transfer", "preview geometry offset=" + position.getOffset(), e); //$NON-NLS-1$ //$NON-NLS-2$
                 return withoutPreview(true);
             }
         }
@@ -1185,7 +1142,7 @@ public final class BslEditorFoldingHook
     }
 
     private record Pending(WeakReference<IDocument> document, Position position, String text,
-        Map<Fold, FoldState> states, Map<Fold, ProjectionAnnotation> previews, String topic)
+        Map<Fold, FoldState> states, Map<Fold, ProjectionAnnotation> previews)
     {
         void showPreviews(ProjectionViewer viewer)
         {
@@ -1203,7 +1160,6 @@ public final class BslEditorFoldingHook
             });
             if (!additions.isEmpty())
                 model.modifyAnnotations(null, additions, null);
-            Global.tempLog(topic, "preview offset=" + base + " count=" + additions.size() + " folds=" + states.size()); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         }
 
         boolean matches() throws BadLocationException
@@ -1228,7 +1184,6 @@ public final class BslEditorFoldingHook
         private TransferredSelection selection;
         private List<ProjectionAnnotation> published = List.of();
         private boolean checkingPaint;
-        private boolean firstPaint;
 
         PendingFolds(ProjectionViewer viewer)
         {
@@ -1244,7 +1199,6 @@ public final class BslEditorFoldingHook
                 return true;
             });
             items.add(pending);
-            firstPaint = true;
         }
 
         void releasePending()
@@ -1261,17 +1215,13 @@ public final class BslEditorFoldingHook
                 try
                 {
                     if (item.document.get() != doc || !item.matches())
-                    {
-                        Global.tempLog(item.topic, "discard offset=" + item.position.getOffset()); //$NON-NLS-1$
                         continue;
-                    }
                     int base = item.position.getOffset();
                     item.states.forEach((fold, state) ->
                         states.put(new Fold(base + fold.offset, fold.length, fold.type), state));
                 }
                 catch (BadLocationException e)
                 {
-                    Global.tempLogException(item.topic, "validate transferred region", e); //$NON-NLS-1$
                 }
             }
             return states;
@@ -1289,11 +1239,7 @@ public final class BslEditorFoldingHook
             {
                 var folds = new ArrayList<>(published);
                 items.forEach(item -> folds.addAll(item.previews.values()));
-                int visible = ensureFoldProjection(source, folds, "before paint"); //$NON-NLS-1$
-                if (firstPaint || !published.isEmpty())
-                    Global.tempLog("bsl-fold-transfer", "paint checked folds=" + folds.size() //$NON-NLS-1$ //$NON-NLS-2$
-                        + " published=" + published.size() + " visibleBeforeRepair=" + visible); //$NON-NLS-1$ //$NON-NLS-2$
-                firstPaint = false;
+                ensureFoldProjection(source, folds);
                 published = List.of();
                 if (selection != null)
                 {
@@ -1318,12 +1264,12 @@ public final class BslEditorFoldingHook
             return !items.isEmpty();
         }
 
-        void rememberSelection(ProjectionViewer viewer, Point range, String topic)
+        void rememberSelection(ProjectionViewer viewer, Point range)
         {
             if (selection != null)
-                selection.stop("next transfer"); //$NON-NLS-1$
+                selection.stop();
             selection = viewer.getDocument() instanceof IDocumentExtension4 stamped
-                ? new TransferredSelection(viewer, range, stamped.getModificationStamp(), topic) : null;
+                ? new TransferredSelection(viewer, range, stamped.getModificationStamp()) : null;
         }
 
         Point selectionForPublish(ProjectionViewer viewer)
@@ -1350,7 +1296,7 @@ public final class BslEditorFoldingHook
         void dispose()
         {
             if (selection != null)
-                selection.stop("editor disposed"); //$NON-NLS-1$
+                selection.stop();
             releasePending();
             published = List.of();
         }
@@ -1364,24 +1310,21 @@ public final class BslEditorFoldingHook
         private final Display display;
         private final Point range;
         private final long stamp;
-        private final String topic;
         private final Listener userInput;
         private boolean active = true;
         private boolean painting;
         private boolean published;
 
-        TransferredSelection(ProjectionViewer source, Point range, long stamp, String topic)
+        TransferredSelection(ProjectionViewer source, Point range, long stamp)
         {
             viewer = new WeakReference<>(source);
             document = new WeakReference<>(source.getDocument());
             display = source.getTextWidget().getDisplay();
             this.range = range;
             this.stamp = stamp;
-            this.topic = topic;
-            userInput = event -> stop("input type=" + event.type); //$NON-NLS-1$
+            userInput = event -> stop();
             display.addFilter(SWT.MouseDown, userInput);
             display.addFilter(SWT.KeyDown, userInput);
-            Global.tempLog(topic, "retain selection=" + range + " stamp=" + stamp); //$NON-NLS-1$ //$NON-NLS-2$
         }
 
         Point keep(ProjectionViewer source, Point current)
@@ -1392,7 +1335,7 @@ public final class BslEditorFoldingHook
             if (doc != document.get() || !(doc instanceof IDocumentExtension4 stamped)
                 || stamped.getModificationStamp() != stamp)
             {
-                stop("document changed"); //$NON-NLS-1$
+                stop();
                 return current;
             }
             if (current.equals(range))
@@ -1400,10 +1343,9 @@ public final class BslEditorFoldingHook
             int end = range.x + range.y;
             if (current.x < range.x || current.x > end || current.y < 0 || current.y > end - current.x)
             {
-                stop("selection moved to " + current); //$NON-NLS-1$
+                stop();
                 return current;
             }
-            Global.tempLog(topic, "restore transfer selection=" + range + " from=" + current); //$NON-NLS-1$ //$NON-NLS-2$
             return range;
         }
 
@@ -1414,7 +1356,7 @@ public final class BslEditorFoldingHook
             ProjectionViewer source = viewer.get();
             if (source == null)
             {
-                stop("editor released"); //$NON-NLS-1$
+                stop();
                 return;
             }
             Point current = source.getSelectedRange();
@@ -1422,25 +1364,25 @@ public final class BslEditorFoldingHook
             if (stable.equals(current))
             {
                 if (published)
-                    stop("folding painted"); //$NON-NLS-1$
+                    stop();
                 return;
             }
             painting = true;
-            try (var viewport = new TransferViewport(source, false, topic))
+            try (var viewport = new TransferViewport(source, false))
             {
                 viewport.restore(source, stable, false);
                 if (!stable.equals(source.getSelectedRange()))
-                    stop("selection unavailable in projection"); //$NON-NLS-1$
+                    stop();
             }
             finally
             {
                 painting = false;
                 if (published)
-                    stop("folding painted"); //$NON-NLS-1$
+                    stop();
             }
         }
 
-        void stop(String reason)
+        void stop()
         {
             if (!active)
                 return;
@@ -1450,13 +1392,11 @@ public final class BslEditorFoldingHook
                 display.removeFilter(SWT.MouseDown, userInput);
                 display.removeFilter(SWT.KeyDown, userInput);
             }
-            Global.tempLog(topic, "release transfer selection=" + range + " reason=" + reason); //$NON-NLS-1$ //$NON-NLS-2$
         }
     }
 
     private static final class ClipboardFolding extends ByteArrayTransfer
     {
-        private static final String TOPIC = "bsl-clipboard-folding"; //$NON-NLS-1$
         private static final String FORMAT = "tormozit.bslFolds.v2"; //$NON-NLS-1$
         private static final int TYPE = registerType(FORMAT);
         private static final ClipboardFolding TRANSFER = new ClipboardFolding();
@@ -1477,21 +1417,18 @@ public final class BslEditorFoldingHook
                 return NO_CLEANUP;
             try
             {
-                return operation == -1 ? beginPaste(viewer) : beginCopy(viewer, operation);
+                return operation == -1 ? beginPaste(viewer) : beginCopy(viewer);
             }
             catch (BadLocationException | IOException | RuntimeException | SWTError e)
             {
-                Global.tempLogException(TOPIC, "begin operation=" + operation, e); //$NON-NLS-1$
                 return NO_CLEANUP;
             }
         }
 
-        private static Runnable beginCopy(ProjectionViewer viewer, int operation) throws BadLocationException, IOException
+        private static Runnable beginCopy(ProjectionViewer viewer) throws BadLocationException, IOException
         {
             Point range = viewer.getSelectedRange();
             Map<Fold, FoldState> folds = snapshotFolds(viewer, range);
-            Global.tempLog(TOPIC, "copy operation=" + operation + " offset=" + range.x //$NON-NLS-1$ //$NON-NLS-2$
-                + " length=" + range.y + " folds=" + folds.size()); //$NON-NLS-1$ //$NON-NLS-2$
             if (folds.isEmpty())
                 return NO_CLEANUP;
             LineOffsets text = LineOffsets.of(viewer.getDocument().get(range.x, range.y));
@@ -1521,14 +1458,11 @@ public final class BslEditorFoldingHook
                     Transfer[] extendedTransfers = Arrays.copyOf(transfers, transfers.length + 1);
                     extendedData[data.length] = copy.metadata;
                     extendedTransfers[transfers.length] = TRANSFER;
-                    Global.tempLog(TOPIC, "clipboard metadata bytes=" + copy.metadata.length); //$NON-NLS-1$
                     return new Object[] {extendedData, extendedTransfers};
                 }
-                Global.tempLog(TOPIC, "clipboard text did not match selection"); //$NON-NLS-1$
             }
             catch (RuntimeException | SWTError e)
             {
-                Global.tempLogException(TOPIC, "clipboard formats", e); //$NON-NLS-1$
             }
             return new Object[] {data, types};
         }
@@ -1543,13 +1477,9 @@ public final class BslEditorFoldingHook
                 Object metadata = clipboard.getContents(TRANSFER);
                 if (!(metadata instanceof byte[] bytes)
                     || !(clipboard.getContents(TextTransfer.getInstance()) instanceof String plainText))
-                {
-                    Global.tempLog(TOPIC, "paste without metadata"); //$NON-NLS-1$
                     return NO_CLEANUP;
-                }
                 text = LineOffsets.of(plainText).normalized;
                 folds = decode(text, bytes);
-                Global.tempLog(TOPIC, "paste metadata bytes=" + bytes.length + " folds=" + folds.size()); //$NON-NLS-1$ //$NON-NLS-2$
             }
             finally
             {
@@ -1559,7 +1489,7 @@ public final class BslEditorFoldingHook
                 return NO_CLEANUP;
             IDocument doc = viewer.getDocument();
             PasteEdit edit = new PasteEdit();
-            TransferViewport viewport = new TransferViewport(viewer, true, TOPIC);
+            TransferViewport viewport = new TransferViewport(viewer, true);
             try
             {
                 doc.addDocumentListener(edit);
@@ -1588,8 +1518,6 @@ public final class BslEditorFoldingHook
             {
                 doc.removeDocumentListener(edit);
                 DocumentEvent change = edit.change;
-                Global.tempLog(TOPIC, "paste changes=" + edit.count + " offset=" //$NON-NLS-1$ //$NON-NLS-2$
-                    + (change == null ? -1 : change.getOffset()));
                 if (edit.count != 1 || change.getText() == null || viewer.getDocument() != doc)
                     return;
                 String inserted = change.getText();
@@ -1602,10 +1530,7 @@ public final class BslEditorFoldingHook
                 if (start < 0 || start != actual.normalized.lastIndexOf(text)
                     || !indentOnly(actual.normalized.substring(0, start))
                     || !indentOnly(actual.normalized.substring(end)))
-                {
-                    Global.tempLog(TOPIC, "paste text did not match clipboard"); //$NON-NLS-1$
                     return;
-                }
                 int base = actual.actual(start);
                 Map<Fold, FoldState> positioned = new HashMap<>();
                 folds.forEach((fold, state) -> {
@@ -1616,12 +1541,11 @@ public final class BslEditorFoldingHook
                 });
                 int offset = change.getOffset() + base;
                 String transferred = inserted.substring(base, actual.actual(end));
-                scheduleTransferredFolds(viewer, doc, offset, transferred, positioned, TOPIC);
-                selectTransferredRange(viewer, viewport, offset, transferred.length(), TOPIC);
+                scheduleTransferredFolds(viewer, doc, offset, transferred, positioned);
+                selectTransferredRange(viewer, viewport, offset, transferred.length());
             }
             catch (BadLocationException | RuntimeException e)
             {
-                Global.tempLogException(TOPIC, "finish paste", e); //$NON-NLS-1$
             }
         }
 

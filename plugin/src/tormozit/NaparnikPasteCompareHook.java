@@ -45,7 +45,6 @@ import org.eclipse.ui.texteditor.ITextEditor;
 public final class NaparnikPasteCompareHook implements IStartup
 {
     static final String PROP_PASTE_CODE = "tormozit.naparnik.pasteCode"; //$NON-NLS-1$
-    private static final String TEMP_LOG = "naparnik-paste"; //$NON-NLS-1$
     private static final String CHAT_VIEW_ID = "com.e1c.edt.ai.ui.views.ChatView"; //$NON-NLS-1$
     private static final String CHAT_VIEW_CLASS = "com.e1c.edt.ai.ui.ChatView"; //$NON-NLS-1$
     private static final String NATIVE_QUESTION_RU = "Заменить выделенный код?"; //$NON-NLS-1$
@@ -274,8 +273,6 @@ public final class NaparnikPasteCompareHook implements IStartup
     public static boolean handlePasteCode(Object handler, Object textObj)
     {
         String text = textObj instanceof String s ? s : null;
-        Global.tempLog(TEMP_LOG, "request thread=" + Thread.currentThread().getName() //$NON-NLS-1$
-            + " textLength=" + (text == null ? -1 : text.length())); //$NON-NLS-1$
         try
         {
             if (handler == null || text == null)
@@ -291,7 +288,6 @@ public final class NaparnikPasteCompareHook implements IStartup
         }
         catch (Throwable error)
         {
-            Global.tempLogException(TEMP_LOG, "request failed", error); //$NON-NLS-1$
             return false;
         }
     }
@@ -302,19 +298,14 @@ public final class NaparnikPasteCompareHook implements IStartup
         {
             Object ui = Global.getField(handler, "ui"); //$NON-NLS-1$
             ISourceViewer viewer = lastSourceViewer(ui);
-            Global.tempLog(TEMP_LOG, "target ui=" + (ui != null) //$NON-NLS-1$
-                + " viewer=" + (viewer == null ? "none" : viewer.getClass().getName())); //$NON-NLS-1$ //$NON-NLS-2$
             if (viewer == null)
                 return false;
             Point range = viewer.getSelectedRange();
             int selLen = range == null ? -1 : range.y;
-            Global.tempLog(TEMP_LOG, "selectionLength=" + selLen); //$NON-NLS-1$
             if (selLen <= 0)
                 return false;
 
             TextEditor.Context ctx = contextFromViewer(ui, viewer);
-            Global.tempLog(TEMP_LOG, "context=" + (ctx != null) //$NON-NLS-1$
-                + " editable=" + (ctx != null && ctx.editable)); //$NON-NLS-1$
             if (ctx == null)
                 return false;
             if (!ctx.editable)
@@ -327,7 +318,6 @@ public final class NaparnikPasteCompareHook implements IStartup
             Shell shell = resolveShell(ui);
             String processed = preprocess(handler, text);
             boolean compared = PasteWithCompareActions.runWithNewText(shell, ctx, processed);
-            Global.tempLog(TEMP_LOG, "comparisonHandled=" + compared); //$NON-NLS-1$
             if (compared)
                 return true;
             TextEditor.replaceSelectionAndSelect(ctx, processed);
@@ -335,7 +325,6 @@ public final class NaparnikPasteCompareHook implements IStartup
         }
         catch (Throwable error)
         {
-            Global.tempLogException(TEMP_LOG, "editor handling failed", error); //$NON-NLS-1$
             return false;
         }
     }
@@ -353,8 +342,6 @@ public final class NaparnikPasteCompareHook implements IStartup
 
         Object webView = lastWebView;
         Object handler = lastHandler;
-        Global.tempLog(TEMP_LOG, "native question browser=" //$NON-NLS-1$
-            + (webView == null ? "none" : webView.getClass().getName())); //$NON-NLS-1$
         if (webView == null || handler == null)
             return;
         runOnFx(() ->
@@ -366,7 +353,6 @@ public final class NaparnikPasteCompareHook implements IStartup
 
     private static void finishNativeQuestion(Shell shell, Object handler, String pasted)
     {
-        Global.tempLog(TEMP_LOG, "native question textLength=" + (pasted == null ? -1 : pasted.length())); //$NON-NLS-1$
         if (shell.isDisposed() || pasted == null || pasted.isEmpty())
             return;
         shell.setVisible(false);
@@ -380,7 +366,6 @@ public final class NaparnikPasteCompareHook implements IStartup
         }
         catch (Throwable error)
         {
-            Global.tempLogException(TEMP_LOG, "native question interception failed", error); //$NON-NLS-1$
         }
         if (!shell.isDisposed())
             shell.setVisible(true);

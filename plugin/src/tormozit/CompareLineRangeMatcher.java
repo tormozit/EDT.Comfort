@@ -197,8 +197,6 @@ public final class CompareLineRangeMatcher
         Matching matching = new Matching(sourceStamp, otherStamp, sourceComparator.getRangeCount(),
             otherComparator.getRangeCount(), sourceStart, sourceLength, otherStart, otherLength);
         // #region agent log
-        Global.tempLog("compare-caret-perf", "diff lines=" + matching.sourceLines + "/" + matching.otherLines //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            + " ranges=" + count + " ms=" + (System.nanoTime() - startedNs) / 1_000_000); //$NON-NLS-1$ //$NON-NLS-2$
         // #endregion
         matchings(source).put(other, matching);
         matchings(other).put(source, matching.swapped());

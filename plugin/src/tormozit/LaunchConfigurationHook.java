@@ -663,7 +663,6 @@ public final class LaunchConfigurationHook implements IStartup
             }
             catch (CoreException | RuntimeException e)
             {
-                Global.tempLog("auto-debug-address", "attach: " + e); //$NON-NLS-1$ //$NON-NLS-2$
             }
         }
 
@@ -678,7 +677,6 @@ public final class LaunchConfigurationHook implements IStartup
 
         private void request()
         {
-            Global.tempLog("auto-debug-address", "fill requested"); //$NON-NLS-1$ //$NON-NLS-2$
             ILaunchConfiguration config = workingCopyOf(dialog);
             Object selected = infobases.getStructuredSelection().getFirstElement();
             if (config == null || !useInfobase.getSelection() || !(selected instanceof InfobaseReference reference))
@@ -705,7 +703,6 @@ public final class LaunchConfigurationHook implements IStartup
                     catch (Exception e)
                     {
                         problem = failureMessage(e);
-                        Global.tempLog("auto-debug-address", "fill failed: " + e); //$NON-NLS-1$ //$NON-NLS-2$
                     }
                     String url = result;
                     String error = problem;
@@ -720,7 +717,6 @@ public final class LaunchConfigurationHook implements IStartup
                                 || !(infobases.getStructuredSelection().getFirstElement() instanceof InfobaseReference current)
                                 || !base.equals(current.getUuid() + ":" + current.getConnectionString())) //$NON-NLS-1$
                             {
-                                Global.tempLog("auto-debug-address", "fill discarded: context changed"); //$NON-NLS-1$ //$NON-NLS-2$
                                 return;
                             }
                             if (error != null)
@@ -731,7 +727,6 @@ public final class LaunchConfigurationHook implements IStartup
                                 if (config instanceof ILaunchConfigurationWorkingCopy copy)
                                     copy.setAttribute(URL, url);
                                 Global.invoke(tab, "updateLaunchConfigurationDialog"); //$NON-NLS-1$
-                                Global.tempLog("auto-debug-address", "filled URL=" + url); //$NON-NLS-1$ //$NON-NLS-2$
                             }
                         });
                     return Status.OK_STATUS;
@@ -748,14 +743,12 @@ public final class LaunchConfigurationHook implements IStartup
 
         private static String urlOf(InfobaseReference reference) throws Exception
         {
-            Global.tempLog("auto-debug-address", "resolve connection=" + reference.getConnectionString()); //$NON-NLS-1$ //$NON-NLS-2$
             if (!(reference.getConnectionString() instanceof ServerConnectionString))
                 throw new IllegalArgumentException("Для автоматического адреса нужна серверная информационная база.");
             List<Object> active = new ArrayList<>();
             for (Object connection : DesignerSessionPoolAccessor.getInstance().findExistingConnections(reference))
                 if (Boolean.TRUE.equals(call(connection, "isAlive"))) //$NON-NLS-1$
                     active.add(connection);
-            Global.tempLog("auto-debug-address", "resolve active agents=" + active.size()); //$NON-NLS-1$ //$NON-NLS-2$
             if (active.isEmpty())
                 throw new IllegalArgumentException("Нет подключённого агента конфигуратора для выбранной базы.");
             if (active.size() != 1)
@@ -791,7 +784,6 @@ public final class LaunchConfigurationHook implements IStartup
                         throw new IllegalArgumentException("Агент не вернул настройки отладки.");
                     String protocol = (String)call(settings, "getProtocol"); //$NON-NLS-1$
                     String value = (String)call(settings, "getAddress"); //$NON-NLS-1$
-                    Global.tempLog("auto-debug-address", "resolve protocol=" + protocol + " address=" + value); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                     if (!"http".equalsIgnoreCase(protocol)) //$NON-NLS-1$
                         throw new IllegalArgumentException("HTTP-отладка недоступна: протокол «" + protocol + "».");
                     if (value == null || value.isBlank())

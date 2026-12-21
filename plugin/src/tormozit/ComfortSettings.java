@@ -662,10 +662,6 @@ public final class ComfortSettings
         preferenceStore = new ScopedPreferenceStore(InstanceScope.INSTANCE, pluginId);
         preferenceStore.addPropertyChangeListener(event ->
         {
-            if (PREF_CONTROL_MD_REFERENCES.equals(event.getProperty()))
-                Global.tempLog("broken-links-setting", "changed old=" + event.getOldValue()
-                    + " new=" + event.getNewValue() + " callers="
-                    + java.util.Arrays.toString(Thread.currentThread().getStackTrace()));
         });
     }
 
@@ -732,7 +728,6 @@ public final class ComfortSettings
         }
         catch (java.io.IOException e)
         {
-            Global.tempLogException("ComfortSettings", "setAndSave " + key, e); //$NON-NLS-1$ //$NON-NLS-2$
         }
     }
 
@@ -936,9 +931,6 @@ public final class ComfortSettings
         ComfortSettings settings = instance;
         boolean enabled = settings == null ? DEFAULT_CONTROL_MD_REFERENCES
             : settings.preferenceStore.getBoolean(PREF_CONTROL_MD_REFERENCES);
-        Global.tempLog("broken-links-setting", "enabled=" + enabled + " initialized=" + (settings != null)
-            + " thread=" + Thread.currentThread().getName() + " callers="
-            + java.util.Arrays.toString(Thread.currentThread().getStackTrace()));
         return enabled;
     }
 

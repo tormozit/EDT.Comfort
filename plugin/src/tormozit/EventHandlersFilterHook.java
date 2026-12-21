@@ -276,8 +276,6 @@ public final class EventHandlersFilterHook implements IStartup
             // Повторный refresh пересобирает дерево и теряет выделение — клик «не срабатывает».
             if (pattern.equals(filter.appliedPattern))
             {
-                Global.tempLog("eventhandlers-tree-state", "hook.apply: пропущен, текст не менялся ('" //$NON-NLS-1$ //$NON-NLS-2$
-                    + pattern + "')"); //$NON-NLS-1$
                 return;
             }
             filter.appliedPattern = pattern;
@@ -299,20 +297,13 @@ public final class EventHandlersFilterHook implements IStartup
 
             // Как штатный SearchListener: при активном фильтре («Текущий отбор» тоже)
             // дерево раскрывается полностью, иначе остаётся как есть.
-            Global.tempLog("eventhandlers-tree-state", "hook.apply: filtering=" + filtering //$NON-NLS-1$ //$NON-NLS-2$
-                + " restorePresent=" + (viewer.getTree().getData(RESTORE_ON_CLEAR_KEY) != null) //$NON-NLS-1$
-                + " selection=" + viewer.getTree().getSelectionCount()); //$NON-NLS-1$
             // Встроенная страница объекта сама возвращает состояние дерева после очистки поиска.
             if (!filtering && viewer.getTree().getData(RESTORE_ON_CLEAR_KEY) instanceof Runnable restore)
                 restore.run();
             else if (filtering || hasActiveEventHandlersFilter(mainSection))
             {
-                Global.tempLog("eventhandlers-tree-state", "hook.apply: до expandAll раскрыто=" //$NON-NLS-1$ //$NON-NLS-2$
-                    + MdEventHandlersPageHook.expandedCount(viewer.getTree()));
                 logExpandability(viewer);
                 viewer.expandAll();
-                Global.tempLog("eventhandlers-tree-state", "hook.apply: после expandAll раскрыто=" //$NON-NLS-1$ //$NON-NLS-2$
-                    + MdEventHandlersPageHook.expandedCount(viewer.getTree()));
             }
         }
         catch (RuntimeException e)
@@ -356,12 +347,10 @@ public final class EventHandlersFilterHook implements IStartup
                 sb.append(" | после setExpandedState: expanded=").append(root.getExpanded()) //$NON-NLS-1$
                     .append(" items=").append(root.getItemCount()) //$NON-NLS-1$
                     .append(" viewerState=").append(viewer.getExpandedState(data)); //$NON-NLS-1$
-                Global.tempLog("eventhandlers-tree-state", sb.toString()); //$NON-NLS-1$
             }
         }
         catch (RuntimeException e)
         {
-            Global.tempLog("eventhandlers-tree-state", "expandability: ошибка " + e); //$NON-NLS-1$ //$NON-NLS-2$
         }
     }
 

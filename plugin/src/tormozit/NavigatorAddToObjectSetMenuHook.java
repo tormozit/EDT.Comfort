@@ -275,7 +275,6 @@ public final class NavigatorAddToObjectSetMenuHook implements IStartup
         if (!dragInProgress)
             return false;
         refreshDeferredDuringDrag = true;
-        Global.tempLog("navigator-dnd", "defer refresh"); //$NON-NLS-1$ //$NON-NLS-2$
         return true;
     }
 
@@ -347,8 +346,6 @@ public final class NavigatorAddToObjectSetMenuHook implements IStartup
         int items = tree.getItemCount();
         if (needRefresh || items == 0)
         {
-            Global.tempLog("navigator-dnd", "restore refresh items=" + items //$NON-NLS-1$ //$NON-NLS-2$
-                + " deferred=" + needRefresh); //$NON-NLS-1$
             if (viewer != null && viewer.getControl() != null && !viewer.getControl().isDisposed())
                 viewer.refresh();
         }
@@ -362,12 +359,6 @@ public final class NavigatorAddToObjectSetMenuHook implements IStartup
         int items = tree == null || tree.isDisposed() ? -1 : tree.getItemCount();
         IStructuredSelection sel = viewer != null ? viewer.getStructuredSelection() : null;
         int selSize = sel == null ? -1 : sel.size();
-        Global.tempLog("navigator-dnd", phase //$NON-NLS-1$
-            + " items=" + items //$NON-NLS-1$
-            + " sel=" + selSize //$NON-NLS-1$
-            + " doit=" + (event != null && event.doit) //$NON-NLS-1$
-            + " detail=" + (event != null ? event.detail : -1) //$NON-NLS-1$
-            + " reused=" + reused); //$NON-NLS-1$
     }
 
     private static void ensureDragLocalSelectionTransfer(DragSource source)

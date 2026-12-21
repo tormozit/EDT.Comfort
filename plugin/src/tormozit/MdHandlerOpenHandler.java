@@ -107,8 +107,6 @@ public final class MdHandlerOpenHandler extends AbstractHandler
     static void open(EObject object)
     {
         String handler = handlerText(object);
-        Global.tempLog("md-handler-open", "open handler: object=" + EcoreUtil.getURI(object) //$NON-NLS-1$ //$NON-NLS-2$
-            + " handler=" + handler); //$NON-NLS-1$
         try
         {
             com._1c.g5.v8.dt.bsl.model.Method target = targetMethod(object);
@@ -126,7 +124,6 @@ public final class MdHandlerOpenHandler extends AbstractHandler
         catch (RuntimeException e)
         {
             Global.logError("MdHandlerOpenHandler", "open handler", e); //$NON-NLS-1$ //$NON-NLS-2$
-            Global.tempLog("md-handler-open", "open handler failed: " + e); //$NON-NLS-1$ //$NON-NLS-2$
             ToastNotification.show(ITEM_TEXT, "Не удалось открыть обработчик «" + handler + "»."); //$NON-NLS-1$ //$NON-NLS-2$
         }
     }

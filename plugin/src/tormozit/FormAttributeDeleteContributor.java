@@ -21,8 +21,6 @@ public final class FormAttributeDeleteContributor implements IDeleteRefactoringC
     public RefactoringOperationDescriptor createParticipatingOperation(EObject object,
         RefactoringSettings settings, RefactoringStatus status)
     {
-        if (object instanceof MdObject && object instanceof IBmObject metadata)
-            Global.tempLog("form-attribute-delete", "deleting=" + metadata.bmGetUri());
         return null;
     }
 
@@ -39,10 +37,6 @@ public final class FormAttributeDeleteContributor implements IDeleteRefactoringC
         boolean inValueType = feature == McorePackage.Literals.TYPE_DESCRIPTION__TYPES
             && containment == FormPackage.Literals.ABSTRACT_FORM_ATTRIBUTE__VALUE_TYPE;
         boolean direct = owner instanceof AbstractFormAttribute && target instanceof MdObject;
-        Global.tempLog("form-attribute-delete", "target=" + target.bmGetUri()
-            + " owner=" + owner.bmGetUri() + " feature=" + feature.getName()
-            + " containment=" + (containment == null ? null : containment.getName())
-            + " inValueType=" + inValueType + " direct=" + direct);
         if (inValueType && container instanceof IBmObject attribute)
             status.addProblem(new CleanReferenceProblem(target, attribute, containment));
         else if (direct)

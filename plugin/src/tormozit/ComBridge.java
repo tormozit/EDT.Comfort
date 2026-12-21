@@ -308,7 +308,6 @@ public final class ComBridge
                 .append(' ').append(thread.getName()).append(" swtUi=").append(Display.getCurrent() != null); //$NON-NLS-1$
             for (StackTraceElement frame : thread.getStackTrace())
                 text.append("\n  at ").append(frame); //$NON-NLS-1$
-            Global.tempLog("ir-com-thread", text.toString()); //$NON-NLS-1$
         }
         catch (Throwable ignored) {}
     }

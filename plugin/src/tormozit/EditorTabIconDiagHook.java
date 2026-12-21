@@ -24,7 +24,6 @@ import org.eclipse.swt.SWT;
 import org.eclipse.swt.custom.CTabFolder;
 import org.eclipse.swt.custom.CTabItem;
 import org.eclipse.swt.graphics.Image;
-import org.eclipse.swt.graphics.Point;
 import org.eclipse.swt.graphics.Rectangle;
 import org.eclipse.swt.widgets.Control;
 import org.eclipse.swt.widgets.Display;
@@ -58,11 +57,10 @@ import com._1c.g5.v8.dt.validation.marker.MarkerSeverity;
  * {@code DtGranularEditor.dispose()} уничтожает {@code titleImage} после декоратора;
  * кэш {@code DecoratorManager} отдаёт тот же {@code Image} другим вкладкам того же типа —
  * после закрытия одной вкладки у соседних остаётся disposed-картинка.
- * Восстанавливает живую иконку (title image или {@code iconURI}). Лог: только пропажа/возврат.
+ * Восстанавливает живую иконку (title image или {@code iconURI}).
  */
 public final class EditorTabIconDiagHook implements IStartup
 {
-    private static final String TOPIC = "editor-tab-icon"; //$NON-NLS-1$
     private static final String KEY_WATCHED = "tormozit.editorTabIconDiag.watched"; //$NON-NLS-1$
     private static final String KEY_SNAP = "tormozit.editorTabIconDiag.snap"; //$NON-NLS-1$
     private static final String OVERRIDE_ICON_KEY = "e4_override_icon_image_key"; //$NON-NLS-1$
@@ -90,8 +88,6 @@ public final class EditorTabIconDiagHook implements IStartup
         Display display = Display.getDefault();
         if (display == null || display.isDisposed())
             return;
-        Point dpi = display.getDPI();
-        log("start dpi=" + dpi.x + "," + dpi.y + " zoom=" + zoomOf(display)); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         IWorkbench workbench = PlatformUI.getWorkbench();
         IMarkerManagerV2 markers = Global.getOsgiService(IMarkerManagerV2.class);
         if (markers != null)
@@ -288,7 +284,6 @@ public final class EditorTabIconDiagHook implements IStartup
         }
         catch (RuntimeException ex)
         {
-            log("hook fail editor=" + className(editor) + " " + ex); //$NON-NLS-1$ //$NON-NLS-2$
         }
     }
 
@@ -357,13 +352,6 @@ public final class EditorTabIconDiagHook implements IStartup
         // Ширина полосы вкладок или видимость папки изменились — пропущенные вкладки могли показаться.
         folder.addListener(SWT.Resize, e -> scheduleStalePass(folder.getDisplay()));
         folder.addListener(SWT.Show, e -> scheduleStalePass(folder.getDisplay()));
-        Object renderer = folder.getRenderer();
-        log("watch folder#" + Integer.toHexString(System.identityHashCode(folder)) //$NON-NLS-1$
-            + " items=" + folder.getItemCount() //$NON-NLS-1$
-            + " sel=" + folder.getSelectionIndex() //$NON-NLS-1$
-            + " style=" + folder.getStyle() //$NON-NLS-1$
-            + " zoom=" + zoomOf(folder) //$NON-NLS-1$
-            + " renderer=" + (renderer != null ? renderer.getClass().getName() : "null")); //$NON-NLS-1$ //$NON-NLS-2$
         scanFolder(folder, "watch"); //$NON-NLS-1$
     }
 
@@ -378,12 +366,8 @@ public final class EditorTabIconDiagHook implements IStartup
         }
         catch (RuntimeException ex)
         {
-            log("scan fail reason=" + reason + " " + ex); //$NON-NLS-1$ //$NON-NLS-2$
             return;
         }
-        int selected = folder.getSelectionIndex();
-        boolean anyLoss = false;
-        StringBuilder dump = new StringBuilder();
         for (int i = 0; i < items.length; i++)
         {
             CTabItem item = items[i];
@@ -395,55 +379,15 @@ public final class EditorTabIconDiagHook implements IStartup
                 continue;
             item.setData(KEY_SNAP, now);
             boolean nowOk = "ok".equals(now); //$NON-NLS-1$
-            if (prev == null)
-            {
-                if (!nowOk)
-                {
-                    logMissing(reason, "init-missing", i, item, selected, now, prev); //$NON-NLS-1$
-                    tryRestore(reason, i, item, i == selected);
-                }
-                continue;
-            }
-            if (prev.equals(now))
-                continue;
-            boolean wasOk = "ok".equals(prev); //$NON-NLS-1$
-            if (wasOk && !nowOk)
-            {
-                anyLoss = true;
-                String line = logMissing(reason, "loss", i, item, selected, now, prev); //$NON-NLS-1$
-                dump.append(" [").append(i).append("] ").append(line); //$NON-NLS-1$ //$NON-NLS-2$
-                tryRestore(reason, i, item, i == selected);
-            }
-            else if (!wasOk && nowOk)
-                logMissing(reason, "restore", i, item, selected, now, prev); //$NON-NLS-1$
-        }
-        if (anyLoss)
-        {
-            log(reason + " folderDump folder#" + Integer.toHexString(System.identityHashCode(folder)) //$NON-NLS-1$
-                + " items=" + items.length + " sel=" + selected //$NON-NLS-1$ //$NON-NLS-2$
-                + " zoom=" + zoomOf(folder) + dump); //$NON-NLS-1$
-            log(reason + " stack" + stack()); //$NON-NLS-1$
+            if (!nowOk && (prev == null || "ok".equals(prev))) //$NON-NLS-1$
+                tryRestore(item);
         }
     }
 
-    private static String logMissing(String reason, String kind, int index, CTabItem item, int selected,
-            String now, String prev)
-    {
-        String line = describeItem(item, index == selected);
-        log(reason + " " + kind + " [" + index + "] state=" + now + " prev=" + prev + " " + line); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$ //$NON-NLS-5$
-        return line;
-    }
-
-    private static void tryRestore(String reason, int index, CTabItem item, boolean selected)
+    private static void tryRestore(CTabItem item)
     {
         if (restoreItem(item))
-        {
-            String now = itemState(item);
-            item.setData(KEY_SNAP, now);
-            log(reason + " restore [" + index + "] state=" + now + " " + describeItem(item, selected)); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-        }
-        else
-            log(reason + " restore-fail [" + index + "] " + describeItem(item, selected)); //$NON-NLS-1$ //$NON-NLS-2$
+            item.setData(KEY_SNAP, itemState(item));
     }
 
     /**
@@ -499,7 +443,6 @@ public final class EditorTabIconDiagHook implements IStartup
         }
         catch (RuntimeException ex)
         {
-            log("setImage fail tab='" + safeText(item.getText()) + "' " + ex); //$NON-NLS-1$ //$NON-NLS-2$
         }
     }
 
@@ -670,7 +613,6 @@ public final class EditorTabIconDiagHook implements IStartup
         }
         catch (RuntimeException ex)
         {
-            log("iconURI fail " + uri + " " + ex); //$NON-NLS-1$ //$NON-NLS-2$
             return null;
         }
     }
@@ -697,14 +639,8 @@ public final class EditorTabIconDiagHook implements IStartup
         CTabFolder folder = folderOf(editor);
         watchFolder(folder);
         CTabItem item = itemOf(editor, folder);
-        String line = item != null && !item.isDisposed()
-            ? describeItem(item, folder != null && folder.getSelection() == item)
-            : describeEditorOnly(editor);
-        log(reason + " " + line); //$NON-NLS-1$
-        log(reason + " stack" + stack()); //$NON-NLS-1$
         if (item != null && !item.isDisposed())
-            tryRestore(reason, folder != null ? folder.indexOf(item) : -1, item,
-                folder != null && folder.getSelection() == item);
+            tryRestore(item);
     }
 
     private static void restoreAfterTitleChange(IEditorPart editor)
@@ -741,9 +677,6 @@ public final class EditorTabIconDiagHook implements IStartup
             return;
         if (usableImage(live) && current == live && usableImage(current))
             return;
-        if (!usableImage(current))
-            log("propTitle " + describeItem(item, folder != null && folder.getSelection() == item) //$NON-NLS-1$
-                + " live=" + describeImage(live)); //$NON-NLS-1$
         restoreItem(item);
     }
 
@@ -764,64 +697,6 @@ public final class EditorTabIconDiagHook implements IStartup
         catch (RuntimeException ex)
         {
             return "err"; //$NON-NLS-1$
-        }
-    }
-
-    private static String describeItem(CTabItem item, boolean selected)
-    {
-        IEditorPart editor = editorOf(item);
-        MPart mpart = mpartOfItem(item);
-        Image itemImage = safeImage(item::getImage);
-        Image partImage = editor != null ? titleImageOf(editor) : null;
-        Object override = mpart != null ? mpart.getTransientData().get(OVERRIDE_ICON_KEY) : null;
-        Image overrideImage = override instanceof Image img ? img : null;
-        StringBuilder sb = new StringBuilder();
-        sb.append("tab='").append(safeText(item.getText())).append('\''); //$NON-NLS-1$
-        sb.append(" sel=").append(selected); //$NON-NLS-1$
-        sb.append(" item=").append(describeImage(itemImage)); //$NON-NLS-1$
-        sb.append(" part=").append(describeImage(partImage)); //$NON-NLS-1$
-        sb.append(" override=").append(describeImage(overrideImage)); //$NON-NLS-1$
-        sb.append(" sameItemPart=").append(itemImage != null && itemImage == partImage); //$NON-NLS-1$
-        sb.append(" sameItemOverride=").append(itemImage != null && itemImage == overrideImage); //$NON-NLS-1$
-        if (mpart != null)
-            sb.append(" iconURI=").append(mpart.getIconURI()); //$NON-NLS-1$
-        sb.append(" editor=").append(editor != null ? className(editor) : "?"); //$NON-NLS-1$ //$NON-NLS-2$
-        if (editor != null)
-            sb.append(" dirty=").append(editor.isDirty()); //$NON-NLS-1$
-        return sb.toString();
-    }
-
-    private static String describeEditorOnly(IEditorPart editor)
-    {
-        MPart mpart = mpartOf(editor);
-        Object override = mpart != null ? mpart.getTransientData().get(OVERRIDE_ICON_KEY) : null;
-        Image overrideImage = override instanceof Image img ? img : null;
-        return "tab='?' title='" + safeTitle(editor) + "' item=? part=" //$NON-NLS-1$ //$NON-NLS-2$
-            + describeImage(titleImageOf(editor))
-            + " override=" + describeImage(overrideImage) //$NON-NLS-1$
-            + " iconURI=" + (mpart != null ? mpart.getIconURI() : "null") //$NON-NLS-1$ //$NON-NLS-2$
-            + " editor=" + className(editor) //$NON-NLS-1$
-            + " dirty=" + editor.isDirty(); //$NON-NLS-1$
-    }
-
-    private static String describeImage(Image image)
-    {
-        if (image == null)
-            return "null"; //$NON-NLS-1$
-        String id = Integer.toHexString(System.identityHashCode(image));
-        try
-        {
-            if (image.isDisposed())
-                return "disposed#" + id; //$NON-NLS-1$
-            Rectangle b = image.getBounds();
-            String size = b.width + "x" + b.height; //$NON-NLS-1$
-            if (b.width <= 0 || b.height <= 0)
-                return "empty#" + id + "(" + size + ")"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            return "ok#" + id + "(" + size + ")"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-        }
-        catch (RuntimeException ex)
-        {
-            return "err#" + id + "(" + ex.getClass().getSimpleName() + ")"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         }
     }
 
@@ -947,56 +822,5 @@ public final class EditorTabIconDiagHook implements IStartup
         return false;
     }
 
-    private static String zoomOf(Object widget)
-    {
-        Object zoom = Global.invoke(widget, "getZoom"); //$NON-NLS-1$
-        if (zoom == null)
-            zoom = Global.invoke(widget, "getDeviceZoom"); //$NON-NLS-1$
-        return zoom != null ? String.valueOf(zoom) : "?"; //$NON-NLS-1$
-    }
 
-    private static String className(Object obj)
-    {
-        return obj != null ? obj.getClass().getSimpleName() : "null"; //$NON-NLS-1$
-    }
-
-    private static String safeTitle(IWorkbenchPart part)
-    {
-        try
-        {
-            return safeText(part.getTitle());
-        }
-        catch (RuntimeException ex)
-        {
-            return "?"; //$NON-NLS-1$
-        }
-    }
-
-    private static String safeText(String text)
-    {
-        if (text == null)
-            return ""; //$NON-NLS-1$
-        return text.replace('\n', ' ').replace('\r', ' ');
-    }
-
-    private static String stack()
-    {
-        StringBuilder sb = new StringBuilder();
-        StackTraceElement[] frames = Thread.currentThread().getStackTrace();
-        int n = 0;
-        for (int i = 0; i < frames.length && n < 30; i++)
-        {
-            String frame = frames[i].toString();
-            if (frame.contains("EditorTabIconDiagHook") || frame.contains("Thread.getStackTrace")) //$NON-NLS-1$ //$NON-NLS-2$
-                continue;
-            sb.append(" <- ").append(frame); //$NON-NLS-1$
-            n++;
-        }
-        return sb.toString();
-    }
-
-    private static void log(String text)
-    {
-        Global.tempLog(TOPIC, text);
-    }
 }

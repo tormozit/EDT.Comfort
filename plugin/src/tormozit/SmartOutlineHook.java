@@ -2151,7 +2151,6 @@ public class SmartOutlineHook implements IStartup {
                 if (Global.invoke(owner, nameGetter) instanceof String s && !s.isBlank())
                     return s;
             }
-            Global.tempLog("best-type-owner", getter + ": имени нет, класс=" + owner.getClass().getName()); //$NON-NLS-1$ //$NON-NLS-2$
         }
         return null;
     }

@@ -354,9 +354,6 @@ final class BslTypeCatalog
                 descriptions = ((ISlicedScope)args[1]).getAllElements(List.of(filter));
                 typeCount = -1;
             }
-            Global.tempLog("constructor-cost", "begin catalogMs=" + ((System.nanoTime() - started) / 1_000_000.0)
-                + " cacheEnabled=" + (ENABLED && CONSTRUCTOR_CACHE_ENABLED)
-                + " types=" + typeCount + " thread=" + Thread.currentThread().getName());
             // Измеряем штатный цикл обработки готовых описаний без изменения его порядка.
             return (Iterable<IEObjectDescription>)() -> new java.util.Iterator<IEObjectDescription>()
             {
@@ -372,9 +369,6 @@ final class BslTypeCatalog
                     if (!more && !logged)
                     {
                         logged = true;
-                        Global.tempLog("constructor-cost", "end nativeLoopMs="
-                            + ((System.nanoTime() - loopStarted) / 1_000_000.0)
-                            + " visited=" + visited + " thread=" + Thread.currentThread().getName());
                     }
                     return more;
                 }

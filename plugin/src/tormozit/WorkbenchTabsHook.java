@@ -61,7 +61,6 @@ import com._1c.g5.v8.dt.metadata.mdclass.CommonCommand;
  */
 public final class WorkbenchTabsHook implements IStartup
 {
-    private static final String TOPIC = "workbench-tabs"; //$NON-NLS-1$
 
     private final Set<BslXtextEditor> titleEditors = Collections.newSetFromMap(new WeakHashMap<>());
 
@@ -96,7 +95,6 @@ public final class WorkbenchTabsHook implements IStartup
                 }
                 catch (RuntimeException ex)
                 {
-                    Global.tempLogException(TOPIC, "tooltip install", ex); //$NON-NLS-1$
                 }
             });
         });
@@ -159,14 +157,10 @@ public final class WorkbenchTabsHook implements IStartup
                 return;
             String name = command.getName();
             if (name != null && !name.isBlank() && !name.equals(editor.getPartName()))
-            {
-                if (!Global.invokeVoid(editor, "setPartName", name)) //$NON-NLS-1$
-                    Global.tempLog("command-tab-title", "setPartName failed: " + name); //$NON-NLS-1$ //$NON-NLS-2$
-            }
+                Global.invokeVoid(editor, "setPartName", name); //$NON-NLS-1$
         }
         catch (RuntimeException ex)
         {
-            Global.tempLogException("command-tab-title", "shorten title", ex); //$NON-NLS-1$ //$NON-NLS-2$
         }
     }
 
@@ -503,7 +497,6 @@ public final class WorkbenchTabsHook implements IStartup
             }
             catch (RuntimeException ex)
             {
-                Global.tempLogException(TOPIC, "part list label", ex); //$NON-NLS-1$
                 return text;
             }
         }
@@ -635,7 +628,6 @@ public final class WorkbenchTabsHook implements IStartup
             }
             catch (RuntimeException ex)
             {
-                Global.tempLogException(TOPIC, "drag hover", ex); //$NON-NLS-1$
             }
             display.timerExec(POLL_MS, () -> poll(display));
         }
@@ -661,7 +653,6 @@ public final class WorkbenchTabsHook implements IStartup
                 return;
             hoverItem = null;
             CTabFolder folder = item.getParent();
-            Global.tempLog(TOPIC, "dragHoverActivate tab=" + item.getText()); //$NON-NLS-1$
             folder.setSelection(item);
             // setSelection не рассылает SWT.Selection — сообщаем, как при клике по вкладке.
             Event event = new Event();

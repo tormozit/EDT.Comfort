@@ -1127,11 +1127,8 @@ public final class RightsEditorFilterHook implements IStartup
             : null;
         if (right instanceof Right value)
         {
-            Global.tempLog("rights-activate", "activeColumnRight: column=" + column //$NON-NLS-1$ //$NON-NLS-2$
-                + ", right=" + value.getName()); //$NON-NLS-1$
             return value;
         }
-        Global.tempLog("rights-activate", "activeColumnRight: column=" + column + " is not a right"); //$NON-NLS-1$ //$NON-NLS-2$
         return null;
     }
 

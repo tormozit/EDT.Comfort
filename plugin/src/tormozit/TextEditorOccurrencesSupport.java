@@ -848,7 +848,6 @@ public final class TextEditorOccurrencesSupport
         releaseStockSuppression();
         suppressedModel = model;
         suppressListener = TextEditorOccurrencesSupport::removeStockOccurrences;
-        logStockSuppression("search-suppression-start", model, ""); //$NON-NLS-1$ //$NON-NLS-2$
         model.addAnnotationModelListener(suppressListener);
         removeStockOccurrences(model);
     }
@@ -870,10 +869,8 @@ public final class TextEditorOccurrencesSupport
         }
         catch (RuntimeException e)
         {
-            logStockSuppression("search-suppression-scan-failed", model, " error=" + e.getClass().getName()); //$NON-NLS-1$ //$NON-NLS-2$
             return; // модель перестроилась во время обхода — снимем на следующем уведомлении
         }
-        logStockSuppression("search-suppression-scan", model, " stock=" + stock.size()); //$NON-NLS-1$ //$NON-NLS-2$
         if (stock.isEmpty())
             return;
         removingStock = true;
@@ -891,17 +888,10 @@ public final class TextEditorOccurrencesSupport
     {
         if (suppressedModel != null && suppressListener != null)
         {
-            logStockSuppression("search-suppression-stop", suppressedModel, ""); //$NON-NLS-1$ //$NON-NLS-2$
             suppressedModel.removeAnnotationModelListener(suppressListener);
         }
         suppressedModel = null;
         suppressListener = null;
-    }
-
-    private static void logStockSuppression(String event, IAnnotationModel model, String detail)
-    {
-        Global.tempLog("bsl-occurrences", event + " model=" //$NON-NLS-1$ //$NON-NLS-2$
-            + Integer.toHexString(System.identityHashCode(model)) + detail);
     }
 
     /**
@@ -914,7 +904,6 @@ public final class TextEditorOccurrencesSupport
         if (text == null || text.isDisposed() || activeWidget != text || suppressedModel == null)
             return;
         int length = text.getSelectionCount();
-        logStockSuppression("search-suppression-selection", suppressedModel, " widgetLength=" + length); //$NON-NLS-1$ //$NON-NLS-2$
         if (length == 0)
             deactivate();
     }

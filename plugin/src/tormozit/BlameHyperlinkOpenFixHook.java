@@ -105,8 +105,6 @@ public final class BlameHyperlinkOpenFixHook implements IStartup
         if (item == null || !(item.getData() instanceof IHyperlink link))
             return;
         int[] pendingReveal = resolveCompareLineReveal(link, table);
-        Global.tempLog("blame-compare-reveal", "handleTableMouseDown link=" + link.getClass().getName() //$NON-NLS-1$ //$NON-NLS-2$
-            + " pendingReveal=" + (pendingReveal == null ? null : (pendingReveal[0] + "," + pendingReveal[1]))); //$NON-NLS-1$ //$NON-NLS-2$
         if (pendingReveal != null)
             CompareEditorCurrentLinesHook.setPendingLineReveal(pendingReveal[0], pendingReveal[1] != 0);
     }
@@ -142,18 +140,13 @@ public final class BlameHyperlinkOpenFixHook implements IStartup
             if (!m.find())
                 return;
             int col = offset - text.getOffsetAtLine(line);
-            Global.tempLog("blame-compare-reveal", "handleStyledTextMouseDown hunk line=" + lineText + " col=" + col //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " oldSpan=[" + m.start(1) + "," + m.end(1) + "] newSpan=[" + m.start(2) + "," + m.end(2) + "]" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$ //$NON-NLS-5$
-                + " g1=" + m.group(1) + " g2=" + m.group(2)); //$NON-NLS-1$ //$NON-NLS-2$
             if (col >= m.start(1) && col <= m.end(1))
             {
                 CompareEditorCurrentLinesHook.setPendingLineReveal(Integer.parseInt(m.group(1)) - 1, true);
-                Global.tempLog("blame-compare-reveal", "handleStyledTextMouseDown setPending old=" + (Integer.parseInt(m.group(1)) - 1)); //$NON-NLS-1$ //$NON-NLS-2$
             }
             else if (col >= m.start(2) && col <= m.end(2))
             {
                 CompareEditorCurrentLinesHook.setPendingLineReveal(Integer.parseInt(m.group(2)) - 1, false);
-                Global.tempLog("blame-compare-reveal", "handleStyledTextMouseDown setPending new=" + (Integer.parseInt(m.group(2)) - 1)); //$NON-NLS-1$ //$NON-NLS-2$
             }
         }
         catch (Exception e)
@@ -180,7 +173,6 @@ public final class BlameHyperlinkOpenFixHook implements IStartup
         if (isLinkListTable(table))
         {
             table.setData(NATIVE_CLICK_MARKER, Boolean.TRUE);
-            Global.tempLog("blame-compare-reveal", "handleMouseUp native table marks set"); //$NON-NLS-1$ //$NON-NLS-2$
             /*
              * Если попап всплывает ПРЯМО ПОД уже неподвижным курсором (мышь никуда не двигалась
              * к этой точке — она там уже стояла), MouseMove по таблице вообще не генерируется,
@@ -222,9 +214,6 @@ public final class BlameHyperlinkOpenFixHook implements IStartup
          * СЛЕДУЮЩЕГО открытого им сравнения, кем бы оно ни было открыто.
          */
         int[] pendingReveal = resolveCompareLineReveal(link, table);
-        Global.tempLog("blame-compare-reveal", "handleFocusOut link=" + link.getClass().getName() //$NON-NLS-1$ //$NON-NLS-2$
-            + " nativeClickHandled=" + nativeClickHandled //$NON-NLS-1$
-            + " pendingReveal=" + (pendingReveal == null ? null : (pendingReveal[0] + "," + pendingReveal[1]))); //$NON-NLS-1$ //$NON-NLS-2$
         if (pendingReveal != null)
             CompareEditorCurrentLinesHook.setPendingLineReveal(pendingReveal[0], pendingReveal[1] != 0);
         if (nativeClickHandled)
@@ -274,8 +263,6 @@ public final class BlameHyperlinkOpenFixHook implements IStartup
             }
             try
             {
-                Global.tempLog("blame-compare-reveal", "scheduleOpenAfterPopupsGone link.open attempt=" + attempt //$NON-NLS-1$ //$NON-NLS-2$
-                    + " popupStillAlive=" + popupStillAlive + " link=" + link.getClass().getName()); //$NON-NLS-1$ //$NON-NLS-2$
                 link.open();
             }
             catch (Exception e)
@@ -317,12 +304,8 @@ public final class BlameHyperlinkOpenFixHook implements IStartup
             sideSiblings++;
             if (!lineNo.equals(Global.getField(sibling, "lineNo"))) //$NON-NLS-1$
                 continue;
-            Global.tempLog("blame-compare-reveal", "resolveCompareLineReveal lineNo=" + lineNo //$NON-NLS-1$ //$NON-NLS-2$
-                + " side=" + side + " siblings=" + siblingCount + " sideSiblings=" + sideSiblings); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             return new int[] { lineNo, side == Side.OLD ? 1 : 0 };
         }
-        Global.tempLog("blame-compare-reveal", "resolveCompareLineReveal NOT FOUND lineNo=" + lineNo //$NON-NLS-1$ //$NON-NLS-2$
-            + " siblings=" + siblingCount + " sideSiblings=" + sideSiblings + " tableItems=" + table.getItemCount()); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         return null;
     }
 

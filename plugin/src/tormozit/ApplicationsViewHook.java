@@ -1251,8 +1251,6 @@ public class ApplicationsViewHook implements IStartup
         IProject project = projectField instanceof IProject p ? p : null;
         InfobaseReference infobase = infobaseField instanceof InfobaseReference ib ? ib : null;
 
-        Global.tempLog("platform-list-button", "project=" + project + " infobase=" + infobase //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            + " selectionBefore=" + viewer.getStructuredSelection().getFirstElement()); //$NON-NLS-1$
 
         dialogShell.setData(PLATFORM_LIST_BUTTON_KEY, Boolean.TRUE);
 
@@ -1298,8 +1296,6 @@ public class ApplicationsViewHook implements IStartup
                 display.removeFilter(SWT.Show, holder[0]);
             }
             refreshInstallationsPreservingSelection(factory, viewer, project, infobase, previousSelection);
-            Global.tempLog("platform-list-button", //$NON-NLS-1$
-                "selectionAfter=" + viewer.getStructuredSelection().getFirstElement()); //$NON-NLS-1$
         });
 
         row.layout(true, true);

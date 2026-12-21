@@ -31,7 +31,6 @@ public final class BslReferenceObjectType
 {
     static final String NAME = "AnyObject"; //$NON-NLS-1$
     static final String NAME_RU = "СсылочныйОбъект"; //$NON-NLS-1$
-    static final String LOG = "reference-object-type"; //$NON-NLS-1$
     private static final Set<String> CATEGORIES = Set.of("CatalogObject", "DocumentObject", "ExchangePlanObject", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         "ChartOfCharacteristicTypesObject", "ChartOfAccountsObject", "ChartOfCalculationTypesObject", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         "BusinessProcessObject", "TaskObject"); //$NON-NLS-1$ //$NON-NLS-2$
@@ -45,7 +44,6 @@ public final class BslReferenceObjectType
     {
         ITypeNameMapping.DEFAULT.addMappingFor(NAME, NAME_RU);
         System.getProperties().put(SCOPE_CALLBACK, (Function<Object[], Object>)BslReferenceObjectType::addToScope);
-        Global.tempLog(LOG, "BSL scope callback installed"); //$NON-NLS-1$
     }
 
     static boolean isObjectCategory(String typeName)
@@ -62,8 +60,6 @@ public final class BslReferenceObjectType
             return false;
         String other = McoreUtil.getTypeName(expectedSet ? actual : expected);
         boolean compatible = expectedSet && actualSet || isObjectCategory(other);
-        Global.tempLog("reference-object-type-compatibility", "expected=" + McoreUtil.getTypeName(expected) //$NON-NLS-1$ //$NON-NLS-2$
-            + " actual=" + McoreUtil.getTypeName(actual) + " compatible=" + compatible); //$NON-NLS-1$ //$NON-NLS-2$
         return compatible;
     }
 
@@ -116,7 +112,6 @@ public final class BslReferenceObjectType
         IEObjectDescription catalog = scope.getSingleElement(QualifiedName.create(CATALOG));
         if (catalog == null)
             catalog = scope.getSingleElement(QualifiedName.create(CATALOG_RU));
-        Global.tempLog(LOG, "type scope catalog=" + (catalog == null ? null : catalog.getEObjectURI())); //$NON-NLS-1$
         if (catalog == null || !isMdResource(catalog.getEObjectURI()))
             return scope;
 

@@ -194,7 +194,6 @@ public final class GitHistoryHook implements IStartup
     private static final String SETTINGS_SECTION = "GitHistoryFileColumns"; //$NON-NLS-1$
     private static final String KEY_LAST_REPO = "lastRepoGitDir"; //$NON-NLS-1$
     private static final String REPOSITORY_MEMORY_KEY = "tormozit.gitHistoryRepositoryMemory";
-    private static final String REPOSITORY_LOG = "git-history-repository";
     // --- Память текущего коммита на репозиторий (#1119) ---
     private static final String KEY_LAST_COMMIT_PREFIX = "lastCommit."; //$NON-NLS-1$
     private static final String COMMIT_MEMORY_KEY = "tormozit.gitHistoryCommitMemory";
@@ -523,7 +522,6 @@ public final class GitHistoryHook implements IStartup
         if (!isHistoryView(view))
             return true;
         Object page = Global.call(view, "getHistoryPage"); //$NON-NLS-1$
-        Global.tempLog(REPOSITORY_LOG, "ensure page=" + describe(page));
         if (isGitHistoryPage(page))
         {
             installRepositoryMemory(view, page);
@@ -566,12 +564,10 @@ public final class GitHistoryHook implements IStartup
                 installCommitMemory(shown);
                 rememberLastRepo(shown);
             }
-            Global.tempLog(REPOSITORY_LOG, "restore repository=" + repo.getDirectory() + " ok=" + ok);
             return ok;
         }
         catch (Exception e)
         {
-            Global.tempLogException(REPOSITORY_LOG, "restore failed", e);
             Debug.log("ensureGitHistoryPage EXCEPTION: " + e); //$NON-NLS-1$
             return false;
         }
@@ -636,7 +632,6 @@ public final class GitHistoryHook implements IStartup
         {
             if (!"GitHistoryPage.Repository".equals(event.getProperty()))
                 return;
-            Global.tempLog(REPOSITORY_LOG, "repository changed new=" + event.getNewValue());
             Runnable remember = () ->
             {
                 // У панели могут быть неактивные страницы других репозиториев.
@@ -661,11 +656,10 @@ public final class GitHistoryHook implements IStartup
                     page.getClass().getMethod("removePropertyChangeListener", IPropertyChangeListener.class)
                         .invoke(page, listener);
                 }
-                catch (Exception error) { Global.tempLogException(REPOSITORY_LOG, "remove listener failed", error); }
+                catch (Exception error) {  }
             });
-            Global.tempLog(REPOSITORY_LOG, "listener installed page=" + describe(page));
         }
-        catch (Exception error) { Global.tempLogException(REPOSITORY_LOG, "install listener failed", error); }
+        catch (Exception error) {  }
     }
 
     // -----------------------------------------------------------------------

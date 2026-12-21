@@ -27,7 +27,6 @@ import org.eclipse.emf.ecore.EStructuralFeature;
 import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.emf.ecore.resource.URIConverter;
 import org.eclipse.emf.ecore.util.EcoreUtil;
-import org.eclipse.emf.ecore.util.InternalEList;
 import org.eclipse.jface.text.IDocument;
 import org.eclipse.jface.text.ITextViewer;
 import org.eclipse.jface.text.contentassist.ICompletionProposal;
@@ -108,7 +107,6 @@ import com._1c.g5.v8.dt.form.model.FormItem;
 import com._1c.g5.v8.dt.form.model.FormItemContainer;
 import com._1c.g5.v8.dt.form.model.FormParameter;
 import com._1c.g5.v8.dt.mcore.ContextDef;
-import com._1c.g5.v8.dt.mcore.ContextDefWithRefItem;
 import com._1c.g5.v8.dt.mcore.Ctor;
 import com._1c.g5.v8.dt.mcore.DerivedProperty;
 import com._1c.g5.v8.dt.mcore.DuallyNamedElement;
@@ -259,7 +257,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         {
             this.module = module;
             this.canceled = canceled;
-            pass = new Pass(projectValidation, new LiteralTiming());
+            pass = new Pass(projectValidation);
             queryScopeOwner = BslQueryResultTypes.beginOpenModuleCalculation(module);
             types = new BslStructureInsertCommentTypes.InteractiveTypesSession(canceled, object -> {}).open();
         }
@@ -285,43 +283,11 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             {
                 BslQueryResultTypes.endOpenModuleCalculation(queryScopeOwner);
                 var resource = module.eResource();
-                Global.tempLog("bsl-literal-timing", "analysis module=" + (resource == null ? null : resource.getURI()) //$NON-NLS-1$ //$NON-NLS-2$
-                    + " complete=" + complete + " thread=" + Thread.currentThread().getName() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " skippedWithoutContext=" + pass.skippedWithoutContext //$NON-NLS-1$
-                    + " availableActualArguments=" + pass.availableActualArguments //$NON-NLS-1$
-                    + " inclusive=" + pass.timing.summary()); //$NON-NLS-1$
                 if (complete && !Thread.currentThread().isInterrupted() && !canceled.getAsBoolean()
                     && pass.unknownLiteralNeedsModules && resource != null)
                     ForeignModuleModel.prepareForEditorLiteralCheck(resource.getURI(),
                         pass.missingValidationModules);
             }
-        }
-    }
-
-    private enum LiteralPhase
-    {
-        CONTEXT, PROVIDERS, AST_INDEX, AST_FILTER, SOURCE_METHOD, DEPENDENCY, VARIABLE_FLOW, ACTUAL_ARGUMENT_TYPE
-    }
-
-    /** Вложенные интервалы на проход проверки. Суммы разных этапов могут пересекаться. */
-    private static final class LiteralTiming
-    {
-        private final long[] nanos = new long[LiteralPhase.values().length];
-        private final int[] calls = new int[nanos.length];
-
-        void add(LiteralPhase phase, long started)
-        {
-            nanos[phase.ordinal()] += System.nanoTime() - started;
-            calls[phase.ordinal()]++;
-        }
-
-        String summary()
-        {
-            var result = new StringBuilder();
-            for (LiteralPhase phase : LiteralPhase.values())
-                result.append(' ').append(phase.name()).append("Us=").append(nanos[phase.ordinal()] / 1_000L) //$NON-NLS-1$
-                    .append("/calls=").append(calls[phase.ordinal()]); //$NON-NLS-1$
-            return result.toString().trim();
         }
     }
 
@@ -602,7 +568,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             || container instanceof FunctionStyleCreator creator && creator.getTypeNameExpression() == literal)
             && literalReceiver(literal, container) == null)
         {
-            pass.skippedWithoutContext++;
             pass.unknownLiteralNeedsModules |= !pass.missingValidationModules.isEmpty();
             return List.of();
         }
@@ -615,20 +580,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         if (value.replace(',', ' ').isBlank())
             return List.of();
         Analysis analysis = analyzeLiteral(resource, literal, "", canceled, pass); //$NON-NLS-1$
-        if (!analysis.indexedOwners.isEmpty())
-            Global.tempLog("bsl-index-property-completeness", "module=" + resource.getURI() + " offset=" + offsetOf(literal) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " literal=" + value + " owners=" + analysis.indexedOwners.stream().map(McoreUtil::getTypeName).toList() //$NON-NLS-1$ //$NON-NLS-2$
-                + " incompleteProperties=" + analysis.incompleteProperties + " complete=" + analysis.hasCompleteValues() //$NON-NLS-1$ //$NON-NLS-2$
-                + " branches=" + analysis.branches); //$NON-NLS-1$
-        if (container instanceof Invocation invocation
-            && invocation.getMethodAccess() instanceof DynamicFeatureAccess access
-            && in(access.getName(), "Сортировать", "Sort") //$NON-NLS-1$ //$NON-NLS-2$
-            && invocation.getParams().indexOf(literal) == 0)
-            Global.tempLog("bsl-sort-columns", "module=" + resource.getURI() + " offset=" + offsetOf(literal) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " receiver=" + text(access.getSource()) + " literal=" + value //$NON-NLS-1$ //$NON-NLS-2$
-                + " complete=" + analysis.hasCompleteValues() + " incompleteColumns=" + analysis.incompleteColumns //$NON-NLS-1$ //$NON-NLS-2$
-                + " sortDirection=" + analysis.sortDirection + " branches=" + analysis.branches //$NON-NLS-1$ //$NON-NLS-2$
-                + " columns=" + analysis.values.values()); //$NON-NLS-1$
         if (!analysis.hasCompleteValues())
         {
             pass.unknownLiteralNeedsModules |= !pass.missingValidationModules.isEmpty();
@@ -697,48 +648,32 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
     private static Analysis analyzeLiteral(XtextResource resource, StringLiteral literal, String prefix,
         BooleanSupplier canceled, Pass pass)
     {
-        long start = pass.startTiming();
         Analysis analysis;
-        try
+        analysis = new Analysis(resource, false, pass.russian(resource), prefix, offsetOf(literal), pass);
+        analysis.validation = true;
+        analysis.canceled = canceled;
+        analysis.checkCanceled();
+        EObject container = literal.eContainer();
+        if (container instanceof IndexAccess access && access.getIndex() == literal)
+            analysis.indexAccess(access);
+        else
         {
-            analysis = new Analysis(resource, false, pass.russian(resource), prefix, offsetOf(literal), pass);
-            analysis.validation = true;
-            analysis.canceled = canceled;
-            analysis.checkCanceled();
-            EObject container = literal.eContainer();
-            if (container instanceof IndexAccess access && access.getIndex() == literal)
-                analysis.indexAccess(access);
-            else
+            List<Expression> args = argumentsOf(container);
+            int index = args.indexOf(literal);
+            if (index >= 0)
+                analysis.call(container, args, index, ""); //$NON-NLS-1$
+            else if (container instanceof FunctionStyleCreator creator && creator.getTypeNameExpression() == literal)
             {
-                List<Expression> args = argumentsOf(container);
-                int index = args.indexOf(literal);
-                if (index >= 0)
-                    analysis.call(container, args, index, ""); //$NON-NLS-1$
-                else if (container instanceof FunctionStyleCreator creator && creator.getTypeNameExpression() == literal)
-                {
-                    // Новый("Имя"): имена типов даёт штатный список; «AddIn.…» штатная проверка пропускает.
-                    if (!lower(literalText(literal)).startsWith("addin.")) //$NON-NLS-1$
-                        analysis.stockContext = Tuples.<EObject, List<Expression>, Integer>create(creator,
-                            List.<Expression>of(literal), 0);
-                }
-                else
-                    analysis.outside(literal);
+                // Новый("Имя"): имена типов даёт штатный список; «AddIn.…» штатная проверка пропускает.
+                if (!lower(literalText(literal)).startsWith("addin.")) //$NON-NLS-1$
+                    analysis.stockContext = Tuples.<EObject, List<Expression>, Integer>create(creator,
+                        List.<Expression>of(literal), 0);
             }
+            else
+                analysis.outside(literal);
         }
-        finally
-        {
-            pass.recordTiming(LiteralPhase.CONTEXT, start);
-        }
-        start = pass.startTiming();
-        try
-        {
-            analysis.finish();
-            return analysis;
-        }
-        finally
-        {
-            pass.recordTiming(LiteralPhase.PROVIDERS, start);
-        }
+        analysis.finish();
+        return analysis;
     }
 
     /**
@@ -749,8 +684,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
      */
     public static final class Pass
     {
-        private int skippedWithoutContext;
-        private int availableActualArguments;
         private final Map<EObject, List<EObject>> contents = new IdentityHashMap<>();
         /** Подмножества узлов по видам: повторные поиски не перебирают нерелевантные узлы AST. */
         private final Map<EObject, Map<List<Class<?>>, List<EObject>>> selectedContents = new IdentityHashMap<>();
@@ -759,7 +692,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         /** Исходный метод по набору ресурсов, в котором разрешался, и полному URI. */
         private final Map<Object, Map<URI, EObject>> sourceMethods = new IdentityHashMap<>();
         private final boolean projectValidation;
-        private final LiteralTiming timing;
         /** Результат подготовки, включая промах, живёт только в пределах прохода. */
         private final Map<URI, Optional<XtextResource>> projectValidationModules = new HashMap<>();
         private final Set<URI> missingValidationModules = new HashSet<>();
@@ -816,24 +748,12 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
 
         public Pass()
         {
-            this(false, null);
+            this(false);
         }
 
-        private Pass(boolean projectValidation, LiteralTiming timing)
+        private Pass(boolean projectValidation)
         {
             this.projectValidation = projectValidation;
-            this.timing = timing;
-        }
-
-        long startTiming()
-        {
-            return timing == null ? 0L : System.nanoTime();
-        }
-
-        void recordTiming(LiteralPhase phase, long started)
-        {
-            if (timing != null)
-                timing.add(phase, started);
         }
 
         boolean russian(XtextResource resource)
@@ -857,23 +777,15 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             List<EObject> result = contents.get(scope);
             if (result != null)
                 return result;
-            long start = startTiming();
-            try
+            result = new ArrayList<>();
+            var all = scope.eAllContents();
+            while (all.hasNext())
             {
-                result = new ArrayList<>();
-                var all = scope.eAllContents();
-                while (all.hasNext())
-                {
-                    checkCanceled.run();
-                    result.add(all.next());
-                }
-                contents.put(scope, result);
-                return result;
+                checkCanceled.run();
+                result.add(all.next());
             }
-            finally
-            {
-                recordTiming(LiteralPhase.AST_INDEX, start);
-            }
+            contents.put(scope, result);
+            return result;
         }
 
         /** Объединение видов в исходном порядке AST; каждый узел попадает в список один раз. */
@@ -886,28 +798,20 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             List<EObject> result = byKinds.get(key);
             if (result != null)
                 return result;
-            long start = startTiming();
-            try
+            result = new ArrayList<>();
+            for (EObject object : source)
             {
-                result = new ArrayList<>();
-                for (EObject object : source)
-                {
-                    checkCanceled.run();
-                    for (Class<?> kind : kinds)
-                        if (kind.isInstance(object))
-                        {
-                            result.add(object);
-                            break;
-                        }
-                }
-                // Незавершённый при отмене индекс не сохраняется.
-                byKinds.put(key, result);
-                return result;
+                checkCanceled.run();
+                for (Class<?> kind : kinds)
+                    if (kind.isInstance(object))
+                    {
+                        result.add(object);
+                        break;
+                    }
             }
-            finally
-            {
-                recordTiming(LiteralPhase.AST_FILTER, start);
-            }
+            // Незавершённый при отмене индекс не сохраняется.
+            byKinds.put(key, result);
+            return result;
         }
     }
 
@@ -1566,10 +1470,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 if (request.raisedValues.contains(dedupeKey(proposal, doc, quote)))
                     RAISED.put(SmartContentAssistProcessor.unwrapProposal(proposal), Boolean.TRUE);
         addAllProperties(result, doc, quote, offset);
-        if (request.treeSort)
-            Global.tempLog("bsl-sort-columns", "completion module=" + (resource == null ? null : resource.getURI()) //$NON-NLS-1$ //$NON-NLS-2$
-                + " offset=" + offset + " removed=" + (beforeFilter - afterFilter) //$NON-NLS-1$ //$NON-NLS-2$
-                + " proposals=" + result.stream().map(ICompletionProposal::getDisplayString).toList()); //$NON-NLS-1$
         return result.toArray(ICompletionProposal[]::new);
     }
 
@@ -2044,7 +1944,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             Method method = valueMethods.get(lower(name));
             return method != null ? method : info(name);
         }
-        final List<String> branches = new ArrayList<>();
         /** {@code ЛиНаборЗначенийПолный}. */
         boolean full;
         /** Полный список обработчиков может быть пустым после отбора по контекстам компиляции. */
@@ -2192,11 +2091,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 add(name);
         }
 
-        void branch(String name)
-        {
-            branches.add(name);
-        }
-
         /**
          * Значения берутся из реквизитов формы. Если модуль формы вызывает {@code ИзменитьРеквизиты},
          * часть реквизитов и колонок создаётся кодом и в метаданных формы её нет — полного списка нет.
@@ -2281,7 +2175,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     return;
                 // Ключи уже в нижнем регистре, имена без пробелов по краям: повторный lower не нужен.
                 found.forEach(values::putIfAbsent);
-                branch("stockProposals"); //$NON-NLS-1$
                 pathAware = true;
                 full = true;
             }
@@ -2397,7 +2290,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     // Сигнатуры обоих методов платформы называют этот параметр «Колонки».
                     stockContext = null;
                     full = true;
-                    addCallColumns(tableTypes, table, false, null, tableTypes);
+                    addCallColumns(tableTypes, table, false);
                     replaceStock |= !values.isEmpty();
                     return;
                 }
@@ -2411,11 +2304,9 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 {
                     // Свойства строки из штатного списка не подтверждают состав колонок для сортировки.
                     stockContext = null;
-                    branch("unresolvedSort"); //$NON-NLS-1$
                 }
                 return;
             }
-            branch(call.toString());
             if (call.moduleMethod != null)
                 moduleMethodCall(call, structureType);
             else if (structureType.isEmpty())
@@ -2425,7 +2316,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         /** ИР: ЗаполнитьТаблицуСлов, ветка Тип("…") с полным набором имён из внешнего вызова. */
         void typeNameLiteral(Invocation invocation)
         {
-            branch("typeNameLiteral"); //$NON-NLS-1$
             EObject outer = enclosingCall(invocation);
             if (!(outer instanceof Invocation outerInvocation) || outerInvocation.getMethodAccess() == null)
                 return;
@@ -2473,7 +2363,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             // Таблицы менеджера временных таблиц: М.Таблицы["…"] (ИР стр. 7770, issue 889)
             if (!validation && access.getIndex() instanceof StringLiteral literal && hasType(types, "QueryTempTables")) //$NON-NLS-1$
             {
-                branch("tempTableIndex"); //$NON-NLS-1$
                 List<String> names = BslTempTableSessions.literalNames(literal, org.eclipse.xtext.util.CancelIndicator.NullImpl);
                 addAll(names != null && !names.isEmpty() ? names : tempTableNames());
                 return;
@@ -2584,15 +2473,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
          */
         EObject sourceMethod(com._1c.g5.v8.dt.bsl.model.BslContextDefMethod exported)
         {
-            long start = pass.startTiming();
-            try
-            {
-                return resolveSourceMethod(exported);
-            }
-            finally
-            {
-                pass.recordTiming(LiteralPhase.SOURCE_METHOD, start);
-            }
+            return resolveSourceMethod(exported);
         }
 
         private EObject resolveSourceMethod(com._1c.g5.v8.dt.bsl.model.BslContextDefMethod exported)
@@ -2667,15 +2548,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
 
         private Optional<XtextResource> prepareLiteralDependency(URI dependency)
         {
-            long started = System.nanoTime();
-            try
-            {
-                return Optional.ofNullable(ForeignModuleModel.prepareForProjectLiteralCheck(dependency, this::checkCanceled));
-            }
-            finally
-            {
-                pass.recordTiming(LiteralPhase.DEPENDENCY, started);
-            }
+            return Optional.ofNullable(ForeignModuleModel.prepareForProjectLiteralCheck(dependency, this::checkCanceled));
         }
 
         /**
@@ -3008,10 +2881,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 String processor = "DataCompositionResultValueCollectionOutputProcessor"; //$NON-NLS-1$
                 CallTarget target = resolvedCallTarget(invocation);
                 boolean composition = processor.equals(target.ownerName()) || hasType(typesOf(output.getSource()), processor);
-                if (validation)
-                    Global.tempLog("bsl-sort-columns", "output module=" + invocation.eResource().getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                        + " offset=" + offsetOf(invocation) + " owner=" + target.ownerName() //$NON-NLS-1$ //$NON-NLS-2$
-                        + " composition=" + composition); //$NON-NLS-1$
                 if (composition)
                     return false; // Колонки результата задаёт макет СКД.
             }
@@ -3233,7 +3102,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             var source = BslInvocationTypeRules.unloadSourceColumns(call.sourceTypes, call.target);
             if (source == null)
                 return false;
-            branch("unloadColumnsArgument"); //$NON-NLS-1$
             addUnloadColumns(source.columns());
             full = source.complete();
             incompleteColumns |= !full;
@@ -3276,10 +3144,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             return hasUnknownMemberAdd(scopeOf(call.target), text(call.source), false, 0, 0);
         }
 
-        private void addCallColumns(List<TypeItem> types, Expression receiver, boolean unknownAdd,
-            Call treeSortCall, List<TypeItem> objectTypes)
+        private void addCallColumns(List<TypeItem> types, Expression receiver, boolean unknownAdd)
         {
-            branch("columns"); //$NON-NLS-1$
             ColumnComposition composition = columnComposition(types, receiver);
             addAll(composition.names());
             Map<String, List<TypeItem>> planned = types.isEmpty() || hasColumnProjection(types) ? null
@@ -3288,17 +3154,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 planned.forEach(this::add);
             boolean closed = !types.isEmpty() && composition.complete() && !unknownAdd;
             replaceStock = treeSort || closed;
-            if (treeSortCall != null)
-            {
-                Global.tempLog("bsl-sort-columns", "tree sort module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " callOffset=" + offsetOf(treeSortCall.target) + " receiver=" + text(treeSortCall.source) //$NON-NLS-1$ //$NON-NLS-2$
-                    + " owner=" + text(receiver) + " types=" + typeNames(types) //$NON-NLS-1$ //$NON-NLS-2$
-                    + " modelColumns=" + composition.names() + " planned=" + (planned == null ? null : planned.keySet()) //$NON-NLS-1$ //$NON-NLS-2$
-                    + " complete=" + closed + " validation=" + validation); //$NON-NLS-1$ //$NON-NLS-2$
-                Global.tempLog("bsl-column-type-origin", "read module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " offset=" + offsetOf(treeSortCall.target) + " validation=" + validation //$NON-NLS-1$ //$NON-NLS-2$
-                    + " collection=" + traceColumnTypes(objectTypes) + " owner=" + traceColumnTypes(types)); //$NON-NLS-1$ //$NON-NLS-2$
-            }
             // Добавления с неизвестным именем и неполные проекции не дают полного списка для проверки.
             if (!closed)
             {
@@ -3328,7 +3183,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 || call.index == 1 && in(method, "НайтиПоРеквизиту", "FindByAttribute") //$NON-NLS-1$ //$NON-NLS-2$
                     && in(parameter, "ЗначениеРеквизита", "AttributeValue", "Значение", "Value")) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
             {
-                branch("metadataLookupValue"); //$NON-NLS-1$
                 full = false;
                 stockContext = null;
                 return;
@@ -3348,7 +3202,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if (call.index == 0 && in(method, "Найти", "Find") //$NON-NLS-1$ //$NON-NLS-2$
                 && hasType(objectTypes, "FormAllItems", "FormCommands")) //$NON-NLS-1$ //$NON-NLS-2$
             {
-                branch("formCollectionFind"); //$NON-NLS-1$
                 // Контекст коллекции содержит те же имена, что доступны после Элементы./Команды.,
                 // включая служебные элементы, которых нет в Form.getItems().
                 dynamicFormCollection = true;
@@ -3359,7 +3212,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if (call.index == 0 && in(method, "УстановитьЗначение", "SetValue") //$NON-NLS-1$ //$NON-NLS-2$
                 && hasType(objectTypes, "DataLockItem")) //$NON-NLS-1$
             {
-                branch("dataLockFields"); //$NON-NLS-1$
                 dataLockFields(objectTypes);
                 return;
             }
@@ -3396,7 +3248,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                         Call outer = describe(enclosing, enclosingArgs, enclosingIndex, true);
                         if (outer != null && outer.moduleMethod != null && "Ключи".equalsIgnoreCase(parameter)) //$NON-NLS-1$
                         {
-                            branch("structureDown"); //$NON-NLS-1$
                             textValuesOfParameter(outer.moduleMethod, enclosingIndex, enclosingArgs, method);
                         }
                         else if (outer != null && in(method, "Структура", "ФиксированнаяСтруктура")) //$NON-NLS-1$ //$NON-NLS-2$
@@ -3422,7 +3273,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if ("ПолеКомпоновкиДанных".equalsIgnoreCase(context) && moduleForm() != null //$NON-NLS-1$
                 && hasFormType(objectTypes))
             {
-                branch("compositionField"); //$NON-NLS-1$
                 if (endsWithIgnoreCase(leftOfAssignment, ".Поле")) //$NON-NLS-1$
                 {
                     addFormItems(moduleForm());
@@ -3434,13 +3284,11 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             else if ("РеквизитФормы".equalsIgnoreCase(context) && "Путь".equalsIgnoreCase(parameter) //$NON-NLS-1$ //$NON-NLS-2$
                 && moduleForm() != null)
             {
-                branch("formAttributePath"); //$NON-NLS-1$
                 addFormAttributes(moduleForm());
             }
             else if ("ФормаКлиентскогоПриложения".equalsIgnoreCase(context) && "ПолучитьРеквизиты".equalsIgnoreCase(method) //$NON-NLS-1$ //$NON-NLS-2$
                 && "Путь".equalsIgnoreCase(parameter) && moduleForm() != null) //$NON-NLS-1$
             {
-                branch("getAttributes"); //$NON-NLS-1$
                 addFormAttributes(moduleForm());
             }
             if (values.isEmpty())
@@ -3510,14 +3358,12 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if (treeSort || containsAny(parameterLower, "ключ", "индекс", "колонк", "сортировк", "группировк") //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$ //$NON-NLS-5$
                 && isTableType(columnTypes))
             {
-                addCallColumns(columnTypes, columnReceiver, hasColumnAddWithUnknownName(call),
-                    treeSort ? call : null, objectTypes);
+                addCallColumns(columnTypes, columnReceiver, hasColumnAddWithUnknownName(call));
             }
             else if (containsAny(parameterLower, "ключ", "индекс", "колонк", "сортировк") //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
                 && (hasType(objectTypes, "Structure", "FixedStructure") && !context.contains("Соответствие") //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                     || hasTabularSection(objectTypes) && (context.contains("ТабличнаяЧасть") || STRUCTURE.equalsIgnoreCase(context)))) //$NON-NLS-1$
             {
-                branch("keys"); //$NON-NLS-1$
                 List<String> keys = hasTabularSection(objectTypes) ? elementProperties(objectTypes)
                     : structureKeyNames(objectTypes);
                 addAll(keys);
@@ -3529,7 +3375,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             }
             else if ("URIПространстваИмен".equalsIgnoreCase(parameter)) //$NON-NLS-1$
             {
-                branch("xdtoNamespaces"); //$NON-NLS-1$
                 full = in(context, "ТипДанныхXML", "ФабрикаXDTO", "СериализаторXDTO"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 if (configuration() != null)
                     for (var xdto : configuration().getXDTOPackages())
@@ -3537,7 +3382,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             }
             else if (call.constructor && "УникальныйИдентификатор".equalsIgnoreCase(method)) //$NON-NLS-1$
             {
-                branch("uuid"); //$NON-NLS-1$
                 full = false;
                 add("00000000-0000-0000-0000-000000000000"); //$NON-NLS-1$
             }
@@ -3545,7 +3389,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 && (hasType(objectTypes, "QueryTempTable", "QueryTempTables", "TempTablesManager") //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                     || context.contains("ВременнаяТаблицаЗапроса") || context.contains("ВременныеТаблицыЗапроса"))) //$NON-NLS-1$ //$NON-NLS-2$
             {
-                branch("tempTables"); //$NON-NLS-1$
                 // Таблицы того же менеджера (ИР: пакеты МенеджерВременныхТаблиц, issue 889), иначе — все ПОМЕСТИТЬ модуля
                 List<String> names = tempTableLiteralNames(call);
                 addAll(names != null ? names : tempTableNames());
@@ -3553,7 +3396,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             else if ("НаименованиеКолонки".equalsIgnoreCase(parameter) //$NON-NLS-1$
                 && hasType(objectTypes, "QueryTempTableColumns")) //$NON-NLS-1$
             {
-                branch("tempTableColumns"); //$NON-NLS-1$
                 List<String> names = tempTableLiteralNames(call);
                 full = names != null;
                 if (names != null)
@@ -3561,27 +3403,23 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             }
             else if ("ИмяРеквизита".equalsIgnoreCase(parameter) && "НайтиПоРеквизиту".equalsIgnoreCase(method)) //$NON-NLS-1$ //$NON-NLS-2$
             {
-                branch("findByAttribute"); //$NON-NLS-1$
                 MdObject md = mdOfTypes(objectTypes);
                 if (md != null)
                     addAll(mdChildren(md, "attributes")); //$NON-NLS-1$
             }
             else if (hasType(objectTypes, "FormDataCollection")) //$NON-NLS-1$
             {
-                branch("formDataCollection"); //$NON-NLS-1$
                 formAttributesSource();
                 addAll(elementProperties(objectTypes));
             }
             else if ("ИмяРеквизита".equalsIgnoreCase(parameter) //$NON-NLS-1$
                 && in(method, "ЗначениеВРеквизитФормы", "РеквизитФормыВЗначение")) //$NON-NLS-1$ //$NON-NLS-2$
             {
-                branch("formAttribute"); //$NON-NLS-1$
                 // Путь через точку («Объект.Реквизит», колонки таблицы) — как у РеквизитФормы.Путь.
                 addFormAttributes(moduleForm());
             }
             else if ("ИмяОбласти".equalsIgnoreCase(parameter) && hasType(objectTypes, "SpreadsheetDocument")) //$NON-NLS-1$ //$NON-NLS-2$
             {
-                branch("templateAreas"); //$NON-NLS-1$
                 addTemplateAreas(call.source);
                 full = false;
             }
@@ -3593,7 +3431,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             else if (mdOfTypes(objectTypes) != null)
             {
                 MdObject md = mdOfTypes(objectTypes);
-                branch("mdObject"); //$NON-NLS-1$
                 if ("Макет".equalsIgnoreCase(parameter)) //$NON-NLS-1$
                     addAll(mdChildren(md, "templates")); //$NON-NLS-1$
                 else if ("Форма".equalsIgnoreCase(parameter)) //$NON-NLS-1$
@@ -3605,49 +3442,41 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             else if ("ИмяПользователяИБ".equalsIgnoreCase(parameter)) //$NON-NLS-1$
             {
                 // Пользователей информационной базы в модели проекта нет.
-                branch("infobaseUsers"); //$NON-NLS-1$
             }
             else if ("Роль".equalsIgnoreCase(parameter)) //$NON-NLS-1$
             {
-                branch("roles"); //$NON-NLS-1$
                 if (configuration() != null)
                     addAll(names(configuration().getRoles()));
             }
             else if ("ОбщийМакет".equalsIgnoreCase(parameter)) //$NON-NLS-1$
             {
-                branch("commonTemplates"); //$NON-NLS-1$
                 if (configuration() != null)
                     addAll(names(configuration().getCommonTemplates()));
             }
             else if ("ПолучитьОбщуюФорму".equalsIgnoreCase(method) && "Форма".equalsIgnoreCase(parameter)) //$NON-NLS-1$ //$NON-NLS-2$
             {
-                branch("commonForms"); //$NON-NLS-1$
                 if (configuration() != null)
                     addAll(names(configuration().getCommonForms()));
             }
             else if ("НайтиПредопределенное".equalsIgnoreCase(method) //$NON-NLS-1$
                 && "МенеджерРегламентныхЗаданий".equalsIgnoreCase(context) && "Метаданные".equalsIgnoreCase(parameter)) //$NON-NLS-1$ //$NON-NLS-2$
             {
-                branch("scheduledJobs"); //$NON-NLS-1$
                 if (configuration() != null)
                     addAll(names(configuration().getScheduledJobs()));
             }
             else if (FILL_PROPERTY_VALUES.equalsIgnoreCase(method)
                 && in(parameter, "СписокСвойств", "ИсключаяСвойства") && !call.args.isEmpty()) //$NON-NLS-1$ //$NON-NLS-2$
             {
-                branch("fillPropertyValues"); //$NON-NLS-1$
                 fillPropertyValuesNames(call.args);
             }
             else if ("ОформлениеКомпоновкиДанных".equalsIgnoreCase(context) //$NON-NLS-1$
                 && "УстановитьЗначениеПараметра".equalsIgnoreCase(method) && "Параметр".equalsIgnoreCase(parameter)) //$NON-NLS-1$ //$NON-NLS-2$
             {
-                branch("appearance"); //$NON-NLS-1$
                 addAll(APPEARANCE_PARAMETERS);
             }
             else if (in(method, "ПолучитьФункциональнуюОпцию", "ПолучитьФункциональнуюОпциюИнтерфейса", //$NON-NLS-1$ //$NON-NLS-2$
                 "ПолучитьФункциональнуюОпциюФормы") && "Имя".equalsIgnoreCase(parameter)) //$NON-NLS-1$ //$NON-NLS-2$
             {
-                branch("functionalOptions"); //$NON-NLS-1$
                 if (configuration() != null)
                     addAll(names(configuration().getFunctionalOptions()));
             }
@@ -3655,7 +3484,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 handlerNames(call, handlerModule);
             else if ("ИмяСобытия".equalsIgnoreCase(parameter) && !GLOBAL_CONTEXT.equals(context)) //$NON-NLS-1$
             {
-                branch("events"); //$NON-NLS-1$
                 for (TypeItem item : objectTypes)
                 {
                     Type type = resolve(item);
@@ -3666,7 +3494,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             }
             else if ("Найти".equalsIgnoreCase(method) && hasType(objectTypes, "MetadataObjectCollection")) //$NON-NLS-1$ //$NON-NLS-2$
             {
-                branch("metadataCollection"); //$NON-NLS-1$
                 addAll(metadataCollection(text(call.source)));
             }
             else
@@ -3676,7 +3503,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         /** Имена методов для параметра-обработчика ({@code ИмяПроцедуры}, {@code ИмяМетода}, …). */
         void handlerNames(Call call, Module handlerModule)
         {
-            branch("handlers"); //$NON-NLS-1$
             boolean exportOnly = "ОписаниеОповещения".equalsIgnoreCase(call.context); //$NON-NLS-1$
             boolean idle = endsWithIgnoreCase(call.method, "Ожидания"); //$NON-NLS-1$
             // УстановитьДействие элемента формы доступно на сервере, а обработчик события
@@ -3799,7 +3625,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 && !call.args.isEmpty())
             {
                 // БСП ЗначениеРеквизитаОбъекта: поля таблицы ссылки, в том числе через точку.
-                branch("objectAttributeValue"); //$NON-NLS-1$
                 List<TypeItem> types = typesOf(call.args.get(0));
                 if (hasType(types, "Array")) //$NON-NLS-1$
                     types = elementTypes(types);
@@ -3809,7 +3634,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             else if (structureType.isEmpty() && "Поле".equalsIgnoreCase(parameter) //$NON-NLS-1$
                 && "СообщитьПользователю".equalsIgnoreCase(name)) //$NON-NLS-1$
             {
-                branch("messageField"); //$NON-NLS-1$
                 Form form = null;
                 Expression key = call.args.size() > 1 ? call.args.get(1) : null;
                 if (isEmptyArgument(key))
@@ -3822,7 +3646,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             else if (structureType.isEmpty() && "ПутьКСвойству".equalsIgnoreCase(parameter) //$NON-NLS-1$
                 && in(name, "ВыгрузитьСвойствоЛкс", "ОтобратьКоллекциюЛкс") && !call.args.isEmpty()) //$NON-NLS-1$ //$NON-NLS-2$
             {
-                branch("propertyPath"); //$NON-NLS-1$
                 addAll(properties(elementTypes(typesOf(call.args.get(0)))));
             }
             else if (structureType.isEmpty() && ("ПолноеИмяМД".equalsIgnoreCase(parameter) //$NON-NLS-1$
@@ -3854,13 +3677,11 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 if (startsWithIgnoreCase(last, "ПутьКДанным") //$NON-NLS-1$
                     && hasType(owners, "FormGroup", "FormField", "FormTable") && moduleForm() != null) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 {
-                    branch("dataPath"); //$NON-NLS-1$
                     addFormAttributes(moduleForm());
                     full = true;
                 }
                 else if (startsWithIgnoreCase(last, "Поле") && hasType(owners, "UserMessage")) //$NON-NLS-1$ //$NON-NLS-2$
                 {
-                    branch("userMessageField"); //$NON-NLS-1$
                     Form form = moduleForm();
                     if (form == null && mdOfModule() != null)
                         form = defaultForm(mdOfModule(), "defaultObjectForm"); //$NON-NLS-1$
@@ -3873,7 +3694,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 && hasType(typesOf(actionAccess.getSource()), "FormCommand") && moduleForm() != null) //$NON-NLS-1$
             {
                 // #950: Команда.Действие = "Процедура" — клиентские методы модуля формы.
-                branch("formCommandAction"); //$NON-NLS-1$
                 for (Method method : module.allMethods())
                     if (method.getName() != null && method.getFormalParams().size() == 1 && !isServerOnly(method))
                         addMethod(method);
@@ -3881,7 +3701,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             }
             if (!full && parent.isEmpty())
             {
-                branch("expression"); //$NON-NLS-1$
                 Method method = methodOf(literal);
                 if (isSimpleName(left))
                     literalValuesOfVariable(method, container, leftText);
@@ -4046,15 +3865,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
 
         private void literalValuesOfVariable(Method method, EObject origin, String name)
         {
-            long start = pass.startTiming();
-            try
-            {
-                resolveLiteralValuesOfVariable(method, origin, name);
-            }
-            finally
-            {
-                pass.recordTiming(LiteralPhase.VARIABLE_FLOW, start);
-            }
+            resolveLiteralValuesOfVariable(method, origin, name);
         }
 
         private void resolveLiteralValuesOfVariable(Method method, EObject origin, String name)
@@ -4187,7 +3998,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             String key = System.identityHashCode(callee) + "/" + index + "/" + structureType; //$NON-NLS-1$ //$NON-NLS-2$
             if (!visitedParameters.add(key))
                 return;
-            branch("callee:" + callee.getName()); //$NON-NLS-1$
             ArgumentBindings caller = argumentBindings;
             Map<FormalParam, ArgumentBinding> arguments = new IdentityHashMap<>();
             for (int i = 0; i < Math.min(actualArgs.size(), callee.getFormalParams().size()); i++)
@@ -4196,7 +4006,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 if (i != index && !isEmptyArgument(actual))
                     arguments.put(callee.getFormalParams().get(i), new ArgumentBinding(actual));
             }
-            pass.availableActualArguments += arguments.size();
             if (!arguments.isEmpty())
                 argumentBindings = new ArgumentBindings(caller, arguments);
             boolean wasFull = full;
@@ -4281,7 +4090,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     List<String> names = properties(typesOf(source));
                     if (names.size() > 1)
                     {
-                        branch("structureFromFill"); //$NON-NLS-1$
                         addAll(names);
                         return;
                     }
@@ -4295,7 +4103,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                         List<String> names = structureKeyNames(withType(types, "Structure")); //$NON-NLS-1$
                         if (names.size() > 1)
                         {
-                            branch("structureParameter"); //$NON-NLS-1$
                             addAll(names);
                             return;
                         }
@@ -4308,13 +4115,11 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 {
                     if (moduleForm() != null)
                     {
-                        branch("arrayFormAttributes"); //$NON-NLS-1$
                         addFormAttributes(moduleForm());
                         return;
                     }
                     if (mdOfModule() != null)
                     {
-                        branch("arrayFields"); //$NON-NLS-1$
                         addAll(mdFields(mdOfModule()));
                         return;
                     }
@@ -4505,7 +4310,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             {
                 Map<String, List<TypeItem>> columns = BslQueryResultTypes.selectionColumnsOf(owner);
                 List<String> known = columns == null ? structureKeyNames(ownerTypes) : List.of();
-                branch("objectSelection"); //$NON-NLS-1$
                 if (columns != null)
                     columns.forEach(this::add);
                 else
@@ -4548,7 +4352,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     rememberIndexProperty(property, name);
                 }
             }
-            branch("objectProperties"); //$NON-NLS-1$
             addAll(names);
             if (types.stream().anyMatch(BslLiteralValues::isColumnRow))
             {
@@ -4597,7 +4400,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 if (!hasType(types, "QueryResultSelection")) //$NON-NLS-1$
                     continue;
                 Map<String, List<TypeItem>> columns = BslQueryResultTypes.selectionColumnsOf(argument);
-                branch("fillPropertySelection"); //$NON-NLS-1$
                 full = columns != null;
                 if (columns != null)
                     columns.forEach(this::add);
@@ -4610,7 +4412,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 List<String> names = properties(typesOf(args.get(i)));
                 if (names.size() > 1)
                 {
-                    branch("fillPropertyList"); //$NON-NLS-1$
                     addAll(names);
                     full = true;
                     return;
@@ -4635,7 +4436,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 full = isFullParameterRole(scope, object);
                 if (target == null)
                     continue;
-                branch("dynamicCall"); //$NON-NLS-1$
                 for (Method method : target.allMethods())
                     if (method.isExport())
                         add(method.getName());
@@ -4710,7 +4510,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 Form form = formByName(formName);
                 if (!formParameters)
                 {
-                    branch("formParameters"); //$NON-NLS-1$
                     MdObject md = form != null ? mdOfForm(form) : null;
                     if (md != null)
                         addAll(mdFields(md));
@@ -4722,7 +4521,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             }
             if (!forms.isEmpty())
             {
-                branch("formParameters"); //$NON-NLS-1$
                 // Неизвестная форма может принимать другие параметры, которых в собранном списке нет.
                 full = !forms.contains(null);
                 return true;
@@ -4746,7 +4544,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 if (owner == null || offsetOf(object) > to || creator == null && offsetOf(object) < from)
                     continue;
                 int before = values.size();
-                branch("structureFilter"); //$NON-NLS-1$
                 List<TypeItem> ownerTypes = typesOf(owner);
                 Map<String, List<TypeItem>> queryColumns = hasColumnProjection(ownerTypes) ? null
                     : BslQueryResultTypes.columnNamesOf(owner);
@@ -4952,7 +4749,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 {
                     // Фактическое выражение вычисляется с привязками вызывающего метода.
                     ArgumentBindings current = argumentBindings;
-                    long started = pass.startTiming();
                     argumentBindings = frame.caller();
                     try
                     {
@@ -4961,7 +4757,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     finally
                     {
                         argumentBindings = current;
-                        pass.recordTiming(LiteralPhase.ACTUAL_ARGUMENT_TYPE, started);
                     }
                 }
                 if (!binding.types.isEmpty())
@@ -5208,55 +5003,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 }
             }
             return new ColumnComposition(names, !unknown && !declaredOpen && !queryOpen, documentedRow, null);
-        }
-
-        private static List<String> traceColumnTypes(List<TypeItem> items)
-        {
-            List<String> result = new ArrayList<>();
-            for (TypeItem item : items)
-            {
-                if (!(item instanceof Type type) || type.eIsProxy())
-                {
-                    result.add(columnModelIdentity(item));
-                    continue;
-                }
-                TypeContainer elements = type.getCollectionElementTypes();
-                List<String> rows = new ArrayList<>();
-                if (elements != null)
-                {
-                    var entries = elements.allTypes();
-                    var iterator = entries instanceof InternalEList<?> internal ? internal.basicIterator() : entries.iterator();
-                    while (iterator.hasNext())
-                    {
-                        if (iterator.next() instanceof TypeItem element)
-                            rows.add(describeColumnRow(element));
-                    }
-                }
-                result.add(describeColumnRow(type) + " elements=" + columnModelIdentity(elements) + rows); //$NON-NLS-1$
-            }
-            return result;
-        }
-
-        private static String describeColumnRow(TypeItem item)
-        {
-            if (!(item instanceof Type row) || row.eIsProxy() || row.getContextDef() == null)
-                return columnModelIdentity(item);
-            ContextDef context = row.getContextDef();
-            List<Property> properties = new ArrayList<>(context.getProperties());
-            if (context instanceof ContextDefWithRefItem refs && refs.getRefProperties() instanceof InternalEList<?> list)
-                list.basicIterator().forEachRemaining(property -> {
-                    if (property instanceof Property reference)
-                        properties.add(reference);
-                });
-            return columnModelIdentity(row) + " context=" + columnModelIdentity(context) //$NON-NLS-1$
-                + " properties=" + properties.stream() //$NON-NLS-1$
-                    .filter(DerivedProperty.class::isInstance)
-                    .map(DerivedProperty.class::cast)
-                    .map(property -> columnModelIdentity(property)
-                        + (!property.eIsProxy() && property.getSource() instanceof BslDerivedPropertySource source
-                            ? "<-" + source.getModuleUri() + ":" + source.getMethodName() + ":" + source.getLocalOffset() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                            : "")) //$NON-NLS-1$
-                    .toList();
         }
 
         /** {@code Дерево.Строки.Добавить()} создаёт строку с теми же колонками, что и дерево. */
@@ -6134,21 +5880,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         if (access instanceof DynamicFeatureAccess dynamic)
             return dynamic.getFeatureEntries();
         return List.of();
-    }
-
-    /** Идентичность и владелец объекта EMF для сопоставления чтений и записей в одном запуске. */
-    static String columnModelIdentity(EObject object)
-    {
-        if (object == null)
-            return "-"; //$NON-NLS-1$
-        String name = object instanceof TypeItem item ? McoreUtil.getTypeName(item)
-            : object instanceof Property property ? property.getName() : object.eClass().getName();
-        EObject container = object.eContainer();
-        String origin = object.eResource() == null ? "detached" : String.valueOf(object.eResource().getURI()); //$NON-NLS-1$
-        if (object.eIsProxy() && object instanceof org.eclipse.emf.ecore.InternalEObject proxy)
-            origin = String.valueOf(proxy.eProxyURI());
-        return name + "@" + Integer.toHexString(System.identityHashCode(object)) + "[" + origin //$NON-NLS-1$ //$NON-NLS-2$
-            + ",container@" + (container == null ? "-" : Integer.toHexString(System.identityHashCode(container))) + "]"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
     }
 
     /**

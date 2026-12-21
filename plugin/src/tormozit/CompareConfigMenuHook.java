@@ -316,7 +316,6 @@ public class CompareConfigMenuHook implements IStartup
 
     private static final class LastMergeSettings
     {
-        private static final String TOPIC = "last-merge-settings"; //$NON-NLS-1$
         private static final String BUTTON_KEY = "tormozit.compare.lastMergeSettingsButton"; //$NON-NLS-1$
         private static final String GIT_SELECTION = "latest.settings"; //$NON-NLS-1$
         private static final String PROJECT_SEPARATOR = " — "; //$NON-NLS-1$
@@ -333,11 +332,9 @@ public class CompareConfigMenuHook implements IStartup
 
         static void save(IEditorPart editor)
         {
-            Global.tempLog(TOPIC, "save editor=" + editor.getTitle()); //$NON-NLS-1$
             if (!(Global.getField(editor, "comparisonManager") instanceof IComparisonManager manager) //$NON-NLS-1$
                 || !(Global.getField(editor, "comparisonArtifactsList") instanceof List<?> artifacts)) //$NON-NLS-1$
             {
-                Global.tempLog(TOPIC, "save: comparison artifacts or manager unavailable"); //$NON-NLS-1$
                 return;
             }
             for (Object artifact : artifacts)
@@ -346,7 +343,6 @@ public class CompareConfigMenuHook implements IStartup
                 {
                     if (!(Global.call(artifact, "getHandle") instanceof ComparisonProcessHandle handle)) //$NON-NLS-1$
                     {
-                        Global.tempLog(TOPIC, "save: comparison handle unavailable"); //$NON-NLS-1$
                         continue;
                     }
                     var main = handle.getMainDescriptor();
@@ -354,14 +350,11 @@ public class CompareConfigMenuHook implements IStartup
                     Path repositoryFolder = main instanceof V8ProjectComparisonDataSourceDescriptor
                         && other instanceof GitComparisonDataSourceDescriptor git ? gitFolder(git.getRepositoryPath()) : null;
                     Path target = repositoryFolder == null ? pairFile(main, other) : gitFile(main, repositoryFolder);
-                    Global.tempLog(TOPIC, "save main=" + main.getProjectName() + " other=" //$NON-NLS-1$ //$NON-NLS-2$
-                        + other.getProjectName() + " git=" + (repositoryFolder != null) + " file=" + target); //$NON-NLS-1$ //$NON-NLS-2$
                     if (target != null)
                         saveXml(manager, handle, target, repositoryFolder);
                 }
                 catch (IOException | RuntimeException | LinkageError e)
                 {
-                    Global.tempLogException(TOPIC, "save failed", e); //$NON-NLS-1$
                 }
             }
         }
@@ -389,7 +382,6 @@ public class CompareConfigMenuHook implements IStartup
                 Files.move(xml, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
                 if (repositoryFolder != null)
                     Files.write(repositoryFolder.resolve(GIT_SELECTION), new byte[0]);
-                Global.tempLog(TOPIC, "saved " + target); //$NON-NLS-1$
             }
             finally
             {
@@ -489,14 +481,11 @@ public class CompareConfigMenuHook implements IStartup
                         return fileValue;
                     Path settings = gitFile(handle.getMainDescriptor(), repositoryFolder);
                     boolean exists = settings != null && Files.isRegularFile(settings);
-                    Global.tempLog(TOPIC, "Git import project=" + handle.getMainDescriptor().getProjectName() //$NON-NLS-1$
-                        + " repository=" + git.getRepositoryPath() + " file=" + settings + " exists=" + exists); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                     return exists ? settings.toString() : null;
                 }
             }
             catch (RuntimeException | LinkageError e)
             {
-                Global.tempLogException(TOPIC, "Git import lookup failed", e); //$NON-NLS-1$
             }
             return fileValue;
         }
@@ -525,14 +514,11 @@ public class CompareConfigMenuHook implements IStartup
                         ? gitFolder(repo.getWorkTree().toPath()).resolve(GIT_SELECTION) : null;
                 }
                 boolean exists = file != null && Files.isRegularFile(file);
-                Global.tempLog(TOPIC, "option dialog=" + dialog.getClass().getName() + " file=" + file //$NON-NLS-1$ //$NON-NLS-2$
-                    + " exists=" + exists); //$NON-NLS-1$
                 if (Global.getField(control, "filePathText") instanceof Text text && !text.isDisposed()) //$NON-NLS-1$
                     updateButton(text, exists ? file : null);
             }
             catch (IOException | RuntimeException | LinkageError e)
             {
-                Global.tempLogException(TOPIC, "option update failed", e); //$NON-NLS-1$
             }
         }
 
@@ -541,8 +527,6 @@ public class CompareConfigMenuHook implements IStartup
             if (!(fileSelection.getParent().getLayout() instanceof GridLayout pageLayout)
                 || !(fileSelection.getLayoutData() instanceof GridData fileData))
                 return;
-            Global.tempLog(TOPIC, "wizard file selection span=" + fileData.horizontalSpan //$NON-NLS-1$
-                + " page columns=" + pageLayout.numColumns); //$NON-NLS-1$
             if (fileData.horizontalSpan >= pageLayout.numColumns)
                 return;
 
@@ -555,12 +539,10 @@ public class CompareConfigMenuHook implements IStartup
                 Listener updateVisibility = event ->
                 {
                     integrationData.exclude = event.type == SWT.Hide;
-                    Global.tempLog(TOPIC, "wizard integration settings excluded=" + integrationData.exclude); //$NON-NLS-1$
                     integration.requestLayout();
                 };
                 integration.addListener(SWT.Show, updateVisibility);
                 integration.addListener(SWT.Hide, updateVisibility);
-                Global.tempLog(TOPIC, "wizard integration settings excluded=" + integrationData.exclude); //$NON-NLS-1$
             }
             if (fileSelection.getShell().isVisible())
                 fileSelection.requestLayout();
@@ -590,7 +572,6 @@ public class CompareConfigMenuHook implements IStartup
                 + DATE.format(Files.getLastModifiedTime(file).toInstant());
             boolean changed = button.getVisible() != (file != null) || !label.equals(button.getText());
             layout.numColumns = file == null ? 2 : 3;
-            Global.tempLog(TOPIC, "file selection row columns=" + layout.numColumns + " latest=" + file); //$NON-NLS-1$ //$NON-NLS-2$
             button.setData(BUTTON_KEY, current);
             button.setText(label);
             button.setVisible(file != null);
@@ -624,34 +605,25 @@ public class CompareConfigMenuHook implements IStartup
 
         private static Object beforeMerge(Object value)
         {
-            Global.tempLog("broken-links-merge", "beforeMerge value="
-                + (value == null ? "null" : value.getClass().getName()) + " callers="
-                + java.util.Arrays.toString(Thread.currentThread().getStackTrace()));
             if (!(value instanceof IEditorPart editor))
                 return Boolean.FALSE;
             if (ComparisonRefresh.blocksMerge(editor))
                 return Boolean.FALSE;
             boolean checking = pending.contains(editor);
             Boolean confirmed = approved.remove(editor);
-            Global.tempLog("broken-links-merge", "gate editor=" + System.identityHashCode(editor)
-                + " title=" + editor.getTitle() + " pending=" + checking + " approved=" + confirmed);
             // После фоновой проверки повторно вызываем штатный startMerge для того же объединения.
             boolean saveOnClick = !checking && confirmed == null;
-            Global.tempLog(LastMergeSettings.TOPIC, "merge action editor=" + System.identityHashCode(editor) //$NON-NLS-1$
-                + " saveOnClick=" + saveOnClick); //$NON-NLS-1$
             if (saveOnClick)
                 LastMergeSettings.save(editor);
             // Флажок выключен — штатное подтверждение EDT без проверки итогового состава.
             if (!ComfortSettings.isControlMdReferencesEnabled())
             {
-                Global.tempLog("broken-links-merge", "skip: setting disabled; standard confirmation");
                 return Boolean.TRUE.equals(Global.invoke(editor, "openMergeConfirmationDialog"));
             }
             if (confirmed != null)
                 return confirmed || Boolean.TRUE.equals(Global.invoke(editor, "openMergeConfirmationDialog"));
             if (!pending.add(editor))
                 return Boolean.FALSE;
-            Global.tempLog("broken-links-merge", "start editor=" + editor.getTitle());
             List<IComparisonSession> sessions = new ArrayList<>();
             Object artifacts = Global.getField(editor, "comparisonArtifactsList");
             if (artifacts instanceof List<?> list)
@@ -659,9 +631,6 @@ public class CompareConfigMenuHook implements IStartup
                     if (Global.call(artifact, "getSession") instanceof IComparisonSession session
                         && !sessions.contains(session))
                         sessions.add(session);
-            Global.tempLog("broken-links-merge", "sessions editor=" + System.identityHashCode(editor)
-                + " count=" + sessions.size() + " artifactsType="
-                + (artifacts == null ? "null" : artifacts.getClass().getName()));
             if (sessions.isEmpty())
             {
                 pending.remove(editor);
@@ -686,8 +655,6 @@ public class CompareConfigMenuHook implements IStartup
                         SubMonitor progress = SubMonitor.convert(monitor, TITLE, sessions.size());
                         for (IComparisonSession session : sessions)
                         {
-                            Global.tempLog("broken-links-merge", "session begin id="
-                                + System.identityHashCode(session) + " type=" + session.getClass().getName());
                             SubMonitor part = progress.split(1);
                             session.runComparisonTreeReadonlyTask(new AbstractBmTask<Void>(TITLE)
                             {
@@ -719,15 +686,11 @@ public class CompareConfigMenuHook implements IStartup
                     }
                     catch (Throwable e)
                     {
-                        Global.tempLogException("broken-links-merge", "failure", e);
                         error = "Не удалось проверить итоговый состав. Объединение остановлено.\n" + e.getMessage();
                     }
                     finally
                     {
                         monitor.done();
-                        Global.tempLog("broken-links-merge", "finished ms="
-                            + (System.nanoTime() - started) / 1_000_000 + " findings=" + findings.size()
-                            + " canceled=" + canceled + " changed=" + changed.get());
                     }
                     String failure = error;
                     boolean wasCanceled = canceled;
@@ -747,9 +710,6 @@ public class CompareConfigMenuHook implements IStartup
                                 : "Настройки или данные сравнения изменились во время проверки. Повторите объединение.");
                             return;
                         }
-                        Global.tempLog("broken-links-merge", "UI completion editor="
-                            + System.identityHashCode(editor) + " findings=" + findings.size()
-                            + " failure=" + failure + " changed=" + changed.get());
                         if (!findings.isEmpty())
                         {
                             AbstractTreeViewer viewer = getTreeViewerFromEditor(editor);
@@ -787,23 +747,16 @@ public class CompareConfigMenuHook implements IStartup
                                     matches.add(new CompareSearchMatch(finding.ownerFqn, finding.owner, finding.property,
                                         objectColumn, finding.reference, "", CompareSearchMatch.RowColorKind.NONE,
                                         false, finding.target));
-                                Global.tempLog("broken-links-merge", "result owner=" + finding.ownerFqn
-                                    + " comparisonNode=" + finding.nodeId + " partial="
-                                    + (partial != null ? partial.getNodeId() : "missing")
-                                    + " checkable=" + (!standard.isEmpty() && standard.get(0).isCheckable()));
                             }
                             matches.sort(java.util.Comparator.comparing(CompareSearchMatch::getObjectPath,
                                 String.CASE_INSENSITIVE_ORDER).thenComparing(CompareSearchMatch::getPropertyName,
                                     String.CASE_INSENSITIVE_ORDER).thenComparing(CompareSearchMatch::getMatchText,
                                         String.CASE_INSENSITIVE_ORDER));
-                            Global.tempLog("broken-links-merge", "show results editor="
-                                + System.identityHashCode(editor) + " rows=" + matches.size());
                             CompareConfigSearchDialogHook.showFindAllResults(editor, matches, "битые ссылки");
                             int answer = new MessageDialog(editor.getSite().getShell(),
                                 Global.withPluginWindowTitle(TITLE), null,
                                 "Это объединение образует битые ссылки (показаны в панели Поиск). Как их обработать?",
                                 MessageDialog.QUESTION, new String[] { "Сохранить", "Очистить", "Отменить" }, 2).open();
-                            Global.tempLog("broken-links-merge", "answer=" + answer);
                             if (answer < 0 || answer == 2)
                                 return;
                             if (answer == 1)
@@ -856,8 +809,6 @@ public class CompareConfigMenuHook implements IStartup
             boolean finished = closedByMerge || Boolean.TRUE.equals(Global.invoke(editor, "isMergeFinishedSuccessfully"));
             boolean success = status instanceof IStatus mergeStatus && mergeStatus.isOK()
                 && finished;
-            Global.tempLog("broken-links-merge", "cleanup mergeSuccess=" + success + " closedByMerge=" + closedByMerge
-                + " finished=" + finished + " status=" + status);
             if (!success)
                 return null;
             try
@@ -867,7 +818,6 @@ public class CompareConfigMenuHook implements IStartup
             }
             catch (Throwable e)
             {
-                Global.tempLogException("broken-links-merge", "cleanup failure", e);
                 Throwable cause = e;
                 while (cause.getCause() != null && cause.getCause() != cause)
                     cause = cause.getCause();
@@ -893,7 +843,6 @@ public class CompareConfigMenuHook implements IStartup
             {
                 plans = new ArrayList<>(cleanupPlans.values());
             }
-            Global.tempLog("broken-links-merge", "before commit projects=" + projects + " plans=" + plans.size());
             for (CleanupPlan plan : plans)
             {
                 // Проекты задания не прочитаны — чистим все планы: лучше лишняя очистка, чем коммит с битой ссылкой.
@@ -902,11 +851,9 @@ public class CompareConfigMenuHook implements IStartup
                 try
                 {
                     plan.cleanOnce(new NullProgressMonitor());
-                    Global.tempLog("broken-links-merge", "before commit cleanup done projects=" + plan.projects);
                 }
                 catch (Throwable e)
                 {
-                    Global.tempLogException("broken-links-merge", "before commit cleanup failure", e);
                     Display.getDefault().asyncExec(() ->
                     {
                         var window = PlatformUI.getWorkbench().getActiveWorkbenchWindow();
@@ -934,9 +881,6 @@ public class CompareConfigMenuHook implements IStartup
                     var source = finding.session.getDataSource(ComparisonSide.MAIN);
                     projects.add(source.getProjectName());
                     modelProjects.put(source.getBmModel(), source.getDtProject());
-                    if (!owners.containsKey(source.getBmModel()))
-                        Global.tempLog("broken-links-merge", "cleanup plan project=" + source.getProjectName()
-                            + " source=" + source.getType() + " model=" + source.getBmModel().getId());
                     owners.computeIfAbsent(source.getBmModel(),
                         ignored -> new HashMap<>()).computeIfAbsent(finding.ownerFqn, ignored -> new HashSet<>())
                         .add(finding.referenceKey);
@@ -1009,14 +953,11 @@ public class CompareConfigMenuHook implements IStartup
                                                 removed++;
                                             }
                                         }
-                                        Global.tempLog("broken-links-merge", "cleanup owner=" + entry.getKey() + " removed=" + removed);
                                         progress.worked(1);
                                     }
                                     return null;
                                 }
                             });
-                            Global.tempLog("broken-links-merge", "cleanup save start model=" + model.getKey().getId()
-                                + " dirty=" + editing.isDirty());
                             editing.save(false);
                             progress.subTask("Сохранение очищенных объектов: " + project.getName());
                             try
@@ -1034,7 +975,6 @@ public class CompareConfigMenuHook implements IStartup
                         {
                             editing.dispose();
                         }
-                        Global.tempLog("broken-links-merge", "cleanup write returned model=" + model.getKey().getId());
                         model.getKey().executeReadonlyTask(new AbstractBmTask<Void>("Проверка результата очистки")
                         {
                             @Override
@@ -1053,12 +993,8 @@ public class CompareConfigMenuHook implements IStartup
                                         if (entry.getValue().contains(key))
                                         {
                                             remaining++;
-                                            Global.tempLog("broken-links-merge", "cleanup verify remaining owner="
-                                                + entry.getKey() + " reference=" + key);
                                         }
                                     }
-                                    Global.tempLog("broken-links-merge", "cleanup verify owner=" + entry.getKey()
-                                        + " exists=" + (owner != null) + " remaining=" + remaining);
                                     if (remaining != 0)
                                         throw new IllegalStateException("После очистки остались битые ссылки: " + entry.getKey());
                                 }
@@ -1102,8 +1038,6 @@ public class CompareConfigMenuHook implements IStartup
                         && "type".equals(description.eContainingFeature().getName()))
                     {
                         MdReferenceSupport.replaceEmptyValueTypeWithString(description);
-                        Global.tempLog("broken-links-merge", "cleanup empty value type replaced with String(10) owner="
-                            + EcoreUtil.getURI(description));
                     }
                 }
                 else
@@ -1202,20 +1136,13 @@ public class CompareConfigMenuHook implements IStartup
 
             void check(List<Finding> findings)
             {
-                Global.tempLog("broken-links-merge", "composition begin session=" + System.identityHashCode(session));
                 collectNodes(progress.split(20));
-                Global.tempLog("broken-links-merge", "nodes collected count=" + nodes.size());
                 buildNamespace(progress.split(20));
-                Global.tempLog("broken-links-merge", "namespace delta=" + delta.size()
-                    + " renamed=" + renamed.size() + " membershipChanges=" + membershipChanges);
                 if (membershipChanges.isEmpty())
                 {
-                    Global.tempLog("broken-links-merge", "composition skip: no membership changes");
                     return;
                 }
                 collectReferences(progress.split(60), findings);
-                Global.tempLog("broken-links-merge", "composition end references=" + references.size()
-                    + " affectedTargets=" + affectedTargets.size() + " findings=" + findings.size());
             }
 
             private void checkReferences(SubMonitor checking, List<Finding> findings)
@@ -1236,15 +1163,9 @@ public class CompareConfigMenuHook implements IStartup
                     }
                     String key = reference.side + ":" + uri + ":" + reference.target.eClass().getName();
                     Resolution resolution = existence.computeIfAbsent(key, ignored -> resolve(reference, uri, target));
-                    Global.tempLog("broken-links-merge", "analyze composition reference owner=" + reference.owner
-                            + " side=" + reference.side + " imported=" + reference.imported + " uri=" + uri + " target=" + target
-                            + " exists=" + resolution.exists + " finalTarget=" + resolution.target);
                     if (!resolution.exists && reference.side == ComparisonSide.MAIN && !reference.imported
                         && !existedInMain(reference.target, uri))
                     {
-                        Global.tempLog("broken-links-merge", "skip pre-existing broken reference owner="
-                            + reference.owner + " uri=" + uri + " affected="
-                            + affectedReferenceKeys.contains(sourceFqn + "#" + uri.fragment()));
                     }
                     else if (!resolution.exists)
                         findings.add(new Finding(session, reference.nodeId, localized(reference.owner), reference.ownerFqn,
@@ -1266,7 +1187,6 @@ public class CompareConfigMenuHook implements IStartup
                     // Исходный URI без наложения удалений и переименований итогового состава.
                     EObject original = source.getBmModel().getEngine().resolve(key, target.eClass());
                     boolean exists = original != null && !original.eIsProxy();
-                    Global.tempLog("broken-links-merge", "initial main target uri=" + key + " exists=" + exists);
                     return exists;
                 });
             }
@@ -1407,9 +1327,6 @@ public class CompareConfigMenuHook implements IStartup
                     if (parent instanceof TopComparisonNode top
                         && deletedTop(parent, top.getOtherSymlink() != null, isEnabled(parent)))
                     {
-                        Global.tempLog("broken-links-merge", "deleted ancestor node=" + node.bmGetId()
-                            + " parent=" + parent.bmGetId() + " main=" + top.getMainSymlink()
-                            + " other=" + top.getOtherSymlink() + " rule=" + rule(parent));
                         return true;
                     }
                 return false;
@@ -1461,10 +1378,6 @@ public class CompareConfigMenuHook implements IStartup
                         if (MdReferenceSupport.isMetadataReferenceTarget(item))
                         {
                             targetUris.add(fqn(uri) + "#" + uri.fragment());
-                            Global.tempLog("broken-links-merge", "affected target origin node=" + changed.bmGetId()
-                                + " main=" + top.getMainSymlink() + " other=" + top.getOtherSymlink()
-                                + " selected=" + isEnabled(changed) + " rule=" + rule(changed)
-                                + " survives=" + targetStates.get(changed.bmGetId()).exists + " uri=" + uri);
                         }
                         // Ссылка цвета/шрифта/рамки ведёт к вычисляемому представлению изменяемого элемента стиля.
                         EObject appearance = item instanceof com._1c.g5.v8.dt.metadata.mdclass.StyleItem style
@@ -1475,7 +1388,6 @@ public class CompareConfigMenuHook implements IStartup
                         {
                             URI appearanceUri = EcoreUtil.getURI(appearance);
                             targetUris.add(fqn(appearanceUri) + "#" + appearanceUri.fragment());
-                            Global.tempLog("broken-links-merge", "style target owner=" + uri + " appearance=" + appearanceUri);
                         }
                         // Вычисляемые контексты форм не дают целей ссылок метаданных.
                         for (EReference feature : item.eClass().getEAllContainments())
@@ -1511,9 +1423,6 @@ public class CompareConfigMenuHook implements IStartup
                     collectOwner(owner);
                     checkReferences(monitor.split(1), findings);
                 }
-                Global.tempLog("broken-links-merge", "analyze all references owners=" + owners.size()
-                    + " targetUris=" + targetUris.size() + " changedTargets=" + membershipChanges.size()
-                    + " findings=" + findings.size());
                 monitor.done();
             }
 
@@ -1576,9 +1485,6 @@ public class CompareConfigMenuHook implements IStartup
                 if (name == null)
                     throw new IllegalStateException("Не определён адрес объекта метаданных");
                 String finalName = translate(name, owner.side == ComparisonSide.OTHER ? otherToFinal : renamed);
-                Global.tempLog("broken-links-merge", "collect owner exact target scope owner=" + name
-                    + " main=" + (owner.main != null) + " other=" + (owner.other != null) + " side=" + owner.side
-                    + " affectedReferenceKeys=" + affectedReferenceKeys.size());
                 Delta state = longest(finalName, delta);
                 if (state != null && !state.exists)
                     return;
@@ -1629,10 +1535,6 @@ public class CompareConfigMenuHook implements IStartup
                                 if (!MdReferenceSupport.isMetadataReferenceTarget(target))
                                     continue;
                                 URI uri = EcoreUtil.getURI(target);
-                                if ("unresolved".equals(uri.scheme()))
-                                    Global.tempLog("broken-links-merge", "unresolved reference owner="
-                                        + EcoreUtil.getURI(object) + " feature=" + feature.getName()
-                                        + " targetClass=" + target.eClass().getName() + " uri=" + uri);
                                 String targetName = fqn(uri);
                                 boolean imported = current.main == null && value.side == ComparisonSide.OTHER;
                                 if (!imported && !affectedReferenceKeys.contains(targetName + "#" + uri.fragment()))
@@ -2746,7 +2648,6 @@ public class CompareConfigMenuHook implements IStartup
             {
                 merging.put(batch, projects);
             }
-            Global.tempLog("common-module-context-rebuild", "merge started targets=" + projects); //$NON-NLS-1$ //$NON-NLS-2$
         }
 
         private void mergeFinished(CompareMergeProcessBatch batch)
@@ -2765,8 +2666,6 @@ public class CompareConfigMenuHook implements IStartup
                                 ready.addAll(pending);
                         }
             }
-            Global.tempLog("common-module-context-rebuild", "merge finished targets=" + projects //$NON-NLS-1$ //$NON-NLS-2$
-                + " resumed=" + ready.size()); //$NON-NLS-1$
             ready.forEach(Runnable::run);
         }
 
@@ -5924,7 +5823,6 @@ public class CompareConfigMenuHook implements IStartup
             "При включении каскадная установка и снятие пометок учитывают отбор по подсистемам "
                 + "и фильтр «Показывать…». При выключении следующие действия выполняются по правилам EDT. "
                 + "Выставленные пометки сохраняются."; //$NON-NLS-1$
-        private static final String CHECK_CASCADE_LOG = "compare-check-cascade"; //$NON-NLS-1$
 
         /**
          * Временно: состояние флажка «Каскадный пересчёт…» — только на время жизни
@@ -6087,15 +5985,11 @@ public class CompareConfigMenuHook implements IStartup
             if (!(viewer instanceof CheckboxTreeViewer ctv)
                     || !(ctv.getData(CORRECTION_DATA_KEY) instanceof CorrectionViewerFilter correction))
             {
-                Global.tempLog(CHECK_CASCADE_LOG, "toggle enabled=" + enabled + " hook unavailable");
                 return;
             }
             // После установки провайдера флажок выбирает только обработчик следующих действий.
             if (enabled)
                 correction.installCheckHooks(ctv, editor);
-            Global.tempLog(CHECK_CASCADE_LOG, "toggle editor=" + System.identityHashCode(editor)
-                + " enabled=" + enabled + " filteredDisplay=" + correction.ourCheckStateProviderActive
-                + " cachedAggregates=" + correction.aggregateCheckedUi.size());
         }
 
         private static AbstractTreeViewer resolveTreeViewer(IEditorPart editor)
@@ -7573,9 +7467,6 @@ public class CompareConfigMenuHook implements IStartup
                         if (session != null)
                             break;
                     }
-                    Global.tempLog(CHECK_CASCADE_LOG, "cascade editor=" + System.identityHashCode(hookedEditor)
-                        + " node=" + clicked.getNodeId() + " checked=" + want + " targets=" + targets.size()
-                        + " session=" + (session == null ? null : session.getId()));
                     if (session == null || targets.isEmpty())
                         return targets.size();
                     IComparisonSession sessionFinal = session;
@@ -8882,7 +8773,7 @@ public class CompareConfigMenuHook implements IStartup
     }
 
     static void openPlainTextComparison(String left, String right, String leftLabel, String rightLabel,
-        String title, String logTopic)
+        String title)
     {
         CompareUI.openCompareDialog(new ProjectSettingsFilesHandler.SettingsFileCompareInput(
             left, right, leftLabel, rightLabel, title, "txt") //$NON-NLS-1$
@@ -8891,7 +8782,7 @@ public class CompareConfigMenuHook implements IStartup
             public Control createContents(Composite parent)
             {
                 Control contents = super.createContents(parent);
-                CompareDialogCurrentLinesHook.attachToDialog(this, contents.getShell(), logTopic);
+                CompareDialogCurrentLinesHook.attachToDialog(this, contents.getShell());
                 return contents;
             }
         });

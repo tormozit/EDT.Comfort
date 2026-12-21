@@ -2319,10 +2319,6 @@ public class FormEditorHook implements IStartup
                 break;
             }
         }
-        Global.tempLog("dl-field-reveal", "attrTree dblclick selected=" //$NON-NLS-1$ //$NON-NLS-2$
-            + (selected == null ? "null" : selected.getName()) + " listAttribute=" //$NON-NLS-1$ //$NON-NLS-2$
-            + (listAttribute == null ? "null" : listAttribute.getName()) + " field=" //$NON-NLS-1$ //$NON-NLS-2$
-            + (listField == null ? "null" : listField.getName())); //$NON-NLS-1$
         if (listAttribute != null)
         {
             e.doit = false;
@@ -4528,13 +4524,6 @@ public class FormEditorHook implements IStartup
                             : "")
                         .append(']');
                 }
-            Global.tempLog("form-title-1006", item.getName() + " path=" + path.getSegments() //$NON-NLS-1$
-                + (listField == null ? " listField=null" : " listField=" + listField.getDataPath() + " title=" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + (listField.getTitle() == null ? "null" : listField.getTitle().getValue() + "/" //$NON-NLS-1$ //$NON-NLS-2$
-                    + (listField.getTitle().getLocalValue() == null ? "null" //$NON-NLS-1$
-                        : listField.getTitle().getLocalValue().getContent())))
-                + " fieldObject=" + (fieldObject == null ? "null" : fieldObject.getClass().getSimpleName()) //$NON-NLS-1$ //$NON-NLS-2$
-                + " refs:" + refs); //$NON-NLS-1$
             // #endregion
             Source fromMetadata = fieldObject != null && !(fieldObject instanceof AbstractFormAttribute)
                 ? sourceOf(fieldObject) : null;
@@ -10490,7 +10479,6 @@ public class FormEditorHook implements IStartup
                 boolean groupingChanged = event.getChangeEvents() != null
                     && event.getChangeEvents().values().stream().anyMatch(change ->
                         change.getFeatures().contains(FormPackage.Literals.USUAL_GROUP_EXT_INFO__GROUP));
-                Global.tempLog("form-group-direction", "BM groupingChanged=" + groupingChanged); //$NON-NLS-1$ //$NON-NLS-2$
                 if (groupingChanged)
                     display.asyncExec(() -> {
                         if (tree.isDisposed())
@@ -11205,8 +11193,6 @@ public class FormEditorHook implements IStartup
             // Заголовок «взят» у самого реквизита-списка: поле — не метаданные, а поле набора
             // данных списка. Там он и задаётся — открываем настройки списка на этом поле (#1007).
             List<String> pathSegments = dataPathSegments(item);
-            Global.tempLog("dl-field-reveal", "title dblclick origin=" + info.origin + " source=" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + (info.source == null ? "null" : info.source.eClass().getName()) + " path=" + pathSegments); //$NON-NLS-1$ //$NON-NLS-2$
             // Источник — либо само поле набора данных (у поля есть свой заголовок), либо
             // реквизит-список (поле в наборе есть, но заголовок не задан).
             DynamicListExtInfo listInfo = item instanceof DataItem dataItem
@@ -11225,8 +11211,6 @@ public class FormEditorHook implements IStartup
                 // реквизитов, и дальше — тот же путь, что у двойного клика по нему.
                 TreeViewer attributes = attributesViewer(page);
                 PropertyInfo fieldNode = attributes == null ? null : findAttributeNode(page, item, null);
-                Global.tempLog("dl-field-reveal", "title dblclick fieldNode=" //$NON-NLS-1$ //$NON-NLS-2$
-                    + (fieldNode == null ? "null" : fieldNode.getName())); //$NON-NLS-1$
                 String[] names = fieldNode == null ? new String[] { fieldName }
                     : new String[] { fieldNode.getName(), fieldNode.getNameRu() };
                 if (fieldNode != null)
@@ -11452,7 +11436,6 @@ public class FormEditorHook implements IStartup
             if (viewer == null || page.getSite() == null
                 || !(viewer.getContentProvider() instanceof ITreeContentProvider content))
             {
-                Global.tempLog("dl-field-reveal", "openDynamicListFieldSettings: нет дерева реквизитов"); //$NON-NLS-1$ //$NON-NLS-2$
                 return;
             }
             Object[] roots = content.getElements(viewer.getInput());
@@ -11474,8 +11457,6 @@ public class FormEditorHook implements IStartup
                     }
                 }
             }
-            Global.tempLog("dl-field-reveal", "openDynamicListFieldSettings root=" //$NON-NLS-1$ //$NON-NLS-2$
-                + (root == null ? "null" : root.getName())); //$NON-NLS-1$
             if (root == null)
                 return;
             // Дальше — объект самого дерева: с ним сверяется палитра и ключ открытого окна.
@@ -11502,8 +11483,6 @@ public class FormEditorHook implements IStartup
                 if (sheetPage instanceof org.eclipse.ui.views.properties.IPropertySheetPage sheet
                     && shownBefore instanceof ISelection before && !before.isEmpty())
                     sheet.selectionChanged(page.getEditor(), before);
-                Global.tempLog("dl-field-reveal", "палитра возвращена: " //$NON-NLS-1$ //$NON-NLS-2$
-                    + (shownBefore == null ? "null" : shownBefore.getClass().getSimpleName())); //$NON-NLS-1$
             };
             showList.run();
             if (query != null)
@@ -13731,8 +13710,6 @@ public class FormEditorHook implements IStartup
         private void onPageBmChange(BmEvent event)
         {
             Display.getDefault().asyncExec(() -> {
-                Global.tempLog("уо-bm", "событие BM, service=" + (service != null) //$NON-NLS-1$ //$NON-NLS-2$
-                    + ", host=" + (host != null && !host.isDisposed())); //$NON-NLS-1$
                 if (service == null || host == null || host.isDisposed())
                     return;
                 scheduleCommit();

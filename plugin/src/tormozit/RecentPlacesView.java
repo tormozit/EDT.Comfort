@@ -1490,8 +1490,6 @@ public final class RecentPlacesView extends ViewPart
 
         void setSuspended(boolean value)
         {
-            Global.tempLog("recent-places-severity", "suspended=" + value + " stale=" + stale //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " known=" + known.size()); //$NON-NLS-1$
             if (suspended == value)
                 return;
             suspended = value;
@@ -1605,9 +1603,6 @@ public final class RecentPlacesView extends ViewPart
             {
                 left = pending.size();
             }
-            Global.tempLog("recent-places-severity", "round gen=" + startGeneration + " done=" + done //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " openEditor=" + peeked + " left=" + left + " canceled=" + monitor.isCanceled() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " ms=" + (System.nanoTime() - started) / 1_000_000); //$NON-NLS-1$
         }
 
         /** Строка списка: метод модуля ({@code methodName != null}) или объект метаданных. */

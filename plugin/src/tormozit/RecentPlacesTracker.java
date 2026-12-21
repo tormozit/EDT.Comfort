@@ -518,8 +518,6 @@ public class RecentPlacesTracker implements IStartup
                 // На этой позиции в документе нет строки.
             }
         }
-        Global.tempLog("recent-places-selection", "unavailable range=" + selection //$NON-NLS-1$ //$NON-NLS-2$
-            + " documentLength=" + doc.getLength()); //$NON-NLS-1$
         return -1;
     }
 

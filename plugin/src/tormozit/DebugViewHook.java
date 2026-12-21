@@ -627,8 +627,6 @@ public final class DebugViewHook implements IStartup, IAdapterFactory
             // параметры сохранённой конфигурации, а не её снимок на момент подключения отладчика.
             configuration = DebugSessionRasTab.savedConfiguration(configuration);
             String configurationProblem = DebugSessionRasTab.validationProblem(configuration);
-            Global.tempLog("debug-session-rac", "command configuration=" + configuration.getName()
-                + " validation=" + (configurationProblem != null ? configurationProblem : "OK")); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
             if (configurationProblem != null)
             {
                 DebugSessionRasTab.requestFocus(configuration);
@@ -682,7 +680,6 @@ public final class DebugViewHook implements IStartup, IAdapterFactory
                 catch (Exception e)
                 {
                     String message = connection.redact(e.getLocalizedMessage());
-                    Global.tempLog("debug-session-rac", "delete failed: " + message); //$NON-NLS-1$ //$NON-NLS-2$
                     if (!display.isDisposed())
                         display.asyncExec(() ->
                         {
@@ -701,7 +698,6 @@ public final class DebugViewHook implements IStartup, IAdapterFactory
         }
         catch (Exception e)
         {
-            Global.tempLog("debug-session-rac", "prepare failed: " + e); //$NON-NLS-1$ //$NON-NLS-2$
             MessageDialog.openError(shell, Global.withPluginWindowTitle("Удаление сеанса"), e.getLocalizedMessage());
         }
     }

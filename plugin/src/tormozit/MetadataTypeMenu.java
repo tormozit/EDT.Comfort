@@ -30,6 +30,7 @@ import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
 import com._1c.g5.v8.dt.mcore.McorePackage;
 import com._1c.g5.v8.dt.mcore.TypeItem;
+import com._1c.g5.v8.dt.metadata.mdclass.CommonModule;
 import com._1c.g5.v8.dt.metadata.mdclass.MdObject;
 import com._1c.g5.v8.dt.platform.IEObjectProvider;
 import com._1c.g5.v8.dt.platform.version.IRuntimeVersionSupport;
@@ -300,10 +301,11 @@ final class MetadataTypeMenu
     }
 
     /** Сохраняет конкретный модуль до появления контекста редактора обеих подсказок. */
-    static String commonModuleReference(com._1c.g5.v8.dt.metadata.mdclass.CommonModule module)
+    static String commonModuleReference(CommonModule module)
     {
         String token = register(null, module, null);
-        return "<a " + COMMON_MODULE_ATTRIBUTE + "=\"" + token + "\" href=\"#\">" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        return "<a " + COMMON_MODULE_ATTRIBUTE + "=\"" + token + "\" href=\"#\" " + primaryClick(token) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            + ">" //$NON-NLS-1$
             + HTMLPrinter.convertToHTMLContent("ОбщийМодуль." + module.getName()) + "</a>"; //$NON-NLS-1$ //$NON-NLS-2$
     }
 
@@ -506,6 +508,13 @@ final class MetadataTypeMenu
      */
     private static void openPrimary(Request request, Browser browser)
     {
+        MdObject object = request.type == null ? request.object : BslEditorHyperlinkHook.typeProducer(request.type);
+        if (object instanceof CommonModule module)
+        {
+            browser.getShell().setVisible(false);
+            BslEditorHyperlinkHook.openCommonModule(module, request.source);
+            return;
+        }
         for (IHyperlink link : links(request))
         {
             if (BslEditorHyperlinkHook.isPrimary(link))

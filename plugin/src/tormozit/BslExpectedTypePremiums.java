@@ -922,7 +922,6 @@ final class BslExpectedTypePremiums
         }
         catch (RuntimeException failure)
         {
-            Global.tempLog("assist-context-initial", "error=" + failure); //$NON-NLS-1$ //$NON-NLS-2$
         }
         finally
         {
@@ -930,8 +929,6 @@ final class BslExpectedTypePremiums
                 READ_RESOURCE.remove();
             else
                 READ_RESOURCE.set(previous);
-            Global.tempLog("assist-context-initial", "caret=" + caret + " ready=" + ready //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " insideRead=" + insideRead + " ms=" + ((System.nanoTime() - started) / 1_000_000L)); //$NON-NLS-1$ //$NON-NLS-2$
         }
     }
 
@@ -960,14 +957,9 @@ final class BslExpectedTypePremiums
         }
         catch (RuntimeException failure)
         {
-            Global.tempLog("assist-choice-initial", "error=" + failure); //$NON-NLS-1$ //$NON-NLS-2$
         }
         finally
         {
-            Global.tempLog("assist-choice-initial", "caret=" + caret + " contextReady=" + known //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " ranked=" + result.values().size() + " count=" + list.length //$NON-NLS-1$ //$NON-NLS-2$
-                + " added=" + added.size() //$NON-NLS-1$
-                + " base=true ms=" + ((System.nanoTime() - started) / 1_000_000L)); //$NON-NLS-1$
         }
     }
 
@@ -5758,9 +5750,6 @@ final class BslExpectedTypePremiums
         }
         finally
         {
-            Global.tempLog("assist-assignment-apply", "source=" + source + " allowed=" + allowed
-                + " elapsedNs=" + (System.nanoTime() - started) + " caret=" + caret
-                + " thread=" + Thread.currentThread().getName());
         }
     }
 
@@ -5785,9 +5774,6 @@ final class BslExpectedTypePremiums
         }
         finally
         {
-            Global.tempLog("assist-assignment-apply", "prepare count=" + result.size()
-                + " elapsedNs=" + (System.nanoTime() - started)
-                + " thread=" + Thread.currentThread().getName());
         }
     }
 

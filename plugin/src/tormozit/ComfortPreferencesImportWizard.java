@@ -15,7 +15,6 @@ import org.eclipse.ui.keys.IBindingService;
  */
 public class ComfortPreferencesImportWizard extends PreferencesImportWizard
 {
-    private static final String TAG = "ComfortPreferencesImportWizard"; //$NON-NLS-1$
 
     /**
      * Схемы клавиш, которые в некоторых сборках EDT не зарегистрированы (бандл,
@@ -72,7 +71,6 @@ public class ComfortPreferencesImportWizard extends PreferencesImportWizard
             if (scheme.isDefined())
                 continue;
             scheme.define(known.getValue(), known.getValue(), DEFAULT_SCHEME_PARENT_ID);
-            Global.tempLog(TAG, "ensureKnownSchemesDefined: defined missing scheme " + known.getKey()); //$NON-NLS-1$
         }
     }
 }

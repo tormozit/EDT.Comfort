@@ -1536,7 +1536,6 @@ public final class BslEditorHyperlinkHook implements IStartup
                     return commonModuleMethodName(text, leafStart, offset, inComment);
                 }, resource));
             // #region agent log
-            Global.tempLog("literal-common-module", "cm offset=" + offset + " found=" + found); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             // #endregion
             if (found == null)
                 return null;
@@ -1548,8 +1547,6 @@ public final class BslEditorHyperlinkHook implements IStartup
             EObject resolved = project == null ? null
                 : GoToDefinition.resolveEObjectByQualifiedName("ОбщийМодуль." + moduleName, project); //$NON-NLS-1$
             // #region agent log
-            Global.tempLog("literal-common-module", "cm name=" + name + " project=" + project //$NON-NLS-1$ //$NON-NLS-2$
-                + " resolved=" + (resolved == null ? "null" : resolved.eClass().getName())); //$NON-NLS-1$ //$NON-NLS-2$
             // #endregion
             if (!(resolved instanceof CommonModule module))
                 return null;
@@ -1563,9 +1560,6 @@ public final class BslEditorHyperlinkHook implements IStartup
             int declarationLine = moduleText == null ? -1
                 : GetRef.findMethodDeclarationLine(new org.eclipse.jface.text.Document(moduleText), methodName);
             // #region agent log
-            Global.tempLog("literal-common-module", "cm lookup=" + (lookup != null) + " moduleRef=" //$NON-NLS-1$ //$NON-NLS-2$
-                + module.getModule() + " file=" + (file == null ? "null" : file.getFullPath()) //$NON-NLS-1$ //$NON-NLS-2$
-                + " textLength=" + (moduleText == null ? -1 : moduleText.length()) + " declLine=" + declarationLine); //$NON-NLS-1$ //$NON-NLS-2$
             // #endregion
             if (declarationLine < 0)
                 return null;
@@ -1575,7 +1569,6 @@ public final class BslEditorHyperlinkHook implements IStartup
         catch (RuntimeException | LinkageError | org.eclipse.jface.text.BadLocationException e)
         {
             // #region agent log
-            Global.tempLog("literal-common-module", "cm failure " + e); //$NON-NLS-1$ //$NON-NLS-2$
             // #endregion
             return null;
         }
@@ -1727,9 +1720,39 @@ public final class BslEditorHyperlinkHook implements IStartup
             return new IHyperlink[0];
         if (target == null)
             return new IHyperlink[0];
+        if (target instanceof CommonModule)
+            return new IHyperlink[] { new NavigatorHyperlink(new Region(0, 0), target) };
         IWorkbenchPage page = source.getSite().getPage();
         return metadataLinks(source.getInternalSourceViewer(), new IHyperlink[] {
             new TypeHyperlink(new Region(0, 0), "Объект", target, source, page) }, source, page);
+    }
+
+    static void openCommonModule(CommonModule target, BslXtextEditor source)
+    {
+        IFile file = null;
+        boolean opened = false;
+        try
+        {
+            IResourceLookup lookup = Global.getOsgiService(IResourceLookup.class);
+            var module = target.getModule();
+            file = lookup == null || module == null ? null : lookup.getPlatformResource(module);
+            if (file == null)
+                return;
+            IWorkbenchPage page = source != null && source.getSite() != null
+                ? source.getSite().getPage() : Global.getActivePage();
+            IEditorPart origin = source != null ? source : page == null ? null : page.getActiveEditor();
+            try (HistoryScope scope = new HistoryScope(page, origin))
+            {
+                opened = GoToDefinition.openBslModuleGranularEditor(file) != null;
+                if (opened)
+                    scope.markOpened();
+            }
+        }
+        finally
+        {
+            Global.tempLog("common-module-hyperlink", "module=" + target.getName() + " file=" + file //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " opened=" + opened); //$NON-NLS-1$
+        }
     }
 
     private static ILeafNode commentLeaf(XtextResource resource, int offset)
@@ -2630,9 +2653,6 @@ public final class BslEditorHyperlinkHook implements IStartup
                 for (IHyperlink link : links)
                     linksLog.append(link == null ? "null" : link.getClass().getName() + "'" + link.getHyperlinkText() //$NON-NLS-1$ //$NON-NLS-2$
                         + "'@" + link.getHyperlinkRegion()).append(' '); //$NON-NLS-1$
-            Global.tempLog("literal-common-module", "detect offset=" + (region == null ? -1 : region.getOffset()) //$NON-NLS-1$ //$NON-NLS-2$
-                + " multiple=" + multiple + " segment=" + (segment != null) + " links=" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + (links == null ? "null" : "[" + linksLog + "]")); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             // #endregion
             BslNodeLookup.checkCanceled();
             ParameterDescriptionLink described = region == null ? null

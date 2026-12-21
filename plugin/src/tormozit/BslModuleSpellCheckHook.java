@@ -3514,7 +3514,6 @@ public final class BslModuleSpellCheckHook implements IStartup
             }
             catch (org.eclipse.jface.text.BadLocationException e)
             {
-                Global.tempLogException("unknown-form-members", "Вставка подавления " + collection.code(), e); //$NON-NLS-1$
             }
         }
 

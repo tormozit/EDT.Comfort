@@ -32,8 +32,6 @@ public final class BrokenMdCompositionFix extends SingleVariantModelBasicFix<EOb
     {
         boolean applicable = session.getDtProject() != null && MdReferenceSupport.hasBrokenReferences(
             session.getDtProject().getWorkspaceProject(), context.getTargetObjectId(), context.getTargetFeatureId());
-        tormozit.Global.tempLog("broken-links-fix", "applicable owner=" + context.getTargetObjectId()
-            + " feature=" + context.getTargetFeatureId() + " result=" + applicable);
         return applicable;
     }
 

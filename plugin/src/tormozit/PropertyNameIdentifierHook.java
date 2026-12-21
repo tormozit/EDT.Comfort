@@ -95,7 +95,6 @@ public class PropertyNameIdentifierHook implements IStartup
         private static final Set<String> MODEL_CLASSES = Set.of(
             "com._1c.g5.v8.dt.md.ui.aef.models.BmMdObjectNameModel", //$NON-NLS-1$
             "com._1c.g5.v8.dt.form.internal.ui.properties.models.BmNamedElementNameModel"); //$NON-NLS-1$
-        private static final String LOG_TOPIC = "property-name-refactoring-cancel"; //$NON-NLS-1$
 
         private static void onShow(Event event)
         {
@@ -165,9 +164,6 @@ public class PropertyNameIdentifierHook implements IStartup
             shell.addDisposeListener(e -> display.asyncExec(() -> {
                 if (dialog.getReturnCode() != Window.CANCEL)
                     return;
-                Global.tempLog(LOG_TOPIC, "cancel, fields=" + updates.size() //$NON-NLS-1$
-                    + ", components=" + scan.components + ", nameModels=" + scan.nameModels //$NON-NLS-1$ //$NON-NLS-2$
-                    + ", " + scan.context); //$NON-NLS-1$
                 // UI закрывает мастер раньше, чем AEF завершит IChange.apply().
                 // Перечитывание ставится в ту же очередь AEF, что и применение поля.
                 for (Runnable update : updates)
@@ -223,7 +219,6 @@ public class PropertyNameIdentifierHook implements IStartup
             }
             catch (RuntimeException e)
             {
-                Global.tempLogException(LOG_TOPIC, "queue reload failed", e); //$NON-NLS-1$
                 Global.logError(LOG_TAG, "RenameCancelSync.queueRefresh", e); //$NON-NLS-1$
             }
         }
@@ -261,7 +256,6 @@ public class PropertyNameIdentifierHook implements IStartup
             }
             catch (ReflectiveOperationException | RuntimeException e)
             {
-                Global.tempLogException(LOG_TOPIC, "reload failed", e); //$NON-NLS-1$
                 Global.logError(LOG_TAG, "RenameCancelSync.refresh", e); //$NON-NLS-1$
             }
         }
@@ -293,7 +287,6 @@ public class PropertyNameIdentifierHook implements IStartup
             }
             catch (RuntimeException e)
             {
-                Global.tempLogException(LOG_TOPIC, "binding refresh failed", e); //$NON-NLS-1$
                 Global.logError(LOG_TAG, "RenameCancelSync.refreshNameBinding", e); //$NON-NLS-1$
             }
         }

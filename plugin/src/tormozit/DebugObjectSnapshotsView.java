@@ -69,7 +69,6 @@ public final class DebugObjectSnapshotsView extends ViewPart
     private static final String ID = "tormozit.DebugObjectSnapshotsView"; //$NON-NLS-1$
     private static final String TITLE = "Снимки объектов"; //$NON-NLS-1$
     private static final String ICON_PATH = "icons/eview16/object_snapshots.png"; //$NON-NLS-1$
-    private static final String TEMP_LOG = "debug-object-snapshots"; //$NON-NLS-1$
     private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm:ss") //$NON-NLS-1$
         .withZone(ZoneId.systemDefault());
     private static final Comparator<String> PROPERTY_ORDER =
@@ -125,7 +124,6 @@ public final class DebugObjectSnapshotsView extends ViewPart
         capture(() ->
         {
             IBslVariable variable = model.getRowVariable(row);
-            Global.tempLog(TEMP_LOG, "collection row=" + row + " resolved=" + (variable != null)); //$NON-NLS-1$
             if (variable == null)
                 return null;
             String expression = BslInspectSupport.resolveExpressionTextForVariable(variable, model, row, null);
@@ -156,8 +154,6 @@ public final class DebugObjectSnapshotsView extends ViewPart
                     ? source.trimFragment().toPlatformString(true) : ""; //$NON-NLS-1$
                 IFile file = workspaceFile(path);
                 IProject project = file != null ? file.getProject() : DebugIRHandler.getProjectFromStackFrame(frame);
-                Global.tempLog(TEMP_LOG, "read valueClass=" + value.getClass().getSimpleName() //$NON-NLS-1$
-                    + " type=" + value.getValueTypeName() + " sourcePath=" + path + " line=" + line); //$NON-NLS-1$
                 GetRef.ModuleLineLocation location = sourceLocation(frame, file, line);
                 List<Property> properties = readProperties(value, frame, monitor);
                 checkSuspended(frame, monitor);
@@ -166,7 +162,6 @@ public final class DebugObjectSnapshotsView extends ViewPart
                     text(target.name()), type, location, project != null ? project.getName() : "", properties); //$NON-NLS-1$
                 Snapshot previous = Store.append(snapshot);
                 boolean comparable = previous != null && propertyNames(previous).equals(propertyNames(snapshot));
-                Global.tempLog(TEMP_LOG, "saved properties=" + properties.size() + " comparable=" + comparable); //$NON-NLS-1$
                 if (!display.isDisposed())
                     display.asyncExec(() ->
                     {
@@ -180,18 +175,15 @@ public final class DebugObjectSnapshotsView extends ViewPart
             }
             catch (OperationCanceledException e)
             {
-                Global.tempLog(TEMP_LOG, "capture canceled"); //$NON-NLS-1$
                 return Status.CANCEL_STATUS;
             }
             catch (InterruptedException e)
             {
                 Thread.currentThread().interrupt();
-                Global.tempLog(TEMP_LOG, "capture interrupted"); //$NON-NLS-1$
                 return Status.CANCEL_STATUS;
             }
             catch (IOException | DebugException | RuntimeException e)
             {
-                Global.tempLogException(TEMP_LOG, "capture failed", e); //$NON-NLS-1$
                 if (!display.isDisposed())
                     display.asyncExec(() -> ToastNotification.show("Не удалось сохранить снимок", e.getMessage())); //$NON-NLS-1$
                 return Status.OK_STATUS;
@@ -218,12 +210,9 @@ public final class DebugObjectSnapshotsView extends ViewPart
             }
             catch (RuntimeException e)
             {
-                Global.tempLogException(TEMP_LOG, "module content unavailable", e); //$NON-NLS-1$
             }
         }
         GetRef.ModuleLineLocation location = GetRef.moduleLineLocation(file, moduleText, line);
-        Global.tempLog(TEMP_LOG, "source textAvailable=" + (moduleText != null) //$NON-NLS-1$
-            + " reference=" + (location != null ? location.reference() : "")); //$NON-NLS-1$ //$NON-NLS-2$
         return location;
     }
 
@@ -236,8 +225,6 @@ public final class DebugObjectSnapshotsView extends ViewPart
         throws DebugException, IOException, InterruptedException
     {
         boolean hasVariables = value.hasVariables();
-        Global.tempLog(TEMP_LOG, "properties expandable=" + hasVariables //$NON-NLS-1$
-            + " indexed=" + (value instanceof IBslIndexedValue) + " pending=" + value.isPending()); //$NON-NLS-1$
         if (!hasVariables)
             return List.of();
 
@@ -263,8 +250,6 @@ public final class DebugObjectSnapshotsView extends ViewPart
             }
             if (System.nanoTime() >= deadline)
             {
-                Global.tempLog(TEMP_LOG, "properties timed out, pending=" + value.isPending() //$NON-NLS-1$
-                    + " evaluated=" + value.isEvaluated()); //$NON-NLS-1$
                 throw new IOException("Отладчик не вернул свойства объекта."); //$NON-NLS-1$
             }
             Thread.sleep(50);
@@ -432,7 +417,6 @@ public final class DebugObjectSnapshotsView extends ViewPart
 
     private void reload(List<String> ids)
     {
-        Global.tempLog(TEMP_LOG, "reload ids=" + ids + " from=" + caller()); //$NON-NLS-1$
         try
         {
             snapshots = Store.read();
@@ -568,7 +552,7 @@ public final class DebugObjectSnapshotsView extends ViewPart
         {
             CompareConfigMenuHook.openPlainTextComparison(before.value(), after.value(),
                 comparisonSideLabel("Объект 1", before.type()), comparisonSideLabel("Объект 2", after.type()), //$NON-NLS-1$ //$NON-NLS-2$
-                Global.withPluginWindowTitle("Сравнение свойства «" + row.name() + "»"), TEMP_LOG); //$NON-NLS-1$ //$NON-NLS-2$
+                Global.withPluginWindowTitle("Сравнение свойства «" + row.name() + "»")); //$NON-NLS-1$ //$NON-NLS-2$
         }
         catch (RuntimeException e)
         {
@@ -644,7 +628,6 @@ public final class DebugObjectSnapshotsView extends ViewPart
         if (!GoToDefinition.jump(reference, getSite().getShell(), getSite().getPage(), project, false)
             && !GoToDefinition.consumeJumpCancelled())
         {
-            Global.tempLog(TEMP_LOG, "source jump failed project=" + snapshot.project() + " reference=" + reference); //$NON-NLS-1$ //$NON-NLS-2$
             ToastNotification.show(TITLE, "Не удалось перейти к строке модуля: " + reference); //$NON-NLS-1$
         }
     }
@@ -698,7 +681,6 @@ public final class DebugObjectSnapshotsView extends ViewPart
 
     private static void showError(Exception error)
     {
-        Global.tempLogException(TEMP_LOG, "view or storage failure", error); //$NON-NLS-1$
         ToastNotification.show(TITLE, error.getMessage());
     }
 

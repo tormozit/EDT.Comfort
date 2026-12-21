@@ -808,10 +808,6 @@ public final class NaparnikManualModeHook implements IStartup
             boolean revert = PATCH_ENABLED
                 && isRestrictedPolicy() && naparnik && applyLeftMs() == 0 && pasteActive.get() == 0
                 && !explicitEdit;
-            if (naparnik)
-                Global.tempLog("naparnik-paste", "documentChange offset=" + event.getOffset() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " replacedLength=" + event.getLength() + " insertedLength=" + inserted.length() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " explicit=" + explicitEdit + " revert=" + revert); //$NON-NLS-1$ //$NON-NLS-2$
             if (!revert)
                 return;
             IDocument document = event.getDocument();
@@ -1427,7 +1423,6 @@ public final class NaparnikManualModeHook implements IStartup
                 }
                 catch (Exception failure)
                 {
-                    logAccessCheckFailure("Получение службы состояния", failure);
                     ToastNotification.show("Проверка ключа 1С:Напарника", "Не удалось запустить проверку ключа доступа.", 10_000);
                 }
             });
@@ -1446,9 +1441,6 @@ public final class NaparnikManualModeHook implements IStartup
                 Object settings = Global.getField(service, "settings"); //$NON-NLS-1$
                 Object token = Global.invoke(settings, "getClientToken"); //$NON-NLS-1$
                 Bundle common = Platform.getBundle("com.e1c.edt.ai.ui.common"); //$NON-NLS-1$
-                Global.tempLog("naparnik-access-check", "Запуск проверки: версия бандла="
-                    + (common == null ? "нет" : common.getVersion()) + ", настройки доступны=" + (settings != null)
-                    + ", ключ задан=" + (token instanceof String key && !key.isBlank()));
                 if (!(token instanceof String key) || key.isBlank())
                     throw new IllegalStateException("Не задан ключ доступа или недоступны настройки.");
                 Class<?> activator = common.loadClass("com.e1c.edt.ai.ui.BaseActivator"); //$NON-NLS-1$
@@ -1456,7 +1448,6 @@ public final class NaparnikManualModeHook implements IStartup
                 Class<?> checkerType = common.loadClass("com.e1c.edt.ai.assistent.ITokenCheck"); //$NON-NLS-1$
                 Object checker = getInstance.invoke(null, checkerType);
                 Method checkToken = checkerType.getMethod("checkTokenAsync", String.class); //$NON-NLS-1$
-                Global.tempLog("naparnik-access-check", "Контейнер EDT предоставил службу проверки=" + (checker != null));
                 Class<?> stateType = common.loadClass("com.e1c.edt.ai.IStateService"); //$NON-NLS-1$
                 Class<?> stateEnum = common.loadClass("com.e1c.edt.ai.ServiceState"); //$NON-NLS-1$
                 Object stateService = getInstance.invoke(null, stateType);
@@ -1478,8 +1469,6 @@ public final class NaparnikManualModeHook implements IStartup
                 }).thenCompose(future -> future).whenComplete((valid, failure) ->
                 {
                     checkingAccess.set(false);
-                    Global.tempLog("naparnik-access-check", "Завершение проверки: ключ принят=" + Boolean.TRUE.equals(valid)
-                        + ", ошибка=" + (failure == null ? "нет" : accessCheckCause(failure).getClass().getName()));
                     if (!display.isDisposed())
                         display.asyncExec(() ->
                         {
@@ -1500,14 +1489,8 @@ public final class NaparnikManualModeHook implements IStartup
             catch (Exception failure)
             {
                 checkingAccess.set(false);
-                logAccessCheckFailure("Запуск проверки", failure);
                 ToastNotification.show("Проверка ключа 1С:Напарника", "Не удалось запустить проверку ключа доступа.", 10_000);
             }
-        }
-
-        private static void logAccessCheckFailure(String phase, Throwable failure)
-        {
-            Global.tempLog("naparnik-access-check", phase + ": " + accessCheckCause(failure).getClass().getName());
         }
 
         private static Throwable accessCheckCause(Throwable failure)

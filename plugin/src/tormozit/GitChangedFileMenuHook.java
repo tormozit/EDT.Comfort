@@ -870,7 +870,6 @@ public final class GitChangedFileMenuHook implements IStartup
         }
         catch (Exception error)
         {
-            Global.tempLogException("broken-links-commit", "delete menu patch failed", error); //$NON-NLS-1$ //$NON-NLS-2$
         }
     }
 

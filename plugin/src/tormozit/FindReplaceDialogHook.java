@@ -313,9 +313,6 @@ public final class FindReplaceDialogHook implements IStartup
                 ITextEditor textEditor = editorPart != null ? TextEditor.resolveTextEditor(editorPart) : null;
                 viewer = textEditor != null ? TextEditor.getSourceViewer(textEditor) : null;
             }
-            Global.tempLog("find-replace-count", "resolveViewer: target=" //$NON-NLS-1$ //$NON-NLS-2$
-                + (target != null ? target.getClass().getName() : "null") //$NON-NLS-1$
-                + ", viewer=" + (viewer != null ? viewer.getClass().getName() : "null")); //$NON-NLS-1$ //$NON-NLS-2$
             FindReplaceLiveCountDebug.log("resolveViewer: " //$NON-NLS-1$
                 + (viewer != null ? viewer.getClass().getSimpleName() : "null")); //$NON-NLS-1$
         }
@@ -375,7 +372,6 @@ public final class FindReplaceDialogHook implements IStartup
             }
             if (fullText == null)
             {
-                Global.tempLog("find-replace-count", "onModify: document unavailable"); //$NON-NLS-1$ //$NON-NLS-2$
                 statusLabel.setText(""); //$NON-NLS-1$
                 return;
             }
@@ -562,7 +558,6 @@ public final class FindReplaceDialogHook implements IStartup
             {
                 if (shell.isDisposed() || generation != myGeneration)
                     return;
-                Global.tempLog("find-replace-count", "result: count=" + count + ", current=" + current); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 if (current > 0)
                     statusLabel.setText("Вхождение " + current + " из " + count); //$NON-NLS-1$ //$NON-NLS-2$
                 else if (current == 0)

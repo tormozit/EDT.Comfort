@@ -7,6 +7,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -50,6 +51,29 @@ public final class PlatformDocWeaving implements WeavingHook
     private static final String CHOICE_PARAMETER_LINK_MODEL = "/types/DataCompositionChoiceParameterLink.type";
     private static final Pattern SERVER_ENVIRONMENTS = Pattern.compile(
         "(<(?:core:Type|contextDef|properties|methods)\\s[^>]*?\\benvironments=\"\\[)(?![^\\]]*\\bSERVER\\b)([^\\]]*)(\\]\")");
+    private static final List<String> THIN_AND_WEB_CLIENTS = List.of("THIN_CLIENT", "WEB_CLIENT");
+    private static final Map<String, List<String>> CLIENT_ENVIRONMENTS = Map.of(
+        "COMSafeArray.type", List.of("THIN_CLIENT"),
+        "ChartPoints.type", THIN_AND_WEB_CLIENTS,
+        "ChartSeriesCollection.type", THIN_AND_WEB_CLIENTS,
+        "DataCompositionChartStructureItemCollection.type", THIN_AND_WEB_CLIENTS,
+        "DataCompositionSettingStructureItemCollection.type", THIN_AND_WEB_CLIENTS,
+        "DataCompositionTableStructureItemCollection.type", THIN_AND_WEB_CLIENTS,
+        "DataCompositionUserSettingsItemCollection.type", THIN_AND_WEB_CLIENTS,
+        "JobSchedule.type", THIN_AND_WEB_CLIENTS);
+    private static final String CLIENT_ENVIRONMENTS_LOG = "temp-logs/platform-client-environments.log";
+    private static final Pattern CLIENT_ENVIRONMENT_PAGE = Pattern.compile(
+        "nl/(?:ru|en)/html/SyntaxHelperContext/objects/(?:catalog\\d+/)+"
+            + "([A-Za-z][A-Za-z0-9]*)(?:/(?:methods|properties)/[^/]+)?\\.html");
+    private static final Pattern DOCUMENTATION_AVAILABILITY = Pattern.compile(
+        "(<div id=\"availability\" data-envs=\")([^\"]+)(\">)([^<]+)");
+    private static final Pattern TYPE_AND_MEMBER_ENVIRONMENTS = Pattern.compile(
+        "(<(?:core:Type|contextDef|properties|methods)\\s[^>]*?\\benvironments=\"\\[)([^\\]]*)(\\]\")");
+    private static final List<String> SET_HTML_CLIENTS = List.of("THIN_CLIENT", "WEB_CLIENT", "MNG_CLIENT", "CLIENT");
+    private static final Pattern SET_HTML_ENVIRONMENTS = Pattern.compile(
+        "(<methods\\s[^>]*?\\bcode=\"4083\"[^>]*?\\benvironments=\"\\[)([^\\]]*)(\\]\")");
+    private static final String SET_HTML_PAGE =
+        "/html/SyntaxHelperContext/objects/catalog63/catalog1934/FormattedDocument/methods/SetHTML4083.html";
     private static final Pattern DOM_MEMBER_ENVIRONMENTS = Pattern.compile(
         "(<(?:properties|methods)\\s[^>]*?\\benvironments=\"\\[)(?![^\\]]*\\bTHIN_CLIENT\\b)(?=[A-Z])");
     private static final Pattern DOM_MEMBER_PAGE = Pattern.compile(
@@ -254,9 +278,14 @@ public final class PlatformDocWeaving implements WeavingHook
             || file.equals("$Enum$CommonAttributeUsersSeparation.type");
         boolean domModel = file.endsWith(".type") && (file.startsWith("DOM") || file.startsWith("XPath"));
         boolean xdtoFactory = file.equals("XDTOFactory.type");
+        boolean formattedDocument = file.equals("FormattedDocument.type");
+        List<String> clientEnvironments = formattedDocument ? SET_HTML_CLIENTS : CLIENT_ENVIRONMENTS.get(file);
         boolean model = (nodeType != null || pointInTimeModel || selection || choiceParameterLink || usersSeparation
-            || domModel || xdtoFactory || resource.endsWith("/ExchangePlansManager.type"))
+            || domModel || xdtoFactory || clientEnvironments != null || resource.endsWith("/ExchangePlansManager.type"))
             && resource.startsWith(PLATFORM_MODEL_PREFIX + "v");
+        if (clientEnvironments != null && (!model || stream == null))
+            writePlatformCorrectionLog(CLIENT_ENVIRONMENTS_LOG,
+                "resource=" + resource + " model=" + model + " stream=" + (stream != null));
         boolean russian = resource.startsWith("nl/ru/html/");
         String code = null;
         VirtualTypeDocumentation collectionNode = null;
@@ -276,7 +305,12 @@ public final class PlatformDocWeaving implements WeavingHook
                 default -> null;
             };
             domMemberPage = DOM_MEMBER_PAGE.matcher(resource).matches();
-            if (!pointInTime && collectionNode == null && !domMemberPage)
+            var clientPage = CLIENT_ENVIRONMENT_PAGE.matcher(resource);
+            if (resource.endsWith(SET_HTML_PAGE))
+                clientEnvironments = SET_HTML_CLIENTS;
+            else
+                clientEnvironments = clientPage.matches() ? CLIENT_ENVIRONMENTS.get(clientPage.group(1) + ".type") : null;
+            if (!pointInTime && collectionNode == null && !domMemberPage && clientEnvironments == null)
             {
                 code = DATA_PARAMETERS.get(file);
                 if (code == null || !resource.endsWith("/ExchangePlansManager/methods/" + file))
@@ -313,6 +347,17 @@ public final class PlatformDocWeaving implements WeavingHook
             corrected = addServerEnvironment(content);
             if (usersSeparation)
                 logPlatformCorrection("temp-logs/common-attribute-users-separation.log", resource, !content.equals(corrected));
+        }
+        else if (clientEnvironments != null)
+        {
+            var modelAvailability = formattedDocument ? SET_HTML_ENVIRONMENTS : TYPE_AND_MEMBER_ENVIRONMENTS;
+            corrected = model ? addClientEnvironments(modelAvailability, content, clientEnvironments)
+                : correctClientAvailability(content, russian, clientEnvironments);
+            var availability = model ? modelAvailability : DOCUMENTATION_AVAILABILITY;
+            writePlatformCorrectionLog(CLIENT_ENVIRONMENTS_LOG,
+                "resource=" + resource + " clients=" + clientEnvironments
+                    + " matched=" + availability.matcher(content).results().count()
+                    + " changed=" + !content.equals(corrected));
         }
         else if (model && xdtoFactory)
             corrected = appendModelTypeReference(XDTO_CREATE_RESULT, content, resource.substring(0, fileStart),
@@ -516,6 +561,8 @@ public final class PlatformDocWeaving implements WeavingHook
 
         private static synchronized void log(String message)
         {
+            if (!Activator.isWeavingAudit())
+                return;
             try
             {
                 var file = Activator.diagnosticPath("reference-object-documentation.log");
@@ -555,13 +602,43 @@ public final class PlatformDocWeaving implements WeavingHook
         });
     }
 
-    private static synchronized void logPlatformCorrection(String logName, String resource, boolean changed)
+    private static String correctClientAvailability(String content, boolean russian, List<String> clients)
+    {
+        return DOCUMENTATION_AVAILABILITY.matcher(content).replaceFirst(match ->
+        {
+            List<String> environments = List.of(match.group(2).split(" "));
+            boolean addThin = clients.contains("THIN_CLIENT") && !environments.contains("thinclient");
+            boolean addWeb = clients.contains("WEB_CLIENT") && !environments.contains("webclient");
+            boolean addThick = clients.contains("MNG_CLIENT") && clients.contains("CLIENT")
+                && !environments.contains("thickclient");
+            if (!addThin && !addWeb && !addThick)
+                return Matcher.quoteReplacement(match.group());
+
+            String prefix = (addThin ? "thinclient " : "") + (addWeb ? "webclient " : "")
+                + (addThick ? "thickclient " : "");
+            String labels = (addThin ? (russian ? "тонкий клиент, " : "thin client, ") : "")
+                + (addWeb ? (russian ? "веб-клиент, " : "web-client, ") : "")
+                + (addThick ? (russian ? "толстый клиент, " : "thick client, ") : "");
+            String description = match.group(4);
+            return Matcher.quoteReplacement(match.group(1) + prefix + match.group(2) + match.group(3)
+                + Character.toUpperCase(labels.charAt(0)) + labels.substring(1)
+                + Character.toLowerCase(description.charAt(0)) + description.substring(1));
+        });
+    }
+
+    private static void logPlatformCorrection(String logName, String resource, boolean changed)
+    {
+        if (Activator.isWeavingAudit())
+            writePlatformCorrectionLog(logName, "resource=" + resource + " changed=" + changed);
+    }
+
+    private static synchronized void writePlatformCorrectionLog(String logName, String detail)
     {
         try
         {
             var file = Activator.diagnosticPath(logName);
             Files.createDirectories(file.getParent());
-            Files.writeString(file, OffsetDateTime.now() + " resource=" + resource + " changed=" + changed + "\r\n",
+            Files.writeString(file, OffsetDateTime.now() + " " + detail + "\r\n",
                 StandardOpenOption.CREATE, StandardOpenOption.APPEND);
         }
         catch (IOException | RuntimeException ignored)
@@ -595,6 +672,8 @@ public final class PlatformDocWeaving implements WeavingHook
 
     private static synchronized void logCollectionDocumentation(String resource, String result)
     {
+        if (!Activator.isWeavingAudit())
+            return;
         try
         {
             var file = Activator.diagnosticPath("temp-logs/platform-collection-documentation.log");
@@ -615,6 +694,24 @@ public final class PlatformDocWeaving implements WeavingHook
             String environments = match.group(2);
             return Matcher.quoteReplacement(match.group(1) + "SERVER"
                 + (environments.isEmpty() ? "" : "," + environments) + match.group(3));
+        });
+    }
+
+    // Для коллекции настройки штатных сред исправлены в EDT 2027.1.
+    private static String addClientEnvironments(Pattern availability, String content, List<String> clients)
+    {
+        return availability.matcher(content).replaceAll(match ->
+        {
+            String value = match.group(2);
+            var environments = new ArrayList<String>();
+            if (!value.isEmpty())
+                environments.addAll(List.of(value.split(",")));
+            for (String client : clients)
+            {
+                if (!environments.contains(client))
+                    environments.add(client);
+            }
+            return Matcher.quoteReplacement(match.group(1) + String.join(",", environments) + match.group(3));
         });
     }
 
@@ -781,6 +878,8 @@ public final class PlatformDocWeaving implements WeavingHook
 
         private static synchronized void log(String message)
         {
+            if (!Activator.isWeavingAudit())
+                return;
             try
             {
                 var file = Activator.diagnosticPath("reference-object-weaving.log");

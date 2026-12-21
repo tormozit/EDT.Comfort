@@ -2641,7 +2641,7 @@ public final class DebugInspectorHook implements IStartup
             // Общее поведение поля кода BSL (Enter из списка, Ctrl+Shift+Space, жизнь
             // LinkedMode при всплывающих окнах, возврат фокуса) — в BslExpressionField:
             // оно же подключается к полям окна точки останова.
-            BslExpressionField.attach(sourceViewer, null);
+            BslExpressionField.attach(sourceViewer);
             parent.layout(true, true);
             if (!text.isDisposed())
                 text.setFocus();
@@ -3785,7 +3785,7 @@ public final class DebugInspectorHook implements IStartup
 
         private static void restoreExpressionFocus(StyledText text, SourceViewer viewer)
         {
-            BslExpressionField.restoreFocus(text, viewer, null);
+            BslExpressionField.restoreFocus(text, viewer);
         }
 
         private void evaluateTyped()

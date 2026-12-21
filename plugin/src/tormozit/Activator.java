@@ -2448,9 +2448,6 @@ public class Activator extends AbstractUIPlugin
             long started = System.nanoTime();
             var services = IResourceServiceProvider.Registry.INSTANCE.getResourceServiceProvider(resourceUri);
             var set = services != null ? BslOccurrenceContextResolver.newLiveResourceSet(services, file.getProject()) : null;
-            Global.tempLog("bsl-dependency-timing", "resourceSet=" + resourceUri + " created=" + (set != null) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " us=" + (System.nanoTime() - started) / 1_000L //$NON-NLS-1$
-                + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$
             if (set == null)
                 return null;
             Boolean previous = PREPARING.get();
@@ -2466,8 +2463,6 @@ public class Activator extends AbstractUIPlugin
                 publishReturnTypes(resource);
                 Model model = new Model(stamp, revision, projectModel, resource, true);
                 boolean remembered = rememberModel(resourceUri, file, model);
-                Global.tempLog("bsl-dependency-timing", "published=" + resourceUri + " cached=" + remembered //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    + " us=" + (System.nanoTime() - publishStarted) / 1_000L); //$NON-NLS-1$
                 return remembered ? model : null;
             }
             finally
@@ -3374,10 +3369,6 @@ public class Activator extends AbstractUIPlugin
                 && org.eclipse.emf.ecore.util.EcoreUtil.getRootContainer(causer) == module
                     ? NodeModelUtils.getNode(causer) : null;
             var resource = module.eResource();
-            Global.tempLog("bsl-region-suppression", "module=" + (resource == null ? null : resource.getURI()) //$NON-NLS-1$ //$NON-NLS-2$
-                + " offset=" + location.getOffset() + " causer=" //$NON-NLS-1$ //$NON-NLS-2$
-                + (causer == null ? "null" : causer.eClass().getName()) //$NON-NLS-1$
-                + " nodeLines=" + (local == null ? "none" : local.getStartLine() + ".." + local.getEndLine())); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             return local == null ? node : local;
         }
 

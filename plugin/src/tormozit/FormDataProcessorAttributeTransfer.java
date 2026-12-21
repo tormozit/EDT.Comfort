@@ -110,7 +110,6 @@ final class FormDataProcessorAttributeTransfer
             new Transfer[] { FormElementTransfer.getInstance(), TextTransfer.getInstance(), FormClipboard.INSTANCE });
         copiedFormAttributes = attributes;
         copiedFormToken = token;
-        Global.tempLog(TOPIC, "clipboard form attributes=" + attributes.size()); //$NON-NLS-1$
         return true;
     }
 
@@ -162,7 +161,6 @@ final class FormDataProcessorAttributeTransfer
             return false;
         boolean accepted = chooseCopy(event, LocalSelectionTransfer.getTransfer())
             && copyToForm(viewer, page, attributes);
-        Global.tempLog(TOPIC, "drop on form accepted=" + accepted); //$NON-NLS-1$
         event.detail = accepted ? DND.DROP_COPY : DND.DROP_NONE;
         return true;
     }
@@ -190,7 +188,6 @@ final class FormDataProcessorAttributeTransfer
     {
         boolean accepted = editor != null && chooseCopy(event, FormElementTransfer.getInstance())
             && !copyToProcessor(editor, formAttributes(event.data)).isEmpty();
-        Global.tempLog(TOPIC, "drop on processor accepted=" + accepted); //$NON-NLS-1$
         event.detail = accepted ? DND.DROP_COPY : DND.DROP_NONE;
         return accepted;
     }
@@ -204,7 +201,6 @@ final class FormDataProcessorAttributeTransfer
     {
         boolean accepted = chooseCopy(event, FormElementTransfer.getInstance())
             && copyInNavigator(viewer, element, formAttributes(event.data));
-        Global.tempLog(TOPIC, "drop on navigator accepted=" + accepted); //$NON-NLS-1$
         event.detail = accepted ? DND.DROP_COPY : DND.DROP_NONE;
     }
 
@@ -228,8 +224,6 @@ final class FormDataProcessorAttributeTransfer
     private static boolean copyInNavigator(CommonViewer viewer, Object element, List<AttributeData> attributes)
     {
         EObject target = navigatorProcessor(element);
-        Global.tempLog(TOPIC, "navigator target row=" + (element == null ? "null" : element.getClass().getName()) //$NON-NLS-1$ //$NON-NLS-2$
-            + " processor=" + (target != null) + " attributes=" + attributes.size()); //$NON-NLS-1$ //$NON-NLS-2$
         if (target == null || attributes.isEmpty())
             return false;
         IBmModelManager manager = Global.getOsgiService(IBmModelManager.class);
@@ -265,7 +259,6 @@ final class FormDataProcessorAttributeTransfer
             {
                 if (!rows.isEmpty())
                     viewer.setSelection(new StructuredSelection(rows), true);
-                Global.tempLog(TOPIC, "navigator selected=" + rows.size() + " expected=" + names.size()); //$NON-NLS-1$ //$NON-NLS-2$
             }
         });
     }
@@ -310,14 +303,11 @@ final class FormDataProcessorAttributeTransfer
             {
                 Object token = clipboard.getContents(FormClipboard.INSTANCE);
                 boolean matches = token instanceof byte[] bytes && Arrays.equals(bytes, copiedFormToken);
-                Global.tempLog(TOPIC, "clipboard form token=" + (token != null) + " matches=" + matches); //$NON-NLS-1$ //$NON-NLS-2$
                 return matches ? copiedFormAttributes : List.of();
             }
             Object content = clipboard.getContents(LocalTransfer.getInstance());
             List<AttributeData> values = content instanceof Object[] objects
                 ? processorAttributes(Arrays.asList(objects)) : List.of();
-            Global.tempLog(TOPIC, "clipboard metadata payload=" //$NON-NLS-1$
-                + (content instanceof Object[] objects ? objects.length : -1) + " processor attributes=" + values.size()); //$NON-NLS-1$
             return values;
         }
         finally
@@ -382,8 +372,6 @@ final class FormDataProcessorAttributeTransfer
     private static List<String> copyToProcessor(EObject model, List<AttributeData> source,
         Function<AbstractBmTask<List<String>>, List<String>> execute)
     {
-        Global.tempLog(TOPIC, "copy to processor count=" + source.size() + " owner=" //$NON-NLS-1$ //$NON-NLS-2$
-            + (model == null ? "null" : model.eClass().getName())); //$NON-NLS-1$
         try
         {
             if (source.isEmpty() || !isProcessor(model) || !MetadataServices.canEdit(model))
@@ -451,14 +439,12 @@ final class FormDataProcessorAttributeTransfer
                 attributes.add(attribute);
             names.add(name.toLowerCase(Locale.ROOT));
             inserted.add(name);
-            Global.tempLog(TOPIC, "processor attribute inserted name=" + name + " uuid=" + attribute.getUuid()); //$NON-NLS-1$ //$NON-NLS-2$
         }
         return inserted;
     }
 
     private static boolean copyToForm(TreeViewer viewer, FormEditorPage page, List<AttributeData> source)
     {
-        Global.tempLog(TOPIC, "copy to form count=" + source.size()); //$NON-NLS-1$
         if (source.isEmpty() || page.isReadOnly() || page.getModel() == null || page.getEditingContext() == null)
             return false;
         Form form = page.getModel();
@@ -526,8 +512,6 @@ final class FormDataProcessorAttributeTransfer
     {
         TypeDescriptionInfoWithTypeInfo allowed =
             TypeProviderService.INSTANCE.getTypeDescriptionInfoWithTypeInfo(attribute, owner, feature, null);
-        Global.tempLog(TOPIC, "type rules " + attribute.eClass().getName() + " available=" //$NON-NLS-1$ //$NON-NLS-2$
-            + (allowed == null ? "null" : allowed.getTypeInfos().size())); //$NON-NLS-1$
         if (allowed == null)
             throw new IllegalStateException("Недоступен список допустимых типов EDT"); //$NON-NLS-1$
         return allowed;
@@ -546,7 +530,6 @@ final class FormDataProcessorAttributeTransfer
             if (type == null || source.types().size() > 1
                 && (type.isStrongSingle() || type.isSingle() && !allowed.isMixSingleEnable()))
             {
-                Global.tempLog(TOPIC, "rejected type " + key + " for " + data.name()); //$NON-NLS-1$ //$NON-NLS-2$
                 return null;
             }
             result.getTypes().add(type.getType());
@@ -564,7 +547,6 @@ final class FormDataProcessorAttributeTransfer
 
     private static boolean report(int requested, List<String> inserted)
     {
-        Global.tempLog(TOPIC, "requested=" + requested + " inserted=" + inserted.size()); //$NON-NLS-1$ //$NON-NLS-2$
         if (requested > inserted.size())
             ToastNotification.show("Копирование реквизитов", //$NON-NLS-1$
                 "Пропущено реквизитов с недопустимым типом: " + (requested - inserted.size())); //$NON-NLS-1$
@@ -573,7 +555,6 @@ final class FormDataProcessorAttributeTransfer
 
     private static boolean failure(RuntimeException e)
     {
-        Global.tempLog(TOPIC, "copy failed: " + e); //$NON-NLS-1$
         Global.logError(TOPIC, "Копирование реквизитов", e); //$NON-NLS-1$
         ToastNotification.show("Копирование реквизитов", "Не удалось скопировать реквизиты"); //$NON-NLS-1$ //$NON-NLS-2$
         return false;
@@ -597,7 +578,6 @@ final class FormDataProcessorAttributeTransfer
             {
                 if (!rows.isEmpty())
                     viewer.setSelection(new StructuredSelection(rows), true);
-                Global.tempLog(TOPIC, "form selection rows=" + rows.size() + " expected=" + names.size()); //$NON-NLS-1$ //$NON-NLS-2$
             }
             else
                 selectFormAttributes(viewer, names, attempt + 1);
@@ -676,8 +656,6 @@ final class FormDataProcessorAttributeTransfer
 
         void install()
         {
-            Global.tempLog(TOPIC, location + " install paste handler service=" + (service != null) //$NON-NLS-1$
-                + " action bars=" + (bars != null)); //$NON-NLS-1$
             if (service == null)
                 return;
             tree.addListener(SWT.FocusIn, event -> activate());
@@ -690,7 +668,6 @@ final class FormDataProcessorAttributeTransfer
         private void activate()
         {
             List<AttributeData> values = clipboard.get();
-            Global.tempLog(TOPIC, location + " paste focus clipboard count=" + values.size()); //$NON-NLS-1$
             if (activation == null && !values.isEmpty())
             {
                 activation = service.activateHandler(PASTE, this);
@@ -722,7 +699,6 @@ final class FormDataProcessorAttributeTransfer
         public Object execute(ExecutionEvent event) throws ExecutionException
         {
             List<AttributeData> values = clipboard.get();
-            Global.tempLog(TOPIC, location + " paste command clipboard count=" + values.size()); //$NON-NLS-1$
             if (!values.isEmpty())
                 paste.accept(values);
             else
@@ -737,7 +713,6 @@ final class FormDataProcessorAttributeTransfer
                 catch (org.eclipse.core.commands.NotHandledException | org.eclipse.core.commands.NotEnabledException
                     | org.eclipse.core.commands.common.NotDefinedException e)
                 {
-                    Global.tempLog(TOPIC, "fallback paste unavailable: " + e); //$NON-NLS-1$
                 }
             }
             return null;

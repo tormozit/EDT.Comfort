@@ -1595,7 +1595,6 @@ public final class ProblemViewHook implements IStartup
                     change.ids = null;
                 }
             }
-            Global.tempLog("marker-commit-change-clear", "changes=" + changes.size() + " cleared=" + cleared);
         }
 
         /** Область не анализируется: не удерживать копии id до будущего включения отбора. */
@@ -1807,7 +1806,6 @@ public final class ProblemViewHook implements IStartup
                 {
                     unknown = true;
                 }
-                Global.tempLog("marker-commit-inspect", "record=" + className(record) + " error=" + e);
                 Debug.log("наблюдатель пачки: запись не разобрана — " + e); //$NON-NLS-1$
             }
         }
@@ -2246,9 +2244,6 @@ public final class ProblemViewHook implements IStartup
                     ? System.currentTimeMillis() - waitState.waitingSince : 0;
                 if (busyMs > SOURCE_BUSY_MAX_MS)
                 {
-                    Global.tempLog(UpdateWaitIndicator.LOG_TOPIC, "проверки не завершились за " //$NON-NLS-1$
-                        + (SOURCE_BUSY_MAX_MS / 1000) + " с (isIdle=false), индикатор снят; отбор: " //$NON-NLS-1$
-                        + filterDescription);
                     UpdateWaitIndicator.setWaitingForIndex(view, false);
                     return;
                 }
@@ -2958,7 +2953,6 @@ public final class ProblemViewHook implements IStartup
         IOpenListener stock = findStockOpenListener(viewer);
         if (stock == null)
         {
-            Global.tempLog("broken-links-open", "install: stock open listener not found");
             Debug.log("installOpenOverride: stock open listener not found"); //$NON-NLS-1$
             return;
         }
@@ -2974,27 +2968,22 @@ public final class ProblemViewHook implements IStartup
         viewer.addOpenListener(event ->
         {
             int index = lastColumn[0];
-            Global.tempLog("broken-links-open", "open: column=" + index
-                + " improveLists=" + ComfortSettings.isReplaceListFiltersEnabled());
             Marker marker = ComfortSettings.isReplaceListFiltersEnabled()
                 ? firstMarker(event.getSelection()) : null;
             if (marker != null && index >= 0 && index < tree.getColumnCount()
                 && CODE_COLUMN_TITLE.equals(columnTitle(tree, index)))
             {
-                Global.tempLog("broken-links-open", "route=check-settings");
                 openCheckSettings(tree.getShell(), marker);
                 return;
             }
             if (marker != null && ProblemViewOpenTargetHook.openConfigurationMarker(marker))
                 return;
-            Global.tempLog("broken-links-open", "route=stock");
             try
             {
                 stock.open(event);
             }
             catch (RuntimeException e)
             {
-                Global.tempLogException("broken-links-open", "stock open failed", e);
                 throw e;
             }
         });
@@ -4362,9 +4351,6 @@ public final class ProblemViewHook implements IStartup
             fresh = newProjectScopeSelection(loader, null);
         if (fresh != null)
             Global.setField(view, "scopeSelection", fresh); //$NON-NLS-1$
-        Global.tempLog("problem-view-scope", "clear mode=" + mode + " appliedScope=" + applied //$NON-NLS-1$
-            + " scopeBefore=" + currentScope + " scopeAfter=" + scopeName(Global.invoke(filters, "getScope")) //$NON-NLS-1$
-            + " showAll=" + Global.invoke(filters, "isShowAll") + " restoredSelection=" + (fresh != null)); //$NON-NLS-1$
         Global.invoke(filters, "update"); //$NON-NLS-1$
     }
 
@@ -4524,7 +4510,6 @@ public final class ProblemViewHook implements IStartup
         private static final int FIRST_CHECK_MS = 250;
         /** Повторная: координаты может переставить и сама EDT уже после показа. */
         private static final int LATE_CHECK_MS = 1500;
-        private static final String TOPIC = "check-settings-window"; //$NON-NLS-1$
         /** Точка в заголовке окна, по которой проверяем достижимость окна мышью. */
         private static final int TITLE_PROBE_X = 20;
         private static final int TITLE_PROBE_Y = 5;
@@ -4641,7 +4626,6 @@ public final class ProblemViewHook implements IStartup
                 for (Monitor monitor : display.getMonitors())
                     text.append(" monitor=").append(monitor.getClientArea());
             }
-            Global.tempLog(TOPIC, text.toString());
         }
 
         private static String describe(Shell shell)
@@ -4747,7 +4731,6 @@ public final class ProblemViewHook implements IStartup
             "com._1c.g5.v8.dt.internal.ui.validation.MarkerStats"; //$NON-NLS-1$
 
         /** Редкие отказы панели в temp-logs. Обычные старты задач сюда не пишутся. */
-        static final String LOG_TOPIC = "problem-view-gate"; //$NON-NLS-1$
 
         /** Как часто повторять ту же поломку, пока она не прошла. */
         private static final long HEALTH_REPEAT_MS = 10 * 60_000L;
@@ -5069,8 +5052,6 @@ public final class ProblemViewHook implements IStartup
                                 + " message=" + oneLine(result.getMessage(), 160)); //$NON-NLS-1$
                             if (result.getException() != null)
                             {
-                                Global.tempLogException(LOG_TOPIC, "job.failed " + job.getName(), //$NON-NLS-1$
-                                    result.getException());
                                 logPendingLoads();
                             }
                         }
@@ -5103,8 +5084,7 @@ public final class ProblemViewHook implements IStartup
         {
             long now = System.currentTimeMillis();
             for (Map.Entry<Job, Long> entry : diagnosticStarted.entrySet())
-                Global.tempLog(LOG_TOPIC, "unfinished" + compactJob(entry.getKey()) //$NON-NLS-1$
-                    + " elapsedMs=" + (now - entry.getValue())); //$NON-NLS-1$
+                {} //$NON-NLS-1$
             Display display = Display.getDefault();
             if (display == null || display.isDisposed())
                 return;
@@ -5122,27 +5102,15 @@ public final class ProblemViewHook implements IStartup
                         continue;
                     Tree tree = viewer.getTree();
                     TreeItem[] selected = tree.getSelection();
-                    Global.tempLog(LOG_TOPIC, "tree root=" + System.identityHashCode(viewer.getInput()) //$NON-NLS-1$
-                        + " items=" + tree.getItemCount() + " selected=" + selected.length //$NON-NLS-1$ //$NON-NLS-2$
-                        + (selected.length == 0 ? "" : " selectedNode=" + selected[0].getData() //$NON-NLS-1$ //$NON-NLS-2$
-                            + " selectedChildren=" + selected[0].getItemCount() //$NON-NLS-1$
-                            + " expanded=" + selected[0].getExpanded())); //$NON-NLS-1$
                     Object provider = Global.getField(view, "contentProvider"); //$NON-NLS-1$
                     Object pending = Global.getField(provider, "consumers"); //$NON-NLS-1$
-                    Global.tempLog(LOG_TOPIC, "pending.provider=" + provider); //$NON-NLS-1$
                     if (!(pending instanceof Map<?, ?> consumers))
                         continue;
                     synchronized (consumers)
                     {
-                        Global.tempLog(LOG_TOPIC, "pending.nodes=" + consumers.size()); //$NON-NLS-1$
                         for (Map.Entry<?, ?> entry : consumers.entrySet())
                         {
                             Object children = Global.invoke(entry.getKey(), "getChildrenWithoutLoading"); //$NON-NLS-1$
-                            Global.tempLog(LOG_TOPIC, "pending.node=" + entry.getKey() //$NON-NLS-1$
-                                + " description=" + Global.invoke(entry.getKey(), "getDescription") //$NON-NLS-1$ //$NON-NLS-2$
-                                + " children=" + (children instanceof Collection<?> loaded ? loaded.size() : children) //$NON-NLS-1$
-                                + " consumers=" + (entry.getValue() instanceof Collection<?> callbacks //$NON-NLS-1$
-                                    ? callbacks.size() : entry.getValue()));
                         }
                     }
                 }
@@ -5199,17 +5167,12 @@ public final class ProblemViewHook implements IStartup
                     {
                         // Загрузку детей отменять нельзя: update() ждёт именно её потребителя,
                         // а сама загрузка ещё может дочитать. Держать из-за неё индикатор незачем.
-                        Global.tempLog(LOG_TOPIC, "загрузка списка идёт дольше " //$NON-NLS-1$
-                            + (STUCK_JOB_MS / 1000) + " с, индикатор снят:" + details); //$NON-NLS-1$
                         continue;
                     }
                     if (!reserveStuckCancel(now))
                     {
-                        Global.tempLog(LOG_TOPIC, "зависшая задача обновления не отменяется: " //$NON-NLS-1$
-                            + "превышен предел отмен за окно:" + details); //$NON-NLS-1$
                         continue;
                     }
-                    Global.tempLog(LOG_TOPIC, "зависшая задача обновления отменяется:" + details); //$NON-NLS-1$
                     // Отмена — единственный способ разбудить update(): он ждёт CountDownLatch,
                     // который не придёт. После done DelayedMarkerUpdateListener по отложенному
                     // флагу сам закажет новую задачу, и раскрытая ветка перезагрузится.
@@ -5221,7 +5184,6 @@ public final class ProblemViewHook implements IStartup
             }
             catch (Throwable t)
             {
-                Global.tempLogException(LOG_TOPIC, "сторож задач панели проблем", t); //$NON-NLS-1$
             }
         }
 
@@ -5250,11 +5212,9 @@ public final class ProblemViewHook implements IStartup
                     // ветку, на загрузке которой упала штатная задача. Reset пересоздал бы
                     // корень, свернул дерево и оставил бы ветку незапрошенной до раскрытия.
                     delayed.scheduleUpdateJob(false);
-                    Global.tempLog(LOG_TOPIC, "refresh.requested reset=false"); //$NON-NLS-1$
                 }
                 catch (RuntimeException e)
                 {
-                    Global.tempLogException(LOG_TOPIC, "перезаказ обновления панели", e); //$NON-NLS-1$
                 }
             }
         }
@@ -5531,7 +5491,6 @@ public final class ProblemViewHook implements IStartup
 
         private static void recordHealth(String text)
         {
-            Global.tempLog(LOG_TOPIC, text);
         }
 
         private static String describeJob(Job job, long runningMs)

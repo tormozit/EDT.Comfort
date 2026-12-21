@@ -80,7 +80,6 @@ final class IndexFreshness
     private static final String INDEXING_SEGMENT = "FTS_INDEXING_SEGMENT";
     private static final Set<String> SEGMENTS = Set.of(INDEXING_SEGMENT, "FTS_CLEANER_SEGMENT");
     private static final String RECOVERY_COUNT = " Обновлено устаревших элементов: ";
-    private static final String DIAGNOSTIC_LOG = "search-index-2026";
     private static final AtomicInteger REPAIR_REVISION = new AtomicInteger();
     private static final ISchedulingRule REPAIR_RULE = new ISchedulingRule()
     {
@@ -186,13 +185,10 @@ final class IndexFreshness
             var index = provider == null ? null : provider.get(project);
             boolean supported = access != null && index != null && FtsAccess.isLocalIndex(index);
             int contexts = supported ? access.enqueue(manager, List.copyOf(files)).size() : 0;
-            Global.tempLog(DIAGNOSTIC_LOG, "Переиндексация выбранного объекта: проект=" + project.getName()
-                + " модулей=" + files.size() + " поддерживается=" + supported + " контекстов=" + contexts);
             return contexts > 0;
         }
         catch (ReflectiveOperationException | RuntimeException | LinkageError error)
         {
-            Global.tempLogException(DIAGNOSTIC_LOG, "Не удалось запланировать переиндексацию в " + project.getName(), error);
             return false;
         }
     }
@@ -346,7 +342,6 @@ final class IndexFreshness
         Display display = label.getDisplay();
         checkJob = Job.create("Проверка полноты индекса поиска", (ICoreRunnable)monitor ->
         {
-            Global.tempLog(DIAGNOSTIC_LOG, "Начало сверки, изменённых файлов=" + saved.size());
             List<String> missing = new ArrayList<>();
             String status;
             boolean complete = false;
@@ -356,17 +351,14 @@ final class IndexFreshness
                 complete = missing.isEmpty();
                 status = complete ? "Индекс поиска актуален."
                     : "Индекс содержит пропуски или устаревшие записи. Модулей: " + missing.size() + ".";
-                Global.tempLog(DIAGNOSTIC_LOG, status + " Обновлено: " + repairedCount.get());
             }
             catch (OperationCanceledException ex)
             {
                 status = "Проверка полноты прервана.";
-                Global.tempLog(DIAGNOSTIC_LOG, status);
             }
             catch (CoreException | IOException | ReflectiveOperationException | RuntimeException | LinkageError ex)
             {
                 status = "Не удалось проверить полноту индекса.";
-                Global.tempLogException(DIAGNOSTIC_LOG, status, ex);
             }
             String result = status;
             boolean confirmed = complete;
@@ -406,9 +398,6 @@ final class IndexFreshness
         List<IProject> projects = workspaceProjects();
         Bundle searchBundle = FrameworkUtil.getBundle(ITextSearchIndex.class);
         Bundle luceneBundle = FrameworkUtil.getBundle(DirectoryReader.class);
-        Global.tempLog(DIAGNOSTIC_LOG, "Бандлы: search.core=" + (searchBundle == null ? "нет" : searchBundle.getVersion())
-            + ", lucene.core=" + (luceneBundle == null ? "нет" : luceneBundle.getVersion())
-            + ", открытых проектов=" + projects.size());
         if (projects.isEmpty())
             throw new IOException("Нет доступных проектов EDT");
         FtsAccess access = FtsAccess.create();
@@ -425,11 +414,9 @@ final class IndexFreshness
             updateAnalysis(projectIndex, projects.size(), 0, found);
             monitor.subTask(project.getName());
             var source = project.getFolder("src");
-            Global.tempLog(DIAGNOSTIC_LOG, "Проект " + project.getName() + ", src доступен=" + source.isAccessible());
             if (!source.isAccessible())
                 continue;
             ITextSearchIndex textIndex = requireIndex(indexProvider, project);
-            Global.tempLog(DIAGNOSTIC_LOG, "Индекс проекта " + project.getName() + ": " + textIndex.getClass().getName());
             if (!FtsAccess.isLocalIndex(textIndex))
             {
                 unsupportedProject = true;
@@ -841,7 +828,6 @@ final class IndexFreshness
         sb.append("label bounds=").append(label.getBounds()).append(" data=").append(label.getLayoutData())
             .append("\ntree:\n");
         dumpTree(sh, 0, sb);
-        Global.tempLog("indexFreshnessLayout", sb.toString());
     }
 
     private static String describeLayout(Composite c)

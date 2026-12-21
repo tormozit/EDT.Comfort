@@ -720,8 +720,6 @@ public class SmartCompletionProposal implements
         int offset = proposal.getReplacementOffset();
         var types = viewer == null ? null : BslExpectedTypePremiums.parentTypeNamesAt(viewer.getDocument(), offset);
         var presentation = BslReferenceObjectType.callPresentation(method, types);
-        Global.tempLog(BslReferenceObjectType.LOG, "assist method=" + method + " offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$
-            + " receiver=" + types + " compact=" + (presentation != null)); //$NON-NLS-1$ //$NON-NLS-2$
         return presentation;
     }
 

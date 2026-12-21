@@ -221,10 +221,6 @@ final class ForeignModuleModel
             }
             if (job != null)
             {
-                Global.tempLog("bsl-module-model-preparation", "requested source=" + source
-                    + " context=" + (context == null ? null : context.getURI()) + " caller="
-                    + StackWalker.getInstance().walk(frames -> frames.skip(1).limit(5)
-                        .map(frame -> frame.getClassName() + "." + frame.getMethodName()).toList()));
                 scheduleAfterEditorLinking(job, editorResource);
             }
         }
@@ -255,7 +251,6 @@ final class ForeignModuleModel
             if (linkJob.getState() != Job.RUNNING || Global.getField(linkJob, "resource") != resource)
                 continue;
             URI uri = resource.getURI();
-            Global.tempLog("bsl-module-model-preparation", "deferred until editor linking source=" + uri);
             AtomicBoolean scheduled = new AtomicBoolean();
             JobChangeAdapter listener = new JobChangeAdapter()
             {
@@ -393,14 +388,12 @@ final class ForeignModuleModel
                         }
                         if (hintsOnly)
                         {
-                            Global.tempLog("bsl-module-model-preparation", "reused editor source=" + uri);
                             return EDITOR_MODEL_READY;
                         }
                     }
                     if (monitor.isCanceled() || !preparationsAllowed()
                         || file.getModificationStamp() != dependency.stamp())
                         return Status.CANCEL_STATUS;
-                    Global.tempLog("bsl-module-model-preparation", "prepare shared source=" + uri);
                     return Activator.prepareSharedBslModule(uri, file, () -> {
                         if (monitor.isCanceled() || file.getModificationStamp() != dependency.stamp())
                             throw new org.eclipse.core.runtime.OperationCanceledException();

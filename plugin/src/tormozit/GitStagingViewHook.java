@@ -134,16 +134,13 @@ public final class GitStagingViewHook implements IStartup
     private static final String VIEW_ID = "com._1c.g5.v8.dt.internal.team.ui.views.DtStagingView";
     private static final String BUTTON_KEY = "tormozit.gitStaging.commitCheck";
     private static final String TITLE = "Проверка ссылок коммита";
-    private static final String LOG = "broken-links-commit";
     private static final Set<IViewPart> pending = Collections.newSetFromMap(new IdentityHashMap<>());
 
     @Override
     public void earlyStartup()
     {
-        Global.tempLog(LOG, "startup entered");
         Display.getDefault().asyncExec(() ->
         {
-            Global.tempLog(LOG, "startup UI entered");
             for (IWorkbenchWindow window : PlatformUI.getWorkbench().getWorkbenchWindows())
                 hookWindow(window);
             PlatformUI.getWorkbench().addWindowListener(new IWindowListener()
@@ -159,7 +156,6 @@ public final class GitStagingViewHook implements IStartup
                 if (event.widget instanceof Shell shell && shell.getData() instanceof CommitDialog dialog)
                     patchDialog(dialog, shell);
             });
-            Global.tempLog(LOG, "startup installed");
         });
     }
 
@@ -217,7 +213,6 @@ public final class GitStagingViewHook implements IStartup
         if (attempt >= 120)
         {
             pending.remove(view);
-            Global.tempLog(LOG, "buttons unavailable view=" + view.getClass().getName());
             CommitButtonsDebug.problem("buttons unavailable view=" + view.getClass().getName());
             return;
         }
@@ -259,9 +254,9 @@ public final class GitStagingViewHook implements IStartup
                 session.install(push);
             }
             else
-                Global.tempLog(LOG, "dialog buttons unavailable dialog=" + dialog.getClass().getName());
+                {}
         }
-        catch (Throwable error) { Global.tempLogException(LOG, "dialog hook failed", error); }
+        catch (Throwable error) {  }
     }
 
     private static record ProjectCheck(IProject project, URI navigationBase) {}
@@ -369,7 +364,6 @@ public final class GitStagingViewHook implements IStartup
             var constructor = stateClass.getDeclaredConstructor(Repository.class);
             constructor.setAccessible(true);
             Object possible = Global.invoke(view, "isCommitPossible", constructor.newInstance(repository));
-            Global.tempLog(LOG, "native isCommitPossible=" + possible);
             CommitButtonsDebug.step("commitPossible", "native=" + possible);
             if (!(possible instanceof Boolean))
                 throw new IllegalStateException("Не удалось определить режим кнопки фиксации");
@@ -459,7 +453,6 @@ public final class GitStagingViewHook implements IStartup
         {
             selected = selection();
             List<String> files = selected;
-            Global.tempLog(LOG, "dialog selection files=" + files);
             return () -> snapshot(repository, files);
         }
 
@@ -535,8 +528,6 @@ public final class GitStagingViewHook implements IStartup
                 }
             }
             editor.finish();
-            Global.tempLog(LOG, "dialog snapshot entries=" + index.getEntryCount() + " workTree=" + workTree.size()
-                + " head=" + head);
             return new Snapshot(index, head, workTree, null, null, appearing, loose);
         }
     }
@@ -665,10 +656,6 @@ public final class GitStagingViewHook implements IStartup
                         }
                 }
             result.finish();
-            Global.tempLog(LOG, "work tree snapshot delete=" + delete + " paths=" + paths
-                + " before=" + before.getEntryCount() + " after=" + after.getEntryCount()
-                + " modified=" + diff.getModified().size() + " untracked=" + diff.getUntracked().size()
-                + " missing=" + diff.getMissing().size() + " read=" + workTree.size() + " head=" + head);
             return new Snapshot(after, head, workTree, before, paths, appearing, loose);
         }
 
@@ -709,9 +696,6 @@ public final class GitStagingViewHook implements IStartup
             }
             else if (path.startsWith("src/") || path.contains("/src/"))
                 files.add(path);
-        Global.tempLog(LOG, "work tree operation delete=" + delete + " paths=" + paths.size()
-            + " metadata=" + metadata + " sources=" + files.size() + " repository=" + repository
-            + " running=" + WorkTreeSource.running + " control=" + ComfortSettings.isControlMdReferencesEnabled());
         if (repository == null || files.isEmpty() || !ComfortSettings.isControlMdReferencesEnabled())
         {
             operation.run();
@@ -771,7 +755,6 @@ public final class GitStagingViewHook implements IStartup
             IAction original = bars.getGlobalActionHandler(id);
             if (original instanceof DeleteCheckAction)
                 return;
-            Global.tempLog(LOG, "delete handler original=" + (original == null ? null : original.getClass().getName()));
             if (original == null)
                 return;
             bars.setGlobalActionHandler(id, new DeleteCheckAction(view, original));
@@ -796,7 +779,6 @@ public final class GitStagingViewHook implements IStartup
         private static final String CONTROL_KEY = "tormozit.gitStaging.repositorySelection";
         private static final String SETTINGS_SECTION = "gitStaging";
         private static final String LAST_REPOSITORY = "lastRepoGitDir";
-        private static final String DIAGNOSTICS = "git-staging-repository";
         private final StagingView view;
         private final Button control;
         private final Runnable observe = this::observe;
@@ -823,7 +805,7 @@ public final class GitStagingViewHook implements IStartup
                 control.getDisplay().timerExec(-1, selection.observe);
             });
             try { selection.restore(); }
-            catch (Exception error) { Global.tempLogException(DIAGNOSTICS, "restore failed", error); }
+            catch (Exception error) {  }
             selection.observe();
         }
 
@@ -896,7 +878,7 @@ public final class GitStagingViewHook implements IStartup
                     remembered = path;
                 }
             }
-            catch (Exception error) { Global.tempLogException(DIAGNOSTICS, "remember failed", error); }
+            catch (Exception error) {  }
         }
     }
 
@@ -1106,15 +1088,12 @@ public final class GitStagingViewHook implements IStartup
             for (Listener listener : original)
                 button.removeListener(SWT.Selection, listener);
             button.addListener(SWT.Selection, event -> selected(button, event, original));
-            Global.tempLog(LOG, "button hooked text=" + button.getText() + " listeners=" + original.length);
             CommitButtonsDebug.step("install", "hooked source=" + source.getClass().getSimpleName() + " "
                 + CommitButtonsDebug.button(button) + " original=" + original.length);
         }
 
         private void selected(Button button, Event event, Listener[] original)
         {
-            Global.tempLog(LOG, "selection button=" + button.getText() + " running=" + running
-                + " control=" + ComfortSettings.isControlMdReferencesEnabled());
             CommitButtonsDebug.step("click", CommitButtonsDebug.button(button) + " running=" + running
                 + " control=" + ComfortSettings.isControlMdReferencesEnabled()
                 + " source=" + source.getClass().getSimpleName()
@@ -1205,9 +1184,9 @@ public final class GitStagingViewHook implements IStartup
             try
             {
                 if (error == null)
-                    Global.tempLog(LOG, message);
+                    {}
                 else
-                    Global.tempLogException(LOG, message, error);
+                    {}
             }
             catch (Throwable loggingError) { /* Диагностика не влияет на фиксацию. */ }
             try
@@ -1263,7 +1242,6 @@ public final class GitStagingViewHook implements IStartup
                 if (source instanceof StagingSource staging)
                     staging.workingModelProjects.clear();
                 Repository selected = source.repository();
-                Global.tempLog(LOG, "begin source=" + source.getClass().getSimpleName() + " repository=" + selected);
                 CommitButtonsDebug.step("begin", "source=" + source.getClass().getSimpleName()
                     + " repository=" + selected);
                 if (selected == null)
@@ -1306,8 +1284,6 @@ public final class GitStagingViewHook implements IStartup
                             if (index.hasUnmergedPaths())
                                 throw new IllegalStateException("В индексе Git есть неразрешённые конфликты");
                             List<ProjectCheck> selectedProjects = projects(repository);
-                            Global.tempLog(LOG, "index read entries=" + index.getEntryCount()
-                                + " projects=" + selectedProjects.size() + " head=" + head);
                             try
                             {
                                 check(repository, content, selectedProjects, findings,
@@ -1347,7 +1323,6 @@ public final class GitStagingViewHook implements IStartup
                         null, "Проверка битых ссылок может занять длительное время",
                         MessageDialog.QUESTION, new String[] { "Продолжить проверку", "Пропустить проверку",
                             words.cancel() }, 0).open();
-                    Global.tempLog(LOG, "long check choice=" + choice);
                 }
                 catch (Throwable failure)
                 {
@@ -1384,8 +1359,6 @@ public final class GitStagingViewHook implements IStartup
                     return;
                 }
                 finished = true;
-                Global.tempLog(LOG, "finish ms=" + (started == 0 ? 0 : (System.nanoTime() - started) / 1_000_000)
-                    + " error=" + error);
                 CommitButtonsDebug.step("finish", "ms=" + (started == 0 ? 0 : (System.nanoTime() - started) / 1_000_000)
                     + " error=" + error + " commitCanceled=" + commitCanceled + " gone=" + requester.gone());
                 cancellation.setCanceled(true);
@@ -1720,7 +1693,6 @@ public final class GitStagingViewHook implements IStartup
             IndexDiffCacheEntry cache = IndexDiffCache.INSTANCE.getIndexDiffCacheEntry(repository);
             IndexDiffData diff = cache != null ? cache.getIndexDiff() : null;
             String algorithm = diff != null ? "EGit.cache" : "EGit.IndexDiff";
-            Global.tempLog("broken-links-working-copy", "begin algorithm=" + algorithm + " project=" + project.getName());
             if (diff == null)
             {
                 // Готового результата ещё нет: штатный полный расчёт IndexDiffCacheEntry.
@@ -1745,17 +1717,8 @@ public final class GitStagingViewHook implements IStartup
                         || path.equals(prefix + "DT-INF/PROJECT.PMF")))
                     {
                         matches = false;
-                        Global.tempLog("broken-links-working-copy", "different project=" + project.getName()
-                            + " kind=" + kinds.get(i) + " path=" + path);
-                        Global.tempLog(LOG, "working files differ project=" + project.getName()
-                            + " kind=" + kinds.get(i) + " path=" + path);
                         break changes;
                     }
-            Global.tempLog("broken-links-working-copy", "finish algorithm=" + algorithm + " project=" + project.getName()
-                + " matches=" + matches + " modified=" + diff.getModified().size()
-                + " missing=" + diff.getMissing().size() + " untracked=" + diff.getUntracked().size()
-                + " conflicting=" + diff.getConflicting().size()
-                + " ms=" + (System.nanoTime() - started) / 1_000_000);
             return matches;
         }
 
@@ -1766,8 +1729,6 @@ public final class GitStagingViewHook implements IStartup
             if (monitor.isCanceled())
                 throw new OperationCanceledException();
             long started = System.nanoTime();
-            Global.tempLog(LOG, "working model wait start project=" + project.getName()
-                + " manager=" + manager.getClass().getName());
             try
             {
                 if (manager.getDtProject(manager.getModel(project)) == null)
@@ -1778,8 +1739,6 @@ public final class GitStagingViewHook implements IStartup
             }
             finally
             {
-                Global.tempLog(LOG, "working model wait end project=" + project.getName()
-                    + " canceled=" + monitor.isCanceled() + " ms=" + (System.nanoTime() - started) / 1_000_000);
             }
         }
 
@@ -1851,7 +1810,6 @@ public final class GitStagingViewHook implements IStartup
                     && workingFilesMatchIndex(repository, project.project(), checking))
                 {
                     long workingStarted = System.nanoTime();
-                    Global.tempLog(LOG, "working model synchronization start project=" + project.project().getName());
                     project.project().refreshLocal(org.eclipse.core.resources.IResource.DEPTH_INFINITE, checking);
                     waitWorkingModel(manager, project.project(), checking);
                     checking.checkCanceled();
@@ -1873,20 +1831,14 @@ public final class GitStagingViewHook implements IStartup
                     // Изменение файлов за время проверки ловит сверка перед фиксацией (finish).
                     List<CompareSearchMatch> rows = Collections.synchronizedList(new ArrayList<>());
                     stagingSource.workingModelProjects.add(project.project());
-                    Global.tempLog(LOG, "working model scope project=" + project.project().getName()
-                        + " all=" + deleted + " changed=" + projectFiles.size()
-                        + " previous=" + previousFiles.files.size() + " deletedTargets=" + deletedTargets.size());
                     findings.add(new Findings(project.project(), rows));
                     MdReferenceSupport.findForCommit(original, null, project.navigationBase(),
                         projectFiles, deletedTargets, Set.of(), converter, checking.split(60), rows::add);
-                    Global.tempLog(LOG, "working model finished project=" + project.project().getName()
-                        + " rows=" + rows.size() + " ms=" + (System.nanoTime() - workingStarted) / 1_000_000);
                     checking.done();
                     continue;
                 }
                 if (deleted)
                 {
-                    Global.tempLog(LOG, "full search started project=" + project.project().getName());
                     staged.selectAll();
                 }
                 else
@@ -1917,15 +1869,11 @@ public final class GitStagingViewHook implements IStartup
                     }
                     if (deleted && !staged.full)
                     {
-                        Global.tempLog(LOG, "full search started project=" + project.project().getName());
                         stopDeferred(source);
                         staged.selectAll();
                         source = createSource(factory, staged);
                         start(source, checking.split(10));
                     }
-                    Global.tempLog(LOG, "scope project=" + project.project().getName() + " all=" + deleted
-                        + " changed=" + projectFiles.size() + " imported=" + staged.files.size()
-                        + " previous=" + previousFiles.files.size() + " deletedTargets=" + deletedTargets.size());
                     List<CompareSearchMatch> rows = Collections.synchronizedList(new ArrayList<>());
                     // При полном поиске импортировано всё: пропускать в Configuration.mdo нечего.
                     Set<String> unchanged = deleted ? Set.of() : staged.unchangedTargets;
@@ -1943,8 +1891,6 @@ public final class GitStagingViewHook implements IStartup
                         List<CompareSearchMatch> found = MdReferenceSupport.findInModel(source,
                             project.navigationBase(), deleted ? null : projectFiles, unchanged, checking.split(15));
                         rows.addAll(MdReferenceSupport.newInProject(project.project(), found, checking.split(5)));
-                        Global.tempLog(LOG, "new links project=" + project.project().getName()
-                            + " found=" + found.size() + " new=" + rows.size());
                         findings.add(new Findings(project.project(), rows));
                     }
                 }
@@ -1972,7 +1918,6 @@ public final class GitStagingViewHook implements IStartup
         private static void stopDeferred(IComparisonDataSource source)
         {
             int sourceId = System.identityHashCode(source);
-            Global.tempLog("broken-links-model-lifetime", "stop scheduled source=" + sourceId);
             Job job = new Job("Остановка временной модели проверки коммита")
             {
                 private final Set<Job> editorJobs = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -1989,16 +1934,12 @@ public final class GitStagingViewHook implements IStartup
                     {
                         IDerivedDataManagerProvider provider = Global.getOsgiService(IDerivedDataManagerProvider.class);
                         IBmModel model = source.getBmModel();
-                        Global.tempLog("broken-links-model-lifetime", "wait start source=" + sourceId
-                            + " model=" + model);
                         var derived = provider != null && model != null ? provider.get(model) : null;
                         if (derived != null)
                             computed = derived.waitAllComputations(STOP_WAIT_MS);
                         if (computed && model != null)
                         {
-                            Global.tempLog("broken-links-model-lifetime", "BM events wait begin source=" + sourceId);
                             model.waitAllEnqueuedEventsSent();
-                            Global.tempLog("broken-links-model-lifetime", "BM events delivered source=" + sourceId);
                         }
                         long deadline = System.nanoTime() + STOP_WAIT_MS * 1_000_000L;
                         while (computed && !monitor.isCanceled())
@@ -2020,12 +1961,6 @@ public final class GitStagingViewHook implements IStartup
                                 boolean clientGone = support != null && Global.getField(support, "currentClient") == null;
                                 int after = pending.getState();
                                 boolean drained = editorStateDrained(after, queue, clientGone);
-                                Global.tempLog("broken-links-model-lifetime", "editor job source=" + sourceId
-                                    + " job=" + System.identityHashCode(pending) + " before=" + before
-                                    + " after=" + after + " joined=" + completed
-                                    + " pending=" + (queue instanceof java.util.Queue<?> changes ? changes.size() : "unknown")
-                                    + " clientGone=" + clientGone + " drained=" + drained
-                                    + " result=" + pending.getResult());
                                 if (!completed || !drained)
                                     unfinished++;
                             }
@@ -2046,23 +1981,15 @@ public final class GitStagingViewHook implements IStartup
                     }
                     catch (Exception error)
                     {
-                        Global.tempLogException(LOG, "deferred stop wait failed", error);
                     }
                     finally
                     {
-                        Global.tempLog(LOG, "deferred stop computed=" + computed + " editorJobs=" + joined
-                            + " unfinished=" + unfinished + " ms=" + (System.nanoTime() - started) / 1_000_000);
-                        Global.tempLog("broken-links-model-lifetime", "stop begin source=" + sourceId
-                            + " computed=" + computed + " joined=" + joined + " unfinished=" + unfinished
-                            + " safe=" + safeToStop);
                         if (safeToStop)
                         {
                             source.stop();
-                            Global.tempLog("broken-links-model-lifetime", "stop complete source=" + sourceId);
                         }
                         else
                         {
-                            Global.tempLog("broken-links-model-lifetime", "stop postponed source=" + sourceId);
                             if (!monitor.isCanceled() && !Thread.currentThread().isInterrupted())
                                 schedule(1000);
                         }
@@ -2113,13 +2040,8 @@ public final class GitStagingViewHook implements IStartup
                                     if (size != 0 || state != 0)
                                         drained[0] = false;
                                 }
-                                Global.tempLog("broken-links-model-lifetime", "navigator source=" + sourceId
-                                    + " provider=" + System.identityHashCode(provider) + " pending=" + size
-                                    + " refresh=" + state);
                             }
                 });
-                Global.tempLog("broken-links-model-lifetime", "navigator wait source=" + sourceId
-                    + " drained=" + drained[0]);
                 if (drained[0])
                     return true;
                 if (System.nanoTime() >= deadline)
@@ -2139,21 +2061,17 @@ public final class GitStagingViewHook implements IStartup
 
         private static void start(IComparisonDataSource source, IProgressMonitor monitor)
         {
-            Global.tempLog(LOG, "partial import start source=" + source);
             source.startIfNecessary(monitor);
             if (monitor.isCanceled())
                 throw new OperationCanceledException();
             if (source.getBmModel() == null
                 || source.getBmModel().getEngine().getTopObjectByFqn("Configuration") == null)
                 throw new IllegalStateException("Не удалось прочитать объекты коммита");
-            Global.tempLog("broken-links-model-lifetime", "source active source=" + System.identityHashCode(source)
-                + " uri=" + EcoreUtil.getURI(source.getBmModel().getEngine().getTopObjectByFqn("Configuration")));
         }
 
         /** Конструктор и поля фабрики подтверждены в ComparisonDataSourceFactory целевой EDT. */
         private static IComparisonDataSource createSource(IComparisonDataSourceFactory factory, IndexSource provider)
         {
-            Global.tempLog(LOG, "source selected full=" + provider.full + " files=" + provider.files);
             try
             {
                 // Внутренний пакет не экспортируется OSGi. Все его типы загружает сам бандл сравнения.
@@ -2199,7 +2117,6 @@ public final class GitStagingViewHook implements IStartup
                 arguments = java.util.Arrays.copyOf(arguments, arguments.length + 1);
                 arguments[arguments.length - 1] = field(factory, "distributionSupportManager", distribution);
             }
-            Global.tempLog(LOG, "source constructor=" + constructor);
             return constructor.newInstance(arguments);
         }
 
@@ -2326,9 +2243,6 @@ public final class GitStagingViewHook implements IStartup
                 // не находит её по имени и помечает существующую константу битой.
                 for (String name : parsed.constantNames)
                     addObject(QualifiedName.create("Constant", name), converter);
-                Global.tempLog(LOG, "parsed index file=" + prefix + file + " selected=" + files.size()
-                    + " references=" + parsed.references.size() + " previous=" + known.size()
-                    + " unchanged=" + (unchangedTargets.size() - before));
             }
         }
 
@@ -2481,7 +2395,6 @@ public final class GitStagingViewHook implements IStartup
             var add = type.getMethod("addChangedSource", org.eclipse.core.runtime.IPath.class);
             for (String file : files)
                 add.invoke(request, new org.eclipse.core.runtime.Path(file));
-            Global.tempLog(LOG, "import request full=" + full + " files=" + files.size());
             return request;
         }
 
@@ -2518,7 +2431,6 @@ public final class GitStagingViewHook implements IStartup
             for (String file : files)
                 if (file.equals(path) || file.startsWith(start))
                     result.add(Path.of(file));
-            Global.tempLog(LOG, "list folder=" + folder + " selected=" + result.size() + " full=" + full);
             return result;
         }
 
@@ -2551,7 +2463,6 @@ public final class GitStagingViewHook implements IStartup
         @Override
         public InputStream getFileStream(Path path)
         {
-            Global.tempLog(LOG, "read blob path=" + prefix + path + " previous=" + (head != null));
             try
             {
                 ObjectId object = id(path);
@@ -2582,6 +2493,6 @@ public final class GitStagingViewHook implements IStartup
             catch (IOException error) { throw new UncheckedIOException(error); }
         }
 
-        @Override public void stop() { Global.tempLog(LOG, "source stopped full=" + full + " selected=" + files.size()); }
+        @Override public void stop() {  }
     }
 }

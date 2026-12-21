@@ -569,9 +569,6 @@ public class SmartContentAssistProcessor implements IContentAssistProcessor
                 Expression receiver = resource == null ? null
                     : ReceiverTypeLabel.findReceiverExpression(resource, memberDot, offset);
                 BslStructureInsertCommentTypes.prepareMemberCompletionTypes(receiver);
-                Global.tempLog("assist-member-type", "prepare " + (resource == null ? null : resource.getURI())
-                    + " dot=" + memberDot + " receiver=" + (receiver == null ? null : receiver.eClass().getName())
-                    + " text=" + (receiver == null ? "" : ReceiverTypeLabel.formatExpressionSourceText(receiver)));
             }
             BslStructureInsertCommentTypes.refreshQueryTypesForAssist(resource, offset, status ->
             {
@@ -4758,7 +4755,6 @@ return EMPTY;
             if (source == null)
             {
                 // #region agent log — допущение: список типов комментария узнаётся по значку конструктора
-                Global.tempLog("comment-type-segments", "no constructor row, stock=" + stock.length); //$NON-NLS-1$ //$NON-NLS-2$
                 // #endregion
                 return stock;
             }
@@ -4801,16 +4797,12 @@ return EMPTY;
             }
             catch (RuntimeException failure)
             {
-                Global.tempLog("comment-type-segments", "failure " + failure); //$NON-NLS-1$ //$NON-NLS-2$
                 return stock;
             }
             // #region agent log
             StringBuilder names = new StringBuilder();
             for (ICompletionProposal proposal : added)
                 names.append(' ').append(filterMatchName(proposal));
-            Global.tempLog("comment-type-segments", "stock=" + stock.length + " offset=" //$NON-NLS-1$ //$NON-NLS-2$
-                + from.getReplacementOffset() + " length=" + from.getReplacementLength() //$NON-NLS-1$
-                + " added=" + added.size() + ":" + names); //$NON-NLS-1$ //$NON-NLS-2$
             // #endregion
             if (added.isEmpty())
                 return stock;
@@ -6481,9 +6473,6 @@ return EMPTY;
         int dot = ReceiverTypeLabel.findMemberAccessDot(document, caret);
         MemberReceiverTypes previous = memberReceiverTypes;
         int generation = BslDocCommentComputedTypes.typesGeneration();
-        Global.tempLog("assist-receiver-types", "check processor=" + System.identityHashCode(this)
-            + " dot=" + dot + " cache=" + fullListCache.length + " generation=" + generation
-            + " previous=" + (previous == null ? -1 : previous.generation()));
         if (dot < 0 || !(document instanceof IXtextDocument xtext)
             || previous == null || previous.document() != document || previous.dot() != dot
             || previous.generation() == generation
@@ -6498,12 +6487,6 @@ return EMPTY;
                 String members = ContentAssistSessionReloader.readOnlyPeekAstLowPriority(xtext, monitor,
                     resource -> ReceiverTypeLabel.memberTypesSignature(resource, dot));
                 int afterGeneration = BslDocCommentComputedTypes.typesGeneration();
-                Global.tempLog("assist-receiver-types", "resolved processor=" + System.identityHashCode(SmartContentAssistProcessor.this)
-                    + " dot=" + dot
-                    + " generation=" + generation + " after=" + afterGeneration
-                    + " known=" + (members != null) + " changed="
-                    + (members != null && !previous.members().equals(members))
-                    + " previousMembers=" + previous.members() + " liveMembers=" + members);
                 if (monitor.isCanceled() || members == null || generation != afterGeneration
                     || !ContentAssistSessionReloader.isModelCurrent(document))
                     return Status.CANCEL_STATUS;
@@ -6518,8 +6501,6 @@ return EMPTY;
                         return;
                     memberReceiverTypes = new MemberReceiverTypes(document, dot, members, generation);
                     boolean changed = !previous.members().equals(members);
-                    Global.tempLog("assist-receiver-types", "publish dot=" + dot
-                        + " changed=" + changed + " cache=" + fullListCache.length);
                     if (!changed)
                         return;
                     recomputeMemberStock(viewer, dot);
@@ -6569,9 +6550,6 @@ return EMPTY;
         if (members != null && !keepPrevious
             && generation == BslDocCommentComputedTypes.typesGeneration())
             memberReceiverTypes = new MemberReceiverTypes(document, dot, members, generation);
-        Global.tempLog("assist-receiver-types", "baseline processor=" + System.identityHashCode(this)
-            + " dot=" + dot + " generation=" + generation + " keepPrevious=" + keepPrevious
-            + " known=" + (members != null) + " members=" + members);
     }
 
     /**
@@ -9988,15 +9966,6 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
             }
             finally
             {
-                Global.tempLog("assist-native-phase", "offset=" + off + " expressionTypes=" + expressionTypes
-                    + " receiverOnly=" + receiverOnly
-                    + " elapsedNs=" + (System.nanoTime() - nativeStarted)
-                    + " count=" + (raw == null ? -1 : raw.length)
-                    + " mode=" + delegateAssistMode() + " thread=" + Thread.currentThread().getName());
-                if (receiverOnly)
-                    Global.tempLog("assist-member-type", "native proposals dot=" + memberDot + " names="
-                        + (raw == null ? null : Arrays.stream(raw).filter(java.util.Objects::nonNull)
-                            .map(SmartContentAssistProcessor::filterMatchName).toList()));
             }
             if (raw != null && raw.length > 0 && !containsOnlyTemplateProposals(raw))
                 rememberMemberReceiverTypes(completionDocument, off);

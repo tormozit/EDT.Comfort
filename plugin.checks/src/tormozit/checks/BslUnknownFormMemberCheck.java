@@ -56,11 +56,9 @@ import tormozit.BslLiteralValues;
 import tormozit.BslStructureInsertCommentTypes;
 import tormozit.ComfortCheckIds;
 import tormozit.ComfortCheckIds.FormMemberCollection;
-import tormozit.Global;
 
 public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
 {
-    private static final String LOG = "unknown-form-members"; //$NON-NLS-1$
 
     @Override
     public String getCheckId()
@@ -162,11 +160,6 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
         UUID formId = mdForm == null || mdForm.eIsProxy() ? null : mdForm.getUuid();
         var project = BslStructureInsertCommentTypes.projectOf(module);
         Set<Reference> common = BslFormDynamicNames.observe(project, formId, resource.getURI(), candidates);
-        Global.tempLog(LOG, "module=" + resource.getURI() + " formUuid=" + formId + " dynamic=" + dynamic //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            + " suppressed=" + suppressed + " unclassifiedReceivers=" + unclassified //$NON-NLS-1$ //$NON-NLS-2$
-            + " candidates=" + candidates.stream() //$NON-NLS-1$
-                .map(entry -> entry.collection() + "." + entry.name()).distinct().toList() //$NON-NLS-1$
-            + " common=" + common.stream().map(Reference::name).distinct().toList()); //$NON-NLS-1$
         Set<LiteralProblem> reportedLiterals = new HashSet<>();
         for (Reference candidate : candidates)
         {
@@ -202,13 +195,10 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
                 int offset = lines.get(0).getOffset() + from.getSecond();
                 int length = to.getSecond() - from.getSecond();
                 int line = NodeModelUtils.getLineAndColumn(root, offset).getLine();
-                Global.tempLog(LOG, "literal problem module=" + literal.eResource().getURI() //$NON-NLS-1$
-                    + " offset=" + offset + " length=" + length + " line=" + line); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 acceptor.addIssue(new BslDirectLocationIssue(message, new DirectLocation(offset, length, line, literal)));
                 return;
             }
         }
-        Global.tempLog(LOG, "literal problem fallback module=" + literal.eResource().getURI()); //$NON-NLS-1$
         acceptor.addIssue(message, literal);
     }
 
@@ -234,9 +224,6 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
         }
         if (literal != null && literal.eResource() != index.eResource())
             literal = null;
-        Global.tempLog(LOG, "indexed module=" + index.eResource().getURI() + " collection=" + collection //$NON-NLS-1$ //$NON-NLS-2$
-            + " key=" + key.eClass().getName() + " name=" + name + " unknown=" + unknown //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            + " hasLocalLiteral=" + (literal != null)); //$NON-NLS-1$
         return unknown ? new Reference(key, collection, name, literal) : null;
     }
 

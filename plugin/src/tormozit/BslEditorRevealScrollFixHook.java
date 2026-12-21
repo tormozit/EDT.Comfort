@@ -132,9 +132,6 @@ public class BslEditorRevealScrollFixHook implements IStartup
             && mouse.x >= end.x && mouse.x >= text.getLeftMargin() && mouse.x < area.width - text.getRightMargin()
             && mouse.y >= end.y && mouse.y >= text.getTopMargin()
             && mouse.y < text.getLinePixel(line + 1) && mouse.y < area.height - text.getBottomMargin();
-        Global.tempLog("bsl-text-drag", (location instanceof Event ? "mouseDown" : "dragStart") + " point=" + mouse //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
-            + " selection=" + selection + " style=" + style + " line=" + line + " end=" + lineEnd //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
-            + " endPoint=" + end + " accepted=" + selected); //$NON-NLS-1$ //$NON-NLS-2$
         return selected ? lineEnd : -1;
     }
 

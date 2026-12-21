@@ -578,10 +578,6 @@ public class BslInvocationTypeRules
             if (result.size() != names.size())
                 result.clear();
         }
-        Global.tempLog("bsl-composition-output-type", "module=" + invocation.eResource().getURI() //$NON-NLS-1$ //$NON-NLS-2$
-            + " offset=" + Call.offsetOf(invocation) + " receiver=" + Call.text(access.getSource()) //$NON-NLS-1$ //$NON-NLS-2$
-            + " targetOffset=" + Call.offsetOf(target) + " targetTypes=" + names //$NON-NLS-1$ //$NON-NLS-2$
-            + " outputTypes=" + result.stream().map(Call::typeName).toList()); //$NON-NLS-1$
         return result;
     }
 
@@ -997,10 +993,6 @@ public class BslInvocationTypeRules
             var description = scope.getSingleElement(QualifiedName.create(BslReferenceObjectType.NAME));
             List<TypeItem> stock = stockTypes();
             EObject resolved = description == null ? null : EcoreUtil.resolve(description.getEObjectOrProxy(), invocation);
-            Global.tempLog(BslReferenceObjectType.LOG, "GetObject scope=" //$NON-NLS-1$
-                + (description == null ? null : description.getEObjectURI()) //$NON-NLS-1$
-                + " resolved=" + (resolved != null && !resolved.eIsProxy()) //$NON-NLS-1$
-                + " stock=" + stock.stream().map(Call::typeName).toList()); //$NON-NLS-1$
             if (stock.isEmpty() || !(resolved instanceof TypeSet type) || type.eIsProxy())
                 return null;
             List<TypeItem> result = new ArrayList<>();

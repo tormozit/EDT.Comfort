@@ -32,7 +32,6 @@ import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.OperationCanceledException;
-import org.eclipse.core.runtime.Status;
 import org.eclipse.egit.core.RepositoryUtil;
 import org.eclipse.egit.core.project.RepositoryMapping;
 import org.eclipse.jgit.lib.Repository;
@@ -766,12 +765,9 @@ public class ConfigSearchDialogHook implements IStartup
                     target.addAll(typeSnapshot);
                 }
                 Global.invoke(searchData, "save", Global.invoke(page, "getDialogSettings")); //$NON-NLS-1$ //$NON-NLS-2$
-                Global.tempLog("searchScopeRestore", "restored projects=" + projectSnapshot.size() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    + " types=" + typeSnapshot.size()); //$NON-NLS-1$
             }
             catch (RuntimeException ex)
             {
-                Global.tempLog("searchScopeRestore", "failed: " + ex); //$NON-NLS-1$ //$NON-NLS-2$
             }
         });
 
@@ -3009,8 +3005,6 @@ public class ConfigSearchDialogHook implements IStartup
     {
         if (Global.isLogEnabled())
             Global.log("ConfigSearchHook", msg);
-        Activator.getDefault().getLog().log(
-            new Status(Status.INFO, "tormozit.comfort", "ConfigurationSearchHook: " + msg));
     }
 
     /** Фильтрует Java Search и Plug-in Search до создания страниц и при настройке вкладок. */

@@ -749,7 +749,6 @@ public final class BslEditorHoverHook implements IStartup
 
     private static String appendCommonFormProperty(String html)
     {
-        Global.tempLog("unknown-form-members", "hover render common property htmlLength=" + html.length()); //$NON-NLS-1$ //$NON-NLS-2$
         if (html.contains(COMMON_FORM_PROPERTY_CLASS))
             return html;
         int insertAt = html.indexOf("<div class=\"hover-content\">"); //$NON-NLS-1$

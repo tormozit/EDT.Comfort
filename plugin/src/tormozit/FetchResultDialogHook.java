@@ -81,7 +81,6 @@ public final class FetchResultDialogHook implements IStartup
     private static final String REPOSITORIES_VIEW_ID = "org.eclipse.egit.ui.RepositoriesView"; //$NON-NLS-1$
     private static final String EGIT_UI_BUNDLE = "org.eclipse.egit.ui"; //$NON-NLS-1$
     private static final String MERGE_COMMAND_ID = "org.eclipse.egit.ui.team.Merge"; //$NON-NLS-1$
-    private static final String MERGE_LOG = "fetch-result-merge"; //$NON-NLS-1$
 
     private static final String HOOKED_KEY = "tormozit.fetchResultDialogHooked"; //$NON-NLS-1$
 
@@ -474,7 +473,6 @@ public final class FetchResultDialogHook implements IStartup
                 selectMergeRef(dialog, repo, refName);
             }
         };
-        Global.tempLog(MERGE_LOG, "execute ref=" + refName); //$NON-NLS-1$
         display.addFilter(SWT.Show, selectRef);
         try
         {
@@ -484,7 +482,6 @@ public final class FetchResultDialogHook implements IStartup
         {
             if (!display.isDisposed())
                 display.removeFilter(SWT.Show, selectRef);
-            Global.tempLog(MERGE_LOG, "finished ref=" + refName); //$NON-NLS-1$
         }
     }
 
@@ -493,14 +490,11 @@ public final class FetchResultDialogHook implements IStartup
         if (Global.getField(dialog, "repo") != repo //$NON-NLS-1$
             || !(Global.getField(dialog, "branchTree") instanceof TreeViewer viewer)) //$NON-NLS-1$
         {
-            Global.tempLog(MERGE_LOG, "dialog repository or tree unavailable ref=" + refName); //$NON-NLS-1$
             return;
         }
 
         Object node = findRefNode(viewer, repo, refName);
         viewer.setSelection(node == null ? StructuredSelection.EMPTY : new StructuredSelection(node), true);
-        Global.tempLog(MERGE_LOG, "requested=" + refName //$NON-NLS-1$
-            + " selected=" + refNameOf(viewer.getStructuredSelection().getFirstElement())); //$NON-NLS-1$
     }
 
     private static void unavailable(BranchCommand command, String refName)

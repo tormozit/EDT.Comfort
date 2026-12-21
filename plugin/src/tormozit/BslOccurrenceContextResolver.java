@@ -368,14 +368,6 @@ public final class BslOccurrenceContextResolver
     }
 
     /** Диагностика разбора типа родителя — по умолчанию выкл. (в горячем пути, лог рос до ~1 МБ). */
-    private static final boolean LOG_TYPE = false;
-
-    private static void logType(String text)
-    {
-        if (LOG_TYPE)
-            Global.tempLog("parent-type", text); //$NON-NLS-1$
-    }
-
     /**
      * Разбор модели BSL (linkBatched / installDerivedState / TypesComputer) НЕ потокобезопасен на
      * общем {@link ResourceSet}: несколько фоновых заданий (типы родителя, литералы через ИР,
@@ -637,8 +629,6 @@ public final class BslOccurrenceContextResolver
         }
         catch (Exception | LinkageError e)
         {
-            Global.tempLog("search-parent-type", "file=" + file.getFullPath() + " offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " error=" + e); //$NON-NLS-1$
             resolved = ""; //$NON-NLS-1$
         }
         resolved = uniqueParentTypes(resolved);
@@ -662,14 +652,11 @@ public final class BslOccurrenceContextResolver
                 var parse = bsl.getParseResult();
                 boolean sameText = text != null && parse != null && parse.getRootNode() != null
                     && text.equals(parse.getRootNode().getText());
-                Global.tempLog("occurrence-module-model", "uri=" + uri + " source=" + prepared.source()
-                    + " sameText=" + sameText);
                 return sameText ? reader.apply(bsl) : null;
             }
         }
         catch (RuntimeException | LinkageError failure)
         {
-            Global.tempLog("occurrence-module-model", "uri=" + uri + " error=" + failure);
             return null;
         }
     }
@@ -772,7 +759,6 @@ public final class BslOccurrenceContextResolver
         }
         catch (Exception | LinkageError e)
         {
-            logType("  referenceNodeRegion EX: " + e); //$NON-NLS-1$
             return null;
         }
     }
@@ -830,7 +816,6 @@ public final class BslOccurrenceContextResolver
         }
         catch (Exception | LinkageError e)
         {
-            logType("  referenceNodeRegion EX: " + e); //$NON-NLS-1$
             return null;
         }
     }
@@ -1012,11 +997,6 @@ public final class BslOccurrenceContextResolver
         finally
         {
             long finished = System.nanoTime();
-            Global.tempLog("bsl-dependency-timing", "resource=" + uri + " phase=" + phase //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " loadUs=" + ((loaded == 0 ? finished : loaded) - started) / 1_000L //$NON-NLS-1$
-                + " linkUs=" + (loaded != 0 && linked != 0 ? (linked - loaded) / 1_000L : 0L) //$NON-NLS-1$
-                + " derivedUs=" + (linked != 0 ? (finished - linked) / 1_000L : 0L) //$NON-NLS-1$
-                + " totalUs=" + (finished - started) / 1_000L + " alreadyLinked=" + alreadyLinked); //$NON-NLS-1$ //$NON-NLS-2$
         }
     }
 
@@ -1034,8 +1014,6 @@ public final class BslOccurrenceContextResolver
         Expression receiver = SmartContentAssistProcessor.ReceiverTypeLabel.receiverInResource(xtextResource,
             dotOffset, offset);
         String logContext = "uri=" + xtextResource.getURI() + " offset=" + offset + " dot=" + dotOffset; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-        Global.tempLog("search-parent-type", logContext //$NON-NLS-1$
-            + " receiver=" + (receiver == null ? null : receiver.eClass().getName())); //$NON-NLS-1$
         if (receiver == null)
             return ""; //$NON-NLS-1$
         INode receiverNode = NodeModelUtils.findActualNodeFor(receiver);
@@ -1047,11 +1025,9 @@ public final class BslOccurrenceContextResolver
         {
             types = formatHintTypes(xtextResource,
                 BslExpressionDetails.expressionTypes(receiver, xtextResource, environments, receiverOffset));
-            Global.tempLog("search-parent-type", logContext + " expressionTypes=" + types); //$NON-NLS-1$ //$NON-NLS-2$
         }
         catch (RuntimeException | LinkageError error)
         {
-            Global.tempLog("search-parent-type", logContext + " expressionError=" + error); //$NON-NLS-1$ //$NON-NLS-2$
         }
         if (!types.isEmpty())
             return refineFormDataType(types, xtextResource, content, offset);
@@ -1070,7 +1046,6 @@ public final class BslOccurrenceContextResolver
         String computed = dropUnknownTypes(sanitizeComputedTypes(
             SmartContentAssistProcessor.ReceiverTypeLabel.formatTypeItems(
                 computeTypes(xtextResource.getResourceServiceProvider(), receiver))));
-        Global.tempLog("search-parent-type", logContext + " computedTypes=" + computed); //$NON-NLS-1$ //$NON-NLS-2$
         if (!computed.isEmpty())
             return refineFormDataType(computed, xtextResource, content, offset);
         // Вычислитель молчит: приёмник мог связаться как ImplicitVariable без типового состояния —
@@ -1091,8 +1066,6 @@ public final class BslOccurrenceContextResolver
                 || !(parameter.eContainer() instanceof Method method))
                 continue;
             String documented = formatHintTypes(resource, BslMethodParameterTypes.fromComment(method, parameter, access));
-            Global.tempLog("search-parent-type", logContext + " parameter=" + parameter.getName() //$NON-NLS-1$ //$NON-NLS-2$
-                + " documentedTypes=" + documented); //$NON-NLS-1$
             String type = documented.isEmpty() ? formatHintTypes(resource,
                 TypeSystemUtil.getVariableTypesAtOffset(parameter, offset, method.environments())) : documented;
             if (!type.isEmpty())
@@ -1223,7 +1196,6 @@ public final class BslOccurrenceContextResolver
         }
         catch (Exception | LinkageError e)
         {
-            logType("  formAttributeType EX: " + e); //$NON-NLS-1$
         }
         return null;
     }
@@ -1276,11 +1248,6 @@ public final class BslOccurrenceContextResolver
         }
         String type = localVar ? "" : moduleObjectTypeName(module, file); //$NON-NLS-1$
         EObject owner = module.getOwner();
-        logType("  contextTypeOfOwnProperty: access=«" + access.getName() //$NON-NLS-1$
-            + "» localVar=" + localVar //$NON-NLS-1$
-            + " owner=" + (owner != null ? owner.eClass().getName() : "null") //$NON-NLS-1$ //$NON-NLS-2$
-            + " ownerName=" + (owner != null ? Global.invoke(owner, "getName") : null) //$NON-NLS-1$ //$NON-NLS-2$
-            + " → type=«" + type + "»"); //$NON-NLS-1$ //$NON-NLS-2$
         return type;
     }
 

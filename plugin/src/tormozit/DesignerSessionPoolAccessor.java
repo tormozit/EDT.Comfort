@@ -147,7 +147,6 @@ public final class DesignerSessionPoolAccessor
         }
         catch (Exception e)
         {
-            Global.tempLog("profiling-view", "Поиск сеанса конфигуратора SSH: " + e); //$NON-NLS-1$ //$NON-NLS-2$
             return List.of();
         }
     }

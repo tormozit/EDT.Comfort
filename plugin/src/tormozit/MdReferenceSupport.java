@@ -68,12 +68,8 @@ public final class MdReferenceSupport
     {
         EObject root = EcoreUtil.getRootContainer(owner);
         String path = EcoreUtil.getRelativeURIFragmentPath(root, owner);
-        Global.tempLog("broken-links-project", "location path validation root=" + EcoreUtil.getURI(root)
-            + " path=" + path + " ownerClass=" + owner.eClass().getName());
         if (resolveContainment(root, path) != owner)
             throw new IllegalStateException("Не удалось проверить путь свойства " + feature.getName());
-        Global.tempLog("broken-links-project", "location root=" + EcoreUtil.getURI(root) + " path=" + path
-            + " owner=" + EcoreUtil.getURI(owner));
         return new Location(EcoreUtil.getURI(owner), owner.eClass(), feature.getName(),
             EcoreUtil.getURI(root), root.eClass(), path);
     }
@@ -482,7 +478,6 @@ public final class MdReferenceSupport
             @Override
             public void perform()
             {
-                Global.tempLog("constant-delete-paths", "start constant=" + name);
                 int scanned = 0;
                 int removed = 0;
                 try
@@ -491,8 +486,6 @@ public final class MdReferenceSupport
                     List<URI> unreadable = new ArrayList<>();
                     collect(transaction.getTopObjectIterator(), new HashSet<>(), owners, unreadable,
                         SubMonitor.convert(new NullProgressMonitor()));
-                    Global.tempLog("constant-delete-paths", "collected constant=" + name
-                        + " owners=" + owners.size() + " unreadable=" + unreadable);
                     for (EObject owner : owners)
                     {
                         if (!(owner instanceof FormAttribute attribute))
@@ -505,8 +498,6 @@ public final class MdReferenceSupport
                                 || !name.equals(constantPathName(attribute, path)))
                                 continue;
                             boolean constantsSet = isConstantsSet(attribute);
-                            Global.tempLog("constant-delete-paths", "attribute=" + EcoreUtil.getURI(attribute)
-                                + " segments=" + path.getSegments() + " constantsSet=" + constantsSet);
                             if (constantsSet)
                             {
                                 paths.remove(index);
@@ -517,11 +508,8 @@ public final class MdReferenceSupport
                 }
                 catch (RuntimeException e)
                 {
-                    Global.tempLog("constant-delete-paths", "failed constant=" + name + " error=" + e);
                     throw e;
                 }
-                Global.tempLog("constant-delete-paths", "finished constant=" + name
-                    + " scanned=" + scanned + " removed=" + removed);
             }
         }
     }
@@ -532,8 +520,6 @@ public final class MdReferenceSupport
         URI uri = EcoreUtil.getURI(target);
         boolean metadata = MdClassPackage.Literals.MD_OBJECT.isSuperTypeOf(target.eClass())
             || MdTypeMapping.bmFqnToRuFullName(fullName(uri)) != null;
-        Global.tempLog("metadata-links-search", "target=" + uri + " class=" + target.eClass().getName()
-            + " metadata=" + metadata);
         return metadata;
     }
 
@@ -588,10 +574,6 @@ public final class MdReferenceSupport
                     || McorePackage.Literals.FONT.isSuperTypeOf(type)
                     || McorePackage.Literals.BORDER.isSuperTypeOf(type))
                     && MdTypeMapping.bmFqnToRuFullName(fullName(EcoreUtil.getURI(target))) != null);
-        if (target.eIsProxy())
-            Global.tempLog("broken-links-reference", "target=" + EcoreUtil.getURI(target)
-                + " javaClass=" + target.getClass().getName() + " modelClass=" + type.getName()
-                + " metadata=" + metadata);
         return metadata;
     }
 
@@ -715,7 +697,6 @@ public final class MdReferenceSupport
             @Override
             protected IStatus run(IProgressMonitor monitor)
             {
-                Global.tempLog("broken-links-problem", "clear start locations=" + targets);
                 try
                 {
                     IBmModelManager manager = Global.getOsgiService(IBmModelManager.class);
@@ -751,14 +732,12 @@ public final class MdReferenceSupport
                         editing.save();
                     }
                     finally { editing.dispose(); }
-                    Global.tempLog("broken-links-problem", "clear finished locations=" + targets.size());
                     if (onDone != null)
                         Display.getDefault().asyncExec(onDone);
                     return Status.OK_STATUS;
                 }
                 catch (Exception error)
                 {
-                    Global.tempLog("broken-links-problem", "clear failed " + error);
                     return new Status(IStatus.ERROR, "tormozit.comfort", error.getMessage(), error);
                 }
             }
@@ -796,9 +775,6 @@ public final class MdReferenceSupport
         }
         else
             owner = model.getEngine().resolve(location.owner(), location.ownerClass());
-        Global.tempLog("broken-links-project", "resolve property location=" + location
-            + " resolved=" + (owner != null ? owner.eClass().getName() : null)
-            + " proxy=" + (owner != null && owner.eIsProxy()));
         if (owner == null || owner.eIsProxy())
             return;
         ConfigSearchResultsHook.openMetadataReferenceProperty(owner,
@@ -857,9 +833,6 @@ public final class MdReferenceSupport
     private static void findInProject(IProject project, Location location, List<URI> roots, String scope,
         boolean brokenOnly)
     {
-        Global.tempLog("broken-links-project", "request project=" + project + " brokenOnly=" + brokenOnly
-            + " location=" + location + " roots=" + roots + " scope=" + scope + " callers="
-            + java.util.Arrays.toString(Thread.currentThread().getStackTrace()));
         if (project == null)
             return;
         new Job(brokenOnly ? "Поиск битых ссылок метаданных" : "Найти ссылки в объекте")
@@ -867,8 +840,6 @@ public final class MdReferenceSupport
             @Override
             protected IStatus run(IProgressMonitor monitor)
             {
-                Global.tempLog("broken-links-project", "start brokenOnly=" + brokenOnly + " project=" + project.getName() + " location=" + location
-                    + " roots=" + roots);
                 try
                 {
                     IBmModelManager manager = Global.getOsgiService(IBmModelManager.class);
@@ -924,9 +895,6 @@ public final class MdReferenceSupport
                                         reference.feature(), EcoreUtil.getRootContainer(owner));
                                     if (property == null || property.isBlank())
                                         property = propertyName(reference.feature());
-                                    Global.tempLog("broken-links-project", "match owner=" + EcoreUtil.getURI(owner)
-                                        + " class=" + owner.eClass().getName() + " feature=" + reference.feature().getName()
-                                        + " property=" + property);
                                     rows.add(new CompareSearchMatch(locationOf(owner, reference.feature()), localized(EcoreUtil.getURI(owner)),
                                         property, targetLabel(reference), targetFullName(reference)));
                                 }
@@ -942,7 +910,7 @@ public final class MdReferenceSupport
                         String.CASE_INSENSITIVE_ORDER).thenComparing(CompareSearchMatch::getPropertyName,
                             String.CASE_INSENSITIVE_ORDER).thenComparing(CompareSearchMatch::getMatchText,
                                 String.CASE_INSENSITIVE_ORDER));
-                    Global.tempLog("broken-links-project", "finished project=" + project.getName() + " matches=" + matches.size());                    Display.getDefault().asyncExec(() ->
+                                        Display.getDefault().asyncExec(() ->
                     {
                         CompareSearchResult result = new CompareSearchResult(matches, null, project);
                         result.setAllReferences(!brokenOnly);
@@ -962,7 +930,6 @@ public final class MdReferenceSupport
                 catch (OperationCanceledException canceled) { return Status.CANCEL_STATUS; }
                 catch (Exception error)
                 {
-                    Global.tempLog("broken-links-project", "failed " + error);
                     return new Status(IStatus.ERROR, "tormozit.comfort", error.getMessage(), error);
                 }
             }
@@ -1022,8 +989,6 @@ public final class MdReferenceSupport
     {
         List<CompareSearchMatch> result = findInModel(model, source, navigationBase, changedFiles, unchangedConfigurationTargets,
             converter, deletedTargets, monitor, onMatch);
-        Global.tempLog("broken-links-commit-filter", "changedFiles=" + changedFiles.size()
-            + " deletedTargets=" + deletedTargets + " rows=" + result.size());
         return result;
     }
 
@@ -1074,8 +1039,6 @@ public final class MdReferenceSupport
                                 skipped[0]++;
                                 return;
                             }
-                            Global.tempLog("broken-links-commit", "configuration broken feature="
-                                + reference.feature().getName() + " target=" + EcoreUtil.getURI(reference.target()));
                         }
                         Location location = locationOf(owner, reference.feature());
                         URI root = navigationBase.appendSegment(location.root().lastSegment())
@@ -1102,8 +1065,6 @@ public final class MdReferenceSupport
                     });
                     checking.worked(1);
                 }
-                Global.tempLog("broken-links-commit", "configuration unchanged=" + unchangedConfigurationTargets.size()
-                    + " skipped=" + skipped[0] + " unrelated=" + unrelated[0] + " rows=" + rows.size());
                 return rows;
             }
         });
@@ -1161,9 +1122,6 @@ public final class MdReferenceSupport
                         known.put(location, existing);
                     }
                     boolean old = existing.contains(match.getReferenceFqn());
-                    Global.tempLog("broken-links-commit", "match old=" + old + " owner=" + match.getObjectPath()
-                        + " property=" + location.feature() + " target=" + match.getReferenceFqn()
-                        + " existing=" + existing);
                     if (!old)
                         result.add(match);
                 }
@@ -1229,7 +1187,6 @@ public final class MdReferenceSupport
                         EObject after = current.getEngine().resolve(address, object.eClass());
                         if (after == null || after.eIsProxy())
                         {
-                            Global.tempLog("broken-links-commit", "deleted object=" + old);
                             deleted.add(fullName(old));
                             if (firstOnly)
                                 return deleted;
@@ -1248,8 +1205,6 @@ public final class MdReferenceSupport
                             URI address = EcoreUtil.getURI(content);
                             String path = previous.getPath(address.lastSegment(), content.eClass());
                             skip = path != null && !changedFiles.contains(path.replace('\\', '/'));
-                            Global.tempLog("broken-links-commit", "form content proxy=" + address + " path=" + path
-                                + " skip=" + skip);
                         }
                         if (!skip)
                             pending.add(content);
@@ -1282,9 +1237,6 @@ public final class MdReferenceSupport
         EObject object, Set<String> changedFiles)
     {
         EObject root = EcoreUtil.getRootContainer(object);
-        if (root instanceof IBmObject transientRoot && transientRoot.bmIsTransient())
-            Global.tempLog("broken-links-commit", "transient root proxy=" + root.eIsProxy()
-                + " class=" + root.eClass().getName() + " uri=" + EcoreUtil.getURI(root));
         // Заглушка (например, тело неизменённой формы) не привязана к модели: bmGetTopObject у неё недопустим.
         if (root instanceof IBmObject bm && !bm.bmIsTransient()
             && "command_interface_root".equals(bm.bmGetTopObject().bmGetFqn())
@@ -1356,7 +1308,6 @@ public final class MdReferenceSupport
                     }
             }
         }
-        Global.tempLog("broken-links-project", "saved owner traversal visited=" + visited + " owners=" + owners.size());
     }
 
     /**

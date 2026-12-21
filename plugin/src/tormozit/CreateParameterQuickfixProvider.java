@@ -63,7 +63,6 @@ public final class CreateParameterQuickfixProvider extends AbstractExternalQuick
     /** Код той же проблемы в штатном валидаторе — на случай, когда реестр не подменил его коротким. */
     private static final String MANY_PARAMETERS_CODE = "many-actual-parameters"; //$NON-NLS-1$
     private static final String VARIABLE_QUICKFIX = "tormozit.quickFixPresentation.createVariable"; //$NON-NLS-1$
-    private static final String VARIABLE_LOG = "bsl-create-variable"; //$NON-NLS-1$
 
     static void installVariableQuickfix()
     {
@@ -84,7 +83,6 @@ public final class CreateParameterQuickfixProvider extends AbstractExternalQuick
         URI uri = issue.getUriToProblem();
         boolean available = data != null && data.length >= 2 && data[1] != null && !data[1].isBlank()
             && uri != null && uri.fragment() != null;
-        Global.tempLog(VARIABLE_LOG, "offer offset=" + issue.getOffset() + " available=" + available);
         if (!available)
             return false;
 
@@ -94,7 +92,6 @@ public final class CreateParameterQuickfixProvider extends AbstractExternalQuick
                 + Global.pluginSignForTooltip(),
             null, (IModificationContext context) -> {
                 IXtextDocument document = context.getXtextDocument();
-                Global.tempLog(VARIABLE_LOG, "apply offset=" + issue.getOffset() + " document=" + (document != null));
                 if (document == null)
                     return;
                 AtomicReference<InsertEdit> insertion = new AtomicReference<>();
@@ -112,8 +109,6 @@ public final class CreateParameterQuickfixProvider extends AbstractExternalQuick
     {
         ITextViewer viewer = BslQuickFixUtil.getTextViewer(context);
         StyledText widget = viewer == null ? null : viewer.getTextWidget();
-        Global.tempLog(VARIABLE_LOG, "schedule caret inserted=" + (edit != null)
-            + " viewer=" + (viewer != null) + " widget=" + (widget != null && !widget.isDisposed()));
         if (edit == null || widget == null || widget.isDisposed())
             return;
 
@@ -126,17 +121,14 @@ public final class CreateParameterQuickfixProvider extends AbstractExternalQuick
             {
                 boolean current = !widget.isDisposed() && viewer.getDocument() == document
                     && text.equals(document.get(offset, text.length()));
-                Global.tempLog(VARIABLE_LOG, "move caret offset=" + caret + " current=" + current);
                 if (!current)
                     return;
                 viewer.setSelectedRange(caret, 0);
                 viewer.revealRange(caret, 0);
                 boolean focused = widget.setFocus();
-                Global.tempLog(VARIABLE_LOG, "caret selection=" + viewer.getSelectedRange() + " focused=" + focused);
             }
             catch (BadLocationException e)
             {
-                Global.tempLog(VARIABLE_LOG, "invalid caret offset=" + caret);
             }
         });
     }
@@ -151,9 +143,6 @@ public final class CreateParameterQuickfixProvider extends AbstractExternalQuick
         boolean matches = accessNode != null && name.equalsIgnoreCase(access.getName()) && isUnresolved(access)
             && problemOffset != null && problemOffset >= accessNode.getOffset()
             && problemOffset < accessNode.getEndOffset();
-        Global.tempLog(VARIABLE_LOG, "resolve element=" + element.eClass().getName()
-            + " problemOffset=" + problemOffset + " accessOffset=" + (accessNode == null ? -1 : accessNode.getOffset())
-            + " statementOffset=" + (statementNode == null ? -1 : statementNode.getOffset()) + " matches=" + matches);
         if (!matches || statementNode == null)
             return null;
 
@@ -171,7 +160,6 @@ public final class CreateParameterQuickfixProvider extends AbstractExternalQuick
         }
         catch (BadLocationException e)
         {
-            Global.tempLog(VARIABLE_LOG, "invalid document offset=" + offset);
             return null;
         }
     }

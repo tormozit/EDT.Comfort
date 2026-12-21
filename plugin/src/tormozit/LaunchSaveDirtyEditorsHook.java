@@ -1351,7 +1351,6 @@ public final class LaunchSaveDirtyEditorsHook implements IStartup
         }
         catch (Exception | LinkageError e)
         {
-            Global.tempLog("launch-save", "debugUiStore: " + e); //$NON-NLS-1$ //$NON-NLS-2$
         }
         return new ScopedPreferenceStore(InstanceScope.INSTANCE, PREF_NODE);
     }

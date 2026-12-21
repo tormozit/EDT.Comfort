@@ -194,8 +194,6 @@ public class ComfortPreferencesImportPage extends WizardPreferencesImportPage1
             tempRewrittenFilePath = buildRewrittenFile(super.getDestinationValue(), sourceProject, targets);
             if (tempRewrittenFilePath == null)
             {
-                Global.tempLog("preferences-import", "Не удалось подготовить файл импорта: " //$NON-NLS-1$ //$NON-NLS-2$
-                        + super.getDestinationValue());
                 return false;
             }
         }
@@ -296,7 +294,6 @@ public class ComfortPreferencesImportPage extends WizardPreferencesImportPage1
         }
         catch (BackingStoreException e)
         {
-            Global.tempLog("preferences-import", "Не удалось удалить отсутствующие настройки BSL: " + e); //$NON-NLS-1$ //$NON-NLS-2$
             return false;
         }
     }

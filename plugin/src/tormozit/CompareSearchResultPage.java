@@ -341,8 +341,6 @@ public class CompareSearchResultPage implements ISearchResultPage
                 {
                     boolean revealed = CompareConfigMenuHook.revealObjectFeatureInTree(searchResult.getEditorPart(),
                         node.referenceFqn, node.referenceFeature, true);
-                    Global.tempLog("broken-links-search-tree", "go target=" + node.referenceFqn
-                        + " feature=" + node.referenceFeature + " revealed=" + revealed);
                 }
             }
         };
@@ -2072,8 +2070,6 @@ public class CompareSearchResultPage implements ISearchResultPage
         if (match.getComparisonNode() instanceof String fqn)
         {
             boolean revealed = CompareConfigMenuHook.revealObjectInTree(editor, fqn, true);
-            if (match.getReferenceFqn() != null)
-                Global.tempLog("broken-links-merge", "navigate owner=" + fqn + " revealed=" + revealed);
             return;
         }
         if (match.getComparisonNode() == null)
@@ -2081,8 +2077,6 @@ public class CompareSearchResultPage implements ISearchResultPage
         if (match.getComparisonNode() instanceof IPartialModelNode partial)
         {
             boolean revealed = CompareConfigMenuHook.revealComparisonNode(editor, partial);
-            if (match.getReferenceFqn() != null)
-                Global.tempLog("broken-links-merge", "navigate partial=" + partial.getNodeId() + " revealed=" + revealed);
         }
     }
 
@@ -2165,8 +2159,6 @@ public class CompareSearchResultPage implements ISearchResultPage
         public StyledString getStyledText(Object element)
         {
             MissingObjectNode node = (MissingObjectNode) element;
-            Global.tempLog("broken-links-search-tree", "node=" + node.label + " matches=" + node.matches.size()
-                + " children=" + node.children.size() + " image=" + (node.image != null) + " counterStyled=true");
             return new StyledString(node.label).append(" (" + node.matches.size() + " соответствий)",
                 StyledString.COUNTER_STYLER);
         }

@@ -64,7 +64,6 @@ import tormozit.ComfortCheckIds.FormMemberCollection;
 /** Накопительный индекс неизвестных имён по проекту и коллекции формы. */
 public final class BslFormDynamicNames
 {
-    private static final String LOG = "unknown-form-members"; //$NON-NLS-1$
     private static final String FILE = "form-dynamic-names-v1.tsv"; //$NON-NLS-1$
     private static final Map<IProject, ProjectNames> PROJECTS = new ConcurrentHashMap<>();
     private static final Pattern IDENTIFIER = Pattern.compile("[\\p{L}_][\\p{L}\\p{N}_]*"); //$NON-NLS-1$
@@ -118,7 +117,6 @@ public final class BslFormDynamicNames
         }
         catch (CoreException e)
         {
-            Global.tempLogException(LOG, "Очистка имён проекта " + project.getName(), e); //$NON-NLS-1$
         }
     }
 
@@ -203,7 +201,6 @@ public final class BslFormDynamicNames
         }
         catch (RuntimeException e)
         {
-            Global.tempLogException(LOG, "Получатель автодополнения формы", e); //$NON-NLS-1$
             return stock;
         }
         if (target == null)
@@ -224,8 +221,6 @@ public final class BslFormDynamicNames
         String prefix = literal ? SmartContentAssistProcessor.computeIdentifierFilter(document, offset) : ""; //$NON-NLS-1$
         List<ModuleOccurrence> occurrences = hints == null ? List.of() : hints.occurrences();
         List<String> additions = moduleCompletionNames(occurrences, target.collection(), offset, prefix, used);
-        Global.tempLog(LOG, "completion module=" + target.module() + " collection=" + target.collection() //$NON-NLS-1$ //$NON-NLS-2$
-            + " literal=" + literal + " occurrences=" + occurrences.size() + " added=" + additions); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         if (additions.isEmpty())
             return stock;
         List<ICompletionProposal> result = stock == null ? new ArrayList<>() : new ArrayList<>(Arrays.asList(stock));
@@ -280,9 +275,6 @@ public final class BslFormDynamicNames
         }
         if (collection == null && currentForm(receiver))
             collection = FormMemberCollection.ATTRIBUTES;
-        Global.tempLog(LOG, "completion target module=" + resource.getURI() + " offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$
-            + " parent=" + (receiver instanceof FeatureAccess feature ? feature.getName() : null) //$NON-NLS-1$
-            + " collection=" + collection); //$NON-NLS-1$
         return collection == null ? null : new CompletionTarget(resource.getURI(), collection);
     }
 
@@ -354,7 +346,6 @@ public final class BslFormDynamicNames
     /** Первая форма уже могла опубликовать проблему. Обновляем её редактор и сохранённый модуль. */
     private static void refreshFirstModules(IProject project, Set<URI> modules)
     {
-        Global.tempLog(LOG, "refresh requested project=" + project.getName() + " modules=" + modules); //$NON-NLS-1$ //$NON-NLS-2$
         if (PlatformUI.isWorkbenchRunning())
         {
             var workbench = PlatformUI.getWorkbench();
@@ -385,8 +376,6 @@ public final class BslFormDynamicNames
     {
         Job job = Job.create("Обновление проверок первой формы", monitor ->
         {
-            Global.tempLog(LOG, "refresh started modules=" + modules + " open=" //$NON-NLS-1$ //$NON-NLS-2$
-                + open.stream().map(XtextDocument::getResourceURI).toList());
             for (XtextDocument document : open)
             {
                 URI uri = document.getResourceURI();
@@ -395,11 +384,9 @@ public final class BslFormDynamicNames
                 try
                 {
                     document.checkAndUpdateAnnotations();
-                    Global.tempLog(LOG, "refresh editor validation requested module=" + uri); //$NON-NLS-1$
                 }
                 catch (RuntimeException e)
                 {
-                    Global.tempLogException(LOG, "Проверка редактора " + uri, e); //$NON-NLS-1$
                 }
             }
             var root = ResourcesPlugin.getWorkspace().getRoot();
@@ -407,7 +394,6 @@ public final class BslFormDynamicNames
                 .map(uri -> root.getFile(new org.eclipse.core.runtime.Path(uri.toPlatformString(true)))).toList();
             boolean scheduled = ComfortCheckRecompute.queueModuleChecks(project, files,
                 Set.of(ComfortCheckIds.BSL_UNKNOWN_FORM_MEMBER));
-            Global.tempLog(LOG, "refresh saved modules=" + files + " scheduled=" + scheduled); //$NON-NLS-1$ //$NON-NLS-2$
             return Status.OK_STATUS;
         });
         job.setSystem(true);
@@ -440,16 +426,12 @@ public final class BslFormDynamicNames
             && observation.hint.text().equals(NodeModelUtils.getTokenText(node)))
         {
             boolean common = observation.hint.members().stream().anyMatch(observation.index.common::containsKey);
-            Global.tempLog(LOG, "hover observation module=" + uri + " offset=" + node.getOffset() //$NON-NLS-1$ //$NON-NLS-2$
-                + " common=" + common); //$NON-NLS-1$
             return common;
         }
         int offset = node.getOffset();
         Hint hint = hints == null ? null : hints.positions().get(offset);
         boolean common = hint != null && hint.text().equals(NodeModelUtils.getTokenText(node))
             && hint.members().stream().anyMatch(hints.index().common::containsKey);
-        Global.tempLog(LOG, "hover snapshot module=" + uri + " offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$
-            + " matches=" + (hint != null) + " common=" + common); //$NON-NLS-1$ //$NON-NLS-2$
         return common;
     }
 
@@ -547,8 +529,6 @@ public final class BslFormDynamicNames
                         URI firstUri = moduleUris.get(first);
                         if (firstUri != null && !firstUri.equals(moduleUri))
                             refresh.add(firstUri);
-                        Global.tempLog(LOG, "confirmed " + member + " first=" + first + " second=" + form //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                            + " firstModule=" + firstUri); //$NON-NLS-1$
                     }
                 }
             }
@@ -591,12 +571,10 @@ public final class BslFormDynamicNames
                     common = Map.copyOf(confirmed);
                 }
                 loaded = true;
-                Global.tempLog(LOG, "loaded file=" + file + " names=" + forms.size() + " common=" + common.size()); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 return true;
             }
             catch (IOException e)
             {
-                Global.tempLogException(LOG, "Загрузка " + file, e); //$NON-NLS-1$
                 return false;
             }
         }
@@ -610,7 +588,6 @@ public final class BslFormDynamicNames
             common = Map.of();
             dirty = true;
             save();
-            Global.tempLog(LOG, "cleared file=" + file + " pending=" + dirty); //$NON-NLS-1$ //$NON-NLS-2$
         }
 
         private void save()
@@ -642,7 +619,6 @@ public final class BslFormDynamicNames
             }
             catch (IOException e)
             {
-                Global.tempLogException(LOG, "Запись " + file, e); //$NON-NLS-1$
             }
         }
     }

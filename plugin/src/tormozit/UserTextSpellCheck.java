@@ -107,7 +107,6 @@ final class UserTextSpellCheck
         "procedure", "endprocedure", "function", "endfunction", "var", "val", "export", "return", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$ //$NON-NLS-5$ //$NON-NLS-6$ //$NON-NLS-7$ //$NON-NLS-8$
         "continue", "break", "goto", "try", "except", "endtry", "raise", "new", "execute", "and", "or", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$ //$NON-NLS-5$ //$NON-NLS-6$ //$NON-NLS-7$ //$NON-NLS-8$ //$NON-NLS-9$ //$NON-NLS-10$ //$NON-NLS-11$
         "not", "true", "false", "undefined", "null", "addhandler", "removehandler", "async", "await"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$ //$NON-NLS-5$ //$NON-NLS-6$ //$NON-NLS-7$ //$NON-NLS-8$ //$NON-NLS-9$
-    private static final String LOG_TOPIC = "spell-user-texts";
     private static final String BSL_EXTENSION = "bsl";
     /** Текст длиннее показывается фрагментом вокруг слова с ошибкой. */
     private static final int FRAGMENT_LIMIT = 160;
@@ -158,8 +157,6 @@ final class UserTextSpellCheck
     {
         IWorkbenchPage page = Global.getActivePage();
         String word = match.getMisspelledWord();
-        Global.tempLog(LOG_TOPIC, "open word=" + word + " module=" + match.getModuleFile()
-            + " offset=" + match.getModuleOffset() + " model=" + (match.getModelMatch() != null));
         if (match.getModuleFile() != null)
             ConfigSearchResultsHook.openFileMatch(match.getModuleFile(), match.getModuleOffset(),
                 word != null ? word.length() : 0, page);
@@ -196,8 +193,6 @@ final class UserTextSpellCheck
                 {
                     ComfortSpellingEngine.setCheckProjectOverride(null);
                 }
-                Global.tempLog(LOG_TOPIC, "dictionary changed project=" + result.getProject().getName()
-                    + " words=" + accepted.size() + " removed=" + removed + " left=" + result.getMatches().size());
                 if (removed)
                     CompareSearchResultPage.refreshResult(result);
             }
@@ -244,7 +239,6 @@ final class UserTextSpellCheck
             @Override
             protected IStatus run(IProgressMonitor monitor)
             {
-                Global.tempLog(LOG_TOPIC, "replace start rows=" + rows.size() + " to=" + replacement);
                 try
                 {
                     IBmModelManager manager = Global.getOsgiService(IBmModelManager.class);
@@ -400,13 +394,10 @@ final class UserTextSpellCheck
                             ToastNotification.show(result.isAllTexts() ? TITLE_ALL : TITLE, "Исправлено " + replaced[0] + " из " + rows.size()
                                 + ": в остальных строках текст изменился после проверки.", 10_000);
                     });
-                    Global.tempLog(LOG_TOPIC, "replace finished replaced=" + replaced[0] + " tops=" + topNames
-                        + " files=" + byFile.size() + " fresh=" + fresh.size());
                     return Status.OK_STATUS;
                 }
                 catch (Exception error)
                 {
-                    Global.tempLog(LOG_TOPIC, "replace failed " + error);
                     return new Status(IStatus.ERROR, "tormozit.comfort", error.getMessage(), error);
                 }
             }
@@ -465,7 +456,6 @@ final class UserTextSpellCheck
         }
         catch (Exception error)
         {
-            Global.tempLog(LOG_TOPIC, "open object failed fqn=" + bmFqn + " error=" + error);
         }
     }
 
@@ -474,7 +464,6 @@ final class UserTextSpellCheck
         if (project == null)
             return;
         boolean jdtAvailable = ComfortJdtAvailability.isJdtUiAvailable();
-        Global.tempLog(LOG_TOPIC, "request allTexts=" + allTexts + " jdtAvailable=" + jdtAvailable);
         if (!jdtAvailable)
         {
             ToastNotification.show("Орфография",
@@ -491,8 +480,6 @@ final class UserTextSpellCheck
             protected IStatus run(IProgressMonitor monitor)
             {
                 long started = System.currentTimeMillis();
-                Global.tempLog(LOG_TOPIC, "start project=" + project.getName() + " allTexts=" + allTexts
-                    + " roots=" + roots);
                 // Проектный словарь: активный проект из фонового потока не определяется.
                 ComfortSpellingEngine.setCheckProjectOverride(project);
                 try
@@ -540,9 +527,6 @@ final class UserTextSpellCheck
                     matches.sort(Comparator.comparing(CompareSearchMatch::getObjectPath, String.CASE_INSENSITIVE_ORDER)
                         .thenComparing(CompareSearchMatch::getPropertyName, String.CASE_INSENSITIVE_ORDER)
                         .thenComparing(CompareSearchMatch::getMatchText, String.CASE_INSENSITIVE_ORDER));
-                    Global.tempLog(LOG_TOPIC, "finished project=" + project.getName() + " model=" + inModel
-                        + " modules=" + modules.size() + " inModules=" + (matches.size() - inModel)
-                        + " ms=" + (System.currentTimeMillis() - started));
                     if (matches.isEmpty())
                     {
                         toast(title, "Ошибок орфографии не найдено.");
@@ -568,7 +552,6 @@ final class UserTextSpellCheck
                 }
                 catch (Exception error)
                 {
-                    Global.tempLog(LOG_TOPIC, "failed " + error);
                     return new Status(IStatus.ERROR, "tormozit.comfort", error.getMessage(), error);
                 }
                 finally
@@ -640,7 +623,6 @@ final class UserTextSpellCheck
             catch (RuntimeException error)
             {
                 // Один объект с нечитаемым свойством не должен срывать проверку всего проекта.
-                Global.tempLog(LOG_TOPIC, "object failed uri=" + EcoreUtil.getURI(object) + " error=" + error);
             }
             // Тело формы и макета — внешние самостоятельные BM-объекты, а не containment владельца.
             if (object instanceof BasicForm form)
@@ -861,7 +843,6 @@ final class UserTextSpellCheck
             }
             catch (CoreException error)
             {
-                Global.tempLog(LOG_TOPIC, "module folder failed folder=" + folder.getFullPath() + " error=" + error);
             }
         }
         return files;

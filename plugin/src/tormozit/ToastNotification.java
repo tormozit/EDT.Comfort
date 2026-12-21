@@ -448,14 +448,7 @@ public final class ToastNotification
         final String diagnosticId = Integer.toHexString(System.identityHashCode(shell));
         final long diagnosticStarted = System.nanoTime();
         final boolean[] hoverMismatchLogged = { false };
-        Global.tempLog("toast-hover", "install id=" + diagnosticId
-            + " durationMs=" + durationMs + " skipSlide=" + skipSlide
-            + " stickyUntilToastHover=" + stickyUntilToastHover
-            + " bounds=" + shell.getBounds() + " cursor=" + display.getCursorLocation());
-        shell.addDisposeListener(e -> Global.tempLog("toast-hover", "dispose id=" + diagnosticId
-            + " ageMs=" + (System.nanoTime() - diagnosticStarted) / 1_000_000
-            + " hovered=" + isHovered[0] + " remainingMs=" + remainingMs[0]
-            + " loopStarted=" + loopStarted[0] + " mismatch=" + hoverMismatchLogged[0]));
+        shell.addDisposeListener(e -> {});
 
         Runnable switchStickyToTimed = () ->
         {
@@ -478,10 +471,6 @@ public final class ToastNotification
             if (isHovered[0] && !pointerInside)
             {
                 hoverMismatchLogged[0] = true;
-                Global.tempLog("toast-hover", "hover-outside id=" + diagnosticId
-                    + " ageMs=" + (System.nanoTime() - diagnosticStarted) / 1_000_000
-                    + " hovered=" + isHovered[0] + " remainingMs=" + remainingMs[0]
-                    + " bounds=" + bounds + " cursor=" + cursor);
                 isHovered[0] = false;
             }
             if (pointerInside)
@@ -549,12 +538,6 @@ public final class ToastNotification
             Point cursor = display.getCursorLocation();
             Rectangle bounds = shell.getBounds();
             boolean pointerInside = bounds.contains(cursor);
-            Global.tempLog("toast-hover", "event id=" + diagnosticId
-                + " ageMs=" + (System.nanoTime() - diagnosticStarted) / 1_000_000
-                + " type=" + (e.type == SWT.MouseEnter ? "enter" : "exit")
-                + " widget=" + e.widget.getClass().getSimpleName()
-                + " hoveredBefore=" + isHovered[0]
-                + " bounds=" + bounds + " cursor=" + cursor + " pointerInside=" + pointerInside);
             isHovered[0] = pointerInside;
             if (e.type == SWT.MouseEnter && pointerInside && (!stickyUntilToastHover || armed[0]))
                 startTimedHide.run();

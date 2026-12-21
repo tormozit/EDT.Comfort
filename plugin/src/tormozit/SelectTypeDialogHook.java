@@ -122,7 +122,6 @@ public class SelectTypeDialogHook implements IStartup
             {
                 lastTypeOwner = new WeakReference<>(owner);
                 lastTypeOwnerTime = System.currentTimeMillis();
-                Global.tempLog("best-type-owner", "владелец типа из кнопки: " + owner.eClass().getName()); //$NON-NLS-1$ //$NON-NLS-2$
             }
             return;
         }

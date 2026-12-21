@@ -241,9 +241,6 @@ public final class SyntaxAssistHook implements IStartup
     {
         if (view == null || attempt >= MAX_ATTEMPTS)
         {
-            if (view != null && attempt >= MAX_ATTEMPTS)
-                Global.tempLog(TAG, view.getViewSite().getId() + ": не удалось подключить после " //$NON-NLS-1$
-                    + MAX_ATTEMPTS + " попыток"); //$NON-NLS-1$
             return;
         }
         Display display = Display.getDefault();
@@ -305,8 +302,6 @@ public final class SyntaxAssistHook implements IStartup
             }
             if (!(rawLp instanceof ILabelProvider plainLabels))
             {
-                Global.tempLog(TAG, "label provider неожиданного типа: " //$NON-NLS-1$
-                    + (rawLp != null ? rawLp.getClass().getName() : "null")); //$NON-NLS-1$
                 return true;
             }
 
@@ -657,7 +652,6 @@ public final class SyntaxAssistHook implements IStartup
             Object toolbar = Global.getField(description, "toolBar"); //$NON-NLS-1$
             if (!(toolbar instanceof ToolBar bar) || bar.isDisposed() || browser == null)
             {
-                Global.tempLog(LOG, "install toolbar=" + toolbar + " browser=" + browser); //$NON-NLS-1$ //$NON-NLS-2$
                 return toolbar instanceof ToolBar closedBar && closedBar.isDisposed();
             }
             if (bar.getData(KEY) != null)
@@ -692,7 +686,6 @@ public final class SyntaxAssistHook implements IStartup
             bar.addDisposeListener(e -> menu.dispose());
             bar.setData(KEY, button);
             bar.getParent().layout(true);
-            Global.tempLog(LOG, "installed " + browser.getClass().getName()); //$NON-NLS-1$
             return true;
         }
 
@@ -708,8 +701,6 @@ public final class SyntaxAssistHook implements IStartup
                 SearchFragment fragment = searchFragment(view, bar.getShell(), browser, title);
                 if (fragment != null)
                 {
-                    Global.tempLog(LOG, "search command=" + title + " length=" + fragment.text().length() //$NON-NLS-1$ //$NON-NLS-2$
-                        + " article=" + fragment.article() + " template=" + fragment.template()); //$NON-NLS-1$ //$NON-NLS-2$
                     search.accept(fragment);
                 }
             }));
@@ -773,7 +764,6 @@ public final class SyntaxAssistHook implements IStartup
             Object searchBox = Global.getField(searchPanel, "fullTextSearchBox"); //$NON-NLS-1$
             boolean searched = Integer.valueOf(1).equals(Global.invoke(navigation, "getSelectedTab")) //$NON-NLS-1$
                 && searchBox instanceof SearchBox box && query.equals(box.getText());
-            Global.tempLog(LOG, "find in platform searchFieldSet=" + searched); //$NON-NLS-1$
             if (!searched)
                 ToastNotification.show(FIND_IN_PLATFORM, "Не удалось запустить поиск в синтакс-помощнике.", 8000); //$NON-NLS-1$
         }
@@ -854,7 +844,6 @@ public final class SyntaxAssistHook implements IStartup
         static void open(IViewPart view, Shell parent)
         {
             Version version = BrowserMenu.selectedVersion(view);
-            Global.tempLog(LOG, "selected version=" + version); //$NON-NLS-1$
             if (version == null)
             {
                 ToastNotification.show(TITLE, "Выберите версию платформы в синтакс-помощнике.", 8000); //$NON-NLS-1$
@@ -873,7 +862,6 @@ public final class SyntaxAssistHook implements IStartup
                     {
                         new ParserDelegator().parse(reader, parser, true);
                     }
-                    Global.tempLog(LOG, "file=" + source.file() + " rows=" + parser.changes.size()); //$NON-NLS-1$ //$NON-NLS-2$
                     if (parser.changes.isEmpty())
                         throw new IOException("В файле V8Update.htm не найдены таблицы изменений."); //$NON-NLS-1$
                     List<ChangeRow> rows = parser.changes.stream().map(change -> toRow(source, change)).toList();
@@ -886,7 +874,6 @@ public final class SyntaxAssistHook implements IStartup
                 }
                 catch (IOException | RuntimeException | LinkageError error)
                 {
-                    Global.tempLogException(LOG, "load " + version, error); //$NON-NLS-1$
                     display.asyncExec(() ->
                     {
                         if (!parent.isDisposed())
@@ -924,7 +911,6 @@ public final class SyntaxAssistHook implements IStartup
                 if (root.getFileName() != null && "bin".equalsIgnoreCase(root.getFileName().toString())) //$NON-NLS-1$
                     root = root.getParent();
                 Path file = root.resolve("docs/ru/V8Update.htm"); //$NON-NLS-1$
-                Global.tempLog(LOG, "installation=" + installation.getVersionWithBuild() + " file=" + file); //$NON-NLS-1$ //$NON-NLS-2$
                 if (Files.isRegularFile(file))
                     return new ReleaseNotes(file, installation.getVersionWithBuild());
             }
@@ -1128,7 +1114,6 @@ public final class SyntaxAssistHook implements IStartup
                 }
                 catch (IllegalArgumentException error)
                 {
-                    Global.tempLog(LOG, "invalid reference=" + link); //$NON-NLS-1$
                 }
             }
             List<String> cells = List.of(change.section, change.feature, change.version, localLink, webLink,
@@ -1291,7 +1276,7 @@ public final class SyntaxAssistHook implements IStartup
                         + " content=" + content.getBounds() + " stack=" + tableStack.getBounds() //$NON-NLS-1$ //$NON-NLS-2$
                         + " table=" + table.getBounds() + " restoredWidths=" + savedWidths //$NON-NLS-1$ //$NON-NLS-2$
                         + " widths=" + columnWidths(); //$NON-NLS-1$
-                    CompletableFuture.runAsync(() -> Global.tempLog(LOG, geometry));
+                    CompletableFuture.runAsync(() -> {});
                 }));
                 return content;
             }
@@ -1303,7 +1288,7 @@ public final class SyntaxAssistHook implements IStartup
                 {
                     FormTableColumnState.saveOrderAndWidths(settings, ORDER, WIDTH_KEYS, table.getColumns(), table);
                     String widths = columnWidths();
-                    CompletableFuture.runAsync(() -> Global.tempLog(LOG, "saved column widths=" + widths)); //$NON-NLS-1$
+                    CompletableFuture.runAsync(() -> {}); //$NON-NLS-1$
                 }
                 return super.close();
             }
@@ -1332,8 +1317,6 @@ public final class SyntaxAssistHook implements IStartup
                     VisibleChanges result = computeVisible(rows, request, monitor);
                     if (monitor.isCanceled())
                         return Status.CANCEL_STATUS;
-                    Global.tempLog(LOG, "filter generation=" + generation + " rows=" + result.rows().length //$NON-NLS-1$ //$NON-NLS-2$
-                        + " column=" + request.column() + " us=" + (System.nanoTime() - started) / 1_000L); //$NON-NLS-1$ //$NON-NLS-2$
                     display.asyncExec(() -> showFiltered(result, generation));
                     return Status.OK_STATUS;
                 });
@@ -1407,8 +1390,7 @@ public final class SyntaxAssistHook implements IStartup
                 }
                 updateDetails();
                 long elapsed = (System.nanoTime() - started) / 1_000L;
-                CompletableFuture.runAsync(() -> Global.tempLog(LOG,
-                    "publish generation=" + generation + " rows=" + result.rows().length + " uiUs=" + elapsed)); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                CompletableFuture.runAsync(() -> {}); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             }
 
             private void updateDetails()
@@ -1471,12 +1453,9 @@ public final class SyntaxAssistHook implements IStartup
                     {
                         Program browser = Program.findProgram(".htm"); //$NON-NLS-1$
                         opened = browser != null && browser.execute(url);
-                        Global.tempLog(LOG, "local link=" + url + " handler=" //$NON-NLS-1$ //$NON-NLS-2$
-                            + (browser != null ? browser.getName() : null) + " executed=" + opened); //$NON-NLS-1$
                     }
                     catch (RuntimeException | LinkageError error)
                     {
-                        Global.tempLogException(LOG, "local link=" + url, error); //$NON-NLS-1$
                     }
                     if (!opened && !display.isDisposed())
                         display.asyncExec(() ->
@@ -1822,9 +1801,6 @@ public final class SyntaxAssistHook implements IStartup
         {
             if (view == null || attempt >= MAX_ATTEMPTS)
             {
-                if (view != null && attempt >= MAX_ATTEMPTS)
-                    Global.tempLog(TAG, "link-style: не удалось подключить после " //$NON-NLS-1$
-                        + MAX_ATTEMPTS + " попыток"); //$NON-NLS-1$
                 return;
             }
             Display display = Display.getDefault();
@@ -1977,9 +1953,6 @@ public final class SyntaxAssistHook implements IStartup
         {
             if (view == null || attempt >= MAX_ATTEMPTS)
             {
-                if (view != null && attempt >= MAX_ATTEMPTS)
-                    Global.tempLog(TAG, "search-history: не удалось подключить после " //$NON-NLS-1$
-                        + MAX_ATTEMPTS + " попыток"); //$NON-NLS-1$
                 return;
             }
             Display display = Display.getDefault();
@@ -2100,7 +2073,6 @@ public final class SyntaxAssistHook implements IStartup
             {
                 Path file = workspaceFile();
                 boolean exists = Files.isRegularFile(file);
-                Global.tempLog(LOG, "startup workspace state file=" + file + " exists=" + exists); //$NON-NLS-1$ //$NON-NLS-2$
                 if (exists)
                 {
                     StoredState state = JSON.readValue(file.toFile(), StoredState.class);
@@ -2113,7 +2085,6 @@ public final class SyntaxAssistHook implements IStartup
             }
             catch (IOException | RuntimeException | LinkageError error)
             {
-                Global.tempLogException(LOG, "read workspace navigation state", error); //$NON-NLS-1$
             }
         }
 
@@ -2137,11 +2108,9 @@ public final class SyntaxAssistHook implements IStartup
                     Files.move(pending, file, StandardCopyOption.REPLACE_EXISTING);
                 }
                 writtenState = state;
-                Global.tempLog(LOG, "wrote workspace navigation state " + file); //$NON-NLS-1$
             }
             catch (IOException | RuntimeException | LinkageError error)
             {
-                Global.tempLogException(LOG, "write workspace navigation state", error); //$NON-NLS-1$
             }
         }
 
@@ -2151,7 +2120,6 @@ public final class SyntaxAssistHook implements IStartup
             if (rootObject instanceof Control root && !root.isDisposed()
                 && root.getData(KEY) instanceof ClosingSnapshot snapshot)
             {
-                Global.tempLog(LOG, "partClosed: capture before SWT disposal"); //$NON-NLS-1$
                 snapshot.save();
             }
         }
@@ -2174,8 +2142,6 @@ public final class SyntaxAssistHook implements IStartup
                     || !(viewerObject instanceof TreeViewer viewer) || viewer.getTree().isDisposed()
                     || browser == null || searchBrowser == null)
                 {
-                    Global.tempLog(LOG, "install pending root=" + rootObject + " viewer=" + viewerObject //$NON-NLS-1$ //$NON-NLS-2$
-                        + " descriptionBrowser=" + (browser != null) + " searchBrowser=" + (searchBrowser != null)); //$NON-NLS-1$ //$NON-NLS-2$
                     return false;
                 }
 
@@ -2196,8 +2162,6 @@ public final class SyntaxAssistHook implements IStartup
                 // уничтожение виджета без partClosed.
                 root.addDisposeListener(e -> snapshot.save());
                 NavigationState state = SAVED.get(window);
-                Global.tempLog(LOG, "install saved=" + (state != null) + " workspace=" + (workspaceState != null) //$NON-NLS-1$ //$NON-NLS-2$
-                    + " window=" + System.identityHashCode(window)); //$NON-NLS-1$
                 if (state == null && workspaceState != null)
                     state = workspaceState.restore(contents);
                 if (state != null)
@@ -2210,7 +2174,6 @@ public final class SyntaxAssistHook implements IStartup
             }
             catch (RuntimeException | LinkageError error)
             {
-                Global.tempLogException(LOG, "install", error); //$NON-NLS-1$
                 return false;
             }
         }
@@ -2225,7 +2188,6 @@ public final class SyntaxAssistHook implements IStartup
                     listenerType, snapshot::changed);
                 boolean page = Global.addGenericListener(observed, "addShowedPageChangedListener", //$NON-NLS-1$
                     listenerType, snapshot::changed);
-                Global.tempLog(LOG, "checkpoint listeners history=" + history + " page=" + page); //$NON-NLS-1$ //$NON-NLS-2$
             }
             Tree tree = viewer.getTree();
             for (int type : new int[] {SWT.Selection, SWT.Expand, SWT.Collapse, SWT.MouseWheel, SWT.KeyUp})
@@ -2238,7 +2200,6 @@ public final class SyntaxAssistHook implements IStartup
             Object store = Global.invoke(Global.invoke(navigation, "getContentsPanel"), "getContentsStore"); //$NON-NLS-1$ //$NON-NLS-2$
             Runnable versionListener = snapshot::changed;
             boolean version = Global.invokeVoid(store, "addVersionListener", versionListener); //$NON-NLS-1$
-            Global.tempLog(LOG, "checkpoint version listener=" + version); //$NON-NLS-1$
             if (version)
                 tree.addDisposeListener(event -> Global.invokeVoid(store, "removeVersionListener", versionListener)); //$NON-NLS-1$
         }
@@ -2256,8 +2217,6 @@ public final class SyntaxAssistHook implements IStartup
                 previous != null ? previous.descriptionHistory : null);
             state.searchHistory = capturePart("search", () -> BrowserHistory.capture(searchBrowser), //$NON-NLS-1$
                 previous != null ? previous.searchHistory : null);
-            Global.tempLog(LOG, "saved tab=" + state.tab + " tree=" + (state.tree != null) //$NON-NLS-1$ //$NON-NLS-2$
-                + " descriptionPages=" + pageCount(state.descriptionHistory) + " searchPages=" + pageCount(state.searchHistory)); //$NON-NLS-1$ //$NON-NLS-2$
             return state;
         }
 
@@ -2269,7 +2228,6 @@ public final class SyntaxAssistHook implements IStartup
             }
             catch (RuntimeException | LinkageError error)
             {
-                Global.tempLogException(LOG, "capture " + name, error); //$NON-NLS-1$
                 return previous;
             }
         }
@@ -2311,7 +2269,6 @@ public final class SyntaxAssistHook implements IStartup
                 event.item = folder.getSelection();
                 folder.notifyListeners(SWT.Selection, event);
             });
-            Global.tempLog(LOG, "restore completed tab=" + tab + " treeSnapshot=" + (tree != null)); //$NON-NLS-1$ //$NON-NLS-2$
         }
 
         private static void restorePart(String name, Runnable restore)
@@ -2322,7 +2279,6 @@ public final class SyntaxAssistHook implements IStartup
             }
             catch (RuntimeException | LinkageError error)
             {
-                Global.tempLogException(LOG, "restore " + name, error); //$NON-NLS-1$
             }
         }
 
@@ -2330,7 +2286,6 @@ public final class SyntaxAssistHook implements IStartup
             Object targetBrowser, Object highlighters)
         {
             boolean hasPage = Global.invoke(browser, "getHistoryNode") != null; //$NON-NLS-1$
-            Global.tempLog(LOG, "restore " + name + " pages=" + pageCount(history) + " alreadyOpened=" + hasPage); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             if (history == null || hasPage)
                 return;
             try
@@ -2339,7 +2294,6 @@ public final class SyntaxAssistHook implements IStartup
             }
             catch (ReflectiveOperationException | RuntimeException | LinkageError error)
             {
-                Global.tempLogException(LOG, "restore " + name, error); //$NON-NLS-1$
             }
         }
 
@@ -2391,8 +2345,6 @@ public final class SyntaxAssistHook implements IStartup
                 if (selected != null)
                     Global.invokeVoid(contents, "setSelection", selected); //$NON-NLS-1$
                 Object topNode = top.resolve(docTree, root);
-                Global.tempLog(LOG, "tree expanded=" + nodes.size() + " selected=" + (selected != null) //$NON-NLS-1$ //$NON-NLS-2$
-                    + " top=" + (topNode != null)); //$NON-NLS-1$
                 if (topNode != null)
                     restoreTop(viewer.getTree(), root, topNode);
             }
@@ -2441,7 +2393,6 @@ public final class SyntaxAssistHook implements IStartup
             private static void setTopItem(Tree tree, TreeItem target)
             {
                 tree.setTopItem(target);
-                Global.tempLog(LOG, "tree top applied=" + (tree.getTopItem() == target)); //$NON-NLS-1$
             }
         }
 
@@ -2461,9 +2412,7 @@ public final class SyntaxAssistHook implements IStartup
                     }
                     catch (IllegalArgumentException error)
                     {
-                        Global.tempLogException(LOG, "encode tree id " + encoded, error); //$NON-NLS-1$
                     }
-                    Global.tempLog(LOG, "tree id did not round-trip: " + encoded); //$NON-NLS-1$
                 }
                 List<Integer> reverse = new ArrayList<>();
                 Object current = node;
@@ -2564,8 +2513,6 @@ public final class SyntaxAssistHook implements IStartup
                     return null;
                 Class<?> nodeClass = BslSyntaxAssist.bslUiClass(BROWSER_PACKAGE + "SyntaxAssistBrowserHistoryNode"); //$NON-NLS-1$
                 Object provider = BslSyntaxAssist.documentationProvider();
-                Global.tempLog(LOG, "decode history pages=" + pages.size() + " browserNode=" + (nodeClass != null) //$NON-NLS-1$ //$NON-NLS-2$
-                    + " provider=" + (provider != null) + " platformProvider=" + (platform != null)); //$NON-NLS-1$ //$NON-NLS-2$
                 if (nodeClass == null || provider == null)
                     return null;
 
@@ -2644,7 +2591,6 @@ public final class SyntaxAssistHook implements IStartup
                         ? Global.invoke(provider, "getViewDocumentationPage", link, language) //$NON-NLS-1$
                         : Global.invoke(provider, "getAnotherVersionPage", link, parseVersion(version), language); //$NON-NLS-1$
                     Object descriptor = BslSyntaxAssist.pageDescriptor(page);
-                    Global.tempLog(LOG, "loaded article descriptor=" + (descriptor != null) + " link=" + link); //$NON-NLS-1$ //$NON-NLS-2$
                     return descriptor;
                 }
                 List<Object> docs = new ArrayList<>();
@@ -2654,7 +2600,6 @@ public final class SyntaxAssistHook implements IStartup
                     if (page != null)
                         docs.add(page);
                 }
-                Global.tempLog(LOG, "loaded documentation group pages=" + docs.size() + "/" + group.size()); //$NON-NLS-1$ //$NON-NLS-2$
                 return BslSyntaxAssist.pageGroupDescriptor(docs, query);
             }
 
