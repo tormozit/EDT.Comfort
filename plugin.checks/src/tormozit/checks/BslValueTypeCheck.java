@@ -19,6 +19,7 @@ import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.emf.ecore.resource.ResourceSet;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.xtext.EcoreUtil2;
+import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.resource.XtextResource;
 import org.eclipse.xtext.util.CancelIndicator;
 
@@ -44,6 +45,7 @@ import com._1c.g5.v8.dt.bsl.model.StringLiteral;
 import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
 import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
 import com._1c.g5.v8.dt.bsl.util.BslUtil;
+import com._1c.g5.v8.dt.bsl.validation.BslJavaValidator.ErrorDescr;
 import com._1c.g5.v8.dt.bsl.validation.TypesChecker;
 import com._1c.g5.v8.dt.mcore.Environmental;
 import com._1c.g5.v8.dt.mcore.Method;
@@ -68,6 +70,7 @@ import tormozit.BslDocCommentTypeMerge;
 import tormozit.BslReferenceObjectType;
 import tormozit.ComfortCheckIds;
 import tormozit.FormItemTypes;
+import tormozit.Global;
 import tormozit.PlatformTemplateTypes;
 import tormozit.TypeDescriptionPresentationHook;
 
@@ -183,7 +186,21 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 for (Environment environment : envs.toArray())
                 {
                     Environments current = new Environments(environment);
-                    for (var error : legacy.checkTypes(next, current))
+                    List<ErrorDescr> errors;
+                    try
+                    {
+                        errors = legacy.checkTypes(next, current);
+                    }
+                    catch (NullPointerException failure)
+                    {
+                        var node = NodeModelUtils.getNode(next);
+                        Global.tempLogException("bsl-value-type-check", "module=" + module.eResource().getURI()
+                            + " line=" + (node == null ? -1 : node.getStartLine())
+                            + " offset=" + (node == null ? -1 : node.getOffset())
+                            + " statement=" + next.eClass().getName() + " environment=" + environment, failure);
+                        throw failure;
+                    }
+                    for (var error : errors)
                     {
                         boolean typeError = error.errorCode == null || WRONG_TYPE.equals(error.errorCode);
                         // EDT проверяет каждый метод родительского типа отдельно. Аргументы

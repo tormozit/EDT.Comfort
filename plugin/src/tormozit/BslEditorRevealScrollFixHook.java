@@ -117,8 +117,7 @@ public class BslEditorRevealScrollFixHook implements IStartup
      */
     private static int selectedLineEndForDrag(StyledText text, Object location)
     {
-        boolean module = Boolean.TRUE.equals(text.getData(LineNumberDragScroll.BSL_MARKER));
-        if (!module)
+        if (!isBslEditorText(text))
             return -1;
 
         Point mouse = location instanceof Event event ? new Point(event.x, event.y) : (Point) location;
@@ -137,6 +136,17 @@ public class BslEditorRevealScrollFixHook implements IStartup
             + " selection=" + selection + " style=" + style + " line=" + line + " end=" + lineEnd //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
             + " endPoint=" + end + " accepted=" + selected); //$NON-NLS-1$ //$NON-NLS-2$
         return selected ? lineEnd : -1;
+    }
+
+    static boolean isBslEditorText(StyledText text)
+    {
+        return text != null && !text.isDisposed() && Boolean.TRUE.equals(text.getData(LineNumberDragScroll.BSL_MARKER));
+    }
+
+    static void rememberTransferScroll(StyledText text)
+    {
+        text.setData(SELECTION_PENDING_MARKER, null);
+        text.setData(LAST_SCROLL_MARKER, text.getHorizontalPixel());
     }
 
     // =========================================================================
@@ -390,6 +400,7 @@ public class BslEditorRevealScrollFixHook implements IStartup
         }
         if (Boolean.TRUE.equals(textWidget.getData(SELECTION_PENDING_MARKER)))
             fixHorizontalScrollIfJumped(textWidget);
+        BslEditorFoldingHook.beforeTransferPaint(textWidget);
     }
 
     private static void onSelectionChanged(StyledText textWidget)

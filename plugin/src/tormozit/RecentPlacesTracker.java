@@ -1,7 +1,7 @@
 package tormozit;
 
+import org.eclipse.jface.text.BadLocationException;
 import org.eclipse.jface.text.IDocument;
-import org.eclipse.jface.text.ITextSelection;
 import org.eclipse.jface.text.source.ISourceViewer;
 import org.eclipse.jface.viewers.ILabelProvider;
 import org.eclipse.jface.viewers.ITreeContentProvider;
@@ -9,6 +9,7 @@ import org.eclipse.jface.viewers.TreeViewer;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.custom.ST;
 import org.eclipse.swt.custom.StyledText;
+import org.eclipse.swt.graphics.Point;
 import org.eclipse.swt.widgets.Display;
 import org.eclipse.swt.widgets.Event;
 import org.eclipse.swt.widgets.Listener;
@@ -294,7 +295,11 @@ public class RecentPlacesTracker implements IStartup
             GetRef.pathToModuleRef(file.getProjectRelativePath().toString());
         if (moduleRef == null)
             return null;
-        String methodName = resolveMethodNameAtCaret(editor);
+        ISourceViewer viewer = editor.getInternalSourceViewer();
+        int line = modelSelectionStartLine(viewer);
+        if (line < 0)
+            return null;
+        String methodName = GetRef.findEnclosingMethodName(viewer.getDocument(), line + 1);
         if (methodName != null)
             return moduleRef.modulePath + ": " + methodName; //$NON-NLS-1$
         return stripModuleTypeSuffix(moduleRef.modulePath);
@@ -450,11 +455,16 @@ public class RecentPlacesTracker implements IStartup
         // modulePath, например "Справочник.Валюты.МодульОбъекта"
         String modulePath = moduleRef.modulePath;
 
+        ISourceViewer viewer = bslEditor.getInternalSourceViewer();
+        int line = modelSelectionStartLine(viewer);
+        if (line < 0)
+            return;
+
         // navRef — расширенная ссылка с позицией строки (для навигации)
         String navRef = GetRef.buildExtendedRef(bslEditor, false);
 
         // Имя метода — по документу (не разбором navRef: тот ломался на "_" и на лишнем ':').
-        String methodName = resolveMethodNameAtCaret(bslEditor);
+        String methodName = GetRef.findEnclosingMethodName(viewer.getDocument(), line + 1);
         if (methodName == null)
             methodName = extractMethodName(navRef);
 
@@ -487,21 +497,30 @@ public class RecentPlacesTracker implements IStartup
             Global.log("RecentPlaces add (BSL): " + displayName); //$NON-NLS-1$
     }
 
-    /**
-     * Имя объемлющего метода по модельной каретке документа (не виджетный offset).
-     */
-    private static String resolveMethodNameAtCaret(BslXtextEditor bslEditor)
+    /** Номер строки начала выделения в документе или -1, пока позиция недоступна. */
+    private static int modelSelectionStartLine(ISourceViewer viewer)
     {
-        ISourceViewer viewer = bslEditor.getInternalSourceViewer();
-        if (viewer == null)
-            return null;
-        IDocument doc = viewer.getDocument();
-        if (doc == null || viewer.getSelectionProvider() == null)
-            return null;
-        Object selObj = viewer.getSelectionProvider().getSelection();
-        if (!(selObj instanceof ITextSelection textSel))
-            return null;
-        return GetRef.findEnclosingMethodName(doc, textSel.getStartLine() + 1);
+        IDocument doc = viewer == null ? null : viewer.getDocument();
+        if (doc == null)
+            return -1;
+
+        // При перестройке свёрток TextViewer.getSelection() может разыменовать null.
+        // getSelectedRange() в этом случае возвращает (-1, -1).
+        Point selection = viewer.getSelectedRange();
+        if (selection != null && selection.x >= 0)
+        {
+            try
+            {
+                return doc.getLineOfOffset(selection.x);
+            }
+            catch (BadLocationException ignored)
+            {
+                // На этой позиции в документе нет строки.
+            }
+        }
+        Global.tempLog("recent-places-selection", "unavailable range=" + selection //$NON-NLS-1$ //$NON-NLS-2$
+            + " documentLength=" + doc.getLength()); //$NON-NLS-1$
+        return -1;
     }
 
     private static String resolveProjectName(IWorkbenchPage page,

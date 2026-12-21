@@ -5,6 +5,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -14,7 +15,11 @@ import java.util.WeakHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import org.eclipse.core.runtime.IStatus;
+import org.eclipse.core.runtime.Platform;
+import org.eclipse.core.runtime.Status;
 import org.eclipse.emf.common.notify.impl.AdapterImpl;
+import org.eclipse.emf.common.util.AbstractTreeIterator;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.emf.ecore.util.EcoreUtil;
@@ -1465,7 +1470,16 @@ public final class BslTempTableSessions
                 caretMethod = true;
                 break;
             }
-        for (StringLiteral literal : EcoreUtil2.getAllContentsOfType(method, StringLiteral.class))
+        List<StringLiteral> literals = collectStringLiterals(method);
+        if (literals == null)
+        {
+            String message = "В дереве BSL найден пустой элемент (null). Пропущен расчёт временных таблиц для "
+                + resource.getURI() + ", метод " + method.getName() + ".";
+            Platform.getLog(BslTempTableSessions.class).log(new Status(IStatus.WARNING, Activator.PLUGIN_ID, message));
+            Global.log("BslTempTableSessions", "[!] " + message);
+            return;
+        }
+        for (StringLiteral literal : literals)
         {
             if (cancellation.isCanceled())
                 throw new org.eclipse.core.runtime.OperationCanceledException();
@@ -1487,6 +1501,31 @@ public final class BslTempTableSessions
         if (cancellation.isCanceled())
         throw new org.eclipse.core.runtime.OperationCanceledException();
         display.asyncExec(() -> publish(document, found));
+    }
+
+    /** Не публикует неполные данные, если в дереве есть пустой элемент. */
+    private static List<StringLiteral> collectStringLiterals(Method method)
+    {
+        var contents = new AbstractTreeIterator<EObject>(method, false)
+        {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            protected Iterator<? extends EObject> getChildren(Object object)
+            {
+                return object == null ? Collections.emptyIterator() : ((EObject)object).eContents().iterator();
+            }
+        };
+        List<StringLiteral> literals = new ArrayList<>();
+        while (contents.hasNext())
+        {
+            EObject object = contents.next();
+            if (object == null)
+                return null;
+            if (object instanceof StringLiteral literal)
+                literals.add(literal);
+        }
+        return literals;
     }
 
     private static void publish(IDocument document, Map<Integer, Session> found)

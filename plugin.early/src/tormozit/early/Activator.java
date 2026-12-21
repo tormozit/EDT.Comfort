@@ -28,10 +28,14 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
+import org.eclipse.emf.common.notify.NotificationChain;
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.EAttribute;
 import org.eclipse.emf.ecore.EClass;
+import org.eclipse.emf.ecore.InternalEObject;
+import org.eclipse.emf.ecore.util.EObjectContainmentEList;
+import org.eclipse.emf.ecore.util.NotifyingInternalEListImpl;
 import org.eclipse.osgi.framework.log.FrameworkLog;
 import org.eclipse.osgi.framework.log.FrameworkLogEntry;
 import org.eclipse.xtext.findReferences.TargetURIs;
@@ -87,6 +91,8 @@ public final class Activator
         StockTimingWeaving.install(context);
         InlineDebuggerWeaving.install(context);
         context.registerService(WeavingHook.class, new BslEditorTextDragWeaving(), null);
+        context.registerService(WeavingHook.class, new BslEditorDragFoldingWeaving(), null);
+        context.registerService(WeavingHook.class, new BslEditorClipboardFoldingWeaving(), null);
         BslPoolWeaving.install(context);
         ResourceAdapterWeaving.install(context);
         BslScopeWeaving.install(context);
@@ -118,6 +124,7 @@ public final class Activator
         PlatformDocWeaving.installTypeReferences(context);
         StringLiteralTypeNamesWeaving.install(context);
         QuickFixPresentationWeaving.install(context);
+        context.registerService(WeavingHook.class, new DynamicFeatureEntriesWeaving(), null);
         DynamicFeatureWeaving.install(context);
         PlatformDocWeaving.installMemberCorrections(context);
         UnknownMemberWeaving.install(context);
@@ -1374,6 +1381,372 @@ public final class Activator
         if (callback instanceof BiFunction<?, ?, ?>)
             return ((BiFunction<Object, Object, Integer>) callback).apply(text, location);
         return offset;
+    }
+
+    /** Снимок свёрток на старте жеста и точное место штатной вставки. */
+    private static final class BslEditorDragFoldingWeaving implements WeavingHook
+    {
+        private static final String EDITOR = "com/_1c/g5/v8/dt/bsl/ui/editor/BslXtextEditor"; //$NON-NLS-1$
+        private static final String SOURCE = EDITOR + "$InnerDragSourceAdapter"; //$NON-NLS-1$
+        private static final String TARGET = EDITOR + "$InnerDropTargetAdapter"; //$NON-NLS-1$
+        private static final String VIEWER = "Lorg/eclipse/jface/text/source/ISourceViewer;"; //$NON-NLS-1$
+        private static final String DOCUMENT = "org/eclipse/jface/text/IDocument"; //$NON-NLS-1$
+        private static final String REPLACE = "(IILjava/lang/String;)V"; //$NON-NLS-1$
+        private static final String INSERT = "(L" + DOCUMENT + ";IILjava/lang/String;" + VIEWER + ")V"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        private static final String BRIDGE = "tormozit/early/Activator"; //$NON-NLS-1$
+        private static final String DRAG_EVENT = "org/eclipse/swt/dnd/DragSourceEvent"; //$NON-NLS-1$
+        private static final String DROP_EVENT = "org/eclipse/swt/dnd/DropTargetEvent"; //$NON-NLS-1$
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            if (woven.getState() != WovenClass.TRANSFORMING)
+                return;
+            String owner = woven.getClassName().replace('.', '/');
+            if (!SOURCE.equals(owner) && !TARGET.equals(owner))
+                return;
+            try
+            {
+                var reader = new ClassReader(woven.getBytes());
+                var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                boolean source = SOURCE.equals(owner);
+                Set<String> sites = new HashSet<>();
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String desc, String signature,
+                        String[] exceptions)
+                    {
+                        if (source && ("(L" + DRAG_EVENT + ";)V").equals(desc)) //$NON-NLS-1$ //$NON-NLS-2$
+                        {
+                            if ("dragStart".equals(name)) //$NON-NLS-1$
+                                return startMethod(super.visitMethod(access, name, desc, signature, exceptions), sites);
+                            if ("dragFinished".equals(name)) //$NON-NLS-1$
+                            {
+                                sites.add(name);
+                                return wrapGestureEnd(access, name, desc, signature, exceptions, owner, DRAG_EVENT, true);
+                            }
+                        }
+                        if (source || !"drop".equals(name) || !("(L" + DROP_EVENT + ";)V").equals(desc)) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                            return super.visitMethod(access, name, desc, signature, exceptions);
+                        MethodVisitor nativeMethod = wrapGestureEnd(access, name, desc, signature, exceptions, owner,
+                            DROP_EVENT, false);
+                        return new MethodVisitor(Opcodes.ASM9, nativeMethod)
+                        {
+                            @Override
+                            public void visitMethodInsn(int opcode, String callee, String called, String descriptor,
+                                boolean iface)
+                            {
+                                if (DOCUMENT.equals(callee) && "replace".equals(called) && REPLACE.equals(descriptor)) //$NON-NLS-1$
+                                {
+                                    loadViewer(mv, TARGET);
+                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, TARGET, "comfort$insertForDrag", INSERT, false); //$NON-NLS-1$
+                                    sites.add(name);
+                                    return;
+                                }
+                                super.visitMethodInsn(opcode, callee, called, descriptor, iface);
+                            }
+                        };
+                    }
+
+                    private MethodVisitor wrapGestureEnd(int access, String name, String desc, String signature,
+                        String[] exceptions, String adapter, String event, boolean finish)
+                    {
+                        String renamed = "comfort$" + name; //$NON-NLS-1$
+                        emitGestureEnd(super.visitMethod(access, name, desc, signature, exceptions),
+                            adapter, renamed, desc, event, finish);
+                        return super.visitMethod(Opcodes.ACC_PRIVATE | Opcodes.ACC_SYNTHETIC, renamed, desc, signature, exceptions);
+                    }
+
+                    @Override
+                    public void visitEnd()
+                    {
+                        if (sites.contains("drop")) //$NON-NLS-1$
+                            emitInsert(super.visitMethod(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC,
+                                "comfort$insertForDrag", INSERT, null, null)); //$NON-NLS-1$
+                        super.visitEnd();
+                    }
+                }, 0);
+                if (sites.size() != (source ? 2 : 1))
+                {
+                    WeavingFailures.unmatched(woven, getClass());
+                    return;
+                }
+                woven.getDynamicImports().add("tormozit.early"); //$NON-NLS-1$
+                woven.setBytes(writer.toByteArray());
+            }
+            catch (Throwable failure)
+            {
+                WeavingFailures.failed(woven, getClass(), failure);
+            }
+        }
+
+        private static MethodVisitor startMethod(MethodVisitor method, Set<String> sites)
+        {
+            return new MethodVisitor(Opcodes.ASM9, method)
+            {
+                @Override
+                public void visitInsn(int opcode)
+                {
+                    if (opcode == Opcodes.RETURN)
+                    {
+                        loadViewer(mv, SOURCE);
+                        super.visitVarInsn(Opcodes.ALOAD, 1);
+                        super.visitVarInsn(Opcodes.ALOAD, 0);
+                        super.visitFieldInsn(Opcodes.GETFIELD, SOURCE, "selectedText", "Ljava/lang/String;"); //$NON-NLS-1$ //$NON-NLS-2$
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE, "bslDragFoldingStart", //$NON-NLS-1$
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;)V", false); //$NON-NLS-1$
+                        sites.add("dragStart"); //$NON-NLS-1$
+                    }
+                    super.visitInsn(opcode);
+                }
+            };
+        }
+
+        private static void loadViewer(MethodVisitor mv, String owner)
+        {
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitFieldInsn(Opcodes.GETFIELD, owner, "viewer", VIEWER); //$NON-NLS-1$
+        }
+
+        private static void emitGestureEnd(MethodVisitor mv, String owner, String nativeName, String desc,
+            String event, boolean finish)
+        {
+            Label start = new Label();
+            Label end = new Label();
+            Label failed = new Label();
+            mv.visitCode();
+            mv.visitTryCatchBlock(start, end, failed, null);
+            mv.visitLabel(start);
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitVarInsn(Opcodes.ALOAD, 1);
+            mv.visitMethodInsn(Opcodes.INVOKESPECIAL, owner, nativeName, desc, false);
+            mv.visitLabel(end);
+            if (finish)
+            {
+                loadViewer(mv, owner);
+                mv.visitVarInsn(Opcodes.ALOAD, 1);
+                mv.visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE, "bslDragFoldingFinish", //$NON-NLS-1$
+                    "(Ljava/lang/Object;Ljava/lang/Object;)V", false); //$NON-NLS-1$
+            }
+            mv.visitInsn(Opcodes.RETURN);
+            mv.visitLabel(failed);
+            mv.visitFrame(Opcodes.F_FULL, 2, new Object[] { owner, event }, 1, new Object[] { "java/lang/Throwable" }); //$NON-NLS-1$
+            loadViewer(mv, owner);
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE, "bslDragFoldingAbort", "(Ljava/lang/Object;)V", false); //$NON-NLS-1$ //$NON-NLS-2$
+            mv.visitInsn(Opcodes.ATHROW);
+            mv.visitMaxs(0, 0);
+            mv.visitEnd();
+        }
+
+        private static void emitInsert(MethodVisitor mv)
+        {
+            mv.visitCode();
+            mv.visitVarInsn(Opcodes.ALOAD, 4);
+            mv.visitVarInsn(Opcodes.ALOAD, 3);
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE, "bslDragFoldingBeforeDrop", //$NON-NLS-1$
+                "(Ljava/lang/Object;Ljava/lang/String;)V", false); //$NON-NLS-1$
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitVarInsn(Opcodes.ILOAD, 1);
+            mv.visitVarInsn(Opcodes.ILOAD, 2);
+            mv.visitVarInsn(Opcodes.ALOAD, 3);
+            mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, DOCUMENT, "replace", REPLACE, true); //$NON-NLS-1$
+            mv.visitVarInsn(Opcodes.ALOAD, 4);
+            mv.visitVarInsn(Opcodes.ILOAD, 1);
+            mv.visitVarInsn(Opcodes.ALOAD, 3);
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE, "bslDragFoldingDrop", //$NON-NLS-1$
+                "(Ljava/lang/Object;ILjava/lang/String;)V", false); //$NON-NLS-1$
+            mv.visitInsn(Opcodes.RETURN);
+            mv.visitMaxs(0, 0);
+            mv.visitEnd();
+        }
+    }
+
+    public static void bslDragFoldingStart(Object viewer, Object event, String text)
+    {
+        bslDragFolding("start", viewer, event, text); //$NON-NLS-1$
+    }
+
+    public static void bslDragFoldingDrop(Object viewer, int offset, String text)
+    {
+        bslDragFolding("drop", viewer, offset, text); //$NON-NLS-1$
+    }
+
+    public static void bslDragFoldingBeforeDrop(Object viewer, String text)
+    {
+        bslDragFolding("beforeDrop", viewer, text); //$NON-NLS-1$
+    }
+
+    public static void bslDragFoldingAbort(Object viewer)
+    {
+        bslDragFolding("abort", viewer); //$NON-NLS-1$
+    }
+
+    public static void bslDragFoldingFinish(Object viewer, Object event)
+    {
+        bslDragFolding("finish", viewer, event); //$NON-NLS-1$
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void bslDragFolding(String phase, Object... args)
+    {
+        Object callback = System.getProperties().get("tormozit.bslDragFolding"); //$NON-NLS-1$
+        if (callback instanceof BiConsumer<?, ?>)
+            ((BiConsumer<String, Object[]>) callback).accept(phase, args);
+    }
+
+    /** Служебный формат добавляется в ту же запись, которую делает штатная команда копирования. */
+    private static final class BslEditorClipboardFoldingWeaving implements WeavingHook
+    {
+        private static final String PROJECTION = "org/eclipse/jface/text/source/projection/ProjectionViewer"; //$NON-NLS-1$
+        private static final String TEXT = "org/eclipse/jface/text/TextViewer"; //$NON-NLS-1$
+        private static final String CLIPBOARD = "org/eclipse/swt/dnd/Clipboard"; //$NON-NLS-1$
+        private static final String TRANSFERS = "[Lorg/eclipse/swt/dnd/Transfer;"; //$NON-NLS-1$
+        private static final String BRIDGE = "tormozit/early/Activator"; //$NON-NLS-1$
+        private static final String RUNNABLE = "java/lang/Runnable"; //$NON-NLS-1$
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            if (woven.getState() != WovenClass.TRANSFORMING)
+                return;
+            String owner = woven.getClassName().replace('.', '/');
+            boolean copy = PROJECTION.equals(owner);
+            boolean clipboard = CLIPBOARD.equals(owner);
+            if (!copy && !clipboard && !TEXT.equals(owner))
+                return;
+
+            try
+            {
+                var reader = new ClassReader(woven.getBytes());
+                var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                boolean[] matched = {false};
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String desc, String signature,
+                        String[] exceptions)
+                    {
+                        if (clipboard && "setContents".equals(name) && ("([Ljava/lang/Object;" + TRANSFERS + "I)V").equals(desc)) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                        {
+                            matched[0] = true;
+                            return clipboardSetter(super.visitMethod(access, name, desc, signature, exceptions));
+                        }
+
+                        if (!clipboard && (copy ? "doOperation".equals(name) && "(I)V".equals(desc) //$NON-NLS-1$ //$NON-NLS-2$
+                            : (access & Opcodes.ACC_PRIVATE) != 0 && "paste".equals(name) && "()V".equals(desc))) //$NON-NLS-1$ //$NON-NLS-2$
+                        {
+                            matched[0] = true;
+                            String nativeName = "comfort$" + name; //$NON-NLS-1$
+                            emitOperation(super.visitMethod(access, name, desc, signature, exceptions),
+                                owner, nativeName, desc, copy);
+                            return super.visitMethod(Opcodes.ACC_PRIVATE | Opcodes.ACC_SYNTHETIC,
+                                nativeName, desc, signature, exceptions);
+                        }
+                        return super.visitMethod(access, name, desc, signature, exceptions);
+                    }
+                }, 0);
+                if (!matched[0])
+                {
+                    WeavingFailures.unmatched(woven, getClass());
+                    return;
+                }
+                woven.getDynamicImports().add("tormozit.early"); //$NON-NLS-1$
+                woven.setBytes(writer.toByteArray());
+            }
+            catch (Throwable failure)
+            {
+                WeavingFailures.failed(woven, getClass(), failure);
+            }
+        }
+
+        private static MethodVisitor clipboardSetter(MethodVisitor method)
+        {
+            return new MethodVisitor(Opcodes.ASM9, method)
+            {
+                @Override
+                public void visitCode()
+                {
+                    super.visitCode();
+                    super.visitVarInsn(Opcodes.ALOAD, 1);
+                    super.visitVarInsn(Opcodes.ALOAD, 2);
+                    super.visitVarInsn(Opcodes.ILOAD, 3);
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE, "bslClipboardFoldingFormats", //$NON-NLS-1$
+                        "([Ljava/lang/Object;[Ljava/lang/Object;I)[Ljava/lang/Object;", false); //$NON-NLS-1$
+                    super.visitInsn(Opcodes.DUP);
+                    super.visitInsn(Opcodes.ICONST_0);
+                    super.visitInsn(Opcodes.AALOAD);
+                    super.visitTypeInsn(Opcodes.CHECKCAST, "[Ljava/lang/Object;"); //$NON-NLS-1$
+                    super.visitVarInsn(Opcodes.ASTORE, 1);
+                    super.visitInsn(Opcodes.ICONST_1);
+                    super.visitInsn(Opcodes.AALOAD);
+                    super.visitTypeInsn(Opcodes.CHECKCAST, TRANSFERS);
+                    super.visitVarInsn(Opcodes.ASTORE, 2);
+                }
+            };
+        }
+
+        private static void emitOperation(MethodVisitor mv, String owner, String nativeName, String desc, boolean copy)
+        {
+            int cleanup = copy ? 2 : 1;
+            Label start = new Label();
+            Label end = new Label();
+            Label failed = new Label();
+            mv.visitCode();
+            mv.visitTryCatchBlock(start, end, failed, null);
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            if (copy)
+                mv.visitVarInsn(Opcodes.ILOAD, 1);
+            else
+                mv.visitInsn(Opcodes.ICONST_M1);
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE, "beginBslClipboardFolding", //$NON-NLS-1$
+                "(Ljava/lang/Object;I)Ljava/lang/Runnable;", false); //$NON-NLS-1$
+            mv.visitVarInsn(Opcodes.ASTORE, cleanup);
+            mv.visitLabel(start);
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            if (copy)
+                mv.visitVarInsn(Opcodes.ILOAD, 1);
+            mv.visitMethodInsn(Opcodes.INVOKESPECIAL, owner, nativeName, desc, false);
+            mv.visitLabel(end);
+            runCleanup(mv, cleanup);
+            mv.visitInsn(Opcodes.RETURN);
+            mv.visitLabel(failed);
+            Object[] locals = copy ? new Object[] { owner, Opcodes.INTEGER, RUNNABLE }
+                : new Object[] { owner, RUNNABLE };
+            mv.visitFrame(Opcodes.F_FULL, locals.length, locals, 1, new Object[] { "java/lang/Throwable" }); //$NON-NLS-1$
+            runCleanup(mv, cleanup);
+            mv.visitInsn(Opcodes.ATHROW);
+            mv.visitMaxs(0, 0);
+            mv.visitEnd();
+        }
+
+        private static void runCleanup(MethodVisitor mv, int index)
+        {
+            mv.visitVarInsn(Opcodes.ALOAD, index);
+            mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, RUNNABLE, "run", "()V", true); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public static Runnable beginBslClipboardFolding(Object viewer, int operation)
+    {
+        Object callback = System.getProperties().get("tormozit.bslClipboardFolding.scope"); //$NON-NLS-1$
+        if (callback instanceof BiFunction<?, ?, ?>)
+            return ((BiFunction<Object, Integer, Runnable>) callback).apply(viewer, operation);
+        return () -> {};
+    }
+
+    @SuppressWarnings("unchecked")
+    public static Object[] bslClipboardFoldingFormats(Object[] data, Object[] types, int clipboards)
+    {
+        final int clipboard = 1; // DND.CLIPBOARD
+        if ((clipboards & clipboard) != 0)
+        {
+            Object callback = System.getProperties().get("tormozit.bslClipboardFolding.formats"); //$NON-NLS-1$
+            if (callback instanceof BiFunction<?, ?, ?>)
+                return ((BiFunction<Object[], Object[], Object[]>) callback).apply(data, types);
+        }
+        return new Object[] { data, types };
     }
 
     /** Подтверждённые отказы вплетений за время работы EDT. */
@@ -11453,6 +11826,193 @@ public final class Activator
     }
 
     /** Вычислитель BSL загружается до основного бандла: вплетение ставится здесь. */
+    /** Штатный EMF-список с сериализацией операций записи результатов расчёта членов. */
+    public static final class DynamicFeatureEntries<E> extends EObjectContainmentEList.Unsettable<E>
+    {
+        private static final long serialVersionUID = 1L;
+
+        public DynamicFeatureEntries(Class<?> dataClass, InternalEObject owner, int featureId)
+        {
+            super(dataClass, owner, featureId);
+        }
+
+        @Override
+        public synchronized boolean addAll(Collection<? extends E> entries)
+        {
+            return super.addAll(entries);
+        }
+
+        @Override
+        public synchronized void clear()
+        {
+            super.clear();
+        }
+
+        @Override
+        public synchronized void unset()
+        {
+            super.unset();
+        }
+
+        @Override
+        public synchronized boolean isSet()
+        {
+            return super.isSet();
+        }
+
+        @Override
+        public synchronized NotificationChain basicRemove(Object entry, NotificationChain notifications)
+        {
+            return super.basicRemove(entry, notifications);
+        }
+
+        @Override
+        public synchronized Object[] toArray()
+        {
+            return super.toArray();
+        }
+
+        @Override
+        public java.util.Spliterator<E> spliterator()
+        {
+            return new ArrayList<>(this).spliterator();
+        }
+    }
+
+    /** Снимок для обхода containment и потребителей штатного расчёта членов. */
+    public static Object snapshotDynamicFeatureEntries(Object value)
+    {
+        return value instanceof DynamicFeatureEntries<?> entries ? new ArrayList<>(entries) : value;
+    }
+
+    /** Неразрешающий обход EMF читает список через InternalEList.basicGet. */
+    public static Object snapshotDynamicFeatureContents(Object value)
+    {
+        if (!(value instanceof DynamicFeatureEntries<?> entries))
+            return value;
+        synchronized (entries)
+        {
+            // Конструктор читает размер и массив отдельными вызовами.
+            return new NotifyingInternalEListImpl<>(entries);
+        }
+    }
+
+    private static final class DynamicFeatureEntriesWeaving implements WeavingHook
+    {
+        private static final String MODEL = "com._1c.g5.v8.dt.bsl.model.impl.DynamicFeatureAccessImpl";
+        private static final String COMPUTER = "com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer";
+        private static final String ITERATOR = "org.eclipse.emf.ecore.util.EContentsEList$FeatureIteratorImpl";
+        private static final String ORIGINAL_LIST = "org/eclipse/emf/ecore/util/EObjectContainmentEList$Unsettable";
+        private static final String SAFE_LIST = "tormozit/early/Activator$DynamicFeatureEntries";
+        private static final String CONSTRUCTOR = "(Ljava/lang/Class;Lorg/eclipse/emf/ecore/InternalEObject;I)V";
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            String target = woven.getClassName();
+            if (woven.getState() != WovenClass.TRANSFORMING
+                || !(MODEL.equals(target) || COMPUTER.equals(target) || ITERATOR.equals(target)))
+                return;
+            try
+            {
+                byte[] bytes = transform(target, woven.getBytes());
+                if (bytes == null)
+                    WeavingFailures.unmatched(woven, getClass());
+                else
+                {
+                    if (!woven.getDynamicImports().contains("tormozit.early"))
+                        woven.getDynamicImports().add("tormozit.early");
+                    woven.setBytes(bytes);
+                }
+            }
+            catch (RuntimeException | LinkageError error)
+            {
+                WeavingFailures.failed(woven, getClass(), error);
+            }
+        }
+
+        private static void snapshot(MethodVisitor visitor)
+        {
+            visitor.visitMethodInsn(Opcodes.INVOKESTATIC, "tormozit/early/Activator", "snapshotDynamicFeatureEntries",
+                "(Ljava/lang/Object;)Ljava/lang/Object;", false);
+        }
+
+        static byte[] transform(String target, byte[] bytes)
+        {
+            boolean model = MODEL.equals(target);
+            boolean iterator = ITERATOR.equals(target);
+            ClassReader reader = new ClassReader(bytes);
+            ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+            int[] sites = new int[2];
+            reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+            {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor,
+                    String signature, String[] exceptions)
+                {
+                    boolean listGetter = model && "getFeatureEntries".equals(name)
+                        && "()Lorg/eclipse/emf/common/util/EList;".equals(descriptor);
+                    boolean contents = iterator && ("hasNext".equals(name) || "hasPrevious".equals(name))
+                        && "()Z".equals(descriptor);
+                    boolean memberEntries = !model && !iterator && descriptor.endsWith(")Ljava/util/List;")
+                        && ("getObjectForPartByIndex".equals(name) || "getLastObject".equals(name));
+                    MethodVisitor method = super.visitMethod(listGetter ? access | Opcodes.ACC_SYNCHRONIZED : access,
+                        name, descriptor, signature, exceptions);
+                    if (method == null || !(listGetter || contents || memberEntries))
+                        return method;
+                    return new MethodVisitor(Opcodes.ASM9, method)
+                    {
+                        @Override
+                        public void visitTypeInsn(int opcode, String type)
+                        {
+                            if (listGetter && opcode == Opcodes.NEW && ORIGINAL_LIST.equals(type))
+                            {
+                                type = SAFE_LIST;
+                                sites[0]++;
+                            }
+                            super.visitTypeInsn(opcode, type);
+                        }
+
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String name, String descriptor,
+                            boolean isInterface)
+                        {
+                            if (listGetter && opcode == Opcodes.INVOKESPECIAL && ORIGINAL_LIST.equals(owner)
+                                && "<init>".equals(name) && CONSTRUCTOR.equals(descriptor))
+                            {
+                                owner = SAFE_LIST;
+                                sites[1]++;
+                            }
+                            super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                            if (contents && opcode == Opcodes.INVOKEINTERFACE && "org/eclipse/emf/ecore/EObject".equals(owner)
+                                && "eGet".equals(name)
+                                && "(Lorg/eclipse/emf/ecore/EStructuralFeature;Z)Ljava/lang/Object;".equals(descriptor))
+                            {
+                                mv.visitMethodInsn(Opcodes.INVOKESTATIC, "tormozit/early/Activator",
+                                    "snapshotDynamicFeatureContents", "(Ljava/lang/Object;)Ljava/lang/Object;", false);
+                                sites[0]++;
+                            }
+                        }
+
+                        @Override
+                        public void visitInsn(int opcode)
+                        {
+                            if (memberEntries && opcode == Opcodes.ARETURN)
+                            {
+                                snapshot(mv);
+                                mv.visitTypeInsn(Opcodes.CHECKCAST, "java/util/List");
+                                sites[0]++;
+                            }
+                            super.visitInsn(opcode);
+                        }
+                    };
+                }
+            }, 0);
+            boolean matched = model ? sites[0] == 1 && sites[1] == 1 : iterator ? sites[0] == 2 : sites[0] > 0;
+            return matched ? writer.toByteArray() : null;
+        }
+    }
+
     private static final class DynamicFeatureWeaving implements WeavingHook
     {
         private static final String TARGET =
