@@ -104,6 +104,7 @@ public class BSLEditorMenuHook implements IStartup
     private static final String ITEM_TEXT_ModuleCheckClear = IrModuleCheckClearHandler.MENU_LABEL;
     private static final String ITEM_TEXT_DeclareExpressionType = DeclareExpressionTypeHandler.MENU_LABEL;
     private static final String GENERATE_METHOD_COMMENT_COMMAND_ID = "com._1c.g5.v8.dt.bsl.ui.BslGenerateMethodComment"; //$NON-NLS-1$
+    private static final String WRAP_IN_REGION_COMMAND_ID = "com._1c.g5.v8.dt.bsl.ui.BslWrapInRegion"; //$NON-NLS-1$
     private static final String GENERATE_METHOD_COMMENT_HOOKED = "tormozit.generateMethodCommentTooltipHooked"; //$NON-NLS-1$
     private static final String ITEM_TEXT_ResetFolding = ResetFoldingHandler.MENU_LABEL;
 
@@ -727,7 +728,7 @@ public class BSLEditorMenuHook implements IStartup
                 public void menuShown(MenuEvent e)
                 {
                     for (MenuItem stock : sub.getItems())
-                        if (!stock.isDisposed() && isGenerateMethodCommentCommand(stock.getData()))
+                        if (!stock.isDisposed() && isStockCommand(stock.getData(), GENERATE_METHOD_COMMENT_COMMAND_ID))
                             ComfortSubmenuHelper.setMenuItemTooltip(stock, declareExpressionTypeTooltip());
                 }
             });
@@ -735,20 +736,19 @@ public class BSLEditorMenuHook implements IStartup
     }
 
     /** Оба штатных представления команды: JFace и E4. */
-    private static boolean isGenerateMethodCommentCommand(Object data)
+    private static boolean isStockCommand(Object data, String commandId)
     {
         if (data instanceof CommandContributionItem contribution)
             return contribution.getCommand() != null
-                && GENERATE_METHOD_COMMENT_COMMAND_ID.equals(contribution.getCommand().getId());
+                && commandId.equals(contribution.getCommand().getId());
         if (data instanceof HandledContributionItem contribution)
         {
             MHandledItem model = contribution.getModel();
             if (model == null)
                 return false;
             if (model.getWbCommand() != null)
-                return GENERATE_METHOD_COMMENT_COMMAND_ID.equals(model.getWbCommand().getId());
-            return model.getCommand() != null
-                && GENERATE_METHOD_COMMENT_COMMAND_ID.equals(model.getCommand().getElementId());
+                return commandId.equals(model.getWbCommand().getId());
+            return model.getCommand() != null && commandId.equals(model.getCommand().getElementId());
         }
         return false;
     }
@@ -927,14 +927,21 @@ public class BSLEditorMenuHook implements IStartup
                     surroundSub.setData("tormozit.surroundHooked", Boolean.TRUE);
                     surroundSub.addMenuListener(new MenuAdapter()
                     {
+                        private final List<MenuItem> items = new ArrayList<>();
+
                         @Override
                         public void menuShown(MenuEvent ev)
                         {
+                            for (MenuItem item : surroundSub.getItems())
+                                if (!item.isDisposed() && isStockCommand(item.getData(), WRAP_IN_REGION_COMMAND_ID))
+                                    item.dispose();
+
                             for (BslSurroundHandler.SurroundKind kind : BslSurroundHandler.SurroundKind.values())
                             {
                                 MenuItem item = new MenuItem(surroundSub, SWT.PUSH);
+                                items.add(item);
                                 item.setText(kind.label);
-                                item.setToolTipText(kind.label + Global.pluginSignForTooltip() + SURROUND_HINT);
+                                ComfortSubmenuHelper.setMenuItemTooltip(item, kind.label + SURROUND_HINT);
                                 item.addSelectionListener(new SelectionAdapter()
                                 {
                                     @Override
@@ -950,10 +957,12 @@ public class BSLEditorMenuHook implements IStartup
                         public void menuHidden(MenuEvent ev)
                         {
                             Display display = ((Menu) ev.widget).getDisplay();
-                            display.asyncExec(() ->
-                            {
-                                for (MenuItem mi : ((Menu) ev.widget).getItems())
-                                    if (!mi.isDisposed()) mi.dispose();
+                            List<MenuItem> hidden = List.copyOf(items);
+                            items.clear();
+                            display.asyncExec(() -> {
+                                for (MenuItem item : hidden)
+                                    if (!item.isDisposed())
+                                        item.dispose();
                             });
                         }
                     });

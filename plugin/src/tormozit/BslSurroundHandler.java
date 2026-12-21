@@ -104,6 +104,7 @@ final class BslSurroundHandler
 
             String replacement;
             int cursorPos;
+            int bodyOffset;
 
             if (kind == SurroundKind.TRY)
             {
@@ -112,6 +113,7 @@ final class BslSurroundHandler
                 String tryClose = indent + kind.closing;
                 replacement = tryOpen + body + tryExc + indent + "\n" + tryClose
                     + trailingBreaks;
+                bodyOffset = tryOpen.length();
                 cursorPos = offset + tryOpen.length() + body.length()
                     + tryExc.length() + indent.length();
             }
@@ -120,16 +122,22 @@ final class BslSurroundHandler
                 String opening = indent + kind.before + kind.after;
                 replacement = beforeOpen + opening + "\n" + afterOpen + body + "\n" + beforeClose
                     + indent + kind.closing + trailingBreaks;
+                bodyOffset = beforeOpen.length() + opening.length() + 1 + afterOpen.length();
                 cursorPos = offset + beforeOpen.length() + indent.length() + kind.before.length();
             }
 
             // Не через IXtextDocument.modify: правка текста внутри него не согласуется с моделью,
             // проверка модуля не запускается и маркеры ошибок залипают (как в IRSession.replaceDocumentRange).
-            doc.replace(offset, length, replacement);
+            BslEditorFoldingHook.replaceSurroundedText(viewer, doc, offset, length, replacement,
+                bodyOffset, selected.length(), shiftBody);
 
+            int topBeforeReveal = viewer.getTopIndex();
+            viewer.revealRange(cursorPos, 0);
             viewer.setSelectedRange(cursorPos, 0);
             viewer.getSelectionProvider().setSelection(
                 new org.eclipse.jface.text.TextSelection(cursorPos, 0));
+            Global.tempLog("bsl-surround-folding", "caret offset=" + cursorPos + " line=" + doc.getLineOfOffset(cursorPos) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " topBeforeReveal=" + topBeforeReveal + " top=" + viewer.getTopIndex()); //$NON-NLS-1$ //$NON-NLS-2$
         }
         catch (BadLocationException e)
         {

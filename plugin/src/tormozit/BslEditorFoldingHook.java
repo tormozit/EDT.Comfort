@@ -22,6 +22,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntUnaryOperator;
 
@@ -39,6 +40,7 @@ import org.eclipse.jface.text.IDocumentListener;
 import org.eclipse.jface.text.IInformationControlCreator;
 import org.eclipse.jface.text.IRegion;
 import org.eclipse.jface.text.ITextOperationTarget;
+import org.eclipse.jface.text.ITextViewer;
 import org.eclipse.jface.text.Position;
 import org.eclipse.jface.text.Region;
 import org.eclipse.jface.text.information.IInformationProviderExtension2;
@@ -771,6 +773,159 @@ public final class BslEditorFoldingHook
                 states.put(Fold.relativeTo(position, range.x), FoldState.capture(viewer, position, range, fold.isCollapsed()));
         }
         return states;
+    }
+
+    private static final String SURROUND_FOLDING_TOPIC = "bsl-surround-folding"; //$NON-NLS-1$
+    private static final Consumer<Boolean> NO_SURROUND_FOLDS = replaced -> {};
+
+    static void replaceSurroundedText(ITextViewer viewer, IDocument doc, int offset, int length, String replacement,
+        int bodyOffset, int bodyLength, boolean indent) throws BadLocationException
+    {
+        Consumer<Boolean> complete = prepareSurroundFolds(viewer, doc, offset, length, replacement,
+            bodyOffset, bodyLength, indent);
+        boolean replaced = false;
+        try
+        {
+            doc.replace(offset, length, replacement);
+            replaced = true;
+        }
+        finally
+        {
+            complete.accept(replaced);
+        }
+    }
+
+    private static Consumer<Boolean> prepareSurroundFolds(ITextViewer source, IDocument doc, int offset, int length,
+        String replacement, int bodyOffset, int bodyLength, boolean indent)
+    {
+        if (!(source instanceof ProjectionViewer viewer) || !viewer.isProjectionMode()
+            || viewer.getTextWidget() == null || viewer.getTextWidget().isDisposed())
+            return NO_SURROUND_FOLDS;
+        try
+        {
+            int lineStart = doc.getLineInformationOfOffset(offset).getOffset();
+            int from = doc.get(lineStart, offset - lineStart).isBlank() ? lineStart : offset;
+            int end = offset + bodyLength;
+            IRegion line = doc.getLineInformationOfOffset(end);
+            int lineEnd = line.getOffset() + line.getLength();
+            boolean blankSuffix = end <= lineEnd && doc.get(end, lineEnd - end).isBlank();
+            int to = offset + length;
+            if (blankSuffix)
+            {
+                String delimiter = doc.getLineDelimiter(doc.getLineOfOffset(end));
+                to = Math.max(to, lineEnd + (delimiter == null ? 0 : delimiter.length()));
+            }
+            Map<Fold, FoldState> original = snapshotFolds(viewer, new Point(from, to - from));
+            if (original.isEmpty())
+            {
+                Global.tempLog(SURROUND_FOLDING_TOPIC, "surround offset=" + offset + " folds=0"); //$NON-NLS-1$ //$NON-NLS-2$
+                return NO_SURROUND_FOLDS;
+            }
+
+            var coordinates = SurroundCoordinates.map(doc.get(from, to - from), offset - from, end - from,
+                replacement, bodyOffset, indent, blankSuffix && lineEnd == doc.getLength());
+            Map<Fold, FoldState> mapped = new HashMap<>();
+            if (coordinates != null)
+                original.forEach((fold, state) -> {
+                    int start = coordinates.at(fold.offset);
+                    int stop = coordinates.at(fold.offset + fold.length);
+                    if (start >= 0 && stop > start)
+                        mapped.put(new Fold(start, stop - start, fold.type), state.map(coordinates::at));
+                });
+            Global.tempLog(SURROUND_FOLDING_TOPIC, "surround offset=" + offset + " indent=" + indent //$NON-NLS-1$ //$NON-NLS-2$
+                + " mapped=" + mapped.size() + "/" + original.size()); //$NON-NLS-1$ //$NON-NLS-2$
+            if (mapped.isEmpty())
+                return NO_SURROUND_FOLDS;
+
+            // Правка имени области или условия сдвигает позицию тела вместе со свёртками.
+            String body = replacement.substring(bodyOffset, bodyOffset + coordinates.length);
+            TransferViewport viewport = new TransferViewport(viewer, true, SURROUND_FOLDING_TOPIC);
+            return replaced -> {
+                try
+                {
+                    if (replaced)
+                    {
+                        Point selection = viewer.getSelectedRange();
+                        scheduleTransferredFolds(viewer, doc, offset + bodyOffset, body, mapped, SURROUND_FOLDING_TOPIC);
+                        viewport.restore(viewer, selection, false);
+                    }
+                }
+                catch (BadLocationException | RuntimeException e)
+                {
+                    Global.tempLogException(SURROUND_FOLDING_TOPIC, "restore surround", e); //$NON-NLS-1$
+                }
+                finally
+                {
+                    viewport.close();
+                }
+            };
+        }
+        catch (BadLocationException | RuntimeException e)
+        {
+            Global.tempLogException(SURROUND_FOLDING_TOPIC, "prepare surround", e); //$NON-NLS-1$
+            return NO_SURROUND_FOLDS;
+        }
+    }
+
+    private record SurroundCoordinates(int[] offsets, int length)
+    {
+        static SurroundCoordinates map(String original, int start, int end, String replacement, int bodyOffset,
+            boolean indent, boolean endsDocument)
+        {
+            int[] offsets = new int[original.length() + 1];
+            Arrays.fill(offsets, start, offsets.length, -1);
+            int written = bodyOffset;
+            for (int i = start; i < end; i++)
+            {
+                offsets[i] = written - bodyOffset;
+                if (indent && (i == start || original.charAt(i - 1) == '\n'))
+                {
+                    if (written == replacement.length() || replacement.charAt(written++) != '\t')
+                        return null;
+                }
+                if (written == replacement.length() || original.charAt(i) != replacement.charAt(written++))
+                    return null;
+            }
+            offsets[end] = written - bodyOffset;
+            int source = end;
+            // Пробелы за концом выбранного тела остаются за закрывающей строкой.
+            while (source < original.length() && delimiterLength(original, source) == 0
+                && Character.isWhitespace(original.charAt(source)))
+                offsets[++source] = written - bodyOffset;
+            if (endsDocument)
+            {
+                written += delimiterLength(replacement, written);
+                offsets[source] = written - bodyOffset;
+            }
+            while (source < original.length())
+            {
+                int previousBreak = delimiterLength(original, source);
+                int newBreak = delimiterLength(replacement, written);
+                if (previousBreak == 0 || newBreak == 0)
+                    break;
+                written += newBreak;
+                source += previousBreak;
+                offsets[source] = written - bodyOffset;
+            }
+            return new SurroundCoordinates(offsets, written - bodyOffset);
+        }
+
+        int at(int offset)
+        {
+            return offsets[offset];
+        }
+
+        private static int delimiterLength(String text, int index)
+        {
+            if (index >= text.length())
+                return 0;
+            char ch = text.charAt(index);
+            if (ch == '\n')
+                return 1;
+            if (ch != '\r')
+                return 0;
+            return index + 1 < text.length() && text.charAt(index + 1) == '\n' ? 2 : 1;
+        }
     }
 
     private static void scheduleTransferredFolds(ProjectionViewer viewer, IDocument doc, int offset,
