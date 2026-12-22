@@ -414,30 +414,76 @@ public final class PlatformDocWeaving implements WeavingHook
         private static final String DOCUMENT_METADATA = "../catalog63/catalog272/catalog1506/object1510.html";
         private static final VirtualTypeDocumentation REFERENCE = new VirtualTypeDocumentation(
             99001, "AnyRef", "ЛюбаяСсылка",
-            "<p>A composite type for references in the configuration, including references to catalog items, "
-                + "documents, and enumeration values. The set of concrete reference types depends on the configuration.</p>"
+            """
+            <p>A composite type for references in the configuration. The set of concrete reference types depends on the configuration.</p>
+            <ul>
+                <li><a href="../catalog125/catalog126/object129.html">CatalogRef.&lt;Catalog name&gt;</a></li>
+                <li><a href="../catalog125/catalog143/object147.html">DocumentRef.&lt;Document name&gt;</a></li>
+                <li><a href="../catalog125/catalog132/object135.html">EnumRef.&lt;Enumeration name&gt;</a></li>
+                <li><a href="../catalog125/catalog676/object680.html">ExchangePlanRef.&lt;Exchange plan name&gt;</a></li>
+                <li><a href="../catalog125/catalog433/object444.html">ChartOfCharacteristicTypesRef.&lt;Chart of characteristic types name&gt;</a></li>
+                <li><a href="../catalog125/catalog445/object456.html">ChartOfAccountsRef.&lt;Chart of accounts name&gt;</a></li>
+                <li><a href="../catalog125/catalog474/object478.html">ChartOfCalculationTypesRef.&lt;Chart of calculation types name&gt;</a></li>
+                <li><a href="../catalog125/catalog702/object706.html">BusinessProcessRef.&lt;Business process name&gt;</a></li>
+                <li><a href="../catalog125/catalog702/object715.html">BusinessProcessRoutePointRef.&lt;Business process name&gt;</a></li>
+                <li><a href="../catalog125/catalog719/object723.html">TaskRef.&lt;Task name&gt;</a></li>
+            </ul>
+            """
                 + "<p>Use AnyRef in a documentation comment when a value can be a reference of an unspecified kind. "
                 + "For reference types that support <code>GetObject()</code>, the result is "
                 + "<a href=\"AnyObject.html\">AnyObject</a> or Undefined. Enumeration references do not provide "
                 + "<code>GetObject()</code>.</p>",
-            "<p>Составной тип ссылок конфигурации, включая ссылки на элементы справочников, документы и значения "
-                + "перечислений. Состав конкретных типов ссылок зависит от конфигурации.</p>"
+            """
+            <p>Составной тип ссылок конфигурации. Состав конкретных типов ссылок зависит от конфигурации.</p>
+            <ul>
+                <li><a href="../catalog125/catalog126/object129.html">СправочникСсылка.&lt;Имя справочника&gt;</a></li>
+                <li><a href="../catalog125/catalog143/object147.html">ДокументСсылка.&lt;Имя документа&gt;</a></li>
+                <li><a href="../catalog125/catalog132/object135.html">ПеречислениеСсылка.&lt;Имя перечисления&gt;</a></li>
+                <li><a href="../catalog125/catalog676/object680.html">ПланОбменаСсылка.&lt;Имя плана обмена&gt;</a></li>
+                <li><a href="../catalog125/catalog433/object444.html">ПланВидовХарактеристикСсылка.&lt;Имя плана видов характеристик&gt;</a></li>
+                <li><a href="../catalog125/catalog445/object456.html">ПланСчетовСсылка.&lt;Имя плана счетов&gt;</a></li>
+                <li><a href="../catalog125/catalog474/object478.html">ПланВидовРасчетаСсылка.&lt;Имя плана видов расчета&gt;</a></li>
+                <li><a href="../catalog125/catalog702/object706.html">БизнесПроцессСсылка.&lt;Имя бизнес-процесса&gt;</a></li>
+                <li><a href="../catalog125/catalog702/object715.html">ТочкаМаршрутаБизнесПроцессаСсылка.&lt;Имя бизнес-процесса&gt;</a></li>
+                <li><a href="../catalog125/catalog719/object723.html">ЗадачаСсылка.&lt;Имя задачи&gt;</a></li>
+            </ul>
+            """
                 + "<p>Используйте ЛюбаяСсылка в документирующем комментарии, если значение может быть ссылкой "
                 + "неизвестного вида. Если тип ссылки поддерживает <code>ПолучитьОбъект()</code>, "
                 + "результат имеет тип <a href=\"AnyObject.html\">СсылочныйОбъект</a> или Неопределено. "
                 + "У ссылок на значения перечислений метода <code>ПолучитьОбъект()</code> нет.</p>");
         private static final VirtualTypeDocumentation OBJECT = new VirtualTypeDocumentation(
             99002, "AnyObject", "СсылочныйОбъект",
-            "<p>A virtual type provided by Comfort for BSL code analysis. It combines the object types of catalogs, "
-                + "documents, exchange plans, charts of characteristic types, charts of accounts, charts of "
-                + "calculation types, business processes, and tasks in the configuration.</p>"
+            """
+            <p>A virtual type provided by Comfort for BSL code analysis. It combines the following object types.</p>
+            <ul>
+                <li><a href="../catalog125/catalog126/object130.html">CatalogObject.&lt;Catalog name&gt;</a></li>
+                <li><a href="../catalog125/catalog143/object146.html">DocumentObject.&lt;Document name&gt;</a></li>
+                <li><a href="../catalog125/catalog676/object679.html">ExchangePlanObject.&lt;Exchange plan name&gt;</a></li>
+                <li><a href="../catalog125/catalog433/object460.html">ChartOfCharacteristicTypesObject.&lt;Chart of characteristic types name&gt;</a></li>
+                <li><a href="../catalog125/catalog445/object454.html">ChartOfAccountsObject.&lt;Chart of accounts name&gt;</a></li>
+                <li><a href="../catalog125/catalog474/object477.html">ChartOfCalculationTypesObject.&lt;Chart of calculation types name&gt;</a></li>
+                <li><a href="../catalog125/catalog702/object707.html">BusinessProcessObject.&lt;Business process name&gt;</a></li>
+                <li><a href="../catalog125/catalog719/object724.html">TaskObject.&lt;Task name&gt;</a></li>
+            </ul>
+            """
                 + "<p>Use AnyObject in a documentation comment for a value that can be an object of any of those kinds. "
                 + "The available properties and methods depend on the concrete object type. "
                 + "<code>GetObject()</code> on <a href=\"AnyRef.html\">AnyRef</a> has the inferred return type "
                 + "AnyObject or Undefined.</p>",
-            "<p>Виртуальный тип Комфорта для анализа BSL. Объединяет объектные типы справочников, документов, "
-                + "планов обмена, планов видов характеристик, планов счетов, планов видов расчёта, "
-                + "бизнес-процессов и задач конфигурации.</p>"
+            """
+            <p>Виртуальный тип Комфорта для анализа BSL. Объединяет следующие объектные типы.</p>
+            <ul>
+                <li><a href="../catalog125/catalog126/object130.html">СправочникОбъект.&lt;Имя справочника&gt;</a></li>
+                <li><a href="../catalog125/catalog143/object146.html">ДокументОбъект.&lt;Имя документа&gt;</a></li>
+                <li><a href="../catalog125/catalog676/object679.html">ПланОбменаОбъект.&lt;Имя плана обмена&gt;</a></li>
+                <li><a href="../catalog125/catalog433/object460.html">ПланВидовХарактеристикОбъект.&lt;Имя плана видов характеристик&gt;</a></li>
+                <li><a href="../catalog125/catalog445/object454.html">ПланСчетовОбъект.&lt;Имя плана счетов&gt;</a></li>
+                <li><a href="../catalog125/catalog474/object477.html">ПланВидовРасчетаОбъект.&lt;Имя плана видов расчета&gt;</a></li>
+                <li><a href="../catalog125/catalog702/object707.html">БизнесПроцессОбъект.&lt;Имя бизнес-процесса&gt;</a></li>
+                <li><a href="../catalog125/catalog719/object724.html">ЗадачаОбъект.&lt;Имя задачи&gt;</a></li>
+            </ul>
+            """
                 + "<p>Используйте СсылочныйОбъект в документирующем комментарии, если значение может быть объектом "
                 + "любого из этих видов. Свойства и методы зависят от конкретного типа объекта. "
                 + "Для <code>ПолучитьОбъект()</code> у <a href=\"AnyRef.html\">ЛюбаяСсылка</a> "

@@ -60,6 +60,7 @@ import com._1c.g5.v8.dt.bsl.model.BslDerivedPropertySource;
 import com._1c.g5.v8.dt.bsl.model.BinaryExpression;
 import com._1c.g5.v8.dt.bsl.model.BinaryOperation;
 import com._1c.g5.v8.dt.bsl.model.BreakStatement;
+import com._1c.g5.v8.dt.bsl.model.BslFactory;
 import com._1c.g5.v8.dt.bsl.model.BslPackage;
 import com._1c.g5.v8.dt.bsl.model.Conditional;
 import com._1c.g5.v8.dt.bsl.model.ContinueStatement;
@@ -257,7 +258,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         {
             this.module = module;
             this.canceled = canceled;
-            pass = new Pass(projectValidation);
+            pass = new Pass(projectValidation, BslXtextDocumentHook.isPartialEditorValidation(module));
             queryScopeOwner = BslQueryResultTypes.beginOpenModuleCalculation(module);
             types = new BslStructureInsertCommentTypes.InteractiveTypesSession(canceled, object -> {}).open();
         }
@@ -619,6 +620,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 String name = segment.trim();
                 if (!current.values.containsKey(lower(name)))
                 {
+                    if (analysis.stockAcceptsLiteral)
+                        break;
                     var fromSource = provider.getLocation(start);
                     var toSource = provider.getLocation(start + original.length());
                     UnknownLiteralPart problem = fromSource != null && toSource != null
@@ -651,6 +654,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         Analysis analysis;
         analysis = new Analysis(resource, false, pass.russian(resource), prefix, offsetOf(literal), pass);
         analysis.validation = true;
+        analysis.sourceLiteral = literal;
         analysis.canceled = canceled;
         analysis.checkCanceled();
         EObject container = literal.eContainer();
@@ -692,6 +696,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         /** Исходный метод по набору ресурсов, в котором разрешался, и полному URI. */
         private final Map<Object, Map<URI, EObject>> sourceMethods = new IdentityHashMap<>();
         private final boolean projectValidation;
+        private final boolean partialEditorValidation;
         /** Результат подготовки, включая промах, живёт только в пределах прохода. */
         private final Map<URI, Optional<XtextResource>> projectValidationModules = new HashMap<>();
         private final Set<URI> missingValidationModules = new HashSet<>();
@@ -748,12 +753,13 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
 
         public Pass()
         {
-            this(false);
+            this(false, false);
         }
 
-        private Pass(boolean projectValidation)
+        private Pass(boolean projectValidation, boolean partialEditorValidation)
         {
             this.projectValidation = projectValidation;
+            this.partialEditorValidation = partialEditorValidation;
         }
 
         boolean russian(XtextResource resource)
@@ -1077,6 +1083,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         Expression literal = index >= 0 && index < args.size() ? args.get(index) : null;
         Analysis analysis = new Analysis(resource, request.manual, russian, typed,
             literal != null ? offsetOf(literal) : offsetOf(target));
+        analysis.sourceLiteral = literal instanceof StringLiteral stringLiteral ? stringLiteral : null;
+        analysis.completionPrefix = typed;
         try
         {
             analysis.call(target, args, index, ""); //$NON-NLS-1$
@@ -1105,6 +1113,16 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         request.rememberFull(analysis, typed.substring(0, segment.start));
         String before = "\"" + typed.substring(0, segment.start); //$NON-NLS-1$
         List<Triple<String, String, IBslStringLiteralProposalImageProvider>> proposals = new ArrayList<>();
+        for (var proposal : analysis.forwardedStock.values())
+        {
+            String replacement = proposal.getFirst();
+            if (!request.produced.add(replacement))
+                continue;
+            String value = replacement.startsWith("\"") ? replacement.substring(1) : replacement; //$NON-NLS-1$
+            if (analysis.full)
+                request.fullValues.add(lower(value.trim()));
+            proposals.add(proposal);
+        }
         for (String name : analysis.values.values())
         {
             String replacement = before + name;
@@ -1112,8 +1130,9 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             EObject info = analysis.describe(name);
             if (info != null)
                 request.infos.put(replacement, info);
-            proposals.add(Tuples.create(replacement, name,
-                info instanceof Method ? METHOD_IMAGE : IBslStringLiteralProposalImageProvider.NULL_IMAGE_PROVIDER));
+            if (!analysis.forwardedStock.containsKey(replacement))
+                proposals.add(Tuples.create(replacement, name,
+                    info instanceof Method ? METHOD_IMAGE : IBslStringLiteralProposalImageProvider.NULL_IMAGE_PROVIDER));
         }
         return proposals;
     }
@@ -2119,17 +2138,96 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
 
         /**
          * Литерал-аргумент вызова для штатных провайдеров списка EDT ({@code StringLiteralProposalService}):
-         * при проверке они дополняют значения там, где собственных значений нет. Тот же список даёт
-         * автодополнение, поэтому правила имён форм, предопределённых и типов не дублируются.
+         * при проверке они дополняют значения там, где собственных значений нет. При автодополнении
+         * и при проверке контекст может связать вызов в теле метода с исходным литералом.
          */
         private Triple<EObject, List<Expression>, Integer> stockContext;
+        private StringLiteral sourceLiteral;
+        private String completionPrefix;
+        private boolean validationForwardPath = true;
+        private boolean stockAcceptsLiteral;
+        private final Map<String, Triple<String, String, IBslStringLiteralProposalImageProvider>> forwardedStock =
+            new LinkedHashMap<>();
 
-        private void addStockValues()
+        private List<Triple<String, String, IBslStringLiteralProposalImageProvider>> stockProposals(
+            Triple<EObject, List<Expression>, Integer> context, String prefix, boolean completeOnly)
         {
-            if (stockContext == null)
-                return;
-            List<Expression> stockArgs = stockContext.getSecond();
-            Integer stockIndex = stockContext.getThird();
+            StockServices stock = pass.stockServices(resource);
+            if (stock == null)
+                return List.of();
+            var proposals = new ArrayList<Triple<String, String, IBslStringLiteralProposalImageProvider>>();
+            for (var provider : stock.providers)
+            {
+                checkCanceled();
+                String providerName = provider.getClass().getName();
+                // Для диагностики берём поставщика, чья реализация перечисляет полный набор.
+                // Дополнительные предложения других поставщиков этого расчёта не отменяют.
+                if (completeOnly && !completeStockProvider(providerName))
+                    continue;
+                try
+                {
+                    if (!provider.isAppropriate(context))
+                        continue;
+                    var provided = provider.computeProposals(context, prefix, stock.scopes, stock.slices, russian);
+                    if (completeOnly && provided.isEmpty())
+                        return List.of();
+                    proposals.addAll(provided);
+                    if (completeOnly && parent.isEmpty())
+                    {
+                        try
+                        {
+                            stockAcceptsLiteral |= provider.isCorrectValue(literalText(sourceLiteral), context,
+                                stock.scopes, stock.slices);
+                        }
+                        catch (RuntimeException | LinkageError failure)
+                        {
+                            if (failure instanceof org.eclipse.core.runtime.OperationCanceledException)
+                                throw failure;
+                            // Платформа принимает и русские, и английские имена первого сегмента.
+                            proposals.addAll(provider.computeProposals(context, prefix, stock.scopes, stock.slices,
+                                !russian));
+                        }
+                    }
+                }
+                catch (RuntimeException | LinkageError failure)
+                {
+                    if (validation || failure instanceof org.eclipse.core.runtime.OperationCanceledException)
+                        throw failure;
+                }
+            }
+            return proposals;
+        }
+
+        private static boolean completeStockProvider(String name)
+        {
+            String prefix = "com._1c.g5.v8.dt.bsl.ui.internal.contentassist.stringliteral.StringLiteralProposalProvider"; //$NON-NLS-1$
+            return name.equals(prefix + "GetOrOpenForm") || name.equals(prefix + "PredefinedValue") //$NON-NLS-1$ //$NON-NLS-2$
+                || name.equals(prefix + "Rights"); //$NON-NLS-1$
+        }
+
+        private boolean forwardStockProposals(EObject target, List<Expression> args, int index)
+        {
+            // Сохраняем вид вызова и остальные аргументы, которые проверяет поставщик EDT.
+            List<Expression> forwardedArgs = new ArrayList<>(args);
+            forwardedArgs.set(index, sourceLiteral);
+            var context = Tuples.create(target, forwardedArgs, index);
+            if (validation)
+                return addStockValues(context, true);
+            var proposals = stockProposals(context, completionPrefix, false);
+            for (var proposal : proposals)
+                if (proposal.getFirst() != null)
+                    forwardedStock.putIfAbsent(proposal.getFirst(), proposal);
+            if (proposals.isEmpty())
+                return false;
+            pathAware = true;
+            full = true;
+            return true;
+        }
+
+        private boolean addStockValues(Triple<EObject, List<Expression>, Integer> context, boolean forwarded)
+        {
+            List<Expression> stockArgs = context.getSecond();
+            Integer stockIndex = context.getThird();
             if (stockArgs == null || stockIndex == null || stockIndex < 0 || stockIndex >= stockArgs.size()
                 || !(stockArgs.get(stockIndex) instanceof StringLiteral))
             {
@@ -2137,52 +2235,45 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 // безусловно приводит аргумент к StringLiteral: раньше здесь ловилось исключение.
                 values.clear();
                 full = false;
-                return;
+                return false;
             }
             try
             {
-                StockServices stock = pass.stockServices(resource);
-                if (stock == null)
-                    return;
-                IScopeProvider scopes = stock.scopes;
-                IIndexSlicePredicateService slices = stock.slices;
                 Map<String, String> found = new LinkedHashMap<>();
                 // parent — путь без последней точки; провайдеры ждут набранный текст до курсора.
                 String typed = parent.isEmpty() ? "" : parent + "."; //$NON-NLS-1$ //$NON-NLS-2$
-                for (var extension : stock.providers)
+                for (var proposal : stockProposals(context, typed, forwarded))
                 {
-                    checkCanceled();
-                    boolean appropriate = extension.isAppropriate(stockContext);
-                    if (!appropriate)
+                    String text = proposal.getFirst() != null ? proposal.getFirst() : ""; //$NON-NLS-1$
+                    if (text.startsWith("\"")) //$NON-NLS-1$
+                        text = text.substring(1);
+                    if (!text.regionMatches(true, 0, typed, 0, typed.length()))
                         continue;
-                    List<Triple<String, String, IBslStringLiteralProposalImageProvider>> proposals =
-                        extension.computeProposals(stockContext, typed, scopes, slices, russian);
-                    for (var proposal : proposals)
-                    {
-                        String text = proposal.getFirst() != null ? proposal.getFirst() : ""; //$NON-NLS-1$
-                        if (text.startsWith("\"")) //$NON-NLS-1$
-                            text = text.substring(1);
-                        if (!text.regionMatches(true, 0, typed, 0, typed.length()))
-                            continue;
-                        String rest = text.substring(typed.length());
-                        int dot = rest.indexOf('.');
-                        String name = (dot >= 0 ? rest.substring(0, dot) : rest).trim();
-                        if (!name.isEmpty())
-                            found.putIfAbsent(lower(name), name);
-                    }
+                    String rest = text.substring(typed.length());
+                    int dot = rest.indexOf('.');
+                    String name = (dot >= 0 ? rest.substring(0, dot) : rest).trim();
+                    if (!name.isEmpty())
+                        found.putIfAbsent(lower(name), name);
                 }
                 if (found.isEmpty())
-                    return;
+                    return false;
                 // Ключи уже в нижнем регистре, имена без пробелов по краям: повторный lower не нужен.
                 found.forEach(values::putIfAbsent);
                 pathAware = true;
                 full = true;
+                return true;
             }
             catch (RuntimeException | LinkageError e)
             {
                 // Штатный список не рассчитался — значения не добавляем, литерал не проверяется.
-                values.clear();
-                full = false;
+                if (e instanceof org.eclipse.core.runtime.OperationCanceledException)
+                    throw e;
+                if (!forwarded)
+                {
+                    values.clear();
+                    full = false;
+                }
+                return false;
             }
         }
 
@@ -2190,7 +2281,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         {
             if (validation && values.isEmpty() && stockContext != null && !dynamicFormCollection
                 && !completeHandlerNames && !completeSpreadsheetParameters && !completeQueryParameters)
-                addStockValues();
+                addStockValues(stockContext, false);
             if (dynamicFormAttributes || dynamicFormCollection || incompleteColumns || incompleteProperties)
                 full = false;
             // Защита всех веток: шаблон имени не является значением и не подтверждает полноту.
@@ -2426,6 +2517,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if (!(target instanceof Invocation invocation) || invocation.getMethodAccess() == null)
                 return NO_CALL_TARGET;
             FeatureAccess access = invocation.getMethodAccess();
+            boolean resolveInLocalScope = sourceLiteral != null && validation && pass.partialEditorValidation
+                && access instanceof StaticFeatureAccess && access.eResource() == resource;
             List<FeatureEntry> entries = featureEntries(access);
             // При наборе и в исходной модели чужого модуля готовых записей метода может не быть.
             // Разрешаем динамическое обращение штатным вычислителем, как BslExpectedTypePremiums.featureTypes.
@@ -2452,7 +2545,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     if (sourceMethod instanceof Method && !sourceMethod.eIsProxy())
                         feature = sourceMethod;
                 }
-                if (feature instanceof Method moduleMethod && !feature.eIsProxy())
+                if (feature instanceof Method moduleMethod && !feature.eIsProxy()
+                    && (!resolveInLocalScope || moduleMethod.eResource() != null))
                     return new CallTarget(moduleMethod, null, List.of(), null);
                 if (feature instanceof com._1c.g5.v8.dt.mcore.Method platformMethod && !feature.eIsProxy())
                 {
@@ -2463,7 +2557,44 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     return new CallTarget(platformMethod, null, variants, owner != null ? typeName(owner) : null);
                 }
             }
+            if (resolveInLocalScope)
+            {
+                Method local = resolveLocalLiteralCall(access);
+                if (local != null)
+                    return new CallTarget(local, null, List.of(), null);
+            }
             return NO_CALL_TARGET;
+        }
+
+        /** Повторный поиск статического вызова в штатном scope для текущей модели редактора. */
+        private Method resolveLocalLiteralCall(FeatureAccess access)
+        {
+            Method caller = methodOf(access);
+            Environmental context = EcoreUtil2.getContainerOfType(access, Environmental.class);
+            if (module == null || caller == null || context == null || context.environments() == null
+                || access.getName() == null || access.getName().isEmpty())
+                return null;
+            try
+            {
+                IScopeProvider scopes = resource.getResourceServiceProvider().get(IScopeProvider.class);
+                if (scopes == null)
+                    return null;
+                var spec = BslFactory.eINSTANCE.createMethodsScopeSpec();
+                spec.setModule(module);
+                spec.setMethod(caller);
+                spec.setEnvironments(context.environments());
+                IScope scope = scopes.getScope(spec, BslPackage.Literals.METHODS_SCOPE_SPEC__METHOD_REF);
+                var description = scope.getSingleElement(QualifiedName.create(access.getName()));
+                EObject callee = description == null ? null : description.getEObjectOrProxy();
+                return callee instanceof Method method && !method.eIsProxy() && method.eResource() == resource
+                    ? method : null;
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                if (failure instanceof org.eclipse.core.runtime.OperationCanceledException)
+                    throw failure;
+                return null;
+            }
         }
 
         /**
@@ -4139,13 +4270,17 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             calls.put(lower(method != null ? method.getName() : ""), 1); //$NON-NLS-1$
             if (name.isEmpty() || calls.size() > MAX_CALLS)
                 return;
+            Iterable<EObject> uses = canForwardStock(structureType)
+                ? contents(scope, SimpleStatement.class, Invocation.class, OperatorStyleCreator.class,
+                    FunctionStyleCreator.class, IndexAccess.class)
+                : contents(scope, SimpleStatement.class, Invocation.class, OperatorStyleCreator.class);
             String current = name;
             int start = from;
             while (true)
             {
                 String substitute = null;
                 int substituteAt = 0;
-                for (EObject object : contents(scope, SimpleStatement.class, Invocation.class, OperatorStyleCreator.class))
+                for (EObject object : uses)
                 {
                     int at = offsetOf(object);
                     if (object instanceof SimpleStatement statement && substitute == null && at > start
@@ -4155,7 +4290,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                         substituteAt = endOf(statement);
                         continue;
                     }
-                    if (at < start || at > to || !(object instanceof Invocation || object instanceof OperatorStyleCreator))
+                    if (at < start || at > to || object instanceof SimpleStatement)
                         continue;
                     if (expressionCall(scope, object, current, structureType, role -> true)
                         && (full || calls.size() > MAX_CALLS))
@@ -4182,7 +4317,12 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         private boolean expressionCall(EObject scope, EObject object, String name, String structureType,
             Predicate<EObject> role)
         {
+            boolean forward = canForwardStock(structureType);
             List<Expression> args = argumentsOf(object);
+            if (forward && object instanceof FunctionStyleCreator creator)
+                args = Collections.singletonList(creator.getTypeNameExpression());
+            else if (forward && object instanceof IndexAccess access)
+                args = Collections.singletonList(access.getIndex());
             int argument = -1;
             for (int i = 0; i < args.size(); i++)
                 if (matches(args.get(i), name))
@@ -4192,16 +4332,74 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 }
             if (argument < 0 || !role.test(object))
                 return false;
+            if (forward && validation)
+                forward = isCertainStockUse(scope, object, name, args);
             FeatureAccess access = object instanceof Invocation invocation ? invocation.getMethodAccess() : null;
             String callee = text(access != null ? access : object);
             String calleeName = access != null ? lower(access.getName()) : ""; //$NON-NLS-1$
-            if (SKIPPED_CALLS.contains(calleeName) || calls.containsKey(lower(callee)))
+            if (calls.containsKey(lower(callee)))
                 return false;
-            calls.put(lower(callee), 1);
-            call(object, args, argument, structureType);
+            boolean analyzed = (object instanceof Invocation || object instanceof OperatorStyleCreator)
+                && !SKIPPED_CALLS.contains(calleeName);
+            int before = values.size();
+            if (analyzed)
+            {
+                calls.put(lower(callee), 1);
+                boolean previousForwardPath = validationForwardPath;
+                if (validation && parameterSearch != null)
+                    validationForwardPath = forward;
+                try
+                {
+                    call(object, args, argument, structureType);
+                }
+                finally
+                {
+                    validationForwardPath = previousForwardPath;
+                }
+            }
+            boolean forwarded = false;
+            if (forward && values.size() == before && jsonMapKeys.isEmpty()
+                && (!analyzed || stockContext != null && stockContext.getFirst() == object))
+                for (int i = argument; i < args.size(); i++)
+                    if (matches(args.get(i), name))
+                        forwarded |= forwardStockProposals(object, args, i);
+            if (!analyzed && !forwarded)
+                return false;
             if (full)
                 full = isFullParameterRole(scope, object);
             return true;
+        }
+
+        private boolean canForwardStock(String structureType)
+        {
+            return sourceLiteral != null && parameterSearch != null && structureType.isEmpty()
+                && (!validation || validationForwardPath);
+        }
+
+        /** Параметр неизменным доходит до вызова при входе в метод. */
+        private boolean isCertainStockUse(EObject scope, EObject target, String name, List<Expression> args)
+        {
+            if (!(scope instanceof Method method) || !name.equalsIgnoreCase(parameterSearch.name)
+                || args.stream().anyMatch(arg -> !isEmptyArgument(arg) && !(arg instanceof StringLiteral)
+                    && !isSimpleName(arg)))
+                return false;
+            EObject owner = target.eContainer();
+            boolean direct = target instanceof Statement
+                || owner instanceof ReturnStatement returned && returned.getExpression() == target
+                || owner instanceof SimpleStatement statement && statement.getRight() == target
+                    && (statement.getLeft() == null || isSimpleName(statement.getLeft()));
+            if (!direct)
+                return false;
+            for (Statement statement : method.getStatements())
+            {
+                if (statement == target || statement == owner)
+                    return true;
+                if (!(statement instanceof SimpleStatement assignment) || !isSimpleName(assignment.getLeft())
+                    || matches(assignment.getLeft(), name)
+                    || !(assignment.getRight() instanceof StringLiteral || isSimpleName(assignment.getRight())))
+                    return false;
+            }
+            return false;
         }
 
         private static record ConditionalBranch(EObject owner, EStructuralFeature feature)

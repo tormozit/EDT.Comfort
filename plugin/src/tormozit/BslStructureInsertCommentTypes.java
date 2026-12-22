@@ -1828,6 +1828,9 @@ public final class BslStructureInsertCommentTypes
         java.util.Set<String> seen = new java.util.LinkedHashSet<>();
         for (TypeSection section : definition.getTypeSections())
             collectSeeLinks(section, method, seen, result);
+        // Как при вычислении типа в EDT: «Имя - см. Функция» без секций типов лежит в описании.
+        if (definition.getTypeSections().isEmpty())
+            collectSeeLinks(definition.getDescription(), method, seen, result);
         return result;
     }
 
@@ -6470,6 +6473,252 @@ public final class BslStructureInsertCommentTypes
         InteractiveTypes current = INTERACTIVE_TYPES.get();
         boolean invocation = access.eContainer() instanceof Invocation call && call.getMethodAccess() == access;
         return current != null && !current.memberObjects(owners, access.getName(), access, invocation, environments).isEmpty();
+    }
+
+    /** Тип структуры, если доказан полный состав ключей и обращение не входит в него. */
+    static TypeItem missingStructureKeyOwner(DynamicFeatureAccess access, Environments environments)
+    {
+        return ClosedStructureKeys.missingOwner(access, environments);
+    }
+
+    private static final class ClosedStructureKeys
+    {
+        private static final int MAX_PREFIX_NODES = 256;
+        private static final String LOG = "structure-key-validation"; //$NON-NLS-1$
+
+        private record Composition(TypeItem type, Set<String> keys) {}
+
+        static TypeItem missingOwner(DynamicFeatureAccess access, Environments environments)
+        {
+            if (!(access.getSource() instanceof StaticFeatureAccess receiver) || access.getName() == null
+                || access.getName().isBlank() || !(access.eResource() instanceof BslResource resource))
+                return null;
+            EObject statement = access.eContainer();
+            if (!(statement instanceof SimpleStatement simple && simple.getRight() == access
+                || statement instanceof ReturnStatement returned && returned.getExpression() == access)
+                || !(statement.eContainer() instanceof Method method))
+                return null;
+            Variable variable = sourceVariable(receiver);
+            if (variable == null || variable.eIsProxy() || receiver.getName() == null
+                || EcoreUtil2.getContainerOfType(variable, Method.class) != method
+                || receiver.getFeatureEntries().stream().anyMatch(entry -> entry.getFeature() != variable)
+                || resource.getParseResult() == null || resource.getParseResult().hasSyntaxErrors())
+                return null;
+
+            Composition composition = atRead(method, statement, receiver.getName(), variable, environments);
+            boolean missing = composition != null && !composition.keys().contains(access.getName());
+            Global.tempLog(LOG, "method=" + method.getName() + " receiver=" + receiver.getName() //$NON-NLS-1$ //$NON-NLS-2$
+                + " member=" + access.getName() + " complete=" + (composition != null) //$NON-NLS-1$ //$NON-NLS-2$
+                + " keys=" + (composition == null ? List.of() : composition.keys()) + " missing=" + missing); //$NON-NLS-1$ //$NON-NLS-2$
+            return missing ? composition.type() : null;
+        }
+
+        private static Composition atRead(Method method, EObject read, String name, Variable variable,
+            Environments environments)
+        {
+            boolean borrowed = variable instanceof com._1c.g5.v8.dt.bsl.model.FormalParam;
+            Composition current = borrowed ? documentedComposition(variable, method, environments) : null;
+            int budget = MAX_PREFIX_NODES;
+            for (Statement statement : method.getStatements())
+            {
+                BslNodeLookup.checkCanceled();
+                if (statement == read)
+                    return current;
+                if (!(statement instanceof SimpleStatement simple) || --budget <= 0)
+                    return null;
+                if (namedAccess(simple.getLeft(), name))
+                {
+                    current = coversRead(statement, environments) ? constructorComposition(simple.getRight()) : null;
+                    borrowed = false;
+                    continue;
+                }
+                Invocation write = simple.getLeft() == null && simple.getRight() instanceof Invocation call
+                    && call.getMethodAccess() instanceof DynamicFeatureAccess member
+                    && namedAccess(member.getSource(), name) ? call : null;
+                Expression writtenOwner = write == null ? null : ((DynamicFeatureAccess)write.getMethodAccess()).getSource();
+                for (var nodes = statement.eAllContents(); nodes.hasNext();)
+                {
+                    if (--budget <= 0)
+                        return null;
+                    EObject node = nodes.next();
+                    if (current == null)
+                        continue;
+                    if ((node != writtenOwner && namedAccess(node, name) && !propertyRead(node)
+                        && !platformArgument(node, environments))
+                        || (borrowed && node != write && node instanceof Invocation call
+                            && !(call.getParams().stream().anyMatch(argument -> namedAccess(argument, name))
+                                && platformCall(call, environments))))
+                        current = null;
+                }
+                if (write != null && current != null && !applyWrite(current, write, environments))
+                    current = null;
+            }
+            return null;
+        }
+
+        private static boolean namedAccess(EObject object, String name)
+        {
+            return object instanceof StaticFeatureAccess access && name.equalsIgnoreCase(access.getName());
+        }
+
+        private static boolean propertyRead(EObject source)
+        {
+            return source.eContainer() instanceof DynamicFeatureAccess member && member.getSource() == source
+                && member.eContainer() instanceof SimpleStatement read && read.getRight() == member;
+        }
+
+        private static boolean platformArgument(EObject argument, Environments environments)
+        {
+            return argument.eContainer() instanceof Invocation call && call.getParams().contains(argument)
+                && platformCall(call, environments);
+        }
+
+        private static boolean platformCall(Invocation call, Environments environments)
+        {
+            List<FeatureEntry> entries = resolvedEntries(call.getMethodAccess());
+            boolean platform = platformTargetsCover(entries, environments);
+            Global.tempLog(LOG, "call=" + (call.getMethodAccess() == null ? null : call.getMethodAccess().getName()) //$NON-NLS-1$
+                + " environments=" + environments + " platform=" + platform + " targets=" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + entries.stream().map(entry -> entry.getFeature() == null ? null
+                    : entry.getFeature().eClass().getName() + "@" + entry.getEnvironments()).toList()); //$NON-NLS-1$
+            return platform;
+        }
+
+        private static boolean platformTargetsCover(List<FeatureEntry> entries, Environments environments)
+        {
+            if (environments == null || environments.isEmpty())
+                return false;
+            Environments remaining = new Environments(environments.toArray());
+            for (FeatureEntry entry : entries)
+            {
+                Environments available = entry.getEnvironments();
+                if (available == null)
+                    return false;
+                if (!available.containsAny(environments))
+                    continue;
+                if (!(entry.getFeature() instanceof com._1c.g5.v8.dt.mcore.Method method) || method.eIsProxy()
+                    || !BslModuleSpellCheckHook.isPlatformElement(method))
+                    return false;
+                remaining = remaining.remove(available);
+            }
+            return remaining.isEmpty();
+        }
+
+        private static boolean coversRead(EObject write, Environments environments)
+        {
+            Environmental scope = EcoreUtil2.getContainerOfType(write, Environmental.class);
+            Environments available = scope == null ? null : scope.environments();
+            return available != null && environments != null && available.containsAll(environments);
+        }
+
+        private static boolean applyWrite(Composition current, Invocation call, Environments environments)
+        {
+            String name = call.getMethodAccess().getName();
+            if (name == null || !coversRead(call, environments))
+                return false;
+            if (isInsert(name))
+            {
+                String key = insertedKey(call);
+                if (key == null || !ColumnRenames.IDENTIFIER.matcher(key).matches())
+                    return false;
+                current.keys().add(key);
+                return true;
+            }
+            if ("Очистить".equalsIgnoreCase(name) || "Clear".equalsIgnoreCase(name)) //$NON-NLS-1$ //$NON-NLS-2$
+            {
+                current.keys().clear();
+                return true;
+            }
+            if (("Удалить".equalsIgnoreCase(name) || "Delete".equalsIgnoreCase(name)) //$NON-NLS-1$ //$NON-NLS-2$
+                && !call.getParams().isEmpty() && call.getParams().get(0) instanceof StringLiteral literal)
+            {
+                current.keys().remove(new DefaultStringLiteralTextProvider(literal).getText());
+                return true;
+            }
+            return false;
+        }
+
+        private static Composition constructorComposition(Expression expression)
+        {
+            if (!(expression instanceof OperatorStyleCreator creator) || creator.getType() == null
+                || !"Structure".equals(McoreUtil.getTypeName(creator.getType()))) //$NON-NLS-1$
+                return null;
+            Set<String> keys = new java.util.TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            if (!creator.getParams().isEmpty())
+            {
+                if (!(creator.getParams().get(0) instanceof StringLiteral literal))
+                    return null;
+                String names = new DefaultStringLiteralTextProvider(literal).getText();
+                if (!names.isBlank())
+                    for (String part : names.split(",", -1)) //$NON-NLS-1$
+                    {
+                        String key = part.trim();
+                        if (!ColumnRenames.IDENTIFIER.matcher(key).matches())
+                            return null;
+                        keys.add(key);
+                    }
+            }
+            return new Composition(creator.getType(), keys);
+        }
+
+        /** Контракт параметра из одной ссылки «см.» на функцию с единственным прямым возвратом. */
+        private static Composition documentedComposition(Variable variable, Method method, Environments environments)
+        {
+            Module module = EcoreUtil2.getContainerOfType(method, Module.class);
+            Global.tempLog(LOG, "method=" + method.getName() + " parameter=" + variable.getName() //$NON-NLS-1$ //$NON-NLS-2$
+                + " parent=" + (method.eContainer() == null ? null : method.eContainer().eClass().getName()) //$NON-NLS-1$
+                + " moduleFound=" + (module != null)); //$NON-NLS-1$
+            if (module == null || !(method.eResource() instanceof BslResource resource))
+                return null;
+            var services = resource.getResourceServiceProvider();
+            var provider = services == null ? null : services.get(BslMultiLineCommentDocumentationProvider.class);
+            if (provider == null)
+                return null;
+            boolean oldFormat = oldCommentFormat(module);
+            var parameter = documentedParameter(variable, BslCommentUtils.parseTemplateComment(method, oldFormat, provider));
+            int sections = parameter == null ? 0 : parameter.getTypeSections().size();
+            // Новый разбор EDT может оставить «Параметр - см. Функция» без секции типа.
+            boolean fallback = !oldFormat && sections == 0;
+            if (fallback)
+                parameter = documentedParameter(variable, BslCommentUtils.parseTemplateComment(method, true, provider));
+            int selectedSections = parameter == null ? 0 : parameter.getTypeSections().size();
+            Global.tempLog(LOG, "method=" + method.getName() + " parameter=" + variable.getName() //$NON-NLS-1$ //$NON-NLS-2$
+                + " oldFormat=" + oldFormat + " sections=" + sections + " fallback=" + fallback //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " selectedSections=" + selectedSections); //$NON-NLS-1$
+            if (selectedSections != 1)
+                return null;
+            TypeSection section = parameter.getTypeSections().iterator().next();
+            var definitions = section.getTypeDefinitions();
+            if (definitions.size() > 1 || definitions.stream().anyMatch(type ->
+                !(type instanceof TypeSection.LinkContainsTypeDefinition) || !type.getFieldDefinitionExtension().isEmpty()))
+                return null;
+            List<PropertySeeLink> links = new ArrayList<>();
+            collectSeeLinks(section, method, new LinkedHashSet<>(), links);
+            if (definitions.size() == 1 && links.isEmpty()
+                && definitions.get(0) instanceof TypeSection.LinkContainsTypeDefinition linkDefinition)
+                links.add(new PropertySeeLink(method, linkDefinition.getLink()));
+            Global.tempLog(LOG, "parameter=" + variable.getName() + " links=" //$NON-NLS-1$ //$NON-NLS-2$
+                + links.stream().map(candidate -> candidate.link().getLinkText()).toList());
+            if (links.size() != 1 || links.get(0).link().getPartsWithOffset().size() != 1)
+                return null;
+            LinkPart link = links.get(0).link();
+            EObject target = ParamHintHtmlModifier.ParameterSeeLinks.resolveTarget(link, method);
+            boolean localFunction = target instanceof Function && EcoreUtil2.getContainerOfType(target, Module.class) == module;
+            boolean coversEnvironments = localFunction && coversRead(target, environments);
+            Global.tempLog(LOG, "parameter=" + variable.getName() + " link=" + link.getLinkText() //$NON-NLS-1$ //$NON-NLS-2$
+                + " localFunction=" + localFunction + " coversEnvironments=" + coversEnvironments //$NON-NLS-1$ //$NON-NLS-2$
+                + " statements=" + (target instanceof Function function ? function.getStatements().size() : -1)); //$NON-NLS-1$
+            if (!coversEnvironments || !(target instanceof Function function)
+                || function.getStatements().size() != 1 || !(function.getStatements().get(0) instanceof ReturnStatement returned))
+                return null;
+            return constructorComposition(returned.getExpression());
+        }
+
+        private static TypeSection.FieldDefinition documentedParameter(Variable variable, BslDocumentationComment comment)
+        {
+            return comment == null || comment.getParametersSection() == null ? null
+                : comment.getParametersSection().getParameterByName(variable.getName());
+        }
     }
 
     private static InteractiveTypesScope suspendInteractiveTypes()

@@ -5908,11 +5908,11 @@ return EMPTY;
                 : unwrapProposals(BslLiteralValues.collectMissingCompletionModules(missing,
                     () -> probeLiteralDelegateBest(viewer, offset, caret)));
             edtClean = stripIrProposals(probed);
-            // Фон подготовит тела методов и пересчитает весь список сегмента от кавычки,
-            // чтобы его можно было показать целиком после снятия флажка «Фильтр».
+            // Фон дождётся модели и подготовит тела методов. Пустой ответ на начале сегмента
+            // тоже требует прогона по готовой модели, например сразу после правки тела обёртки.
             if (!missing.isEmpty() && literalArgEmptyDoc == doc && literalArgEmptyQuote == quote)
                 literalArgEmptyDoc = null;
-            if (!query && (!missing.isEmpty() || typed != null && !typed.isEmpty()))
+            if (!query && (edtClean.length == 0 || !missing.isEmpty() || typed != null && !typed.isEmpty()))
                 scheduleLiteralArgListInBackground(viewer, caret, "manualFullBase", null); //$NON-NLS-1$
             storeLiteralArgList(doc, caret, edtClean);
             // Список запроса посчитан от начала слова — годен всему сегменту.

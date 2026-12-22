@@ -961,6 +961,27 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         }
     }
 
+    /** Ключ структуры проверяется по полному составу, известному в точке обращения. */
+    public static String unknownStructureKeyDiagnostic(DynamicFeatureAccess access, String message, Environments environments)
+    {
+        if (isMethodAccess(access))
+            return null;
+        try
+        {
+            TypeItem owner = BslStructureInsertCommentTypes.missingStructureKeyOwner(access, environments);
+            return owner == null ? null : formatUnknownMemberMessage(access, message, List.of(owner));
+        }
+        catch (org.eclipse.core.runtime.OperationCanceledException | java.util.concurrent.CancellationException canceled)
+        {
+            throw canceled;
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+            Global.tempLogException("structure-key-validation", access.getName(), failure); //$NON-NLS-1$
+            return null;
+        }
+    }
+
     /** Возвращает null, если по типу получателя отсутствие члена установить нельзя. */
     private static String unknownMemberDescription(Object[] args, String fallback)
     {

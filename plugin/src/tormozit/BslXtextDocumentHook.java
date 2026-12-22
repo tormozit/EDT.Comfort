@@ -1,6 +1,8 @@
 package tormozit;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -80,8 +82,14 @@ import com._1c.g5.v8.bm.integration.IBmModel;
 import com._1c.g5.v8.bm.integration.event.IBmSyncEventListener;
 import com._1c.g5.v8.dt.bsl.model.BslContextDef;
 import com._1c.g5.v8.dt.bsl.model.BslContextDefMethod;
+import com._1c.g5.v8.dt.bsl.documentation.comment.BslCommentUtils;
+import com._1c.g5.v8.dt.bsl.documentation.comment.BslDocumentationComment;
+import com._1c.g5.v8.dt.bsl.documentation.comment.BslDocumentationComment.Description;
 import com._1c.g5.v8.dt.bsl.documentation.comment.BslMultiLineCommentDocumentationProvider;
+import com._1c.g5.v8.dt.bsl.documentation.comment.LinkPart;
+import com._1c.g5.v8.dt.bsl.documentation.comment.TypeSection;
 import com._1c.g5.v8.dt.bsl.model.BslIndexPackage;
+import com._1c.g5.v8.dt.bsl.model.Block;
 import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.Module;
 import com._1c.g5.v8.dt.bsl.model.ModuleContextDefIndex;
@@ -199,6 +207,25 @@ public final class BslXtextDocumentHook implements IStartup
         var contents = module.eAllContents();
         var methods = IncrementalEditorValidation.methods(module);
         return methods == null ? contents : new IncrementalEditorValidation.ScopedContents(contents, methods);
+    }
+
+    static boolean isPartialEditorValidation(Module module)
+    {
+        return IncrementalEditorValidation.methods(module) != null;
+    }
+
+    static boolean hasUnvalidatedEditorEdit(Resource resource)
+    {
+        if (!(resource instanceof BslResource bsl))
+            return false;
+        var state = (IncrementalEditorValidation.State)EcoreUtil.getAdapter(bsl.eAdapters(),
+            IncrementalEditorValidation.State.class);
+        if (state == null)
+            return false;
+        synchronized (state)
+        {
+            return state.edits > 0;
+        }
     }
 
     /** Методы, выбранные для проверки редактора; при записи возвращаются все методы. */
@@ -638,6 +665,8 @@ public final class BslXtextDocumentHook implements IStartup
         {
             int edits;
             boolean baseline;
+            boolean documentationEdited;
+            DocumentationCalls documentationCalls = DocumentationCalls.EMPTY;
             String header;
             String commentMethod;
             String declarationMethod;
@@ -1208,6 +1237,7 @@ public final class BslXtextDocumentHook implements IStartup
                         {
                             state.header = previousHeader;
                             state.commentMethod = previousCommentMethod;
+                            state.documentationEdited = true;
                             state.editedMethods.put(previousCommentMethod, previousHeader);
                             state.bodyEdits.add(new BodyEdit(offset, removed, inserted.length()));
                             state.range = previousRange == null ? null : previousRange.shifted(inserted.length() - removed, true);
@@ -1264,14 +1294,23 @@ public final class BslXtextDocumentHook implements IStartup
                     String previousMethodHeader = state.editedMethods.get(key);
                     if (previousMethodHeader != null && !previousMethodHeader.equals(currentHeader))
                         return;
-                    for (var caller : BslUtil.getDependMethodsTree(method))
-                        if (caller instanceof Method dependent) state.affectedNames.add(methodKey(dependent));
-                    for (Method callee : method.getCallees()) state.affectedNames.add(methodKey(callee));
-                    state.affectedNames.add(key);
+                    var callers = BslUtil.getDependMethodsTree(method);
+                    Set<Method> affected = new LinkedHashSet<>();
+                    addGraph(method, callers, state.documentationCalls, affected);
+                    for (Method related : affected)
+                        state.affectedNames.add(methodKey(related));
+                    // При следующей правке того же метода штатные связи могут ещё не восстановиться.
+                    // Обновляем и те методы, чьи результаты только что были пересчитаны на этой модели.
+                    boolean reusedScope = state.edits == 1 && state.validatedParse != null
+                        && state.validatedParse.get() == parse && resource.getReparseMethod() == method
+                        && currentHeader.equals(state.validatedHeader);
+                    if (reusedScope)
+                        state.affectedNames.addAll(state.validatedNames);
                     state.editedMethods.put(key, currentHeader);
                     state.bodyEdits.add(new BodyEdit(offset, removed, inserted.length()));
                     state.header = currentHeader;
                     state.commentMethod = comment ? key : null;
+                    state.documentationEdited |= comment;
                     state.declarationMethod = declaration ? key : null;
                     state.commentSlash = commentPrefix ? offset : -1;
                     state.range = knownRange ? range.shifted(inserted.length() - removed, comment) : null;
@@ -1349,19 +1388,28 @@ public final class BslXtextDocumentHook implements IStartup
                     List<CheckedRange> ranges = new ArrayList<>();
                     boolean partial = "body".equals(reason) || "unchanged-model".equals(reason);
                     boolean multipleMethods = partial && !edited.isEmpty();
+                    if (parse != null && parse.getRootASTElement() instanceof Module module
+                        && (stamp == 0 || stamp == -1) && resource.getResourceSet() != null
+                        && !BslUtil.isBuildOperationResourceSet(resource.getResourceSet())
+                        && (!partial || state.documentationEdited || state.documentationCalls == DocumentationCalls.EMPTY))
+                    {
+                        state.documentationCalls = DocumentationCalls.read(module, resource);
+                    }
                     if (partial)
                     {
                         for (String key : state.editedMethods.keySet())
                         {
                             Method prior = edited.get(key);
                             if (prior != null && prior != method)
-                                addGraph(prior, methods);
+                                addGraph(prior, BslUtil.getDependMethodsTree(prior), state.documentationCalls, methods);
                         }
-                        addGraph(method, methods);
+                        addGraph(method, BslUtil.getDependMethodsTree(method), state.documentationCalls, methods);
                         if (parse.getRootASTElement() instanceof Module module)
                             for (Method candidateMethod : module.allMethods())
                                 if ((unchanged ? state.validatedNames : state.affectedNames).contains(methodKey(candidateMethod)))
                                     methods.add(candidateMethod);
+                        var documentation = resource.getResourceServiceProvider()
+                            .get(BslMultiLineCommentDocumentationProvider.class);
                         for (Method checked : methods)
                         {
                             ICompositeNode node = NodeModelUtils.getNode(checked);
@@ -1370,7 +1418,10 @@ public final class BslXtextDocumentHook implements IStartup
                                 partial = false;
                                 break;
                             }
-                            ranges.add(new CheckedRange(node.getTotalOffset(), node.getTotalEndOffset()));
+                            var comments = documentation == null ? List.<INode>of()
+                                : documentation.getDocumentationNodes(checked);
+                            int start = comments.isEmpty() ? node.getTotalOffset() : comments.get(0).getOffset();
+                            ranges.add(new CheckedRange(start, node.getTotalEndOffset()));
                         }
                         if (state.bodyEdits.size() != state.edits)
                         {
@@ -1403,13 +1454,175 @@ public final class BslXtextDocumentHook implements IStartup
             }
         }
 
-        private static void addGraph(Method method, Set<Method> methods)
+        private static void addGraph(Method method, Collection<Block> callers,
+            DocumentationCalls documentationCalls, Set<Method> methods)
         {
-            for (var block : BslUtil.getDependMethodsTree(method))
-                if (block instanceof Method dependent)
-                    methods.add(dependent);
+            methods.addAll(documentationCalls.relatedMethods(method, callers));
             methods.addAll(method.getCallees());
             methods.add(method);
+        }
+
+        /** Связи документации по именам методов, без удержания узлов предыдущего разбора. */
+        private record DocumentationCalls(Map<String, Set<String>> callers, Map<String, Set<String>> callees)
+        {
+            static final DocumentationCalls EMPTY = new DocumentationCalls(Map.of(), Map.of());
+
+            static DocumentationCalls read(Module module, BslResource resource)
+            {
+                var services = resource.getResourceServiceProvider();
+                var provider = services == null ? null : services.get(BslMultiLineCommentDocumentationProvider.class);
+                Map<String, Set<String>> callers = new LinkedHashMap<>();
+                Map<String, Set<String>> callees = new LinkedHashMap<>();
+                if (provider != null)
+                {
+                    boolean oldFormat = BslStructureInsertCommentTypes.oldCommentFormat(module);
+                    for (Method source : module.allMethods())
+                    {
+                        try
+                        {
+                            if (provider.getDocumentationNodes(source).isEmpty())
+                                continue;
+                            Set<LinkPart> links = new LinkedHashSet<>();
+                            collectLinks(BslCommentUtils.parseTemplateComment(source, oldFormat, provider), links);
+                            // Новый разборщик EDT пропускает часть ссылок «См.», в том числе в описаниях типов.
+                            if (!oldFormat)
+                                collectLinks(BslCommentUtils.parseTemplateComment(source, true, provider), links);
+                            String from = methodKey(source);
+                            Set<String> seen = new LinkedHashSet<>();
+                            for (LinkPart link : links)
+                            {
+                                if (!seen.add(link.getInitialContent()))
+                                    continue;
+                                EObject target = ParamHintHtmlModifier.ParameterSeeLinks.resolveIndexedTarget(link,
+                                    source, services);
+                                if (target instanceof BslContextDefMethod exported && exported.getSourceUri() != null)
+                                {
+                                    URI sourceUri = exported.getSourceUri().resolve(resource.getURI());
+                                    if (sourceUri.hasFragment() && sourceUri.trimFragment().equals(resource.getURI()))
+                                        target = resource.getEObject(sourceUri.fragment());
+                                }
+                                Method callee = target instanceof Method value ? value
+                                    : target == null ? null : EcoreUtil2.getContainerOfType(target, Method.class);
+                                boolean local = callee != null && callee.eResource() == resource && !callee.eIsProxy();
+                                if (local)
+                                {
+                                    String to = methodKey(callee);
+                                    callers.computeIfAbsent(to, key -> new LinkedHashSet<>()).add(from);
+                                    callees.computeIfAbsent(from, key -> new LinkedHashSet<>()).add(to);
+                                }
+                            }
+                        }
+                        catch (RuntimeException | LinkageError failure)
+                        {
+                            if (failure instanceof org.eclipse.core.runtime.OperationCanceledException)
+                                throw failure;
+                        }
+                    }
+                }
+                return new DocumentationCalls(callers, callees);
+            }
+
+            private static void collectLinks(BslDocumentationComment comment, Set<LinkPart> links)
+            {
+                if (comment == null)
+                    return;
+                collectLinks(comment.getDescription(), links);
+                var parameters = comment.getParametersSection();
+                if (parameters != null)
+                {
+                    collectLinks(parameters.getDescription(), links);
+                    collectLinks(parameters.getSourceDescription(), links);
+                    parameters.getParameterDefinitions().forEach(field -> collectLinks(field, links));
+                }
+                var returns = comment.getReturnSection();
+                if (returns != null)
+                {
+                    collectLinks(returns.getDescription(), links);
+                    returns.getReturnTypes().forEach(section -> collectLinks(section, links));
+                }
+                var examples = comment.getExampleSection();
+                if (examples != null)
+                    collectLinks(examples.getDescription(), links);
+                var options = comment.getCallOptionsSection();
+                if (options != null)
+                    collectLinks(options.getDescription(), links);
+            }
+
+            private static void collectLinks(Description description, Set<LinkPart> links)
+            {
+                if (description != null)
+                    for (var part : description.getParts())
+                        if (part instanceof LinkPart link)
+                            links.add(link);
+            }
+
+            private static void collectLinks(TypeSection.FieldDefinition field, Set<LinkPart> links)
+            {
+                collectLinks(field.getDescription(), links);
+                field.getTypeSections().forEach(section -> collectLinks(section, links));
+            }
+
+            private static void collectLinks(TypeSection section, Set<LinkPart> links)
+            {
+                collectLinks(section.getSourceDescription(), links);
+                collectLinks(section.getCurrentDescription(), links);
+                collectLinks(section.getSourceExtensionDescription(), links);
+                section.getTypeDefinitions().forEach(type -> collectLinks(type, links));
+            }
+
+            private static void collectLinks(TypeSection.TypeDefinition type, Set<LinkPart> links)
+            {
+                if (type instanceof TypeSection.LinkContainsTypeDefinition linked)
+                    links.add(linked.getLink());
+                if (type.getLinkToExtensionFields() != null)
+                    links.add(type.getLinkToExtensionFields());
+                type.getContainTypes().forEach(nested -> collectLinks(nested, links));
+                type.getFieldDefinitionExtension().forEach(field -> collectLinks(field, links));
+            }
+
+            Set<Method> relatedMethods(Method method, Collection<Block> codeCallers)
+            {
+                Set<Method> result = new LinkedHashSet<>();
+                for (var block : codeCallers)
+                    if (block instanceof Method caller)
+                        result.add(caller);
+                String key = methodKey(method);
+                if (!callers.containsKey(key) && !callees.containsKey(key)
+                    && result.stream().noneMatch(caller -> callers.containsKey(methodKey(caller))))
+                    return result;
+                Module module = EcoreUtil2.getContainerOfType(method, Module.class);
+                if (module == null)
+                    return result;
+
+                Map<String, Method> methods = new LinkedHashMap<>();
+                for (Method candidate : module.allMethods())
+                    methods.put(methodKey(candidate), candidate);
+
+                var pending = new ArrayDeque<>(result);
+                pending.add(method);
+                result.add(method);
+                while (!pending.isEmpty())
+                {
+                    Method current = pending.removeFirst();
+                    for (String name : callers.getOrDefault(methodKey(current), Set.of()))
+                    {
+                        Method caller = methods.get(name);
+                        if (caller == null || !result.add(caller))
+                            continue;
+                        pending.add(caller);
+                        for (var block : BslUtil.getDependMethodsTree(caller))
+                            if (block instanceof Method dependent && result.add(dependent))
+                                pending.add(dependent);
+                    }
+                }
+                for (String name : callees.getOrDefault(key, Set.of()))
+                {
+                    Method callee = methods.get(name);
+                    if (callee != null)
+                        result.add(callee);
+                }
+                return result;
+            }
         }
 
         private static Object singleThreadValidation(Object original, Object target)
@@ -1536,6 +1749,7 @@ public final class BslXtextDocumentHook implements IStartup
                     state.editedMethods.clear();
                     state.bodyEdits.clear();
                     state.edits = 0;
+                    state.documentationEdited = false;
                     state.declarationMethod = null;
                     if (state.commentSlash < 0)
                     {

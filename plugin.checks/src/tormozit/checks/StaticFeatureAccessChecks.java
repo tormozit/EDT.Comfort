@@ -197,6 +197,14 @@ public abstract class StaticFeatureAccessChecks extends BasicCheck<Object>
                 && (access.getName().equalsIgnoreCase(property.getName())
                     || access.getName().equalsIgnoreCase(property.getNameRu()))))
         {
+            String missingKey = DynamicFeatureAccessComputerHook.unknownStructureKeyDiagnostic(access,
+                MESSAGES.unknown_feature_for_left_part_of_expression(), actualEnvs);
+            if (missingKey != null)
+            {
+                new Copy(access, List.of(), acceptor, group, projectManager, preferences)
+                    .issue(missingKey, access, BslPackage.Literals.FEATURE_ACCESS__NAME, -1, actualEnvs);
+                return;
+            }
             List<TypeItem> receivers = types.computeTypes(access.getSource(), actualEnvs);
             if (BslQueryResultTypes.isUnknownQueryParameterMember(access, receivers)
                 || upper && BslTemplateTypes.isUnknownSpreadsheetParameter(access, receivers))

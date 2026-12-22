@@ -354,6 +354,31 @@ public final class BslDocCommentComputedTypes
         }
     }
 
+    /** Последние рассчитанные типы в одной модели редактора, независимо от версий в общем кэше. */
+    private static final class EditorReturnSignatures extends AdapterImpl
+    {
+        private volatile java.util.Map<String, Long> types = java.util.Map.of();
+
+        @Override
+        public boolean isAdapterForType(Object type)
+        {
+            return type == EditorReturnSignatures.class;
+        }
+
+        static EditorReturnSignatures of(Resource resource)
+        {
+            if (!(resource instanceof BslResource))
+                return null;
+            var state = (EditorReturnSignatures)EcoreUtil.getAdapter(resource.eAdapters(), EditorReturnSignatures.class);
+            if (state == null)
+            {
+                state = new EditorReturnSignatures();
+                resource.eAdapters().add(state);
+            }
+            return state;
+        }
+    }
+
     private static void putVersion(Method method, String label, String key, List<?> types, boolean build,
         long hash, URI moduleUri)
     {
@@ -436,8 +461,9 @@ public final class BslDocCommentComputedTypes
     private static List<?> docReturnTypesFor(EObject function)
     {
         java.util.Map<URI, List<?>> updates = DOC_RETURN_UPDATES.get();
-        List<?> changed = updates == null ? null
-            : updates.get(org.eclipse.emf.ecore.util.EcoreUtil.getURI(function));
+        if (updates == null)
+            return cachedTypesFor(function);
+        List<?> changed = updates.get(EcoreUtil.getURI(function));
         return changed != null ? changed : cachedTypesFor(function);
     }
 
@@ -518,8 +544,11 @@ public final class BslDocCommentComputedTypes
             references.add(new ConsumerReference(source, consumer));
         }
 
-        static void changed(java.util.Map<URI, List<?>> sources)
+        static void changed(Resource sourceResource, java.util.Map<URI, List<?>> sources)
         {
+            boolean editorResource = BslQueryResultTypes.isRegisteredEditorTypeResource(sourceResource);
+            boolean pendingEdit = BslXtextDocumentHook.hasUnvalidatedEditorEdit(sourceResource);
+            boolean localUpdate = !isBuildThread() && (editorResource || pendingEdit || DOC_RETURN_UPDATES.get() != null);
             java.util.Map<URI, java.util.Map<URI, List<?>>> consumers = new java.util.HashMap<>();
             synchronized (DocReturnDependencies.class)
             {
@@ -532,9 +561,12 @@ public final class BslDocCommentComputedTypes
                     for (var reference : references)
                     {
                         Resource resource = reference.get();
-                        if (resource != null && !source.trimFragment().equals(resource.getURI()))
-                            consumers.computeIfAbsent(reference.consumer, key -> new java.util.HashMap<>())
-                                .put(source, sources.get(source));
+                        if (resource == null || source.equals(reference.consumer))
+                            continue;
+                        if (source.trimFragment().equals(resource.getURI()) && (!localUpdate || resource != sourceResource))
+                            continue;
+                        consumers.computeIfAbsent(reference.consumer, key -> new java.util.HashMap<>())
+                            .put(source, sources.get(source));
                     }
                 }
             }
@@ -579,6 +611,8 @@ public final class BslDocCommentComputedTypes
                     protected org.eclipse.core.runtime.IStatus run(org.eclipse.core.runtime.IProgressMonitor monitor)
                     {
                         java.util.Map<URI, List<?>> updates = UPDATES.remove(consumer);
+                        boolean local = updates != null && updates.keySet().stream()
+                            .anyMatch(source -> source.trimFragment().equals(consumer.trimFragment()));
                         java.util.Map<URI, List<?>> previous = DOC_RETURN_UPDATES.get();
                         DOC_RETURN_UPDATES.set(updates);
                         try
@@ -588,7 +622,12 @@ public final class BslDocCommentComputedTypes
                             boolean updated = Boolean.TRUE.equals(document.readOnly(resource ->
                                 BslStructureInsertCommentTypes.refreshDocReturnConsumer(resource, consumer)));
                             if (updated)
-                                display.asyncExec(ContentAssistSessionReloader::refreshPopupIfOpen);
+                                display.asyncExec(() ->
+                                {
+                                    if (local)
+                                        ContentAssistSessionReloader.restartEditorValidation(document);
+                                    ContentAssistSessionReloader.refreshPopupIfOpen();
+                                });
                         }
                         catch (Throwable ignored)
                         {
@@ -2573,12 +2612,19 @@ public final class BslDocCommentComputedTypes
                 : rsp.get(Class.forName(TYPES_COMPUTER, true, bslClassLoader()));
             if (computer == null)
                 return java.util.Set.of();
+            EditorReturnSignatures editor = build ? null : EditorReturnSignatures.of(resource);
+            java.util.Map<String, Long> lastTypes = editor == null ? java.util.Map.of() : editor.types;
+            java.util.Map<String, Long> nextTypes = new java.util.HashMap<>();
             for (Method method : module.allMethods())
             {
                 if (!isFunction(method))
                     continue;
                 String label = methodLabel(method);
                 String key = versionKey(label, method);
+                String methodId = method.getUniqueName();
+                if (methodId == null)
+                    methodId = label;
+                Long lastHash = lastTypes.get(methodId);
                 CachedReturn previous;
                 synchronized (typeCacheByKey)
                 {
@@ -2598,28 +2644,36 @@ public final class BslDocCommentComputedTypes
                 // запись привязана к тексту функции, так что для другого текста она и так не найдётся.
                 if (types == null || types.isEmpty())
                 {
+                    if (lastHash != null)
+                        nextTypes.put(methodId, lastHash);
                     continue;
                 }
                 long hash = signatureHash(typeSignature(types));
+                if (editor != null)
+                    nextTypes.put(methodId, hash);
+                boolean switchedType = lastHash != null && lastHash.longValue() != hash;
+                boolean versionChanged = previous == null || previous.hash(build) != hash;
                 // Изменение — новая версия текста или смена самого типа при том же тексте: тип
                 // зависит и от вызываемых функций (правка ключа в «Яйцо» меняет тип «Новый123…»).
                 // Ложная смена теперь стоит только ленивого пересчёта одного метода при
                 // автодополнении, а не второго прохода по всем ссылающимся (было 29 с, 18.10 02:13).
                 // Сравнение — только со своей стороной (сборка или редактор), см. CachedReturn.
-                if ((previous == null || previous.hash(build) != hash) && method.getName() != null)
+                if ((versionChanged || switchedType) && method.getName() != null)
                 {
                     changed.add(method.getName().toLowerCase(java.util.Locale.ROOT));
                     changedSources.put(org.eclipse.emf.ecore.util.EcoreUtil.getURI(method), types);
                 }
                 putVersion(method, label, key, types, build, hash, EcoreUtil.getURI(method));
             }
+            if (editor != null)
+                editor.types = nextTypes;
             if (!changed.isEmpty())
             {
                 var node = org.eclipse.xtext.nodemodel.util.NodeModelUtils.getNode(module);
                 selfReferenced = node != null && referencesAny(node.getText(), changed);
                 // Тип функции сменился — запасы членов автодополнения у точек могут держать прежний.
                 bumpTypesGeneration();
-                DocReturnDependencies.changed(changedSources);
+                DocReturnDependencies.changed(resource, changedSources);
             }
         }
         catch (Throwable ignored)

@@ -180,6 +180,10 @@ public final class SyntaxAssistHook implements IStartup
 
     private static final String PATCHED_KEY = "tormozit.syntaxAssistContentsFilterPatched"; //$NON-NLS-1$
 
+    private static final String COPY_WIRED_KEY = "tormozit.syntaxAssistContentsCopyWired"; //$NON-NLS-1$
+
+    private static final String COPY_LOG = "syntax-assist-contents-copy"; //$NON-NLS-1$
+
     private static final int MAX_ATTEMPTS = 40;
 
     private static final int RETRY_MS = 100;
@@ -299,12 +303,22 @@ public final class SyntaxAssistHook implements IStartup
             Object viewerObj = Global.getField(panel, "viewer"); //$NON-NLS-1$
             Object searchBoxObj = Global.getField(panel, "searchBox"); //$NON-NLS-1$
             Object expandManager = Global.getField(panel, "expandManager"); //$NON-NLS-1$
-            if (!(viewerObj instanceof TreeViewer viewer) || !(searchBoxObj instanceof SearchBox searchBox)
-                || searchBox.isDisposed() || expandManager == null)
+            if (!(viewerObj instanceof TreeViewer viewer))
                 return false;
 
             Tree tree = viewer.getTree();
             if (tree == null || tree.isDisposed())
+                return false;
+            if (!Boolean.TRUE.equals(tree.getData(COPY_WIRED_KEY)))
+            {
+                CopyCommandSupport.wireCopyOverride(tree);
+                tree.setData(COPY_WIRED_KEY, Boolean.TRUE);
+                Global.tempLog(COPY_LOG, "copy command registered for contents tree"); //$NON-NLS-1$
+                tree.addListener(SWT.FocusIn, e ->
+                    Global.tempLog(COPY_LOG, "contents tree focused, selection=" + tree.getSelectionCount())); //$NON-NLS-1$
+            }
+
+            if (!(searchBoxObj instanceof SearchBox searchBox) || searchBox.isDisposed() || expandManager == null)
                 return false;
             if (Boolean.TRUE.equals(tree.getData(PATCHED_KEY)))
                 return true;

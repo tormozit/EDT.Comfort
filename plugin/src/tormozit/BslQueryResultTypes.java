@@ -175,6 +175,11 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             EDITOR_TYPE_RESOURCES.add(resource);
     }
 
+    static boolean isRegisteredEditorTypeResource(Resource resource)
+    {
+        return EDITOR_TYPE_RESOURCES.contains(resource);
+    }
+
     @Override
     public List<TypeItem> getTypes(Invocation invocation)
     {
@@ -211,7 +216,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
     {
         if (!(module.eResource() instanceof XtextResource resource) || resource.getURI() == null)
             return null;
-        boolean registered = EDITOR_TYPE_RESOURCES.contains(resource);
+        boolean registered = isRegisteredEditorTypeResource(resource);
         boolean editorResource = registered || openDocuments(resource.getURI()).stream()
             .anyMatch(document -> Global.getField(document, "resource") == resource); //$NON-NLS-1$
         if (!editorResource || !INITIAL_EDITOR_QUERY_PLANS_EXPERIMENT)
