@@ -318,7 +318,10 @@ public final class BslEditorHoverHook implements IStartup
         public IRegion getSubject(ITextViewer textViewer, int offset)
         {
             IRegion queryRegion = contentHoverRegion(textViewer, offset);
-            return queryRegion != null ? queryRegion : delegate.getSubject(textViewer, offset);
+            if (queryRegion != null)
+                return queryRegion;
+            IRegion region = delegate.getSubject(textViewer, offset);
+            return region != null ? region : colorConstructorRegion(textViewer, offset);
         }
 
         @Override
@@ -374,10 +377,12 @@ public final class BslEditorHoverHook implements IStartup
                     lastQueryHover = queryHover;
                     return queryHover.info();
                 }
-                // Пусто — значит подсказка подавлена (комментарий, ключевое слово):
-                // при наведении мышью здесь тоже ничего не показывается.
+                // Показываем самостоятельный образец, когда EDT не дала описания конструктора.
                 if (info == null)
-                    return null;
+                {
+                    lastQueryHover = colorConstructorHover(textViewer, subject.getOffset());
+                    return lastQueryHover == null ? null : lastQueryHover.info();
+                }
             }
             Object info = delegate instanceof IInformationProviderExtension ext
                 ? ext.getInformation2(textViewer, subject)
@@ -636,6 +641,26 @@ public final class BslEditorHoverHook implements IStartup
             return group;
         IRegion query = BslQueryLiteralSupport.queryHoverRegion(viewer, offset);
         return query != null ? query : BslLiteralValues.valueHoverRegion(viewer, offset);
+    }
+
+    private static IRegion colorConstructorRegion(ITextViewer viewer, int offset)
+    {
+        if (!(viewer.getDocument() instanceof IXtextDocument document))
+            return null;
+        return ContentAssistSessionReloader.readOnlyPeekAst(document,
+            resource -> BslValuePreview.colorRegion(resource, offset));
+    }
+
+    private static ContentHover colorConstructorHover(ITextViewer viewer, int offset)
+    {
+        if (!(viewer.getDocument() instanceof IXtextDocument document))
+            return null;
+        String preview = ContentAssistSessionReloader.readOnlyPeekAst(document,
+            resource -> BslValuePreview.constructorPreview(resource, offset));
+        if (preview == null)
+            return null;
+        return new ContentHover(IrBslHoverHtml.wrapForAssistBrowser(preview),
+            parent -> new BrowserInformationControl(parent, JFaceResources.DIALOG_FONT, false));
     }
 
     /**
@@ -1141,7 +1166,8 @@ public final class BslEditorHoverHook implements IStartup
             hoverDiagnostic(textViewer, "region.begin offset=" + offset + " delegate=" + delegate.getClass().getName());
             IRegion region = delegate.getHoverRegion(textViewer, offset);
             IRegion queryRegion = contentHoverRegion(textViewer, offset);
-            IRegion result = queryRegion != null ? queryRegion : region;
+            IRegion result = queryRegion != null ? queryRegion
+                : region != null ? region : colorConstructorRegion(textViewer, offset);
             hoverDiagnostic(textViewer, "region.end offset=" + offset + " result=" + result);
             return result;
         }
@@ -1219,6 +1245,15 @@ public final class BslEditorHoverHook implements IStartup
                 String reason = hoverSuppressionReason(textViewer, hoverRegion);
                 if (reason != null)
                 {
+                    if ("keyword".equals(reason)) //$NON-NLS-1$
+                    {
+                        lastQueryHover = colorConstructorHover(textViewer, hoverRegion.getOffset());
+                        if (lastQueryHover != null)
+                        {
+                            cancelIrEnrichment();
+                            return lastQueryHover.info();
+                        }
+                    }
                     hoverDiagnostic(textViewer, "info.suppressed offset=" + hoverRegion.getOffset() + " reason=" + reason);
                     IrBslHoverDebug.step("hover", "suppressed reason=" + reason //$NON-NLS-1$ //$NON-NLS-2$
                         + " offset=" + (hoverRegion == null ? -1 : hoverRegion.getOffset())); //$NON-NLS-1$
@@ -1228,15 +1263,26 @@ public final class BslEditorHoverHook implements IStartup
             // Досчёт типов и сеансов временных таблиц уже планируется при открытии
             // и после разбора правки. Подсказка читает готовый результат.
             long nativeStarted = System.nanoTime();
-            Object info = nativeHoverInfo(textViewer, hoverRegion);
+            NativeDocumentation nativeInfo = nativeHoverInfo(textViewer, hoverRegion);
+            Object info = nativeInfo == null ? null : nativeInfo.info();
             hoverDiagnostic(textViewer, "info.native result=" + (info == null ? null : info.getClass().getSimpleName())
                 + " problem=" + problemHover + " ms=" + (System.nanoTime() - nativeStarted) / 1_000_000L);
+            if (info == null && hoverRegion != null && !problemHover)
+            {
+                lastQueryHover = colorConstructorHover(textViewer, hoverRegion.getOffset());
+                if (lastQueryHover != null)
+                {
+                    cancelIrEnrichment();
+                    return lastQueryHover.info();
+                }
+            }
             if (info == null || hoverRegion == null || editor == null)
                 return info;
             if (!IrBslHoverHtml.isBslBrowserInput(info))
                 return info;
             final int offset = hoverRegion.getOffset();
             info = recoverMemberDocumentation(textViewer, offset, info);
+            BslExpressionDetails.request(info, nativeInfo.member(), textViewer, offset);
             prepareNativeHoverDecorations(textViewer, hoverRegion, info);
             scheduleFunctionTypeSync(info, offset);
             IRSession session = IrBslExpressionHtmlSupport.resolveConnectedSession(editor);
@@ -1298,7 +1344,7 @@ public final class BslEditorHoverHook implements IStartup
          * построение описания и выбранный BestMatchEObjectTextHover.currentHover (бандлы в .tmp/bundles).
          * Чтение подсказки не должно уведомлять слушателей модели и запускать валидацию.
          */
-        private Object nativeHoverInfo(ITextViewer viewer, IRegion region)
+        private NativeDocumentation nativeHoverInfo(ITextViewer viewer, IRegion region)
         {
             Object selected = delegate;
             if ("com._1c.g5.v8.dt.lcore.ui.hover.BestMatchEObjectTextHover".equals(delegate.getClass().getName()))
@@ -1306,8 +1352,11 @@ public final class BslEditorHoverHook implements IStartup
             hoverDiagnostic(viewer, "native.selected=" + (selected == null ? null : selected.getClass().getName()));
             if (!(selected instanceof BslDispatchingEObjectTextHover hover)
                 || !(viewer.getDocument() instanceof IXtextDocument document))
-                return delegateExt2 != null ? delegateExt2.getHoverInfo2(viewer, region)
+            {
+                Object info = delegateExt2 != null ? delegateExt2.getHoverInfo2(viewer, region)
                     : delegate.getHoverInfo(viewer, region);
+                return new NativeDocumentation(info, null, false);
+            }
             boolean reconciling = Boolean.TRUE.equals(Global.invoke(document, "needsReconciling")); //$NON-NLS-1$
             hoverDiagnostic(viewer, "native.needsReconciling=" + reconciling);
             if (region == null || reconciling)
@@ -1318,7 +1367,7 @@ public final class BslEditorHoverHook implements IStartup
             NativeDocumentation nativeInfo = readNativeDocumentation(hover, viewer, region, document,
                 cancellation::isCanceled);
             lastCommonFormProperty = nativeInfo != null && nativeInfo.commonFormProperty();
-            return nativeInfo != null ? nativeInfo.info() : null;
+            return nativeInfo;
         }
 
         private void prepareNativeHoverDecorations(ITextViewer textViewer, IRegion region, Object info)

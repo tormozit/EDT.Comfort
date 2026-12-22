@@ -25,6 +25,7 @@ import org.eclipse.swt.widgets.Display;
 import org.eclipse.xtext.EcoreUtil2;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.resource.XtextResource;
+import org.eclipse.xtext.ui.editor.hover.html.XtextBrowserInformationControlInput;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 
 import com._1c.g5.v8.dt.bsl.common.DefaultStringLiteralTextProvider;
@@ -95,6 +96,7 @@ final class BslExpressionDetails
         final int offset;
         final Set<org.eclipse.emf.common.util.URI> callingTargets = java.util.concurrent.ConcurrentHashMap.newKeySet();
         volatile Details details = new Details("", "", ""); //$NON-NLS-1$
+        volatile String preview = ""; //$NON-NLS-1$
 
         Request(Object index, long stamp, IXtextDocument document, ITextViewer viewer, EObject member, int offset)
         {
@@ -119,21 +121,56 @@ final class BslExpressionDetails
             return;
         Object index = Global.invoke(input, "getIndex"); //$NON-NLS-1$
         long stamp = stamp(document);
+        EObject previewMember = member != null ? member
+            : input instanceof XtextBrowserInformationControlInput browser ? browser.getElement() : null;
         Request request;
         synchronized (REQUESTS)
         {
             Request old = REQUESTS.get(input);
-            if (!refresh && old != null && old.stamp == stamp && java.util.Objects.equals(old.index, index))
+            boolean samePage = old != null && old.stamp == stamp && java.util.Objects.equals(old.index, index);
+            if (!refresh && samePage)
                 return;
             request = new Request(index, stamp, document, viewer, member, offset);
+            if (samePage)
+                request.preview = old.preview;
             REQUESTS.put(input, request);
         }
+        if (request.preview.isEmpty())
+            request.preview = BslValuePreview.reservedSpace(previewMember);
         Display display = viewer.getTextWidget().getDisplay();
         Job job = new Job("Comfort: индексы и подсказка выражения") //$NON-NLS-1$
         {
             @Override
             protected IStatus run(IProgressMonitor monitor)
             {
+                try
+                {
+                    // Готовый тип влияет только на предварительное резервирование места.
+                    if (!monitor.isCanceled() && REQUESTS.get(input) == request)
+                    {
+                        BslValuePreview.Target target = ContentAssistSessionReloader.readOnlyPeekAst(document, resource -> {
+                            if (stamp(document) != stamp)
+                                return null;
+                            BslValuePreview.Selection preview = BslValuePreview.select(resource, previewMember, offset);
+                            return preview == null ? null : BslValuePreview.prepare(resource, preview);
+                        });
+                        String rendered = BslValuePreview.render(target);
+                        if (!rendered.isEmpty() && !rendered.equals(request.preview)
+                            && stamp(document) == stamp && REQUESTS.get(input) == request
+                            && !monitor.isCanceled() && !display.isDisposed())
+                        {
+                            request.preview = rendered;
+                            display.asyncExec(() -> {
+                                if (stamp(document) == stamp && REQUESTS.get(input) == request)
+                                    IrBslHoverHtml.refreshExpressionDetails(input);
+                            });
+                        }
+                    }
+                }
+                catch (RuntimeException | LinkageError ignored)
+                {
+                    // Ошибка образца не прерывает подготовку остальных сведений.
+                }
                 try (BslStructureInsertCommentTypes.InteractiveTypesScope ignored =
                     BslStructureInsertCommentTypes.interactiveTypes(() -> monitor.isCanceled() || stamp(document) != stamp))
                 {
@@ -206,7 +243,7 @@ final class BslExpressionDetails
         Request request = REQUESTS.get(input);
         IXtextDocument document = request == null ? null : request.document.get();
         Object currentIndex = Global.invoke(input, "getIndex"); //$NON-NLS-1$
-        if (request == null || request.details.isEmpty()
+        if (request == null || (request.details.isEmpty() && request.preview.isEmpty())
             || document == null || stamp(document) != request.stamp
             || !java.util.Objects.equals(request.index, currentIndex)) //$NON-NLS-1$
             return html;
@@ -214,6 +251,7 @@ final class BslExpressionDetails
             html = IrBslHoverHtml.readHtml(input);
         if (html == null)
             return html;
+        html = BslValuePreview.insert(html, request.preview);
         Details details = request.details;
         if (!details.subscriptions().isEmpty() && !html.contains(SUBSCRIPTION_MARK))
             html = insertSubscriptionLinks(html, details.subscriptions());

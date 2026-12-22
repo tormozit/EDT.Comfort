@@ -157,9 +157,15 @@ final class FilterInputBox
         SYNTAX_SEARCH(
             "comfort.syntaxAssistSearch.filter.history.count", //$NON-NLS-1$
             "comfort.syntaxAssistSearch.filter.history."), //$NON-NLS-1$
+        SYNTAX_JOURNAL(
+            "comfort.syntaxAssistJournal.filter.history.count", //$NON-NLS-1$
+            "comfort.syntaxAssistJournal.filter.history."), //$NON-NLS-1$
         PLATFORM_CHANGES(
             "comfort.platformChanges.filter.history.count", //$NON-NLS-1$
             "comfort.platformChanges.filter.history."), //$NON-NLS-1$
+        PLATFORM_TYPE_REFERENCES(
+            "comfort.platformTypeReferences.filter.history.count", //$NON-NLS-1$
+            "comfort.platformTypeReferences.filter.history."), //$NON-NLS-1$
         LIST_ITEM_SELECTION_DIALOG(
             "comfort.listItemSelectionDialog.filter.history.count", //$NON-NLS-1$
             "comfort.listItemSelectionDialog.filter.history."), //$NON-NLS-1$
@@ -587,7 +593,7 @@ final class FilterInputBox
             case COLUMN_VALUES -> forColumnValues(parent, onSearch);
             case PROJECT_STRUCTURE -> forProjectStructure(parent, onSearch);
             case PREDEFINED_DATA -> throw new IllegalStateException("PREDEFINED_DATA: use attachHistory(SearchBox, Scope.PREDEFINED_DATA)"); //$NON-NLS-1$
-            case PREDEFINED_SELECTION_DIALOG, PLATFORM_CHANGES -> {
+            case PREDEFINED_SELECTION_DIALOG, SYNTAX_JOURNAL, PLATFORM_CHANGES, PLATFORM_TYPE_REFERENCES -> {
                 Options opts = new Options();
                 opts.scope = scope;
                 yield create(parent, opts, onSearch);

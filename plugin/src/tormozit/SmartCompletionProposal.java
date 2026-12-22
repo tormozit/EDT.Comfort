@@ -3,6 +3,8 @@ package tormozit;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.ListenerList;
 import org.eclipse.core.runtime.NullProgressMonitor;
+import org.eclipse.jface.internal.text.html.BrowserInformationControl;
+import org.eclipse.jface.internal.text.html.HTMLPrinter;
 import org.eclipse.jface.text.BadLocationException;
 import org.eclipse.jface.text.DocumentEvent;
 import org.eclipse.jface.text.IDocument;
@@ -1569,9 +1571,34 @@ public class SmartCompletionProposal implements
 
     // ---- ICompletionProposalExtension3 / 5 / 6 ------------------------------
 
+    private static final IInformationControlCreator TEMPLATE_HINT_CREATOR = IrBslHoverHtml.wrapCreator(
+        parent -> new BrowserInformationControl(parent, JFaceResources.DIALOG_FONT, false));
+
+    private boolean usesTemplateHintCreator()
+    {
+        return !(delegate instanceof ICompletionProposalExtension3)
+            && SmartContentAssistProcessor.isTemplateProposal(delegate);
+    }
+
+    private Object templateSideHint(IProgressMonitor monitor)
+    {
+        // Штатный шаблон EDT возвращает обычный текст. Сохраняем пробелы, переносы и угловые скобки.
+        Object description = readDelegateEdtAdditionalInfo(monitor);
+        String text = objectToSideHintString(description);
+        String html = text == null || text.isEmpty() ? null : IrBslHoverHtml.wrapForAssistBrowser(
+            "<div style=\"white-space: pre-wrap\">" + HTMLPrinter.convertToHTMLContent(text) + "</div>"); //$NON-NLS-1$ //$NON-NLS-2$
+        Object info = BslExpectedTypePremiums.withReceiverType(html);
+        Global.tempLog("bsl-template-side-hint", "class=" + delegate.getClass().getName() //$NON-NLS-1$ //$NON-NLS-2$
+            + ", description=" + (description != null) + ", receiver=" + BslExpectedTypePremiums.hasReceiverLine() //$NON-NLS-1$ //$NON-NLS-2$
+            + ", input=" + (info == null ? "none" : "html")); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        return info;
+    }
+
     @Override
     public String getAdditionalProposalInfo()
     {
+        if (usesTemplateHintCreator())
+            return objectToSideHintString(templateSideHint(new NullProgressMonitor()));
         if (delegate instanceof IrCompletionProposal ir)
             return resolveIrAdditionalProposalInfo(ir);
         var referenceObject = referenceObjectPresentation(delegate.getDisplayString());
@@ -1598,6 +1625,8 @@ public class SmartCompletionProposal implements
     @Override
     public IInformationControlCreator getInformationControlCreator()
     {
+        if (usesTemplateHintCreator())
+            return TEMPLATE_HINT_CREATOR;
         if (BslSyntaxAssist.virtualTypeName(delegate.getDisplayString()) != null)
         {
             var creator = BslSyntaxAssist.virtualTypeHoverCreator(false);
@@ -1726,6 +1755,8 @@ public class SmartCompletionProposal implements
     @Override
     public Object getAdditionalProposalInfo(IProgressMonitor monitor)
     {
+        if (usesTemplateHintCreator())
+            return templateSideHint(monitor);
         if (delegate instanceof IrCompletionProposal ir)
             return resolveIrAdditionalProposalInfo(ir);
         String name = delegate.getDisplayString();

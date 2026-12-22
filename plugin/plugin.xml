@@ -1802,6 +1802,11 @@
         searchResultClass="tormozit.UnreachableFilesSearchResult"
         class="tormozit.UnreachableFilesResultPage">
     </viewPage>
+    <viewPage
+        id="tormozit.platformTypeSearchResultPage"
+        searchResultClass="tormozit.PlatformTypeSearchResult"
+        class="tormozit.PlatformTypeSearchResultPage">
+    </viewPage>
   </extension>
 
   <extension point="com._1c.g5.v8.dt.bsl.ui.bslHoverContributor">

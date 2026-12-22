@@ -392,7 +392,7 @@ public final class IrBslHoverHtml
         return html.substring(0, insertAt) + prefix + html.substring(insertAt);
     }
 
-    private static int findHeadingTextInsertOffset(String html)
+    static int findHeadingTextInsertOffset(String html)
     {
         int classPos = html.indexOf("infocontrol-heading"); //$NON-NLS-1$
         if (classPos < 0)

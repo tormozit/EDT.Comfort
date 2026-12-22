@@ -15,6 +15,7 @@ import org.eclipse.jface.text.IDocument;
 import org.eclipse.jface.text.IInformationControlCreator;
 import org.eclipse.ui.IWorkbenchPage;
 import org.eclipse.ui.IWorkbenchWindow;
+import org.eclipse.ui.PartInitException;
 import org.eclipse.ui.PlatformUI;
 import org.eclipse.xtext.resource.IResourceServiceProvider;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
@@ -22,6 +23,7 @@ import org.osgi.framework.Bundle;
 
 import com._1c.g5.v8.dt.bsl.ui.hover.BslEObjectHoverProvider;
 import com._1c.g5.v8.dt.platform.version.IRuntimeVersionSupport;
+import com._1c.g5.v8.dt.platform.version.Version;
 import com.google.inject.Injector;
 
 /**
@@ -221,14 +223,10 @@ public final class BslSyntaxAssist
                 if (nativeHref instanceof String link)
                     href = link;
             }
-            Object pair = href != null && !href.isBlank()
-                ? Global.invoke(bslUiClass(DOC_UTIL), "linkToPlatformDocPathAndVersion", href) //$NON-NLS-1$
-                : null;
-            Object path = Global.invoke(pair, "getFirst"); //$NON-NLS-1$
-            Object pageVersion = Global.invoke(pair, "getSecond"); //$NON-NLS-1$
-            if (!(path instanceof String docPath) || docPath.isBlank() || pageVersion == null)
+            PlatformArticleLink article = platformArticleLink(href);
+            if (article == null)
                 return List.of();
-            Object page = Global.invoke(provider, "getDocByPlatformDocPath", docPath, pageVersion, //$NON-NLS-1$
+            Object page = Global.invoke(provider, "getDocByPlatformDocPath", article.path(), article.version(), //$NON-NLS-1$
                 language());
             return page != null ? List.of(page) : List.of();
         }
@@ -236,6 +234,19 @@ public final class BslSyntaxAssist
         {
             return List.of();
         }
+    }
+
+    record PlatformArticleLink(String path, Version version) {}
+
+    static PlatformArticleLink platformArticleLink(String href)
+    {
+        if (href == null || href.isBlank())
+            return null;
+        Object pair = Global.invoke(bslUiClass(DOC_UTIL), "linkToPlatformDocPathAndVersion", href); //$NON-NLS-1$
+        Object path = Global.invoke(pair, "getFirst"); //$NON-NLS-1$
+        Object version = Global.invoke(pair, "getSecond"); //$NON-NLS-1$
+        return path instanceof String value && !value.isBlank() && version instanceof Version platformVersion
+            ? new PlatformArticleLink(value, platformVersion) : null;
     }
 
     static String virtualTypeName(String name)
@@ -550,12 +561,44 @@ public final class BslSyntaxAssist
     /** Открывает дескриптор в браузере нижней части панели. */
     public static boolean openDescriptor(Object descriptor)
     {
-        Object view = showView();
-        Object panel = view != null ? Global.invoke(view, "getDescriptionPanel") : null; //$NON-NLS-1$
-        Object browser = panel != null ? Global.invoke(panel, "getBrowser") : null; //$NON-NLS-1$
+        return openDescriptor(showView(), descriptor);
+    }
+
+    /** Загружает статью рядом с панелью результатов, сохраняя фокус на списке. */
+    static boolean openPlatformArticle(IWorkbenchPage workbenchPage, String path, Version version, String language,
+        List<String> typeNames)
+    {
+        Object page = Global.invoke(documentationProvider(), "getDocByPlatformDocPath", path, version, language); //$NON-NLS-1$
+        Object descriptor = pageDescriptor(page);
+        if (descriptor == null)
+            return false;
+        try
+        {
+            Object view = workbenchPage.showView(VIEW_ID, null, IWorkbenchPage.VIEW_VISIBLE);
+            Object browser = descriptionBrowser(view);
+            if (browser == null)
+                return false;
+            SyntaxAssistHook.registerTypeHighlights(browser, descriptor, typeNames);
+            return Global.invokeVoid(browser, "openPage", descriptor); //$NON-NLS-1$
+        }
+        catch (PartInitException error)
+        {
+            return false;
+        }
+    }
+
+    private static boolean openDescriptor(Object view, Object descriptor)
+    {
+        Object browser = descriptionBrowser(view);
         if (browser == null || descriptor == null)
             return false;
         return Global.invokeVoid(browser, "openPage", descriptor); //$NON-NLS-1$
+    }
+
+    private static Object descriptionBrowser(Object view)
+    {
+        Object panel = view != null ? Global.invoke(view, "getDescriptionPanel") : null; //$NON-NLS-1$
+        return panel != null ? Global.invoke(panel, "getBrowser") : null; //$NON-NLS-1$
     }
 
     /**
