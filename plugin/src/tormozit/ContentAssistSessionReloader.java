@@ -3351,7 +3351,7 @@ boolean inLiteral = endCaret >= 0
                 }
                 state.users.incrementAndGet();
             }
-            state.deferValidation(job, "begin"); //$NON-NLS-1$
+            state.deferValidation(job);
             for (org.eclipse.core.runtime.IProgressMonitor holder : LOW_PRIORITY_HOLDERS)
                 holder.setCanceled(true);
             return state;
@@ -3366,14 +3366,12 @@ boolean inLiteral = endCaret >= 0
             }
         }
 
-        private void deferValidation(org.eclipse.core.runtime.jobs.Job job, String phase)
+        private void deferValidation(org.eclipse.core.runtime.jobs.Job job)
         {
             int state = job.getState();
             if (state == org.eclipse.core.runtime.jobs.Job.NONE)
                 return;
             interrupted.set(true);
-            Global.tempLog("editor-module-validation", "assist deferred job=" //$NON-NLS-1$ //$NON-NLS-2$
-                + Integer.toHexString(System.identityHashCode(job)) + " phase=" + phase + " state=" + state); //$NON-NLS-1$ //$NON-NLS-2$
             job.cancel();
         }
 
@@ -3381,14 +3379,14 @@ boolean inLiteral = endCaret >= 0
         public void scheduled(org.eclipse.core.runtime.jobs.IJobChangeEvent event)
         {
             if (users.get() > 0 || BslStructureInsertCommentTypes.hasDeferredCallerTypes(document.get()))
-                deferValidation(event.getJob(), "scheduled"); //$NON-NLS-1$
+                deferValidation(event.getJob());
         }
 
         @Override
         public void aboutToRun(org.eclipse.core.runtime.jobs.IJobChangeEvent event)
         {
             if (users.get() > 0 || BslStructureInsertCommentTypes.hasDeferredCallerTypes(document.get()))
-                deferValidation(event.getJob(), "aboutToRun"); //$NON-NLS-1$
+                deferValidation(event.getJob());
         }
 
         @Override
@@ -3436,8 +3434,6 @@ boolean inLiteral = endCaret >= 0
             }
             if (job.getState() == org.eclipse.core.runtime.jobs.Job.NONE && interrupted.compareAndSet(true, false))
             {
-                Global.tempLog("editor-module-validation", "assist resumed job=" //$NON-NLS-1$ //$NON-NLS-2$
-                    + Integer.toHexString(System.identityHashCode(job)));
                 Global.invokeVoid(doc, "checkAndUpdateAnnotations"); //$NON-NLS-1$
             }
         }

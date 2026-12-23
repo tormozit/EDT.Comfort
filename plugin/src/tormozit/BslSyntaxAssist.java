@@ -256,7 +256,8 @@ public final class BslSyntaxAssist
         return switch (name.toLowerCase(java.util.Locale.ROOT))
         {
             case "anyref", "любаяссылка" -> "AnyRef"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            case "anyobject", "ссылочныйобъект" -> "AnyObject"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            case "anyobject", "ссылочныйобъект" -> BslReferenceObjectType.NAME; //$NON-NLS-1$ //$NON-NLS-2$
+            case "anymanager", "ссылочныйменеджер" -> BslReferenceObjectType.MANAGER_NAME; //$NON-NLS-1$ //$NON-NLS-2$
             case "domnode", "узелdom" -> "DOMNode"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             case "htmlnode", "узелhtml" -> "HTMLNode"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             case "metadataobject", "объектметаданных" -> "MetadataObject"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$

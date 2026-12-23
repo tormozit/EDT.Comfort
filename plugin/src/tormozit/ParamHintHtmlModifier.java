@@ -4879,12 +4879,13 @@ public final class ParamHintHtmlModifier
         return html.substring(0, headEnd) + style + html.substring(headEnd);
     }
 
-    /** Блок «: Конструктор()» с меню для подсказки члена; пустая строка — ссылок нет. */
-    static String memberSeeLinksBlock(List<BslStructureInsertCommentTypes.PropertySeeLink> links,
+    record MemberSeeLink(String sourceHtml, String inlineHtml, String headingHtml) {}
+
+    /** Готовые ссылки для описания параметра и заголовка подсказки члена. */
+    static List<MemberSeeLink> memberSeeLinks(List<BslStructureInsertCommentTypes.PropertySeeLink> links,
         URI documentUri, java.util.function.Function<Runnable, String> register)
     {
-        return links == null || links.isEmpty() ? "" //$NON-NLS-1$
-            : ParameterSeeLinks.memberHtml(links, documentUri, register);
+        return ParameterSeeLinks.memberLinks(links, documentUri, register);
     }
 
     /**
@@ -5040,31 +5041,56 @@ public final class ParamHintHtmlModifier
     }
 
     /**
-     * Вставляет блок {@link #memberSeeLinksBlock} в заголовок подсказки члена: внутрь «&lt;Тип&gt;»
-     * сразу после типа, иначе в конец заголовка. Заголовок ищется так же, как в {@code BslEditorHoverHook}.
-     *
-     * @return изменённый HTML или {@code null}, если вставлять нечего или некуда
+     * Ссылку в описании параметра оформляем на её месте. Для остальных ссылок используем заголовок.
      */
-    static String injectMemberSeeLinks(String html, String block)
+    static String injectMemberSeeLinks(String html, List<MemberSeeLink> links)
     {
         // Уже есть элемент записи (подсказка параметров или вставленный блок) — не вставляем. Ищем
         // сам элемент, а не имя класса: стиль ссылок (withLinkStyle у ссылки на имя в заголовке)
         // кладёт в <head> «span.comfort-param-entry{…}», и конструктор не вставлялся (18.10 10:44).
-        if (html == null || block == null || block.isEmpty() || html.contains("class=\"" + PARAM_ENTRY_CLASS)) //$NON-NLS-1$
-            return null;
-        int heading = html.indexOf("infocontrol-heading"); //$NON-NLS-1$
+        if (html == null || links.isEmpty() || html.contains("class=\"" + PARAM_ENTRY_CLASS)) //$NON-NLS-1$
+            return html;
+        String result = html;
+        List<String> headingLinks = new ArrayList<>();
+        for (MemberSeeLink link : links)
+        {
+            String decorated = injectParameterSeeLink(result, link);
+            if (decorated.equals(result))
+                headingLinks.add(link.headingHtml());
+            result = decorated;
+        }
+        if (headingLinks.isEmpty())
+            return withLinkStyle(result);
+        int heading = result.indexOf("infocontrol-heading"); //$NON-NLS-1$
         if (heading < 0)
-            heading = html.indexOf("contentassist-heading-content"); //$NON-NLS-1$
-        int headingStart = heading < 0 ? -1 : html.indexOf('>', heading);
-        int headingEnd = headingStart < 0 ? -1 : html.indexOf("</div>", headingStart); //$NON-NLS-1$
+            heading = result.indexOf("contentassist-heading-content"); //$NON-NLS-1$
+        int headingStart = heading < 0 ? -1 : result.indexOf('>', heading);
+        int headingEnd = headingStart < 0 ? -1 : result.indexOf("</div>", headingStart); //$NON-NLS-1$
         if (headingEnd < 0)
-            return null;
+            return result.equals(html) ? html : withLinkStyle(result);
         // «Параметр <Тип> Имя»: конструктор — внутри угловых скобок, сразу после типа.
         int insertAt = headingEnd;
-        int closing = html.indexOf("&gt;", headingStart); //$NON-NLS-1$
+        int closing = result.indexOf("&gt;", headingStart); //$NON-NLS-1$
         if (closing > headingStart && closing < headingEnd)
             insertAt = closing;
-        return withLinkStyle(html.substring(0, insertAt) + block + html.substring(insertAt));
+        return withLinkStyle(result.substring(0, insertAt) + " : " + String.join(", ", headingLinks) //$NON-NLS-1$ //$NON-NLS-2$
+            + result.substring(insertAt));
+    }
+
+    private static String injectParameterSeeLink(String html, MemberSeeLink link)
+    {
+        String source = link.sourceHtml();
+        if (source == null)
+            return html;
+        // Лишняя скобка может быть уже в LinkPart.getInitialContent() или только в HTML EDT.
+        boolean hasOpening = source.indexOf('(') >= 0;
+        String extraClosing = hasOpening || source.endsWith(")") ? "" : "\\)?"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        var description = java.util.regex.Pattern.compile(">\\s*" + java.util.regex.Pattern.quote(source) //$NON-NLS-1$
+            + extraClosing + "\\s*<").matcher(html); //$NON-NLS-1$
+        if (!description.find())
+            return html;
+        return html.substring(0, description.start() + 1) + link.inlineHtml()
+            + html.substring(description.end() - 1);
     }
 
     /**
@@ -6105,31 +6131,44 @@ public final class ParamHintHtmlModifier
          * «: Конструктор()» с меню «Открыть / Скопировать вызов» для подсказки члена в редакторе.
          * Действия меню регистрирует вызывающий: подсказка живёт в своём браузере со своим мостом.
          *
-         * @return пустую строку, если ссылок нет или ни одну не удалось разрешить
+         * @return пустой список, если ссылок нет или ни одну не удалось разрешить
          */
-        static String memberHtml(List<BslStructureInsertCommentTypes.PropertySeeLink> links, URI documentUri,
+        static List<MemberSeeLink> memberLinks(List<BslStructureInsertCommentTypes.PropertySeeLink> links, URI documentUri,
             java.util.function.Function<Runnable, String> register)
         {
-            StringBuilder html = new StringBuilder();
-            for (int linkIndex = 0; linkIndex < links.size(); linkIndex++)
+            List<MemberSeeLink> result = new ArrayList<>();
+            for (var seeLink : links)
             {
-                var seeLink = links.get(linkIndex);
                 try
                 {
                     EObject target = resolveTarget(seeLink.link(), seeLink.method());
+                    if (target == null || target.eIsProxy())
+                        continue;
                     String call = hoverCallText(target, documentUri);
-                    String label = call != null ? call : seeLink.link().getLinkText();
+                    String name = seeLink.link().getLinkText().strip();
+                    String label = call != null ? call : name;
                     if (call == null && target instanceof Function)
                         label += "()"; //$NON-NLS-1$
-                    html.append(linkIndex == 0 ? " : " : ", ") //$NON-NLS-1$ //$NON-NLS-2$
-                        .append(memberLinkHtml(label, target, call, register));
+                    String heading = memberLinkHtml(label, target, call, register);
+                    String source = seeLink.parameter() ? seeLink.link().getInitialContent().strip() : ""; //$NON-NLS-1$
+                    int nameStart = name.isEmpty() ? -1 : source.lastIndexOf(name);
+                    if (nameStart < 0)
+                    {
+                        result.add(new MemberSeeLink(null, null, heading));
+                        continue;
+                    }
+                    String suffix = source.substring(nameStart + name.length());
+                    if (suffix.equals(")") && source.substring(0, nameStart).indexOf('(') < 0) //$NON-NLS-1$
+                        suffix = ""; //$NON-NLS-1$
+                    String inline = escapeHtml(source.substring(0, nameStart))
+                        + heading + escapeHtml(suffix);
+                    result.add(new MemberSeeLink(escapeHtml(source), inline, heading));
                 }
-                catch (Exception | LinkageError ex)
+                catch (Exception | LinkageError ignored)
                 {
-                    // ссылка не разрешилась — подсказка остаётся штатной
                 }
             }
-            return html.toString();
+            return result;
         }
 
         /** Общее меню ссылки в типах и в тексте описания метода. */

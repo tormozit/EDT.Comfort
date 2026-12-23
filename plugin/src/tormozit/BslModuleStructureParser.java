@@ -209,7 +209,7 @@ final class BslModuleStructureParser
      * синтаксической ошибкой — фильтруем именно этот конкретный паттерн ложного срабатывания,
      * не синтаксические ошибки вообще (другие формулировки/места по-прежнему считаются реальными).
      */
-    private static boolean isBenignMissingSemicolonBeforeBlockEnd(String message)
+    static boolean isBenignMissingSemicolonBeforeBlockEnd(String message)
     {
         if (message == null || !message.contains("Пропущена лексема \";\"")) //$NON-NLS-1$
             return false;

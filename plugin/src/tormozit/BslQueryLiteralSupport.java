@@ -21,6 +21,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.runtime.IProgressMonitor;
@@ -153,7 +155,11 @@ import com._1c.g5.v8.dt.qw.ui.ql.QlEditor;
 import com._1c.g5.v8.dt.qw.ui.utils.ExpressionEditingType;
 import com._1c.g5.v8.dt.validation.git.IGitMarkerFilterManager;
 import com._1c.g5.v8.dt.validation.git.IGitMarkerFilterManagerListener;
+import com.e1c.g5.v8.dt.check.ICheckParameters;
+import com.e1c.g5.v8.dt.check.WrongParameterException;
+import com.e1c.g5.v8.dt.check.settings.CheckSettingsChange;
 import com.e1c.g5.v8.dt.check.settings.ICheckRepository;
+import com.e1c.g5.v8.dt.check.settings.ICheckSettingsChangeListener;
 
 /**
  * Автодополнение в строковом литерале с текстом запроса без ИР (issue 837). Список даёт
@@ -521,16 +527,52 @@ final class BslQueryLiteralSupport
     private static boolean shouldSkipLiteralValidation(StringLiteral literal)
     {
         return isStringReplaceFragment(literal)
-            || literal.eContainer() instanceof BinaryExpression binary && binary.getOperation() == BinaryOperation.PLUS
-            || !canValidateQueryText(literal.lines(false));
+            || literal.eContainer() instanceof BinaryExpression binary && binary.getOperation() == BinaryOperation.PLUS;
     }
 
-    private static boolean canValidateQueryText(Iterable<String> lines)
+    static boolean canValidateQueryText(Iterable<String> lines, Pattern exclusionPattern)
     {
-        for (String line : lines)
-            if (line.contains(QUERY_TEMPLATE_MARKER))
-                return false;
-        return true;
+        return exclusionPattern == null || !exclusionPattern.matcher(String.join("\n", lines)).find(); //$NON-NLS-1$
+    }
+
+    // Эти значения объявляет QlHubOpenModulesWeaving в раннем бандле.
+    private static final String EXCLUSION_PATTERN = "exclusionPattern"; //$NON-NLS-1$
+    private static final String DEFAULT_EXCLUSION_EXPRESSION = "\\.(?:%|#)"; //$NON-NLS-1$
+    private static final Pattern DEFAULT_EXCLUSION_PATTERN = Pattern.compile(DEFAULT_EXCLUSION_EXPRESSION);
+    private static volatile QueryExclusionPattern lastExclusionPattern =
+        new QueryExclusionPattern(DEFAULT_EXCLUSION_EXPRESSION, DEFAULT_EXCLUSION_PATTERN);
+
+    private record QueryExclusionPattern(String expression, Pattern pattern) {}
+
+    static Pattern hubExclusionPattern(ICheckParameters parameters)
+    {
+        String expression;
+        try
+        {
+            expression = parameters == null ? null : parameters.getString(EXCLUSION_PATTERN);
+        }
+        catch (WrongParameterException e)
+        {
+            return DEFAULT_EXCLUSION_PATTERN;
+        }
+        if (expression == null)
+            return DEFAULT_EXCLUSION_PATTERN;
+        if (expression.isBlank())
+            return null;
+        QueryExclusionPattern cached = lastExclusionPattern;
+        if (expression.equals(cached.expression()))
+            return cached.pattern();
+        Pattern pattern;
+        try
+        {
+            pattern = Pattern.compile(expression);
+        }
+        catch (PatternSyntaxException e)
+        {
+            pattern = DEFAULT_EXCLUSION_PATTERN;
+        }
+        lastExclusionPattern = new QueryExclusionPattern(expression, pattern);
+        return pattern;
     }
 
     /** Текст читается через lines(false), как в BslQlDelegatingCheck.getQueryText. */
@@ -1049,7 +1091,6 @@ final class BslQueryLiteralSupport
 
     private static final String[] QUERY_START_WORDS =
         { "ВЫБРАТЬ", "SELECT", "УНИЧТОЖИТЬ", "DROP" }; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
-    private static final String QUERY_TEMPLATE_MARKER = ".%1"; //$NON-NLS-1$
 
     /** Предел строк литерала при разборе — защита от несбалансированных кавычек. */
     private static final int MAX_LINES = 5000;
@@ -3525,6 +3566,42 @@ final class BslQueryLiteralSupport
     }
 
     private static boolean markersPreferenceListenerInstalled;
+    private static ICheckRepository hubSettingsRepository;
+    private static final ICheckSettingsChangeListener HUB_SETTINGS_LISTENER = new ICheckSettingsChangeListener()
+    {
+        @Override
+        public void onChange(IProject project, java.util.Collection<CheckSettingsChange> changes)
+        {
+            refreshMarkers(project);
+        }
+
+        @Override
+        public void onPreferenceChange(IProject project)
+        {
+            refreshMarkers(project);
+        }
+    };
+
+    private static void refreshMarkers(IProject project)
+    {
+        Display display = Display.getDefault();
+        if (display != null && !display.isDisposed())
+            display.asyncExec(() ->
+            {
+                for (MarkerSession session : new ArrayList<>(MARKER_SESSIONS.values()))
+                    if (project == null || project.equals(resolveProject(session.editor)))
+                        session.schedule(0);
+            });
+    }
+
+    static void removeHubSettingsListener()
+    {
+        if (hubSettingsRepository != null)
+        {
+            hubSettingsRepository.removeChangeListener(HUB_SETTINGS_LISTENER);
+            hubSettingsRepository = null;
+        }
+    }
 
     /**
      * Живые маркеры показываются вместе с раскраской запросов плагина: переключение флажка
@@ -3535,6 +3612,9 @@ final class BslQueryLiteralSupport
         if (markersPreferenceListenerInstalled)
             return;
         markersPreferenceListenerInstalled = true;
+        hubSettingsRepository = Global.getOsgiService(ICheckRepository.class);
+        if (hubSettingsRepository != null)
+            hubSettingsRepository.addChangeListener(HUB_SETTINGS_LISTENER);
         System.getProperties().put(QUERY_ANNOTATIONS_CALLBACK,
             (java.util.function.BiFunction<Object, Object, Object>) BslQueryLiteralSupport::filterHubAnnotations);
         // Хранилище, в которое пишет страница «Редактор кода»: у Activator — другой экземпляр,
@@ -3543,13 +3623,7 @@ final class BslQueryLiteralSupport
         {
             if (!ComfortSettings.PREF_QUERY_LITERAL_HIGHLIGHTING_ENABLED.equals(event.getProperty()))
                 return;
-            Display display = Display.getDefault();
-            if (display != null && !display.isDisposed())
-                display.asyncExec(() ->
-                {
-                    for (MarkerSession session : new ArrayList<>(MARKER_SESSIONS.values()))
-                        session.schedule(0);
-                });
+            refreshMarkers(null);
         });
     }
 
@@ -3914,6 +3988,8 @@ final class BslQueryLiteralSupport
             if (!(document instanceof IDocumentExtension4 stamped))
                 return null;
             long stamp = stamped.getModificationStamp();
+            IProject project = resolveProject(editor);
+            Pattern exclusionPattern = projectHubExclusionPattern(project);
             int[][] bounds = new int[literals.size()][];
             StringBuilder key = new StringBuilder().append(stamp);
             for (int i = 0; i < bounds.length; i++)
@@ -3921,6 +3997,9 @@ final class BslQueryLiteralSupport
                 bounds[i] = new int[] { literals.get(i).openQuote, literals.get(i).closeQuote };
                 key.append('|').append(bounds[i][0]).append(':').append(bounds[i][1]);
             }
+            key.append('\n');
+            if (exclusionPattern != null)
+                key.append(exclusionPattern.pattern());
             String request = key.toString();
             ConcatenatedState state = concatenatedState;
             if (state != null && state.key().equals(request))
@@ -3928,13 +4007,12 @@ final class BslQueryLiteralSupport
             if (request.equals(concatenatedPending))
                 return null;
             concatenatedPending = request;
-            IProject project = resolveProject(editor);
             Job job = Job.create("Комфорт: проверка запросов в литералах", (org.eclipse.core.runtime.ICoreRunnable)monitor -> //$NON-NLS-1$
             {
                 LiteralFlags calculated;
                 try (var types = BslStructureInsertCommentTypes.interactiveTypes(monitor::isCanceled))
                 {
-                    calculated = concatenatedLiterals(document, bounds, project, monitor);
+                    calculated = concatenatedLiterals(document, bounds, project, exclusionPattern, monitor);
                 }
                 catch (OperationCanceledException canceled)
                 {
@@ -4427,6 +4505,18 @@ final class BslQueryLiteralSupport
         return Severity.WARNING;
     }
 
+    private static Pattern projectHubExclusionPattern(IProject project)
+    {
+        if (project != null)
+        {
+            ICheckRepository checks = Global.getOsgiService(ICheckRepository.class);
+            if (checks != null)
+                for (var uid : checks.getCheckUidForCheckId(HUB_CHECK_ID, project))
+                    return hubExclusionPattern(checks.getCheckParameters(uid, project));
+        }
+        return DEFAULT_EXCLUSION_PATTERN;
+    }
+
     private static boolean isHubAnnotation(Annotation annotation)
     {
         String text = annotation.getText();
@@ -4613,7 +4703,7 @@ final class BslQueryLiteralSupport
      * закрывающей кавычки.
      */
     private static LiteralFlags concatenatedLiterals(IDocument document, int[][] bounds, IProject project,
-        IProgressMonitor monitor)
+        Pattern exclusionPattern, IProgressMonitor monitor)
     {
         if (!(document instanceof XtextDocument xtext))
             return null;
@@ -4648,7 +4738,7 @@ final class BslQueryLiteralSupport
                 if (nodes.isEmpty() || nodes.get(0).getOffset() != openQuote
                     || closeQuote >= 0 && nodes.get(nodes.size() - 1).getEndOffset() != closeQuote + 1)
                     return null;
-                if (shouldSkipLiteralValidation(model))
+                if (shouldSkipLiteralValidation(model) || !canValidateQueryText(model.lines(false), exclusionPattern))
                     result.add(openQuote);
                 else if (isHubSuppressed(model, suppressionRanges))
                     suppressed.add(openQuote);

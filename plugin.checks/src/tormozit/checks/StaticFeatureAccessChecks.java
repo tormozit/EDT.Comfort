@@ -1,5 +1,6 @@
 package tormozit.checks;
 
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -31,7 +32,6 @@ import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.Variable;
 import com._1c.g5.v8.dt.bsl.model.util.BslUtil;
 import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
-import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
 import com._1c.g5.v8.dt.bsl.validation.IMessages;
 import com._1c.g5.v8.dt.core.platform.IExtensionProject;
 import com._1c.g5.v8.dt.core.platform.IV8Project;
@@ -53,8 +53,6 @@ import com.e1c.g5.v8.dt.check.components.BasicCheck;
 import com.e1c.g5.v8.dt.check.settings.IssueSeverity;
 import com.e1c.g5.v8.dt.check.settings.IssueType;
 
-import tormozit.BslQueryResultTypes;
-import tormozit.BslTemplateTypes;
 import tormozit.ComfortCheckIds;
 import tormozit.DynamicFeatureAccessComputerHook;
 import tormozit.Global;
@@ -86,7 +84,7 @@ public abstract class StaticFeatureAccessChecks extends BasicCheck<Object>
             "Недопустимый объект, указанный как обработчик события.", IssueSeverity.MAJOR,
             STATIC),
         UNKNOWN_MEMBER(ComfortCheckIds.DYNAMIC_ACCESS_UNKNOWN_MEMBER, "Отсутствующее свойство или метод после точки",
-            "Свойство или метод, к которому обращаются через точку, не найден у объекта в части окружений.",
+            "Свойство или метод найден хотя бы в одном окружении, но недоступен в других окружениях этого обращения.",
             IssueSeverity.MAJOR, DYNAMIC);
 
         final String id;
@@ -106,8 +104,15 @@ public abstract class StaticFeatureAccessChecks extends BasicCheck<Object>
 
         String replacementNote()
         {
-            return replaces.length == 1 ? "<br><br>Динамически замещает штатную проверку " + replaces[0] + "."
-                : "<br><br>Динамически замещает штатные проверки " + String.join(", ", replaces) + ".";
+            List<String> notes = new ArrayList<>(replaces.length);
+            for (String check : replaces)
+            {
+                boolean shared = ComfortCheckIds.BUILTIN_REPLACEMENTS.get(check).size() > 1;
+                String prefix = shared ? "Участвует в динамическом замещении штатной проверки " //$NON-NLS-1$
+                    : "Динамически замещает штатную проверку "; //$NON-NLS-1$
+                notes.add(prefix + check + "."); //$NON-NLS-1$
+            }
+            return "<br><br>" + String.join("<br>", notes); //$NON-NLS-1$ //$NON-NLS-2$
         }
     }
 
@@ -147,8 +152,6 @@ public abstract class StaticFeatureAccessChecks extends BasicCheck<Object>
         DynamicFeatureAccessComputer computer = resource == null ? null
             : resource.getResourceServiceProvider().get(DynamicFeatureAccessComputer.class);
         Group group = group();
-        TypesComputer types = group != Group.UNKNOWN_MEMBER || resource == null ? null
-            : resource.getResourceServiceProvider().get(TypesComputer.class);
         TreeIterator<EObject> all = tormozit.BslXtextDocumentHook.validationContents(module);
         while (all.hasNext() && !monitor.isCanceled())
         {
@@ -170,16 +173,13 @@ public abstract class StaticFeatureAccessChecks extends BasicCheck<Object>
                 // Для BSL Method используем ту же проверку, что и при вызове без точки.
                 new Copy(access, entries, acceptor, group, projectManager, preferences).check();
             }
-            if (group != Group.EVENT_HANDLER && computer != null && preferences != null
-                && (isUpperDynamicFeature(access) || group == Group.UNKNOWN_MEMBER && access.getSource() instanceof Invocation))
-                checkDynamic(access, computer, types, acceptor, group, projectManager, preferences);
+            if (group != Group.EVENT_HANDLER && computer != null && preferences != null && isUpperDynamicFeature(access))
+                checkDynamic(access, computer, acceptor, group, projectManager, preferences);
         }
     }
 
-    /** Штатная ветка проверяет последнее звено цепочки, параметры запроса проверяются на месте доступа. */
     private static void checkDynamic(DynamicFeatureAccess access, DynamicFeatureAccessComputer computer,
-        TypesComputer types, ResultAcceptor acceptor, Group group, IV8ProjectManager projectManager,
-        IBslPreferences preferences)
+        ResultAcceptor acceptor, Group group, IV8ProjectManager projectManager, IBslPreferences preferences)
     {
         Environmental environmental = EcoreUtil2.getContainerOfType(access, Environmental.class);
         if (environmental == null)
@@ -187,33 +187,8 @@ public abstract class StaticFeatureAccessChecks extends BasicCheck<Object>
         Environments actualEnvs = preferences.getLoadEnvs(access).intersect(environmental.environments());
         if (actualEnvs.isEmpty())
             return;
-        boolean upper = isUpperDynamicFeature(access);
         List<FeatureEntry> objects = computer.getLastObject(access, actualEnvs, true);
-        if (types != null && access.getSource() != null && access.getName() != null && !access.getName().isEmpty()
-            && BslUtil.getInvocation(access) == null
-            && objects.stream().noneMatch(entry -> entry.getFeature() instanceof Property property
-                && !(property instanceof DerivedProperty derived && derived.getSource() == null
-                    && derived.eContainer() == null)
-                && (access.getName().equalsIgnoreCase(property.getName())
-                    || access.getName().equalsIgnoreCase(property.getNameRu()))))
-        {
-            String missingKey = DynamicFeatureAccessComputerHook.unknownStructureKeyDiagnostic(access,
-                MESSAGES.unknown_feature_for_left_part_of_expression(), actualEnvs);
-            if (missingKey != null)
-            {
-                new Copy(access, List.of(), acceptor, group, projectManager, preferences)
-                    .issue(missingKey, access, BslPackage.Literals.FEATURE_ACCESS__NAME, -1, actualEnvs);
-                return;
-            }
-            List<TypeItem> receivers = types.computeTypes(access.getSource(), actualEnvs);
-            if (BslQueryResultTypes.isUnknownQueryParameterMember(access, receivers)
-                || upper && BslTemplateTypes.isUnknownSpreadsheetParameter(access, receivers))
-            {
-                new Copy(access, List.of(), acceptor, group, projectManager, preferences).checkDynamic(actualEnvs);
-                return;
-            }
-        }
-        if (upper && !objects.isEmpty())
+        if (!objects.isEmpty())
             new Copy(access, objects, acceptor, group, projectManager, preferences).checkDynamic(actualEnvs);
     }
 
@@ -296,15 +271,17 @@ public abstract class StaticFeatureAccessChecks extends BasicCheck<Object>
                 }
                 else if (feature instanceof Property property)
                     writableProperty = writableProperty || property.isWritable();
-                if (feature instanceof Environmental)
+                if (feature instanceof Environmental && !feature.eIsProxy()
+                    && !(feature instanceof DerivedProperty derived && derived.getSource() == null
+                        && derived.eContainer() == null))
                     notCovered = notCovered.remove(entry.getEnvironments());
             }
             if (group == Group.UNKNOWN_MEMBER)
             {
-                if (!notCovered.isEmpty())
+                if (!notCovered.isEmpty() && !notCovered.containsAll(actualEnvs))
                 {
-                    String message = DynamicFeatureAccessComputerHook.unknownMemberDiagnostic(access,
-                        MESSAGES.unknown_feature_for_left_part_of_expression(), notCovered);
+                    String message = DynamicFeatureAccessComputerHook.partiallyUnavailableMemberDiagnostic(access,
+                        MESSAGES.unknown_feature_for_left_part_of_expression(), actualEnvs, notCovered);
                     if (message != null)
                         issue(message, access, BslPackage.Literals.FEATURE_ACCESS__NAME, -1, notCovered);
                 }

@@ -322,6 +322,11 @@ public final class ValidationChecksFilterHook implements IStartup
         "Проверять только модули и объекты, открытые в редакторах. "
             + "Не действует в команде «Запустить проверки» на странице проверок.";
 
+    private static final String EXCLUDED_QUERY_TEXTS_TITLE = "Шаблон исключаемых текстов";
+    private static final String EXCLUDED_QUERY_TEXTS_TOOLTIP =
+        "Пропускать проверку запроса, если в его тексте есть совпадение с этим регулярным выражением. "
+            + "Пустое значение отключает исключение по шаблону.";
+
     /**
      * Подписи параметров {@code checkOnSyntaxErrors} и {@code showInternalCheckResults} делегирующих
      * проверок языка запросов ({@code BaseQlDelegatingCheck}: {@code bsl-ql-hub}, {@code dcs-ql-hub},
@@ -340,20 +345,24 @@ public final class ValidationChecksFilterHook implements IStartup
         OPEN_MODULES_ONLY_TITLE, OPEN_MODULES_ONLY_TOOLTIP);
 
     /**
-     * Флажок параметра проверки штатно получает подсказкой своё значение («true»), а пересоздаётся при
-     * каждой смене выбранной проверки — подсказку ставим при наведении.
+     * EDT пересоздаёт элементы параметров при смене проверки. Подсказки ставим при наведении.
      */
     private static void patchParameterTooltip(Event event)
     {
-        if (openPages <= 0 || !(event.widget instanceof Button button) || button.isDisposed()
-            || (button.getStyle() & SWT.CHECK) == 0)
+        if (openPages <= 0 || !(event.widget instanceof Control control) || control.isDisposed())
             return;
-        String text = PARAMETER_TOOLTIPS.get(button.getText());
+        String text;
+        if (control instanceof Button button && (button.getStyle() & SWT.CHECK) != 0)
+            text = PARAMETER_TOOLTIPS.get(button.getText());
+        else if (control instanceof Label label && EXCLUDED_QUERY_TEXTS_TITLE.equals(label.getText()))
+            text = EXCLUDED_QUERY_TEXTS_TOOLTIP;
+        else
+            return;
         if (text == null)
             return;
-        String tooltip = TooltipText.wrap(button, text + Global.pluginSignForTooltip());
-        if (!tooltip.equals(button.getToolTipText()))
-            button.setToolTipText(tooltip);
+        String tooltip = TooltipText.wrap(control, text + Global.pluginSignForTooltip());
+        if (!tooltip.equals(control.getToolTipText()))
+            control.setToolTipText(tooltip);
     }
 
     /**
@@ -752,6 +761,12 @@ public final class ValidationChecksFilterHook implements IStartup
     private static String builtinCheckDescription(ICheckSettings settings, ChecksViewerProvider provider)
     {
         String checkId = settings.getId().getCheckId();
+        String original = settings.getDescription();
+        String featureAccessDescription = builtinFeatureAccessDescription(checkId);
+        // LegacyCheckAdapter подставляет название проверки, если описание отсутствует.
+        String description = featureAccessDescription != null
+            && (original == null || original.isBlank() || original.equals(settings.getTitle()))
+                ? featureAccessDescription : original;
         List<String> replacements = ComfortCheckIds.BUILTIN_REPLACEMENTS.get(checkId);
         if (replacements != null)
         {
@@ -768,12 +783,20 @@ public final class ValidationChecksFilterHook implements IStartup
                             + "');return false;\">" + escapeCheckTitle(target.getTitle()) + "</a>"); //$NON-NLS-1$ //$NON-NLS-2$
                 }
             }
-            String original = settings.getDescription();
             String note = links.isEmpty() ? "" : "<p>Динамически замещается " //$NON-NLS-1$ //$NON-NLS-2$
                 + (links.size() == 1 ? "проверкой" : "проверками") + " Комфорта: " //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 + "</p><ul><li>" + String.join("</li><li>", links) + "</li></ul>"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            return (original == null ? "" : original) + note; //$NON-NLS-1$
+            return (description == null ? "" : description) + note; //$NON-NLS-1$
         }
+        if (ComfortCheckIds.BUILTIN_DYNAMIC_UNKNOWN_LEFT_PART.equals(checkId))
+        {
+            return description
+                + "<p>Свойства, состав которых формируется во время выполнения, проверяет «Неизвестное динамическое свойство»." //$NON-NLS-1$
+                + " Реквизиты, элементы и команды формы проверяются отдельно.</p>"; //$NON-NLS-1$
+        }
+        if (featureAccessDescription != null)
+            return description;
+
         boolean critical = "reference-value-resolving".equals(checkId); //$NON-NLS-1$
         if (!critical && !"reference-value-resolving-non-critical".equals(checkId)) //$NON-NLS-1$
             return null;
@@ -786,8 +809,32 @@ public final class ValidationChecksFilterHook implements IStartup
         if (version.getMajor() != 1 || version.getMinor() != 0
             || (version.getMicro() != 700 && version.getMicro() != 701))
             return null;
-        return settings.getDescription()
+        return original
             + "<p>Проверяются только ссылочные значения свойства «Значение заполнения» стандартных реквизитов.</p>"; //$NON-NLS-1$
+    }
+
+    private static String builtinFeatureAccessDescription(String checkId)
+    {
+        return switch (checkId)
+        {
+            case "bsl-legacy-check-static-feature-access" -> //$NON-NLS-1$
+                "<p>Проверяет обращение к имени без точки. Проверяет допустимость вызова и его параметры," //$NON-NLS-1$
+                    + " использование имени как переменной или обработчика события, чтение и запись свойства," //$NON-NLS-1$
+                    + " а также устаревание и доступность в режиме совместимости.</p>"; //$NON-NLS-1$
+            case "bsl-legacy-check-dynamic-feature-access" -> //$NON-NLS-1$
+                "<p>Проверяет найденный член в конце цепочки обращений после точки." //$NON-NLS-1$
+                    + " Проверяет параметры вызова, использование возвращаемого значения, возможность записи в свойство," //$NON-NLS-1$
+                    + " устаревание и доступность в режиме совместимости." //$NON-NLS-1$
+                    + " Сообщает, если свойство или метод найден только в части окружений.</p>"; //$NON-NLS-1$
+            case "bsl-legacy-check-static-feature-access-for-unknown-left-part" -> //$NON-NLS-1$
+                "<p>Ищет неразрешённое свойство или метод в цепочке, начинающейся с имени без точки," //$NON-NLS-1$
+                    + " например с переменной объекта метаданных или имени менеджера." //$NON-NLS-1$
+                    + " Проверка помечает звено цепочки, на котором не удалось разрешить обращение.</p>"; //$NON-NLS-1$
+            case ComfortCheckIds.BUILTIN_DYNAMIC_UNKNOWN_LEFT_PART ->
+                "<p>Начинает с последнего обращения после точки и ищет неразрешённое свойство или метод." //$NON-NLS-1$
+                    + " Может пометить предыдущее звено цепочки, даже если последнее разрешилось.</p>"; //$NON-NLS-1$
+            default -> null;
+        };
     }
 
     private static String escapeCheckTitle(String title)

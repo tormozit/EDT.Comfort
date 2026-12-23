@@ -4,7 +4,12 @@ package tormozit;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.core.resources.IProject;
@@ -32,6 +37,8 @@ import org.eclipse.xtext.scoping.IScope;
 import org.eclipse.xtext.scoping.IScopeProvider;
 import org.eclipse.xtext.naming.QualifiedName;
 import org.eclipse.swt.widgets.Shell;
+import org.eclipse.swt.widgets.Display;
+import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import org.eclipse.xtext.resource.IResourceServiceProvider;
 import org.eclipse.xtext.resource.XtextResource;
 import org.objectweb.asm.ClassReader;
@@ -460,6 +467,8 @@ public final class BslDocCommentComputedTypes
 
     private static List<?> docReturnTypesFor(EObject function)
     {
+        if (function == null)
+            return null;
         java.util.Map<URI, List<?>> updates = DOC_RETURN_UPDATES.get();
         if (updates == null)
             return cachedTypesFor(function);
@@ -493,12 +502,22 @@ public final class BslDocCommentComputedTypes
     /** Зависимости типов по комментариям, которых нет в штатном графе вызовов EDT. */
     private static final class DocReturnDependencies
     {
+        private static final String LOG = "bsl-doc-return-validation"; //$NON-NLS-1$
         private static final java.util.Map<URI, List<ConsumerReference>> CONSUMERS =
             new java.util.HashMap<>();
         private static final java.lang.ref.ReferenceQueue<Resource> COLLECTED = new java.lang.ref.ReferenceQueue<>();
-        private static final java.util.Set<URI> PENDING = java.util.concurrent.ConcurrentHashMap.newKeySet();
-        private static final java.util.Map<URI, java.util.Map<URI, List<?>>> UPDATES =
-            new java.util.concurrent.ConcurrentHashMap<>();
+        private static final Map<URI, PendingModule> PENDING = new HashMap<>();
+
+        /** Очередь изменяется под монитором реестра, результаты накапливает одно задание модуля. */
+        private static final class PendingModule
+        {
+            final Map<URI, Map<URI, List<?>>> consumers = new LinkedHashMap<>();
+            final Set<URI> refreshedConsumers = new LinkedHashSet<>();
+            int refreshed;
+            boolean validate;
+        }
+
+        private record ConsumerUpdate(URI consumer, Map<URI, List<?>> sources) {}
 
         private static final class ConsumerReference extends java.lang.ref.WeakReference<Resource>
         {
@@ -546,10 +565,14 @@ public final class BslDocCommentComputedTypes
 
         static void changed(Resource sourceResource, java.util.Map<URI, List<?>> sources)
         {
-            boolean editorResource = BslQueryResultTypes.isRegisteredEditorTypeResource(sourceResource);
+            URI sourceModule = sourceResource == null ? null : sourceResource.getURI();
             boolean pendingEdit = BslXtextDocumentHook.hasUnvalidatedEditorEdit(sourceResource);
-            boolean localUpdate = !isBuildThread() && (editorResource || pendingEdit || DOC_RETURN_UPDATES.get() != null);
-            java.util.Map<URI, java.util.Map<URI, List<?>>> consumers = new java.util.HashMap<>();
+            Map<URI, List<?>> incoming = DOC_RETURN_UPDATES.get();
+            // Локальный каскад может продолжиться после публикации проверки, сбросившей признак правки.
+            boolean localCascade = sourceModule != null && incoming != null
+                && incoming.keySet().stream().anyMatch(source -> sourceModule.equals(source.trimFragment()));
+            boolean localUpdate = !isBuildThread() && (pendingEdit || localCascade);
+            Map<URI, PendingModule> addedModules = new LinkedHashMap<>();
             synchronized (DocReturnDependencies.class)
             {
                 removeCollected();
@@ -565,34 +588,38 @@ public final class BslDocCommentComputedTypes
                             continue;
                         if (source.trimFragment().equals(resource.getURI()) && (!localUpdate || resource != sourceResource))
                             continue;
-                        consumers.computeIfAbsent(reference.consumer, key -> new java.util.HashMap<>())
+                        URI moduleUri = reference.consumer.trimFragment();
+                        PendingModule pending = PENDING.computeIfAbsent(moduleUri, uri -> {
+                            PendingModule created = new PendingModule();
+                            addedModules.put(uri, created);
+                            return created;
+                        });
+                        pending.consumers.computeIfAbsent(reference.consumer, key -> new HashMap<>())
                             .put(source, sources.get(source));
                     }
                 }
             }
-            for (var entry : consumers.entrySet())
-            {
-                URI consumer = entry.getKey();
-                UPDATES.compute(consumer, (key, old) -> {
-                    java.util.Map<URI, List<?>> merged = old == null
-                        ? new java.util.HashMap<>() : new java.util.HashMap<>(old);
-                    merged.putAll(entry.getValue());
-                    return merged;
-                });
-                schedule(consumer);
-            }
+            addedModules.forEach(DocReturnDependencies::schedule);
         }
 
-        private static void schedule(URI consumer)
+        private static synchronized ConsumerUpdate nextUpdate(PendingModule pending)
         {
-            if (!PENDING.add(consumer))
-                return;
-            var display = org.eclipse.swt.widgets.Display.getDefault();
-            var file = ForeignModuleModel.fileOf(consumer.trimFragment());
+            var next = pending.consumers.entrySet().iterator();
+            if (!next.hasNext())
+                return null;
+            var entry = next.next();
+            ConsumerUpdate update = new ConsumerUpdate(entry.getKey(), entry.getValue());
+            next.remove();
+            return update;
+        }
+
+        private static void schedule(URI moduleUri, PendingModule pending)
+        {
+            Display display = Display.getDefault();
+            var file = ForeignModuleModel.fileOf(moduleUri);
             if (display == null || display.isDisposed() || file == null)
             {
-                PENDING.remove(consumer);
-                UPDATES.remove(consumer);
+                discard(moduleUri, pending);
                 return;
             }
             display.asyncExec(() ->
@@ -600,55 +627,101 @@ public final class BslDocCommentComputedTypes
                 var document = ForeignModuleModel.openDocument(file);
                 if (document == null)
                 {
-                    PENDING.remove(consumer);
-                    UPDATES.remove(consumer);
+                    discard(moduleUri, pending);
                     return;
                 }
-                org.eclipse.core.runtime.jobs.Job job = new org.eclipse.core.runtime.jobs.Job(
+                Job job = new Job(
                     "Комфорт: обновление типа по ссылке") //$NON-NLS-1$
                 {
                     @Override
-                    protected org.eclipse.core.runtime.IStatus run(org.eclipse.core.runtime.IProgressMonitor monitor)
+                    protected IStatus run(IProgressMonitor monitor)
                     {
-                        java.util.Map<URI, List<?>> updates = UPDATES.remove(consumer);
-                        boolean local = updates != null && updates.keySet().stream()
-                            .anyMatch(source -> source.trimFragment().equals(consumer.trimFragment()));
-                        java.util.Map<URI, List<?>> previous = DOC_RETURN_UPDATES.get();
-                        DOC_RETURN_UPDATES.set(updates);
-                        try
+                        while (!monitor.isCanceled())
                         {
-                            if (monitor.isCanceled())
-                                return org.eclipse.core.runtime.Status.CANCEL_STATUS;
-                            boolean updated = Boolean.TRUE.equals(document.readOnly(resource ->
-                                BslStructureInsertCommentTypes.refreshDocReturnConsumer(resource, consumer)));
-                            if (updated)
-                                display.asyncExec(() ->
-                                {
-                                    if (local)
-                                        ContentAssistSessionReloader.restartEditorValidation(document);
-                                    ContentAssistSessionReloader.refreshPopupIfOpen();
-                                });
+                            ConsumerUpdate update = nextUpdate(pending);
+                            if (update == null)
+                                break;
+                            refresh(document, moduleUri, pending, update);
                         }
-                        catch (Throwable ignored)
+                        if (monitor.isCanceled())
                         {
+                            discard(moduleUri, pending);
+                            return Status.CANCEL_STATUS;
                         }
-                        finally
+                        if (display.isDisposed())
                         {
-                            if (previous == null)
-                                DOC_RETURN_UPDATES.remove();
-                            else
-                                DOC_RETURN_UPDATES.set(previous);
-                            PENDING.remove(consumer);
-                            if (UPDATES.containsKey(consumer))
-                                DocReturnDependencies.schedule(consumer);
+                            discard(moduleUri, pending);
+                            return Status.CANCEL_STATUS;
                         }
-                        return org.eclipse.core.runtime.Status.OK_STATUS;
+                        display.asyncExec(() -> complete(moduleUri, pending, document));
+                        return Status.OK_STATUS;
                     }
                 };
                 job.setSystem(true);
                 job.setRule(ForeignModuleModel.SERIAL);
                 job.schedule();
             });
+        }
+
+        private static void refresh(IXtextDocument document, URI moduleUri, PendingModule pending, ConsumerUpdate update)
+        {
+            Map<URI, List<?>> previous = DOC_RETURN_UPDATES.get();
+            DOC_RETURN_UPDATES.set(update.sources());
+            try
+            {
+                boolean refreshed = Boolean.TRUE.equals(document.readOnly(resource ->
+                    BslStructureInsertCommentTypes.refreshDocReturnConsumer(resource, update.consumer())));
+                if (refreshed)
+                {
+                    pending.refreshed++;
+                    pending.refreshedConsumers.add(update.consumer());
+                    pending.validate |= update.sources().keySet().stream()
+                        .anyMatch(source -> source.trimFragment().equals(moduleUri));
+                }
+                Global.tempLog(LOG, "refresh consumer=" + update.consumer() + " sources=" + update.sources().keySet()
+                    + " refreshed=" + refreshed + " validate=" + pending.validate);
+            }
+            catch (Throwable failure)
+            {
+                Global.tempLogException(LOG, "refresh failed consumer=" + update.consumer()
+                    + " sources=" + update.sources().keySet(), failure);
+            }
+            finally
+            {
+                if (previous == null)
+                    DOC_RETURN_UPDATES.remove();
+                else
+                    DOC_RETURN_UPDATES.set(previous);
+            }
+        }
+
+        private static void complete(URI moduleUri, PendingModule pending, IXtextDocument document)
+        {
+            boolean drained;
+            synchronized (DocReturnDependencies.class)
+            {
+                drained = pending.consumers.isEmpty();
+                if (drained)
+                    PENDING.remove(moduleUri, pending);
+            }
+            if (!drained)
+            {
+                schedule(moduleUri, pending);
+                return;
+            }
+            if (pending.validate)
+            {
+                Global.tempLog(LOG, "restart module=" + moduleUri + " consumers=" + pending.refreshedConsumers);
+                BslXtextDocumentHook.prepareTypeRefreshValidation(document, pending.refreshedConsumers);
+                ContentAssistSessionReloader.restartEditorValidation(document);
+            }
+            if (pending.refreshed > 0)
+                ContentAssistSessionReloader.refreshPopupIfOpen();
+        }
+
+        private static synchronized void discard(URI moduleUri, PendingModule pending)
+        {
+            PENDING.remove(moduleUri, pending);
         }
     }
 
@@ -1261,11 +1334,36 @@ public final class BslDocCommentComputedTypes
     private static final java.util.Set<SimpleStatement> REPLACED_ASSIGNMENTS =
         java.util.Collections.synchronizedSet(java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>()));
 
+    static boolean replacesAssignmentType(SimpleStatement assignment)
+    {
+        return REPLACED_ASSIGNMENTS.contains(assignment);
+    }
+
+    /** Операторы того же тела или той же ветки, что и данный оператор. */
+    static List<Statement> statementsContaining(Statement statement)
+    {
+        EObject parent = statement.eContainer();
+        if (parent instanceof Block block)
+            return block.getStatements();
+        if (parent instanceof Conditional part)
+            return part.getStatements();
+        if (parent instanceof IfStatement owner)
+            return owner.getElseStatements();
+        if (parent instanceof LoopStatement loop)
+            return loop.getStatements();
+        if (parent instanceof TryExceptStatement attempt)
+            return attempt.getTryStatements().contains(statement) ? attempt.getTryStatements()
+                : attempt.getExceptStatements();
+        if (parent instanceof PreprocessorItemStatements item)
+            return item.getStatements();
+        return List.of();
+    }
+
     /** Читает готовые состояния NORMAL в точке использования переменной. */
     static List<TypeItem> replacedAssignmentTypes(Expression value, Variable variable, int offset,
         Environments environments)
     {
-        if (!(value.eContainer() instanceof SimpleStatement assignment) || !REPLACED_ASSIGNMENTS.contains(assignment))
+        if (!(value.eContainer() instanceof SimpleStatement assignment) || !replacesAssignmentType(assignment))
             return List.of();
         var collector = variable.getTypeStateProvider();
         var provider = collector == null ? null : collector.get(TypeSystemMode.NORMAL);
@@ -2661,7 +2759,11 @@ public final class BslDocCommentComputedTypes
                 if ((versionChanged || switchedType) && method.getName() != null)
                 {
                     changed.add(method.getName().toLowerCase(java.util.Locale.ROOT));
-                    changedSources.put(org.eclipse.emf.ecore.util.EcoreUtil.getURI(method), types);
+                    URI methodUri = org.eclipse.emf.ecore.util.EcoreUtil.getURI(method);
+                    changedSources.put(methodUri, types);
+                    Global.tempLog(DocReturnDependencies.LOG, "return source=" + methodUri + " build=" + build
+                        + " cachedHash=" + (previous == null ? null : previous.hash(build)) + " lastHash=" + lastHash
+                        + " hash=" + hash + " versionChanged=" + versionChanged + " switchedType=" + switchedType);
                 }
                 putVersion(method, label, key, types, build, hash, EcoreUtil.getURI(method));
             }
@@ -3680,31 +3782,6 @@ public final class BslDocCommentComputedTypes
             if (parent instanceof IfStatement owner) // ветка «Иначе» лежит прямо в IfStatement
                 return owner;
             return null;
-        }
-
-        /**
-         * Операторы, среди которых лежит данный: тело метода или модуля, ветка {@code Если}/{@code ИначеЕсли}/
-         * {@code Иначе}, тело цикла, ветка {@code Попытка}/{@code Исключение}, тело директивы препроцессора.
-         * Грамматика BSL кладёт операторы цикла, {@code Попытка} и директивы прямо в конструкцию, без
-         * промежуточного блока.
-         */
-        private static List<Statement> statementsContaining(Statement statement)
-        {
-            EObject parent = statement.eContainer();
-            if (parent instanceof Block block)
-                return block.getStatements();
-            if (parent instanceof Conditional part)
-                return part.getStatements();
-            if (parent instanceof IfStatement owner)
-                return owner.getElseStatements();
-            if (parent instanceof LoopStatement loop)
-                return loop.getStatements();
-            if (parent instanceof TryExceptStatement attempt)
-                return attempt.getTryStatements().contains(statement) ? attempt.getTryStatements()
-                    : attempt.getExceptStatements();
-            if (parent instanceof PreprocessorItemStatements item)
-                return item.getStatements();
-            return List.of();
         }
 
         private static Variable variable(StaticFeatureAccess access)

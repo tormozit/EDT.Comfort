@@ -88,6 +88,7 @@ import com._1c.g5.v8.dt.bsl.model.BslContextDefMethod;
 import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.Expression;
 import com._1c.g5.v8.dt.bsl.model.FantomVariableOccurrence;
+import com._1c.g5.v8.dt.bsl.model.BslPackage;
 import com._1c.g5.v8.dt.bsl.model.FeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.FeatureEntry;
 import com._1c.g5.v8.dt.bsl.model.Method;
@@ -527,12 +528,13 @@ public final class BslEditorHyperlinkHook implements IStartup
             boolean otherFeature = false;
             for (var entry : access.getFeatureEntries())
             {
-                com._1c.g5.v8.dt.bsl.model.FormalParam fromEntry = entry == null ? null
-                    : asFormalParam(entry.getFeature(), resource);
+                EObject feature = entry == null ? null : resource != null ? entry.getFeature()
+                    : (EObject)entry.eGet(BslPackage.Literals.FEATURE_ENTRY__FEATURE, false);
+                com._1c.g5.v8.dt.bsl.model.FormalParam fromEntry = asFormalParam(feature, resource);
                 if (fromEntry != null && fromEntry.getName() != null
                     && fromEntry.getName().equalsIgnoreCase(leaf.getText()))
                     return fromEntry;
-                if (entry != null && entry.getFeature() != null)
+                if (feature != null && (resource != null || !feature.eIsProxy()))
                     otherFeature = true;
             }
             if (otherFeature)
@@ -560,8 +562,18 @@ public final class BslEditorHyperlinkHook implements IStartup
 
     private static com._1c.g5.v8.dt.bsl.model.FormalParam asFormalParam(EObject feature, XtextResource resource)
     {
-        return resolvedAssignmentFeature(feature, resource)
-            instanceof com._1c.g5.v8.dt.bsl.model.FormalParam parameter ? parameter : null;
+        if (resource != null)
+            feature = resolvedAssignmentFeature(feature, resource);
+        else if (feature instanceof FantomVariableOccurrence && !feature.eIsProxy())
+            feature = (EObject)feature.eGet(BslPackage.Literals.FANTOM_VARIABLE_OCCURRENCE__VARIABLE, false);
+        return feature instanceof com._1c.g5.v8.dt.bsl.model.FormalParam parameter && !parameter.eIsProxy()
+            ? parameter : null;
+    }
+
+    /** Параметр из готового AST для подсказки, без разрешения прокси. */
+    static com._1c.g5.v8.dt.bsl.model.FormalParam readyFormalParamAt(EObject target, ILeafNode leaf, int offset)
+    {
+        return formalParamAt(null, target, leaf, offset);
     }
 
     private static EObject resolvedAssignmentFeature(EObject feature, XtextResource resource)

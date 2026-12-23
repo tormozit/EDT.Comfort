@@ -83,6 +83,25 @@ public class BackgroundJobsStatusLineHook implements IStartup
         if (currentProvider == null || currentProvider instanceof BackgroundJobsLabelProvider)
             return;
         Global.invoke(viewer, "setLabelProvider", new BackgroundJobsLabelProvider(currentProvider, viewer)); //$NON-NLS-1$
+        if (Global.invoke(viewer, "getControl") instanceof Control control)
+        {
+            control.addPaintListener(event ->
+            {
+                Object displayed = Global.getField(viewer, "displayedItems"); //$NON-NLS-1$
+                if (!(displayed instanceof Object[] items))
+                {
+                    Global.tempLog("bsl-validation-timeline", "paint unavailable control="
+                        + Integer.toHexString(System.identityHashCode(control)));
+                    return;
+                }
+                Object value = items.length == 0 ? null : Global.invoke(items[0], "getJob"); //$NON-NLS-1$
+                Job job = value instanceof Job displayedJob ? displayedJob : null;
+                Global.tempLog("bsl-validation-timeline", "paint control="
+                    + Integer.toHexString(System.identityHashCode(control)) + " visible=" + control.isVisible()
+                    + " rows=" + items.length + " job=" + Integer.toHexString(System.identityHashCode(job))
+                    + " name=" + (job == null ? null : job.getName()));
+            });
+        }
     }
 
     /**
@@ -284,8 +303,17 @@ public class BackgroundJobsStatusLineHook implements IStartup
             if (parts == null)
                 return baseText;
             Object control = Global.invoke(viewer, "getControl"); //$NON-NLS-1$
-            return fitToControlWidth(control instanceof Control ? (Control) control : null,
+            String text = fitToControlWidth(control instanceof Control ? (Control) control : null,
                 parts[0], parts[1], parts[2]);
+            List<String> jobs = new ArrayList<>();
+            for (Object info : jobInfos)
+            {
+                if (Global.invoke(info, "getJob") instanceof Job job) //$NON-NLS-1$
+                    jobs.add(Integer.toHexString(System.identityHashCode(job)) + "=" + job.getName());
+            }
+            Global.tempLog("bsl-validation-timeline", "render control="
+                + Integer.toHexString(System.identityHashCode(control)) + " text=" + text + " countedJobs=" + jobs);
+            return text;
         }
 
         @Override

@@ -19,6 +19,7 @@ import java.util.function.Predicate;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.IStatus;
+import org.eclipse.core.runtime.OperationCanceledException;
 import org.eclipse.core.runtime.Status;
 import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.emf.common.util.URI;
@@ -26,6 +27,7 @@ import org.eclipse.emf.common.notify.impl.AdapterImpl;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.emf.ecore.util.EcoreUtil;
+import org.eclipse.jface.text.IDocumentExtension4;
 import org.eclipse.jface.text.source.ISourceViewer;
 import org.eclipse.jface.text.source.SourceViewer;
 import org.eclipse.swt.custom.StyledText;
@@ -1563,7 +1565,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
     /**
      * Досчёт планов всех методов одного AST. Вызывающий держит блокировку перевязки ресурса.
      */
-    static void refreshModule(Resource resource, Module module, Predicate<Method> recompute,
+    static boolean refreshModule(Resource resource, Module module, Predicate<Method> recompute,
         CancelIndicator cancellation)
     {
         Session session = session(resource, true);
@@ -1573,25 +1575,27 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         if (applied != null && (!(resource instanceof XtextResource xtext) || applied.parse().get() != xtext.getParseResult()))
             applied = null;
         dropStalePlans(session, methods);
+        boolean complete = true;
         for (Method method : methods)
         {
             if (cancellation.isCanceled())
-                throw new org.eclipse.core.runtime.OperationCanceledException();
-            refresh(session, method, status -> {}, recompute, false, applied);
+                throw new OperationCanceledException();
+            complete &= refresh(session, method, status -> {}, recompute, false, applied);
         }
+        return complete;
     }
 
-    private static void refresh(Session session, Method method, Consumer<String> status, Predicate<Method> recompute,
+    private static boolean refresh(Session session, Method method, Consumer<String> status, Predicate<Method> recompute,
         boolean pruneStalePlans, AppliedInitialQueryPlans applied)
     {
         ICompositeNode node = NodeModelUtils.findActualNodeFor(method);
         if (node == null)
-            return;
+            return true;
         String text = node.getText();
         Plan previous = session.plans.get(method);
         Map<Invocation, InitialQueryResult> installed = applied == null ? null : applied.byMethod().get(method);
         if (installed == null && previous != null && previous.complete && current(previous, text))
-            return;
+            return true;
         try
         {
             Plan plan = installed == null && current(previous, text) ? previous : new Plan(method, text);
@@ -1616,21 +1620,23 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             {
                 plan.types.replaceAll((invocation, result) -> installed.get(invocation).types());
                 plan.complete = true;
-                return;
+                return true;
             }
             if (installed != null || !plan.types.isEmpty() || previous != null && !previous.types.isEmpty())
             {
                 status.accept("Расчёт типов результата запроса…"); //$NON-NLS-1$
                 if (!recompute.test(method))
-                    return;
+                    return false;
                 BslDocCommentComputedTypes.bumpTypesGeneration();
             }
             plan.complete = true;
+            return true;
         }
         catch (RuntimeException | LinkageError failure)
         {
             // Не сохраняем неудачу как готовый результат: следующий запрос повторит расчёт.
             session.plans.remove(method);
+            return false;
         }
     }
 
@@ -1651,6 +1657,74 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
     private static final int EDIT_REFRESH_DELAY_MS = 500;
     private static final Map<IXtextDocument, EditRefresh> WATCHED_DOCUMENTS =
         Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<IXtextDocument, OpeningRefresh> OPENING_REFRESHES =
+        Collections.synchronizedMap(new WeakHashMap<>());
+
+    private static final class OpeningRefresh
+    {
+        volatile int caretOffset = -1;
+        volatile Long preparedStamp;
+        volatile boolean fallback;
+    }
+
+    static void registerOpeningQueryRefresh(IXtextDocument document)
+    {
+        OPENING_REFRESHES.putIfAbsent(document, new OpeningRefresh());
+    }
+
+    /** Штатная проверка уже читает модель документа и ещё не передала её валидатору. */
+    static void prepareOpeningQueryTypes(IXtextDocument document, XtextResource resource, CancelIndicator cancel)
+    {
+        OpeningRefresh opening = OPENING_REFRESHES.get(document);
+        if (opening == null || opening.preparedStamp != null || opening.fallback
+            || !(document instanceof IDocumentExtension4 stamped))
+            return;
+        long stamp = stamped.getModificationStamp();
+        var parse = resource.getParseResult();
+        CancelIndicator stale = () -> cancel.isCanceled() || stamped.getModificationStamp() != stamp;
+        boolean queryScope = beginOpenModuleCalculation(BslNodeLookup.rootAst(resource));
+        try
+        {
+            if (stale.isCanceled() || parse == null || parse.getRootNode() == null
+                || !parse.getRootNode().getText().equals(document.get()))
+                throw new OperationCanceledException();
+            boolean ready = BslNodeLookup.assistRead(() ->
+            {
+                if (!BslStructureInsertCommentTypes.refreshQueryTypesForModule(resource, stale, () -> {}))
+                    return false;
+                int offset = opening.caretOffset;
+                if (offset >= 0)
+                    BslStructureInsertCommentTypes.refreshQueryTypesForAssist(resource, offset, status -> {},
+                        stale, () -> {});
+                BslTempTableSessions.refreshDocument(document, resource,
+                    offset < 0 ? new int[0] : new int[] { offset }, stale);
+                return true;
+            });
+            if (stale.isCanceled() || resource.getParseResult() != parse)
+                throw new OperationCanceledException();
+            if (ready)
+                opening.preparedStamp = stamp;
+        }
+        catch (OperationCanceledException canceled)
+        {
+            throw canceled;
+        }
+        catch (RuntimeException | LinkageError ignored)
+        {
+            // Если подготовка не удалась, досчёт повторит старый фоновый путь.
+        }
+        finally
+        {
+            endOpenModuleCalculation(queryScope);
+        }
+        if (opening.preparedStamp == null)
+        {
+            opening.fallback = true;
+            EditRefresh watcher = WATCHED_DOCUMENTS.get(document);
+            if (watcher != null)
+                watcher.modelChanged(resource);
+        }
+    }
 
     /**
      * План запросов метода под кареткой досчитывается в фоне после каждого разбора правки открытого модуля:
@@ -1667,7 +1741,10 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         StyledText widget = viewer == null ? null : viewer.getTextWidget();
         if (document == null || widget == null || widget.isDisposed() || WATCHED_DOCUMENTS.containsKey(document))
             return;
-        EditRefresh refresh = new EditRefresh(editor, document);
+        OpeningRefresh opening = OPENING_REFRESHES.get(document);
+        if (opening != null)
+            opening.caretOffset = viewer.getSelectedRange().x;
+        EditRefresh refresh = new EditRefresh(editor, document, opening);
         WATCHED_DOCUMENTS.put(document, refresh);
         ContentAssistSessionReloader.editorValidationOpened(document);
         document.addModelListener(refresh);
@@ -1675,6 +1752,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         {
             document.removeModelListener(refresh);
             WATCHED_DOCUMENTS.remove(document);
+            OPENING_REFRESHES.remove(document);
             ContentAssistSessionReloader.editorValidationClosed(document);
             refresh.closed = true;
             widget.getDisplay().timerExec(-1, refresh.fire);
@@ -1700,24 +1778,35 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
     {
         private final java.lang.ref.WeakReference<BslXtextEditor> editor;
         private final IXtextDocument document;
+        private final OpeningRefresh opening;
         private final Runnable fire = this::fire;
         private volatile boolean closed;
+        private volatile boolean editedAfterOpening;
         /**
          * Первый досчёт после открытия — по всем методам: тип в методе под кареткой может зависеть от
          * запроса в другом (параметр по вызову), а правки до сих пор не было.
          */
         private boolean wholeModule = true;
 
-        EditRefresh(BslXtextEditor editor, IXtextDocument document)
+        EditRefresh(BslXtextEditor editor, IXtextDocument document, OpeningRefresh opening)
         {
             this.editor = new java.lang.ref.WeakReference<>(editor);
             this.document = document;
+            this.opening = opening;
         }
 
         /** Xtext зовёт после разбора; здесь только перевзвод таймера на UI-потоке. */
         @Override
         public void modelChanged(XtextResource resource)
         {
+            if (opening != null && !opening.fallback && !editedAfterOpening)
+            {
+                Long prepared = opening.preparedStamp;
+                if (prepared == null || document instanceof IDocumentExtension4 stamped
+                    && stamped.getModificationStamp() == prepared.longValue())
+                    return;
+                editedAfterOpening = true;
+            }
             Display display = PlatformUI.isWorkbenchRunning() ? PlatformUI.getWorkbench().getDisplay() : null;
             if (display == null || display.isDisposed())
                 return;
@@ -1751,7 +1840,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 return;
             }
             // Проверка модуля после разбора идёт раньше досчёта плана и ставит маркеры полей по штатным типам.
-            if (wholeModule)
+            if (wholeModule && (opening == null || opening.fallback))
                 scheduleTypesRefresh(document, WHOLE_MODULE, true);
             wholeModule = false;
             scheduleTypesRefresh(document, viewer.getSelectedRange().x, true);
@@ -1814,7 +1903,9 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             }
             boolean retry = false;
             boolean completed = false;
-            int generation = BslDocCommentComputedTypes.typesGeneration();
+            boolean drained = false;
+            boolean[] typesUpdated = { false };
+            Runnable onTypesUpdated = () -> typesUpdated[0] = true;
             try
             {
                 if (closed || monitor.isCanceled())
@@ -1831,13 +1922,14 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                         throw new org.eclipse.core.runtime.OperationCanceledException();
                     java.util.Set<Integer> offsets = new java.util.LinkedHashSet<>(batch.keySet());
                     if (offsets.remove(Integer.valueOf(WHOLE_MODULE)))
-                        BslStructureInsertCommentTypes.refreshQueryTypesForModule(resource, () -> closed || monitor.isCanceled());
+                        BslStructureInsertCommentTypes.refreshQueryTypesForModule(resource,
+                            () -> closed || monitor.isCanceled(), onTypesUpdated);
                     for (Integer offset : offsets)
                     {
                         if (closed || monitor.isCanceled())
                             throw new org.eclipse.core.runtime.OperationCanceledException();
                         BslStructureInsertCommentTypes.refreshQueryTypesForAssist(resource, offset.intValue(),
-                            status -> {}, () -> closed || monitor.isCanceled());
+                            status -> {}, () -> closed || monitor.isCanceled(), onTypesUpdated);
                     }
                     // Один обход литералов для всех методов пакета, под тем же чтением модели.
                     // Сеансы временных таблиц — только у методов под кареткой, не у всего модуля.
@@ -1854,33 +1946,40 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 retry = true;
                 return Status.CANCEL_STATUS;
             }
-            catch (RuntimeException | LinkageError failure)
+            catch (RuntimeException | LinkageError ignored)
             {
                 // Ошибка расчёта досчёта не отменяет задачу: следующий досчёт повторит попытку.
             }
             finally
             {
-                int currentGeneration = BslDocCommentComputedTypes.typesGeneration();
-                needsValidation |= batch.containsValue(Boolean.TRUE) && generation != currentGeneration;
-                synchronized (TYPE_REFRESH_JOBS)
-                {
-                    if (closed)
-                        pending.clear();
-                    else if (retry && WATCHED_DOCUMENTS.containsKey(document))
-                        batch.forEach((offset, revalidate) -> pending.merge(offset, revalidate, (a, b) -> a || b));
-                    if (pending.isEmpty())
-                        TYPE_REFRESH_JOBS.remove(document, this);
-                    else
-                        // Job.schedule во время run назначает следующий проход после завершения.
-                        schedule(retry ? RELINK_ASSIST_RETRY_MS : 0L);
-                }
+                needsValidation |= batch.containsValue(Boolean.TRUE) && typesUpdated[0];
+                drained = finishBatch(batch, retry);
             }
-            if (!closed && completed && needsValidation)
+            if (!closed && completed && drained && needsValidation)
             {
                 ContentAssistSessionReloader.restartEditorValidation(document);
                 needsValidation = false;
             }
             return Status.OK_STATUS;
+        }
+
+        private boolean finishBatch(Map<Integer, Boolean> batch, boolean retry)
+        {
+            synchronized (TYPE_REFRESH_JOBS)
+            {
+                if (closed)
+                    pending.clear();
+                else if (retry && WATCHED_DOCUMENTS.containsKey(document))
+                    batch.forEach((offset, revalidate) -> pending.merge(offset, revalidate, (a, b) -> a || b));
+                if (pending.isEmpty())
+                {
+                    TYPE_REFRESH_JOBS.remove(document, this);
+                    return true;
+                }
+                // Job.schedule во время run назначает следующий проход после завершения.
+                schedule(retry ? RELINK_ASSIST_RETRY_MS : 0L);
+                return false;
+            }
         }
     }
 

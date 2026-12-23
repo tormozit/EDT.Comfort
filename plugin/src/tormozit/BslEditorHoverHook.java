@@ -850,12 +850,11 @@ public final class BslEditorHoverHook implements IStartup
             String baseHtml = IrBslHoverHtml.readHtml(info);
             String withDirective = IrBslHoverHtml.injectDirectiveIntoHtml(baseHtml, directive);
             var links = BslStructureInsertCommentTypes.seeLinksFor(member, viewer);
-            String block = ParamHintHtmlModifier.memberSeeLinksBlock(links, document.getResourceURI(),
+            var seeLinks = ParamHintHtmlModifier.memberSeeLinks(links, document.getResourceURI(),
                 MethodDefinitionLink::registerAction);
             String html = MetadataTypeMenu.decorate(withDirective, viewer,
                 SmartContentAssistProcessor.resolveEditorForLiteralAudit(viewer));
-            String injected = ParamHintHtmlModifier.injectMemberSeeLinks(html, block);
-            String result = injected != null ? injected : html;
+            String result = ParamHintHtmlModifier.injectMemberSeeLinks(html, seeLinks);
             String descriptionHtml = result;
             result = ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
             {
@@ -1103,7 +1102,7 @@ public final class BslEditorHoverHook implements IStartup
         private volatile Map<String, DefinedTypeLinks.Link> lastDefinedTypeLinks = Map.of();
         private volatile String lastFormHandlersHtml;
         /** «: Конструктор()» с меню для свойства или параметра под указателем (issue 828). */
-        private volatile String lastMemberSeeLinksHtml;
+        private volatile List<ParamHintHtmlModifier.MemberSeeLink> lastMemberSeeLinks = List.of();
         private volatile Map<String, String> lastMethodDescriptionLinks = Map.of();
         private volatile String lastPlatformAvailabilityHtml;
         private volatile boolean lastCreationSite;
@@ -1388,7 +1387,7 @@ public final class BslEditorHoverHook implements IStartup
             }
             lastDefinedTypeLinks = resolveDefinedTypeLinks(IrBslHoverHtml.readHtml(info));
             lastFormHandlersHtml = resolveFormHandlersHtml(region);
-            lastMemberSeeLinksHtml = resolveMemberSeeLinksHtml(textViewer, region);
+            lastMemberSeeLinks = resolveMemberSeeLinks(textViewer, region);
             lastPlatformAvailabilityHtml = PlatformWordAvailability.hoverBlock(info, platformAvailabilityColor);
             // При ИР описание слова строит ИР — как и в боковой подсказке списка.
             if (IrBslExpressionHtmlSupport.resolveConnectedSession(editor) == null)
@@ -1652,9 +1651,7 @@ public final class BslEditorHoverHook implements IStartup
                     ? result.substring(0, insertAt) + handlersHtml + result.substring(insertAt)
                     : result + handlersHtml;
             }
-            String withSeeLinks = ParamHintHtmlModifier.injectMemberSeeLinks(result, lastMemberSeeLinksHtml);
-            if (withSeeLinks != null)
-                result = withSeeLinks;
+            result = ParamHintHtmlModifier.injectMemberSeeLinks(result, lastMemberSeeLinks);
             result = ParamHintHtmlModifier.injectMethodDescriptionLinks(result, lastMethodDescriptionLinks);
             result = MetadataTypeMenu.decorate(
                 PlatformWordAvailability.injectHoverBlock(result, lastPlatformAvailabilityHtml),
@@ -1662,20 +1659,20 @@ public final class BslEditorHoverHook implements IStartup
             return lastCommonFormProperty ? appendCommonFormProperty(result) : result;
         }
 
-        private String resolveMemberSeeLinksHtml(ITextViewer textViewer, IRegion region)
+        private List<ParamHintHtmlModifier.MemberSeeLink> resolveMemberSeeLinks(ITextViewer textViewer, IRegion region)
         {
             try
             {
                 var links = BslStructureInsertCommentTypes.seeLinksAt(textViewer, region.getOffset());
                 IXtextDocument document = editor.getDocument();
                 if (links.isEmpty() || document == null)
-                    return null;
-                return ParamHintHtmlModifier.memberSeeLinksBlock(links, document.getResourceURI(),
+                    return List.of();
+                return ParamHintHtmlModifier.memberSeeLinks(links, document.getResourceURI(),
                     MethodDefinitionLink::registerAction);
             }
-            catch (Throwable ex)
+            catch (Throwable ignored)
             {
-                return null;
+                return List.of();
             }
         }
 

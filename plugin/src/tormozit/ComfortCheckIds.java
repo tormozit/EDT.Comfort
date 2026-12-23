@@ -35,6 +35,9 @@ public final class ComfortCheckIds
     public static final String STATIC_ACCESS_EVENT_HANDLER = "comfort-bsl-static-access-event-handler"; //$NON-NLS-1$
     /** Член после точки не найден у части окружений (ветка {@code checkDynamicFeatureAccess}). */
     public static final String DYNAMIC_ACCESS_UNKNOWN_MEMBER = "comfort-bsl-dynamic-access-unknown-member"; //$NON-NLS-1$
+    public static final String BUILTIN_DYNAMIC_UNKNOWN_LEFT_PART =
+        "bsl-legacy-check-dynamic-feature-access-for-unknown-left-part"; //$NON-NLS-1$
+    public static final String BSL_UNKNOWN_DYNAMIC_PROPERTY = "comfort-bsl-unknown-dynamic-property"; //$NON-NLS-1$
 
     /** {@code tormozit.checks.BslPreprocessorStraddleCheck} — {@code #Если}, разрывающая оператор. */
     public static final String BSL_PREPROCESSOR_STRADDLE = "comfort-bsl-preprocessor-straddle"; //$NON-NLS-1$

@@ -2281,11 +2281,12 @@ public final class Activator
         static void install(BundleContext context)
         {
             var properties = System.getProperties();
-            properties.put(PREFIX + "revision", 4);
+            properties.put(PREFIX + "revision", 5);
             properties.put(PREFIX + "before", (Consumer<Object[]>) event -> { });
             properties.put(PREFIX + "mark", (java.util.function.BiConsumer<Object, Object>) (holder, resource) -> { });
             properties.put(PREFIX + "filter", (BiFunction<Object, Object, Object>) (holder, resource) -> holder);
             properties.put(PREFIX + "finish", (java.util.function.BiConsumer<Object, Object>) (resource, cancel) -> { });
+            properties.put(PREFIX + "workFailure", (BiConsumer<Object, Object>) (error, resource) -> { });
             properties.put(PREFIX + "module", (Consumer<Object[]>) event -> { });
             properties.put(PREFIX + "moduleTypeModel", (Consumer<Object[]>) event -> { });
             properties.put(PREFIX + "resourceTypeModel", (Consumer<Object[]>) event -> { });
@@ -2569,12 +2570,13 @@ public final class Activator
                                     && "<init>".equals(method) && "(Ljava/util/Map;)V".equals(descriptor))
                                 {
                                     super.visitInsn(Opcodes.DUP); callback(this, "mark", "BiConsumer"); super.visitInsn(Opcodes.SWAP);
-                                    super.visitInsn(Opcodes.ICONST_2); super.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
+                                    super.visitInsn(Opcodes.ICONST_3); super.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
                                     super.visitInsn(Opcodes.DUP); super.visitInsn(Opcodes.ICONST_0); super.visitVarInsn(Opcodes.ALOAD, 1); super.visitInsn(Opcodes.AASTORE);
                                     super.visitInsn(Opcodes.DUP); super.visitInsn(Opcodes.ICONST_1); super.visitVarInsn(Opcodes.ALOAD, 0);
                                     super.visitFieldInsn(Opcodes.GETFIELD, WORK.replace('.', '/'), "this$1", "L" + JOB.replace('.', '/') + ";");
                                     super.visitFieldInsn(Opcodes.GETFIELD, JOB.replace('.', '/'), "xtextDocument", "Lorg/eclipse/xtext/util/concurrent/IReadAccess;");
                                     super.visitInsn(Opcodes.AASTORE);
+                                    super.visitInsn(Opcodes.DUP); super.visitInsn(Opcodes.ICONST_2); super.visitVarInsn(Opcodes.ALOAD, 2); super.visitInsn(Opcodes.AASTORE);
                                     super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer", "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
                                     sites[0]++;
                                 }
@@ -2632,6 +2634,16 @@ public final class Activator
                                     super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer", "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
                                     sites[2]++;
                                 }
+                                if (work && opcode == Opcodes.ATHROW)
+                                {
+                                    super.visitInsn(Opcodes.DUP);
+                                    callback(this, "workFailure", "BiConsumer");
+                                    super.visitInsn(Opcodes.SWAP);
+                                    super.visitVarInsn(Opcodes.ALOAD, 1);
+                                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer",
+                                        "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
+                                    sites[3]++;
+                                }
                                 super.visitInsn(opcode);
                             }
                         };
@@ -2644,7 +2656,7 @@ public final class Activator
                     : RESOURCE.equals(target) ? sites[0] == 1
                     : DIAGNOSTICIAN.equals(target) ? sites[1] == 1 && sites[4] == 1 && sites[5] == 4 && sites[6] == 1
                     : JOB.equals(target) ? sites[0] == 1 && sites[2] == 2 && sites[3] == 1
-                    : sites[0] == 1 && sites[1] == 1 && sites[2] == 3 && sites[4] == 1 && sites[5] == 2;
+                    : sites[0] == 1 && sites[1] == 1 && sites[2] == 3 && sites[3] == 1 && sites[4] == 1 && sites[5] == 2;
                 System.getProperties().put(PREFIX + "patch." + target, complete);
                 if (complete)
                     woven.setBytes(writer.toByteArray());
@@ -5047,9 +5059,8 @@ public final class Activator
 
     /**
      * bsl.check 4.0.300.v202605050943 (и 4.0.302.v202610211527) {@code BslQlDelegatingCheck}
-     * ({@code bsl-ql-hub}): параметр «Только в редакторах», как у тяжёлых проверок Комфорта (#870).
-     * {@code configureCheck} получает параметр {@code onlyOpenModules} (по умолчанию включён), {@code check}
-     * пропускает литерал, если функция {@link #CALLBACK} основного бандла вернула {@code true}.
+     * ({@code bsl-ql-hub}): параметры «Только в редакторах» и «Шаблон исключаемых текстов».
+     * {@code check} пропускает литерал, если функция {@link #CALLBACK} основного бандла вернула {@code true}.
      */
     private static final class QlHubOpenModulesWeaving implements WeavingHook
     {
@@ -5059,6 +5070,9 @@ public final class Activator
         private static final String TARGET = "com.e1c.g5.v8.dt.internal.bsl.check.BslQlDelegatingCheck"; //$NON-NLS-1$
         private static final String PARAMETER = "onlyOpenModules"; //$NON-NLS-1$
         private static final String TITLE = "Только в редакторах";
+        // Имя и значение по умолчанию также используются в BslQueryLiteralSupport основного бандла.
+        private static final String EXCLUSION_PATTERN = "exclusionPattern"; //$NON-NLS-1$
+        private static final String DEFAULT_EXCLUSION_PATTERN = "\\.(?:%|#)"; //$NON-NLS-1$
         private static final String BUILDER = "com/e1c/g5/v8/dt/check/components/BasicCheck$CheckParameterBuilder"; //$NON-NLS-1$
         private static final String PARAMETER_DESCRIPTOR =
             "(Ljava/lang/String;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;)L" + BUILDER + ";"; //$NON-NLS-1$ //$NON-NLS-2$
@@ -5122,6 +5136,12 @@ public final class Activator
                                         mv.visitLdcInsn(org.objectweb.asm.Type.getType("Ljava/lang/Boolean;")); //$NON-NLS-1$
                                         mv.visitLdcInsn("true"); //$NON-NLS-1$
                                         mv.visitLdcInsn(TITLE);
+                                        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, BUILDER, "parameter", //$NON-NLS-1$
+                                            PARAMETER_DESCRIPTOR, false);
+                                        mv.visitLdcInsn(EXCLUSION_PATTERN);
+                                        mv.visitLdcInsn(org.objectweb.asm.Type.getType("Ljava/lang/String;")); //$NON-NLS-1$
+                                        mv.visitLdcInsn(DEFAULT_EXCLUSION_PATTERN);
+                                        mv.visitLdcInsn("Шаблон исключаемых текстов");
                                         mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, BUILDER, "parameter", //$NON-NLS-1$
                                             PARAMETER_DESCRIPTOR, false);
                                         patched[0]++;
@@ -8794,13 +8814,10 @@ public final class Activator
     {
         private static final String CALLBACK = "tormozit.bslValidator.unknownMemberMessage"; //$NON-NLS-1$
         private static final String FORMAT = "tormozit.bslValidator.unknownMemberDescription"; //$NON-NLS-1$
-        private static final String ROW_WARNING = "tormozit.bslValidator.missingRowMember"; //$NON-NLS-1$
         private static final String STATUS = "tormozit.bslValidator.unknownMemberMessagePatch"; //$NON-NLS-1$
         private static final String TARGET = "com._1c.g5.v8.dt.bsl.validation.BslJavaValidator"; //$NON-NLS-1$
         private static final String TARGET_INTERNAL = TARGET.replace('.', '/');
         private static final String FEATURE_ACCESS = "com/_1c/g5/v8/dt/bsl/model/FeatureAccess"; //$NON-NLS-1$
-        private static final String ENVIRONMENTS = "Lcom/_1c/g5/v8/dt/mcore/util/Environments;"; //$NON-NLS-1$
-        private static final String MESSAGES = "com/_1c/g5/v8/dt/bsl/validation/IMessages"; //$NON-NLS-1$
         private static final String WARNING = "(Ljava/lang/String;Lorg/eclipse/emf/ecore/EObject;" //$NON-NLS-1$
             + "Lorg/eclipse/emf/ecore/EStructuralFeature;ILjava/lang/String;[Ljava/lang/String;)V"; //$NON-NLS-1$
         private static final String FILTERED_WARNING = "comfort$unknownMemberWarning"; //$NON-NLS-1$
@@ -8808,7 +8825,6 @@ public final class Activator
         static void install(BundleContext context)
         {
             System.getProperties().put(CALLBACK, (Function<Object[], Object>) UnknownMemberMessageWeaving::format);
-            System.getProperties().putIfAbsent(ROW_WARNING, (Function<Object[], String>) args -> null);
             context.registerService(WeavingHook.class, new UnknownMemberMessageWeaving(), null);
         }
 
@@ -8845,15 +8861,6 @@ public final class Activator
                         {
                             private boolean pending;
                             private boolean formatted;
-
-                            @Override
-                            public void visitCode()
-                            {
-                                super.visitCode();
-                                if (hasReceiverTypes && descriptor.equals("(Lcom/_1c/g5/v8/dt/bsl/model/DynamicFeatureAccess;" //$NON-NLS-1$
-                                    + ENVIRONMENTS + ")V")) //$NON-NLS-1$
-                                    emitRowWarning(mv);
-                            }
 
                             @Override
                             public void visitMethodInsn(int opcode, String owner, String method, String desc,
@@ -8909,50 +8916,6 @@ public final class Activator
                 WeavingFailures.failed(woven, getClass(), error);
                 System.getProperties().put(STATUS, "failed: " + error); //$NON-NLS-1$
             }
-        }
-
-        /** Выдаёт подтверждённое замечание о колонке до обхода цепочки штатным валидатором. */
-        private static void emitRowWarning(MethodVisitor mv)
-        {
-            EarlyWeaving.emitGetProperty(mv, ROW_WARNING, "java/util/function/Function"); //$NON-NLS-1$
-            mv.visitInsn(Opcodes.ICONST_3);
-            mv.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object"); //$NON-NLS-1$
-            for (int i = 0; i < 2; i++)
-            {
-                mv.visitInsn(Opcodes.DUP);
-                mv.visitInsn(Opcodes.ICONST_0 + i);
-                mv.visitVarInsn(Opcodes.ALOAD, i + 1);
-                mv.visitInsn(Opcodes.AASTORE);
-            }
-            mv.visitInsn(Opcodes.DUP);
-            mv.visitInsn(Opcodes.ICONST_2);
-            mv.visitFieldInsn(Opcodes.GETSTATIC, MESSAGES, "INSTANCE", "L" + MESSAGES + ";"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-            mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, MESSAGES, "unknown_feature_for_left_part_of_expression", //$NON-NLS-1$
-                "()Ljava/lang/String;", true); //$NON-NLS-1$
-            mv.visitVarInsn(Opcodes.ALOAD, 2);
-            mv.visitMethodInsn(Opcodes.INVOKESTATIC, TARGET_INTERNAL, "appendEnvironmentText", //$NON-NLS-1$
-                "(Ljava/lang/String;" + ENVIRONMENTS + ")Ljava/lang/String;", false); //$NON-NLS-1$ //$NON-NLS-2$
-            mv.visitInsn(Opcodes.AASTORE);
-            mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Function", "apply", //$NON-NLS-1$ //$NON-NLS-2$
-                "(Ljava/lang/Object;)Ljava/lang/Object;", true); //$NON-NLS-1$
-            mv.visitTypeInsn(Opcodes.CHECKCAST, "java/lang/String"); //$NON-NLS-1$
-            Label stock = new Label();
-            mv.visitInsn(Opcodes.DUP);
-            mv.visitJumpInsn(Opcodes.IFNULL, stock);
-            mv.visitVarInsn(Opcodes.ALOAD, 0);
-            mv.visitInsn(Opcodes.SWAP);
-            mv.visitVarInsn(Opcodes.ALOAD, 1);
-            mv.visitFieldInsn(Opcodes.GETSTATIC, "com/_1c/g5/v8/dt/bsl/model/BslPackage$Literals", //$NON-NLS-1$
-                "FEATURE_ACCESS__NAME", "Lorg/eclipse/emf/ecore/EAttribute;"); //$NON-NLS-1$ //$NON-NLS-2$
-            mv.visitInsn(Opcodes.ICONST_M1);
-            mv.visitLdcInsn("unknown-method-property"); //$NON-NLS-1$
-            mv.visitInsn(Opcodes.ICONST_0);
-            mv.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/String"); //$NON-NLS-1$
-            mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, TARGET_INTERNAL, "warning", WARNING, false); //$NON-NLS-1$
-            mv.visitInsn(Opcodes.RETURN);
-            mv.visitLabel(stock);
-            mv.visitFrame(Opcodes.F_SAME1, 0, null, 1, new Object[] {"java/lang/String"}); //$NON-NLS-1$
-            mv.visitInsn(Opcodes.POP);
         }
 
         /** null от функции означает, что диагностику создавать не нужно. */

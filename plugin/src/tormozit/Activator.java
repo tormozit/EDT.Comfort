@@ -2840,7 +2840,7 @@ public class Activator extends AbstractUIPlugin
     }
 
     /**
-     * Флажок «Только в редакторах» штатной {@code bsl-ql-hub} (#870): параметр и вызов этой функции
+     * Параметры штатной {@code bsl-ql-hub}: их объявление и вызов этой функции
      * в начале её {@code check} вплетает ранний бандл ({@code QlHubOpenModulesWeaving}). Он же передаёт
      * полученную схему запроса в подготовку полей, общую с проверкой литерала в редакторе.
      */
@@ -2863,6 +2863,7 @@ public class Activator extends AbstractUIPlugin
 
         static void stop()
         {
+            BslQueryLiteralSupport.removeHubSettingsListener();
             // Уже преобразованный класс продолжает обращаться к функции после остановки бандла.
             System.getProperties().put(CALLBACK, (java.util.function.BiPredicate<Object, Object>)(object, parameters) -> false);
             System.getProperties().put(PREPARE_SCHEMA, (Consumer<Object[]>)args -> {});
@@ -2879,18 +2880,20 @@ public class Activator extends AbstractUIPlugin
         {
             if (!(object instanceof org.eclipse.emf.ecore.EObject literal) || literal.eResource() == null)
                 return false;
+            ICheckParameters checkParameters = parameters instanceof ICheckParameters settings ? settings : null;
             boolean only;
             try
             {
-                only = !(parameters instanceof com.e1c.g5.v8.dt.check.ICheckParameters checkParameters)
-                    || checkParameters.getBoolean(PARAMETER);
+                only = checkParameters == null || checkParameters.getBoolean(PARAMETER);
             }
             catch (Exception e)
             {
                 // Нет параметра в описании проверки — как OpenModulesOnly: флажок считается включённым.
                 only = true;
             }
-            return only && !MassiveChecksExemptionHook.isOpenOrManual(literal.eResource().getURI());
+            return only && !MassiveChecksExemptionHook.isOpenOrManual(literal.eResource().getURI())
+                || literal instanceof StringLiteral string && !BslQueryLiteralSupport.canValidateQueryText(
+                    string.lines(false), BslQueryLiteralSupport.hubExclusionPattern(checkParameters));
         }
 
         private static void prepareSchema(Object[] args)

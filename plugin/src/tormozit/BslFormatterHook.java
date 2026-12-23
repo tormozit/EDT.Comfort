@@ -155,6 +155,8 @@ public final class BslFormatterHook implements IStartup
     public static final boolean DEFAULT_AND_OR_TREE_NEUTRAL = true;
     public static final int DEFAULT_AND_OR_TREE_MIN_OPS = 3;
 
+    private static final String STOCK_SOFT_ASSIGNMENT = "softFormatassignmentStatement"; //$NON-NLS-1$
+
     private static final String FORMAT_COMMAND_ID = "org.eclipse.xtext.ui.FormatAction"; //$NON-NLS-1$
 
     private static final String STOCK_FORMATTER_CLASS =
@@ -1029,7 +1031,7 @@ public final class BslFormatterHook implements IStartup
                 options.noIndentPreprocessor = reader.stockBoolean("noindent_preprocessor", true); //$NON-NLS-1$
                 options.indentMethodInternal = reader.stockBoolean("indentMethodInternal", true); //$NON-NLS-1$
                 options.indentInsideConditional = reader.stockBoolean("indentInsideConditional", true); //$NON-NLS-1$
-                options.softAssignment = reader.stockBoolean("softFormatassignmentStatement", true); //$NON-NLS-1$
+                options.softAssignment = reader.stockBoolean(STOCK_SOFT_ASSIGNMENT, true);
                 options.wrapType = reader.stockString("wrapType", "indent_on_wrap"); //$NON-NLS-1$ //$NON-NLS-2$
                 options.keywordStandard = reader.stockString("keywordStandard", "CamelCase"); //$NON-NLS-1$ //$NON-NLS-2$
                 options.andOrTreeNeutral = reader.ownBoolean(KEY_AND_OR_TREE_NEUTRAL, DEFAULT_AND_OR_TREE_NEUTRAL);
@@ -2230,6 +2232,14 @@ public final class BslFormatterHook implements IStartup
             }
             if (autowrapProvider != null)
             {
+                Object softAssignment = booleanOptions == null ? null : booleanOptions.get(STOCK_SOFT_ASSIGNMENT);
+                if (softAssignment != null
+                    && Global.invoke(softAssignment, "getPresentation") instanceof String label) //$NON-NLS-1$
+                {
+                    setTooltips(optionsHost(autowrapProvider, folder), Map.of(label,
+                        "Сохранять существующий перенос между знаком «=» и открывающей кавычкой многострочного " //$NON-NLS-1$
+                        + "литерала. Если снять флажок, форматирование вернёт кавычку в строку со знаком «=».")); //$NON-NLS-1$
+                }
                 addBoolean(autowrapProvider, folder, loader, manager, booleanOptions, KEY_KEEP_INVOCATION,
                     "Не разрывать вызов метода", //$NON-NLS-1$
                     "Если вызов не помещается в строку, переносить его целиком на следующую строку. Параметры " //$NON-NLS-1$

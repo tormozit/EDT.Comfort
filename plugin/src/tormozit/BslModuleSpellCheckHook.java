@@ -2695,7 +2695,7 @@ public final class BslModuleSpellCheckHook implements IStartup
          */
         private static final Set<String> CHECK_IDS = Set.of(
             "bsl-legacy-check-static-feature-access-for-unknown-left-part", //$NON-NLS-1$
-            "bsl-legacy-check-dynamic-feature-access-for-unknown-left-part"); //$NON-NLS-1$
+            ComfortCheckIds.BUILTIN_DYNAMIC_UNKNOWN_LEFT_PART, ComfortCheckIds.DYNAMIC_ACCESS_UNKNOWN_MEMBER);
         /** Код той же проблемы в самом валидаторе — на случай, когда реестр не подменил его коротким. */
         private static final String VALIDATOR_CODE = "unknown-method-property"; //$NON-NLS-1$
         /** Имя типа объекта метаданных в модели EDT: {@code CatalogManager.Имя}. */
@@ -2735,7 +2735,7 @@ public final class BslModuleSpellCheckHook implements IStartup
 
         private static boolean isUnknownMethodCheck(String code, IProject project)
         {
-            if (VALIDATOR_CODE.equals(code))
+            if (VALIDATOR_CODE.equals(code) || CHECK_IDS.contains(code))
                 return true;
             ICheckRepository repository = Global.getOsgiService(ICheckRepository.class);
             CheckUid uid = repository == null ? null : repository.getUidForShortUid(code, project);

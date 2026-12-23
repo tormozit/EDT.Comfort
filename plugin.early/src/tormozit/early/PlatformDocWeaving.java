@@ -488,6 +488,40 @@ public final class PlatformDocWeaving implements WeavingHook
                 + "любого из этих видов. Свойства и методы зависят от конкретного типа объекта. "
                 + "Для <code>ПолучитьОбъект()</code> у <a href=\"AnyRef.html\">ЛюбаяСсылка</a> "
                 + "Комфорт определяет тип результата СсылочныйОбъект или Неопределено.</p>");
+        private static final VirtualTypeDocumentation MANAGER = new VirtualTypeDocumentation(
+            99003, "AnyManager", "СсылочныйМенеджер",
+            """
+            <p>A virtual type provided by Comfort for BSL code analysis. It combines managers of the following reference types.</p>
+            <ul>
+                <li><a href="../catalog125/catalog126/object128.html">CatalogManager.&lt;Catalog name&gt;</a></li>
+                <li><a href="../catalog125/catalog143/object145.html">DocumentManager.&lt;Document name&gt;</a></li>
+                <li><a href="../catalog125/catalog132/object134.html">EnumManager.&lt;Enumeration name&gt;</a></li>
+                <li><a href="../catalog125/catalog676/object678.html">ExchangePlanManager.&lt;Exchange plan name&gt;</a></li>
+                <li><a href="../catalog125/catalog433/object441.html">ChartOfCharacteristicTypesManager.&lt;Chart of characteristic types name&gt;</a></li>
+                <li><a href="../catalog125/catalog445/object453.html">ChartOfAccountsManager.&lt;Chart of accounts name&gt;</a></li>
+                <li><a href="../catalog125/catalog474/object476.html">ChartOfCalculationTypesManager.&lt;Chart of calculation types name&gt;</a></li>
+                <li><a href="../catalog125/catalog702/object705.html">BusinessProcessManager.&lt;Business process name&gt;</a></li>
+                <li><a href="../catalog125/catalog719/object722.html">TaskManager.&lt;Task name&gt;</a></li>
+            </ul>
+            """
+                + "<p>Use AnyManager in a documentation comment when the concrete manager type is unknown. "
+                + "The available properties and methods depend on the concrete manager type.</p>",
+            """
+            <p>Виртуальный тип Комфорта для анализа BSL. Объединяет менеджеры следующих видов ссылочных объектов.</p>
+            <ul>
+                <li><a href="../catalog125/catalog126/object128.html">СправочникМенеджер.&lt;Имя справочника&gt;</a></li>
+                <li><a href="../catalog125/catalog143/object145.html">ДокументМенеджер.&lt;Имя документа&gt;</a></li>
+                <li><a href="../catalog125/catalog132/object134.html">ПеречислениеМенеджер.&lt;Имя перечисления&gt;</a></li>
+                <li><a href="../catalog125/catalog676/object678.html">ПланОбменаМенеджер.&lt;Имя плана обмена&gt;</a></li>
+                <li><a href="../catalog125/catalog433/object441.html">ПланВидовХарактеристикМенеджер.&lt;Имя плана видов характеристик&gt;</a></li>
+                <li><a href="../catalog125/catalog445/object453.html">ПланСчетовМенеджер.&lt;Имя плана счетов&gt;</a></li>
+                <li><a href="../catalog125/catalog474/object476.html">ПланВидовРасчетаМенеджер.&lt;Имя плана видов расчета&gt;</a></li>
+                <li><a href="../catalog125/catalog702/object705.html">БизнесПроцессМенеджер.&lt;Имя бизнес-процесса&gt;</a></li>
+                <li><a href="../catalog125/catalog719/object722.html">ЗадачаМенеджер.&lt;Имя задачи&gt;</a></li>
+            </ul>
+            """
+                + "<p>Указывайте СсылочныйМенеджер в документирующем комментарии, если конкретный тип менеджера "
+                + "неизвестен. Свойства и методы зависят от конкретного типа менеджера.</p>");
         // Коды DOMNode и HTMLNode из модели платформы. EDT использует их в ссылках на типы.
         private static final VirtualTypeDocumentation DOM_NODE = new VirtualTypeDocumentation(
             1056, "DOMNode", "УзелDOM",
@@ -544,7 +578,7 @@ public final class PlatformDocWeaving implements WeavingHook
                 + "неизвестен. Комфорт предлагает в автодополнении свойства и методы возможных типов метаданных. "
                 + "При выполнении доступные члены зависят от вида объекта метаданных.</p>");
         private static final List<VirtualTypeDocumentation> PAGES =
-            List.of(REFERENCE, OBJECT, DOM_NODE, HTML_NODE, METADATA_OBJECT);
+            List.of(REFERENCE, OBJECT, MANAGER, DOM_NODE, HTML_NODE, METADATA_OBJECT);
 
         private static VirtualTypeDocumentation byName(String name)
         {
@@ -808,7 +842,7 @@ public final class PlatformDocWeaving implements WeavingHook
             type + (russian ? "ОбъектМетаданных" : "MetadataObject") + "</span>");
     }
 
-    /** Модель СсылочныйОбъект загружается штатным XMI, а её состав берётся из индекса типов проекта. */
+    /** Состав виртуальных наборов метаданных берётся из индекса типов проекта. */
     private static final class ReferenceObjectWeaving implements WeavingHook
     {
         private static final String RESOURCE = "com._1c.g5.v8.dt.platform.resource.PlatformElementResource";
@@ -818,10 +852,12 @@ public final class PlatformDocWeaving implements WeavingHook
         private static final String BRIDGE = "tormozit/early/PlatformDocWeaving";
         private static final String TYPE_SCOPE = "tormozit.referenceObject.scope";
         private static final String SETS_PREFIX = "v8:/TypeSets/Md/";
-        private static final String TYPE = "AnyObject";
-        private static final Set<String> CATEGORIES = Set.of("CatalogObject", "DocumentObject", "ExchangePlanObject",
+        private static final Set<String> OBJECT_CATEGORIES = Set.of("CatalogObject", "DocumentObject", "ExchangePlanObject",
             "ChartOfCharacteristicTypesObject", "ChartOfAccountsObject", "ChartOfCalculationTypesObject",
             "BusinessProcessObject", "TaskObject");
+        private static final Set<String> MANAGER_CATEGORIES = Set.of("CatalogManager", "DocumentManager", "EnumManager",
+            "ExchangePlanManager", "ChartOfCharacteristicTypesManager", "ChartOfAccountsManager",
+            "ChartOfCalculationTypesManager", "BusinessProcessManager", "TaskManager");
         private static final Pattern TYPE_SET = Pattern.compile(
             "<core:TypeSet\\s+name=\"([^\"]+)\"[^>]*?\\bbaseTypes=\"([^\"]+)\"[^>]*>");
 
@@ -953,25 +989,44 @@ public final class PlatformDocWeaving implements WeavingHook
         var typeSets = ReferenceObjectWeaving.TYPE_SET.matcher(content);
         var bases = new java.util.LinkedHashMap<String, String>();
         while (typeSets.find())
-            if (ReferenceObjectWeaving.CATEGORIES.contains(typeSets.group(1)))
-                bases.put(typeSets.group(1), typeSets.group(2));
+            bases.put(typeSets.group(1), typeSets.group(2));
         int closing = content.lastIndexOf("</xmi:XMI>");
-        boolean added = closing >= 0 && bases.keySet().containsAll(ReferenceObjectWeaving.CATEGORIES)
-            && !content.contains("name=\"" + ReferenceObjectWeaving.TYPE + "\"");
-        ReferenceObjectWeaving.log("resource=" + resource + " categories=" + bases.keySet() + " added=" + added);
-        if (!added)
+        if (closing < 0)
+        {
+            ReferenceObjectWeaving.log("resource=" + resource + " missing closing XMI tag");
             return new ByteArrayInputStream(original);
-        String row = "  <core:TypeSet name=\"" + ReferenceObjectWeaving.TYPE
-            + "\" nameRu=\"СсылочныйОбъект\" baseTypes=\"" + String.join(" ", bases.values()) + "\"/>\r\n";
-        String corrected = content.substring(0, closing) + row + content.substring(closing);
+        }
+        String rows = virtualTypeSetRow(resource, content, bases, VirtualTypeDocumentation.OBJECT,
+            ReferenceObjectWeaving.OBJECT_CATEGORIES)
+            + virtualTypeSetRow(resource, content, bases, VirtualTypeDocumentation.MANAGER,
+                ReferenceObjectWeaving.MANAGER_CATEGORIES);
+        if (rows.isEmpty())
+            return new ByteArrayInputStream(original);
+        String corrected = content.substring(0, closing) + rows + content.substring(closing);
         return new ByteArrayInputStream(corrected.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String virtualTypeSetRow(String resource, String content, Map<String, String> bases,
+        VirtualTypeDocumentation type, Set<String> categories)
+    {
+        var matchingBases = bases.entrySet().stream().filter(entry -> categories.contains(entry.getKey())).toList();
+        boolean added = matchingBases.size() == categories.size() && !content.contains("name=\"" + type.en() + "\"");
+        ReferenceObjectWeaving.log("resource=" + resource + " type=" + type.en() + " categories="
+            + matchingBases.stream().map(Map.Entry::getKey).toList() + " added=" + added);
+        if (!added)
+            return "";
+        String baseTypes = String.join(" ", matchingBases.stream().map(Map.Entry::getValue).toList());
+        return "  <core:TypeSet name=\"" + type.en() + "\" nameRu=\"" + type.ru()
+            + "\" baseTypes=\"" + baseTypes + "\"/>\r\n";
     }
 
     public static boolean matchesReferenceObjectCategory(String category, Object actual)
     {
-        return ReferenceObjectWeaving.TYPE.equals(category)
-            ? actual instanceof String name && ReferenceObjectWeaving.CATEGORIES.contains(name)
-            : category.equals(actual);
+        if (VirtualTypeDocumentation.OBJECT.en().equals(category))
+            return actual instanceof String name && ReferenceObjectWeaving.OBJECT_CATEGORIES.contains(name);
+        if (VirtualTypeDocumentation.MANAGER.en().equals(category))
+            return actual instanceof String name && ReferenceObjectWeaving.MANAGER_CATEGORIES.contains(name);
+        return category.equals(actual);
     }
 
     @SuppressWarnings("unchecked")
