@@ -9,6 +9,9 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -19,6 +22,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Pattern;
 
 import org.eclipse.core.resources.IProject;
@@ -32,6 +36,7 @@ import org.eclipse.core.runtime.Status;
 import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.emf.common.notify.impl.AdapterImpl;
 import org.eclipse.emf.common.util.URI;
+import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.jface.text.ITextViewer;
 import org.eclipse.jface.text.contentassist.ICompletionProposal;
@@ -50,11 +55,16 @@ import com._1c.g5.v8.dt.bsl.model.Expression;
 import com._1c.g5.v8.dt.bsl.model.FeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.FeatureEntry;
 import com._1c.g5.v8.dt.bsl.model.IndexAccess;
+import com._1c.g5.v8.dt.bsl.model.Invocation;
+import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.Module;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.StringLiteral;
 import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
 import com._1c.g5.v8.dt.form.model.Form;
+import com._1c.g5.v8.dt.form.model.FormAttribute;
+import com._1c.g5.v8.dt.form.model.FormItemContainer;
+import com._1c.g5.v8.dt.metadata.mdclass.ObjectBelonging;
 import com._1c.g5.v8.dt.mcore.DerivedProperty;
 import com._1c.g5.v8.dt.mcore.Property;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
@@ -131,6 +141,24 @@ public final class BslFormDynamicNames
         });
     }
 
+    /** Единая директива действует во всём модуле формы. */
+    public static boolean isFormMemberCheckSuppressed(Module module, INode root, BooleanSupplier canceled)
+    {
+        if (module == null || !(module.getOwner() instanceof Form) || root == null)
+            return false;
+        for (var leaf : root.getLeafNodes())
+        {
+            if (canceled.getAsBoolean())
+                return false;
+            if (!leaf.isHidden())
+                continue;
+            String comment = leaf.getText();
+            if (comment.startsWith("//") && ComfortCheckIds.isFormMemberSuppression(comment)) //$NON-NLS-1$
+                return true;
+        }
+        return false;
+    }
+
     /** Только коллекция текущей формы, распознанная по готовой привязке свойства. */
     public static FormMemberCollection collection(Expression source, DynamicFeatureAccessComputer computer)
     {
@@ -177,6 +205,132 @@ public final class BslFormDynamicNames
         return entries.stream().anyMatch(entry -> entry.getFeature() instanceof Property property && !property.eIsProxy()
             && !(property instanceof DerivedProperty derived && derived.getSource() == null && derived.eContainer() == null)
             && matches(name, property.getNameRu(), property.getName()));
+    }
+
+    /** Объявленные члены формы и коллекции, состав которых меняется в её модуле. */
+    public static final class FormMembers
+    {
+        private final Map<FormMemberCollection, Set<String>> declared = new EnumMap<>(FormMemberCollection.class);
+        private final Set<FormAttribute> attributes = Collections.newSetFromMap(new IdentityHashMap<>());
+        private final Set<FormMemberCollection> modified = EnumSet.noneOf(FormMemberCollection.class);
+        private final boolean attributeHierarchyComplete;
+
+        public FormMembers(Form form)
+        {
+            for (FormMemberCollection collection : FormMemberCollection.values())
+                declared.put(collection, new HashSet<>());
+            Set<Form> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+            Form current = form;
+            for (; current != null && !current.eIsProxy() && visited.add(current); current = current.getBaseForm())
+            {
+                addItems(current, declared.get(FormMemberCollection.ELEMENTS));
+                for (var command : current.getFormCommands())
+                    declared.get(FormMemberCollection.COMMANDS).add(normalize(command.getName()));
+                for (FormAttribute attribute : current.getAttributes())
+                {
+                    attributes.add(attribute);
+                    declared.get(FormMemberCollection.ATTRIBUTES).add(normalize(attribute.getName()));
+                }
+            }
+            // FormBackRefInferrer ставит ссылку BaseForm и для собственных форм.
+            boolean unresolvedBase = current != null && current.eIsProxy();
+            var mdForm = unresolvedBase && visited.size() == 1 ? form.getMdForm() : null;
+            ObjectBelonging belonging = mdForm == null || mdForm.eIsProxy() ? null : mdForm.getObjectBelonging();
+            boolean hierarchyComplete = current == null || unresolvedBase
+                && (visited.size() > 1 || belonging != null && belonging != ObjectBelonging.ADOPTED);
+            boolean unresolvedAttributes = attributes.stream().anyMatch(FormAttribute::eIsProxy);
+            attributeHierarchyComplete = hierarchyComplete && !unresolvedAttributes;
+            Global.tempLog("bsl-form-attribute-completeness", "form=" + EcoreUtil.getURI(form) //$NON-NLS-1$ //$NON-NLS-2$
+                + " forms=" + visited.size() + " unresolvedBase=" + unresolvedBase + " belonging=" + belonging //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " unresolvedAttributes=" + unresolvedAttributes + " hierarchyComplete=" + attributeHierarchyComplete); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+
+        public boolean isDeclared(FormMemberCollection collection, String name)
+        {
+            return declared.get(collection).contains(normalize(name));
+        }
+
+        boolean hasDeclaredAttributeRoot(EObject receiver, DynamicFeatureAccessComputer computer)
+        {
+            EObject root = receiver;
+            while (root instanceof IndexAccess || root instanceof DynamicFeatureAccess)
+            {
+                if (root instanceof DynamicFeatureAccess access && currentForm(access.getSource()))
+                    break;
+                root = root instanceof DynamicFeatureAccess access ? access.getSource() : ((IndexAccess)root).getSource();
+            }
+            if (root instanceof Property property)
+                return isDeclaredAttribute(property);
+            List<FeatureEntry> entries = List.of();
+            if (root instanceof StaticFeatureAccess access)
+                entries = access.getFeatureEntries();
+            else if (root instanceof DynamicFeatureAccess access)
+            {
+                entries = access.getFeatureEntries();
+                if (entries.isEmpty() && computer != null)
+                    entries = DynamicFeatureAccessComputer.resolveDynamicFeatureAccess(access, computer);
+            }
+            return !entries.isEmpty() && entries.stream().allMatch(entry -> isDeclaredAttribute(entry.getFeature()));
+        }
+
+        private boolean isDeclaredAttribute(EObject feature)
+        {
+            if (!(feature instanceof DerivedProperty derived) || derived.eIsProxy()
+                || !(derived.getSource() instanceof FormAttribute attribute) || attribute.eIsProxy())
+                return false;
+            if (attributes.contains(attribute))
+                return true;
+            if (attribute.eResource() == null)
+                return false;
+            var uri = EcoreUtil.getURI(attribute);
+            return attributes.stream().anyMatch(declaredAttribute -> !declaredAttribute.eIsProxy()
+                && declaredAttribute.eResource() != null && uri.equals(EcoreUtil.getURI(declaredAttribute)));
+        }
+
+        public boolean isComplete(FormMemberCollection collection)
+        {
+            return !modified.contains(collection) && (collection != FormMemberCollection.ATTRIBUTES || attributeHierarchyComplete);
+        }
+
+        public void observe(Invocation call, DynamicFeatureAccessComputer computer)
+        {
+            FormMemberCollection collection = modifiedCollection(call, computer);
+            if (collection != null)
+                modified.add(collection);
+            if (collection == FormMemberCollection.ATTRIBUTES)
+                Global.tempLog("bsl-form-attribute-completeness", "changeAttributes=" + EcoreUtil.getURI(call)); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+
+        private static FormMemberCollection modifiedCollection(Invocation call, DynamicFeatureAccessComputer computer)
+        {
+            if (call.getMethodAccess() instanceof StaticFeatureAccess access
+                && matches(access.getName(), "ИзменитьРеквизиты", "ChangeAttributes") //$NON-NLS-1$
+                && access.getFeatureEntries().stream().noneMatch(entry -> entry.getFeature() instanceof Method))
+                return FormMemberCollection.ATTRIBUTES;
+            if (call.getMethodAccess() instanceof DynamicFeatureAccess access)
+            {
+                if (matches(access.getName(), "ИзменитьРеквизиты", "ChangeAttributes") && currentForm(access.getSource())) //$NON-NLS-1$
+                    return FormMemberCollection.ATTRIBUTES;
+                if (matches(access.getName(), "Добавить", "Add") || matches(access.getName(), "Вставить", "Insert")) //$NON-NLS-1$ //$NON-NLS-2$
+                    return collection(access.getSource(), computer);
+            }
+            return null;
+        }
+
+        private static void addItems(FormItemContainer container, Set<String> names)
+        {
+            for (var item : container.getItems())
+            {
+                names.add(normalize(item.getName()));
+                if (item instanceof FormItemContainer nested)
+                    addItems(nested, names);
+            }
+        }
+
+        private static String normalize(String name)
+        {
+            return name == null ? "" : name.toLowerCase(Locale.ROOT); //$NON-NLS-1$
+        }
     }
 
     private static boolean matches(String name, String russian, String english)

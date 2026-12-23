@@ -110,7 +110,7 @@ public abstract class StaticFeatureAccessChecks extends BasicCheck<Object>
                 boolean shared = ComfortCheckIds.BUILTIN_REPLACEMENTS.get(check).size() > 1;
                 String prefix = shared ? "Участвует в динамическом замещении штатной проверки " //$NON-NLS-1$
                     : "Динамически замещает штатную проверку "; //$NON-NLS-1$
-                notes.add(prefix + check + "."); //$NON-NLS-1$
+                notes.add(prefix + ComfortCheckIds.builtinCheckLink(check) + "."); //$NON-NLS-1$
             }
             return "<br><br>" + String.join("<br>", notes); //$NON-NLS-1$ //$NON-NLS-2$
         }

@@ -74,10 +74,12 @@ import com._1c.g5.v8.dt.ql.model.DbViewOuterParamTable;
 import com._1c.g5.v8.dt.ql.model.MultiPartCommonExpression;
 import com._1c.g5.v8.dt.ql.model.NestedTableAllFieldsExpression;
 import com._1c.g5.v8.dt.ql.model.NestedTableExpression;
+import com._1c.g5.v8.dt.ql.model.ParameterExpression;
 import com._1c.g5.v8.dt.ql.model.QlFactory;
 import com._1c.g5.v8.dt.ql.model.QlPackage;
 import com._1c.g5.v8.dt.ql.model.QuerySchema;
 import com._1c.g5.v8.dt.ql.model.QuerySchemaDropTableQuery;
+import com._1c.g5.v8.dt.ql.model.QuerySchemaExpression;
 import com._1c.g5.v8.dt.ql.model.QuerySchemaNestedQuery;
 import com._1c.g5.v8.dt.ql.model.QuerySchemaOperator;
 import com._1c.g5.v8.dt.ql.model.QuerySchemaOrderExpression;
@@ -90,6 +92,7 @@ import com._1c.g5.v8.dt.ql.model.SinglePartCommonExpression;
 import com._1c.g5.v8.dt.ql.model.SinglePartQuerySchemaTable;
 import com._1c.g5.v8.dt.ql.model.StarExpression;
 import com._1c.g5.v8.dt.ql.model.UnresolvedDbView;
+import com._1c.g5.v8.dt.ql.resource.QlMapper;
 import com._1c.g5.v8.dt.ql.typesystem.IDynamicDbViewFieldComputer;
 import com._1c.g5.v8.dt.ql.validation.IErrorCode;
 
@@ -145,17 +148,22 @@ public final class BslTempTableSessions
      * Временные таблицы предыдущих пакетов менеджера и таблицы-параметры запроса; ключи — имя в нижнем регистре
      * (параметр — без {@code &}).
      */
-    record Session(Map<String, Table> tables, Map<String, Table> parameters, String fingerprint)
+    record Session(Map<String, Table> tables, Map<String, Table> parameters, Set<String> replacements, String fingerprint)
     {
         boolean isEmpty()
         {
-            return tables.isEmpty() && parameters.isEmpty();
+            return tables.isEmpty() && parameters.isEmpty() && replacements.isEmpty();
         }
     }
 
-    static final Session EMPTY = new Session(Map.of(), Map.of(), ""); //$NON-NLS-1$
+    static final Session EMPTY = new Session(Map.of(), Map.of(), Set.of(), ""); //$NON-NLS-1$
 
     private static Session session(Map<String, Table> tables, Map<String, Table> parameters)
+    {
+        return session(tables, parameters, Set.of());
+    }
+
+    private static Session session(Map<String, Table> tables, Map<String, Table> parameters, Set<String> replacements)
     {
         StringBuilder fingerprint = new StringBuilder();
         for (var group : List.of(tables, parameters))
@@ -175,8 +183,9 @@ public final class BslTempTableSessions
                 fingerprint.append(')');
             }
         }
-        return tables.isEmpty() && parameters.isEmpty() ? EMPTY
-            : new Session(Map.copyOf(tables), Map.copyOf(parameters), fingerprint.toString());
+        replacements.stream().sorted().forEach(name -> fingerprint.append('&').append(name));
+        return tables.isEmpty() && parameters.isEmpty() && replacements.isEmpty() ? EMPTY
+            : new Session(Map.copyOf(tables), Map.copyOf(parameters), Set.copyOf(replacements), fingerprint.toString());
     }
 
     // ---- Обогащение модели языка запросов ------------------------------------------------------------
@@ -236,6 +245,22 @@ public final class BslTempTableSessions
         }
     }
 
+    private static final class TextReplacements extends AdapterImpl
+    {
+        final Set<String> names;
+
+        TextReplacements(Set<String> names)
+        {
+            this.names = names;
+        }
+
+        @Override
+        public boolean isAdapterForType(Object type)
+        {
+            return type == TextReplacements.class;
+        }
+    }
+
     private record SourceFields(List<? extends DbViewElement> fields, DbViewDescriptionTempTable dynamicTable)
     {
         static final SourceFields EMPTY = new SourceFields(List.of(), null);
@@ -273,7 +298,15 @@ public final class BslTempTableSessions
         while (contents.hasNext())
         {
             EObject object = contents.next();
-            if (object instanceof DbViewDescriptionTempTable table)
+            if (object instanceof QuerySchema schema)
+            {
+                var previous = EcoreUtil.getExistingAdapter(schema, TextReplacements.class);
+                if (previous != null)
+                    schema.eAdapters().remove(previous);
+                if (!session.replacements().isEmpty())
+                    schema.eAdapters().add(new TextReplacements(session.replacements()));
+            }
+            else if (object instanceof DbViewDescriptionTempTable table)
                 tables.add(table);
             else if (object instanceof SinglePartCommonExpression expression)
                 bareFields.add(expression);
@@ -582,13 +615,67 @@ public final class BslTempTableSessions
             if (dropIssue)
                 return target instanceof QuerySchemaDropTableQuery drop && drop.getTable() != null
                     && drop.getTable().getFullTableName() != null;
-            return target instanceof CommonExpression field && unknownWildcardSource(field) != null;
+            return target instanceof CommonExpression field
+                && (hasIncompleteProjectionSource(resource, field) || unknownWildcardSource(field) != null);
         }
         catch (RuntimeException | LinkageError e)
         {
             // Если модель недоступна, оставляем штатное сообщение EDT.
             return false;
         }
+    }
+
+    private static boolean hasIncompleteProjectionSource(XtextResource resource, CommonExpression field)
+    {
+        Set<String> replacements = textReplacements(field);
+        if (replacements.isEmpty() || !(field instanceof MultiPartCommonExpression part))
+            return false;
+        var computer = resource.getResourceServiceProvider().get(IDynamicDbViewFieldComputer.class);
+        DbViewElement source = computer.computeDbView(part.getSourceTable());
+        Set<DbViewElement> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        while (source instanceof DbViewFromQuery view && visited.add(source))
+        {
+            if (view.getMdObject() instanceof QuerySchemaSelectQuery query)
+                return incompleteProjection(query, replacements);
+            source = computer.computeDbView(view.getMdObject());
+        }
+        return false;
+    }
+
+    private static boolean incompleteProjection(QuerySchemaSelectQuery query, Set<String> replacements)
+    {
+        return !replacements.isEmpty() && !query.getOperators().isEmpty()
+            && query.getOperators().get(0).getSelectFields().stream()
+                .anyMatch(field -> replacedParameter(field, replacements));
+    }
+
+    private static boolean replacedParameter(QuerySchemaExpression field, Set<String> replacements)
+    {
+        return field.getExpression() instanceof ParameterExpression parameter
+            && parameter.getName() != null && replacements.contains("&" + parameter.getName()); //$NON-NLS-1$
+    }
+
+    private static Set<String> textReplacements(EObject object)
+    {
+        QuerySchema schema = EcoreUtil2.getContainerOfType(object, QuerySchema.class);
+        var replacements = schema == null ? null
+            : (TextReplacements)EcoreUtil.getExistingAdapter(schema, TextReplacements.class);
+        return replacements == null ? Set.of() : replacements.names;
+    }
+
+    /** Псевдоним, который EDT присвоила подставляемому фрагменту списка полей. */
+    static boolean isReplacementField(EObject object)
+    {
+        if (!(object instanceof DbViewFieldDef field) || !(field.eResource() instanceof XtextResource resource))
+            return false;
+        Set<String> replacements = textReplacements(field);
+        if (replacements.isEmpty())
+            return false;
+        var mapper = resource.getResourceServiceProvider().get(QlMapper.class);
+        var sources = mapper.getSourceObjects(field);
+        return !sources.isEmpty() && sources.stream().allMatch(source ->
+            source instanceof QuerySchemaExpression expression && (expression.isComputeAlias() || expression.getAlias() == null)
+                && replacedParameter(expression, replacements));
     }
 
     /** CommonExpressionChecker ошибочно отвергает DbViewDescriptionTempTable в выражении Имя.* (#1199). */
@@ -910,7 +997,7 @@ public final class BslTempTableSessions
     private record Batch(StringLiteral literal, Method method, String query, int from, int to) {}
 
     /** Переменная запроса литерала и позиция, в которой считается её состояние. */
-    private record QueryUse(Method method, String query, int position) {}
+    private record QueryUse(Method method, String query, int textEnd, int position) {}
 
     private static final class Analysis
     {
@@ -932,7 +1019,38 @@ public final class BslTempTableSessions
             if (use == null)
                 return EMPTY;
             List<Batch> batches = query(use.method(), use.query(), use.position(), 0);
-            return session(tables(batches), parameters(use.method(), use.query(), start(use.method()), use.position()));
+            return session(tables(batches), parameters(use.method(), use.query(), start(use.method()), use.position()),
+                replacements(use, use.position()));
+        }
+
+        /** Точные параметры в цепочке Запрос.Текст = СтрЗаменить(Запрос.Текст, "&Имя", …). */
+        private Set<String> replacements(QueryUse use, int limit)
+        {
+            Set<String> names = new HashSet<>();
+            for (SimpleStatement statement : statements(use.method()))
+            {
+                checkCanceled();
+                if (start(statement) < use.textEnd() || end(statement) > limit)
+                    continue;
+                Expression left = statement.getLeft();
+                if (use.query().equals(key(left)))
+                    break;
+                if (!isFeature(left, TEXT) || !use.query().equals(key(((DynamicFeatureAccess)left).getSource())))
+                    continue;
+                if (!(statement.getRight() instanceof Invocation call)
+                    || !(call.getMethodAccess() instanceof StaticFeatureAccess access)
+                    || !("СтрЗаменить".equalsIgnoreCase(access.getName()) || "StrReplace".equalsIgnoreCase(access.getName())) //$NON-NLS-1$ //$NON-NLS-2$
+                    || call.getParams().size() != 3 || !key(left).equals(key(call.getParams().get(0)))
+                    || access.getFeatureEntries().stream().anyMatch(entry -> entry != null && entry.getFeature() instanceof Method))
+                    break;
+                if (call.getParams().get(1) instanceof StringLiteral literal)
+                {
+                    String name = new DefaultStringLiteralTextProvider(literal).getText();
+                    if (name.startsWith("&")) //$NON-NLS-1$
+                        names.add(name);
+                }
+            }
+            return names;
         }
 
         /** Временные таблицы пакетов в порядке выполнения: поздняя одноимённая замещает раннюю. */
@@ -947,6 +1065,8 @@ public final class BslTempTableSessions
                 if (schema == null || !(schema.eResource() instanceof XtextResource resource)
                     || !resource.getErrors().isEmpty())
                     continue;
+                QueryUse use = queryOf(batch.literal(), this);
+                Set<String> replacements = use == null ? Set.of() : replacements(use, Math.min(use.position(), batch.to()));
                 enrich(resource, session(tables, parameters(batch.method(), batch.query(), batch.from(), batch.to())));
                 var computer = resource.getResourceServiceProvider().get(DerivedTypeComputerForDbViewQuery.class);
                 for (var query : schema.getQueries())
@@ -954,21 +1074,23 @@ public final class BslTempTableSessions
                     if (!(query instanceof QuerySchemaSelectQuery select) || select.getPlacementTable() == null
                         || select.getPlacementTable().getTableName() == null || select.getDbViewByThis() == null)
                         continue;
+                    String name = select.getPlacementTable().getTableName();
+                    tables.remove(lower(name));
+                    if (incompleteProjection(select, replacements))
+                        continue;
                     List<Column> columns = new ArrayList<>();
                     for (DbViewFieldDef selected : select.getDbViewByThis().getActualFields())
                     for (DbViewFieldDef field : BslQueryResultTypes.resultFields(selected, resource))
                     {
-                        String name = field.getNameRu() != null && !field.getNameRu().isBlank() ? field.getNameRu()
+                        String columnName = field.getNameRu() != null && !field.getNameRu().isBlank() ? field.getNameRu()
                             : field.getName();
-                        if (name == null || name.isBlank())
+                        if (columnName == null || columnName.isBlank())
                             continue;
                         TypeDescription type = computer.getFieldType(field).getFirst();
-                        columns.add(new Column(name, type == null ? null : EcoreUtil.copy(type),
+                        columns.add(new Column(columnName, type == null ? null : EcoreUtil.copy(type),
                             BslQueryResultTypes.queryFieldTarget(batch.literal(), selected, select, resource)));
                     }
                     INode placement = NodeModelUtils.findActualNodeFor(select.getPlacementTable());
-                    String name = select.getPlacementTable().getTableName();
-                    tables.remove(lower(name));
                     tables.put(lower(name), new Table(name, List.copyOf(columns), placement == null ? null
                         : BslQueryResultTypes.literalTarget(batch.literal(), placement.getOffset(), placement.getEndOffset())));
                 }
@@ -1032,7 +1154,7 @@ public final class BslTempTableSessions
                     && isQueryExecution(access.getName()) && query.equals(key(access.getSource()))
                     && start(invocation) > at && (execute < 0 || start(invocation) < execute))
                     execute = start(invocation);
-            return new QueryUse(method, query, execute >= 0 ? execute : at);
+            return new QueryUse(method, query, at, execute >= 0 ? execute : at);
         }
 
         /** Ветка «Запрос»: пакеты менеджера запроса {@code query} к позиции {@code position}. */

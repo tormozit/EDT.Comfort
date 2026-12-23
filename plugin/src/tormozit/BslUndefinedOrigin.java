@@ -7,7 +7,9 @@ import java.util.function.Predicate;
 
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.resource.Resource;
+import org.eclipse.emf.ecore.util.InternalEList;
 import org.eclipse.xtext.EcoreUtil2;
+import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.resource.XtextResource;
 
 import com._1c.g5.v8.dt.bsl.model.BslContextDefMethod;
@@ -23,11 +25,16 @@ import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.UndefinedLiteral;
 import com._1c.g5.v8.dt.bsl.model.Variable;
+import com._1c.g5.v8.dt.bsl.model.typesytem.TypeSystemMode;
+import com._1c.g5.v8.dt.bsl.model.typesytem.VariableTreeTypeStateWithSubStates;
+import com._1c.g5.v8.dt.bsl.model.typesytem.VariableTypeStateProvider;
 import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
 import com._1c.g5.v8.dt.mcore.ContextDef;
 import com._1c.g5.v8.dt.mcore.McorePackage;
 import com._1c.g5.v8.dt.mcore.Property;
 import com._1c.g5.v8.dt.mcore.Type;
+import com._1c.g5.v8.dt.mcore.TypeItem;
+import com._1c.g5.v8.dt.mcore.util.Environments;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
 
 /** Определяет, означает ли тип Undefined конкретное значение Неопределено. */
@@ -95,7 +102,98 @@ public final class BslUndefinedOrigin
     /** Направление параметра берём из сигнатуры, включая передачу без Знач в BSL. */
     private static boolean isOutputArgument(Invocation invocation, int index)
     {
-        for (FeatureEntry entry : featureEntries(invocation.getMethodAccess()))
+        return isOutputArgument(invocation, index, featureEntries(invocation.getMethodAccess()));
+    }
+
+    static boolean isKnownInputArgument(Invocation invocation, int index)
+    {
+        List<FeatureEntry> entries = featureEntries(invocation.getMethodAccess());
+        if (invocation.getMethodAccess() instanceof DynamicFeatureAccess member
+            && ("Insert".equalsIgnoreCase(member.getName()) || "Вставить".equalsIgnoreCase(member.getName())) //$NON-NLS-1$ //$NON-NLS-2$
+            && invocation.getParams().size() <= 2)
+        {
+            boolean mapInsert = entries.isEmpty() ? isReadyMapReceiver(member.getSource())
+                : entries.stream().allMatch(entry -> isMapInsert(entry.getFeature()));
+            if (mapInsert)
+                return true;
+        }
+        return !entries.isEmpty() && entries.stream().allMatch(entry -> {
+            EObject feature = entry.getFeature();
+            return (feature instanceof Method || feature instanceof com._1c.g5.v8.dt.mcore.Method)
+                && !feature.eIsProxy();
+        }) && !isOutputArgument(invocation, index, entries);
+    }
+
+    /** У Map.Insert оба аргумента входные по документации платформы, хотя EDT ставит обоим out=true. */
+    private static boolean isMapInsert(EObject feature)
+    {
+        return isPlatformDeclaration(feature) && feature instanceof com._1c.g5.v8.dt.mcore.Method method
+            && "Insert".equals(method.getName()) && method.eContainer() instanceof ContextDef context //$NON-NLS-1$
+            && context.eContainer() instanceof Type owner && "Map".equals(McoreUtil.getTypeName(owner)); //$NON-NLS-1$
+    }
+
+    /** Сигнатура может ещё отсутствовать в AST. Читаем готовые состояния получателя без расчёта типов. */
+    private static boolean isReadyMapReceiver(Expression source)
+    {
+        if (!(source instanceof StaticFeatureAccess access))
+            return false;
+        Variable receiver = variable(access);
+        if (receiver == null || access.getFeatureEntries().isEmpty()
+            || access.getFeatureEntries().stream().anyMatch(entry -> entry.getFeature() != receiver))
+            return false;
+        Method block = EcoreUtil2.getContainerOfType(access, Method.class);
+        var node = NodeModelUtils.findActualNodeFor(access);
+        var collector = receiver.getTypeStateProvider();
+        if (block == null || node == null || collector == null
+            || EcoreUtil2.getContainerOfType(receiver, Method.class) != block)
+            return false;
+        var environments = block.environments();
+        Boolean light = mapReceiverState(collector.get(TypeSystemMode.LIGHT), environments, node.getOffset());
+        Boolean normal = light == null
+            ? mapReceiverState(collector.get(TypeSystemMode.NORMAL), environments, node.getOffset()) : null;
+        return Boolean.TRUE.equals(light == null ? normal : light);
+    }
+
+    private static Boolean mapReceiverState(VariableTypeStateProvider provider, Environments environments, int offset)
+    {
+        if (provider == null)
+            return null;
+        List<Boolean> states = provider.getNearestByOffset(environments, offset).stream().flatMap(state -> {
+            if (state instanceof VariableTreeTypeStateWithSubStates composite)
+            {
+                var substates = composite.getSubStates(environments);
+                if (!substates.isEmpty())
+                    return substates.stream().map(substate -> mapTypesOnly(substate.getTypes()));
+            }
+            return java.util.stream.Stream.of(mapTypesOnly(state.getTypes()));
+        }).toList();
+        if (states.contains(Boolean.FALSE))
+            return false;
+        return states.isEmpty() || states.contains(null) ? null : Boolean.TRUE;
+    }
+
+    private static Boolean mapTypesOnly(Iterable<TypeItem> types)
+    {
+        Iterable<TypeItem> ready = types instanceof InternalEList<TypeItem> raw ? raw.basicList() : types;
+        Boolean found = null;
+        for (TypeItem item : ready)
+        {
+            if (item.eIsProxy() || "Arbitrary".equals(McoreUtil.getTypeName(item))) //$NON-NLS-1$
+                return null;
+            if ("Undefined".equals(McoreUtil.getTypeName(item))) //$NON-NLS-1$
+                continue;
+            if (!(item instanceof Type type) || !"Map".equals(McoreUtil.getTypeName(type)) //$NON-NLS-1$
+                || type.getContextDef() == null
+                || type.getContextDef().getMethods().stream().noneMatch(BslUndefinedOrigin::isMapInsert))
+                return false;
+            found = true;
+        }
+        return found;
+    }
+
+    private static boolean isOutputArgument(Invocation invocation, int index, List<FeatureEntry> entries)
+    {
+        for (FeatureEntry entry : entries)
         {
             if (entry.getFeature() instanceof Method method)
             {

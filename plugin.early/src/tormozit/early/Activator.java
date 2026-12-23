@@ -11835,7 +11835,7 @@ public final class Activator
          * Разбор берёт тип найденного члена, а не обращения в тексте, и без этого не видит сужения по условию.
          */
         private static final String PROP_PART_TYPES = "tormozit.dynamicFeatureAccess.partTypes"; //$NON-NLS-1$
-        /** Результат {@code getLastObject}: {@code {записи, обращение}} → записи. */
+        /** Результат {@code getLastObject}: {@code {записи, обращение, окружения}} → записи. */
         private static final String PROP_LAST_OBJECT = "tormozit.dynamicFeatureAccess.lastObject"; //$NON-NLS-1$
         private static final String PART_TYPES_DESC = "(Ljava/util/List;ILcom/_1c/g5/v8/dt/mcore/util/Environments;" //$NON-NLS-1$
             + "Lorg/eclipse/xtext/util/CancelIndicator;)Ljava/util/List;"; //$NON-NLS-1$
@@ -12039,7 +12039,7 @@ public final class Activator
                             public void visitInsn(int opcode)
                             {
                                 if (opcode == Opcodes.ARETURN)
-                                    callbackResult(this, PROP_LAST_OBJECT, "java/util/List", 1); //$NON-NLS-1$
+                                    callbackResult(this, PROP_LAST_OBJECT, "java/util/List", 1, 2); //$NON-NLS-1$
                                 super.visitInsn(opcode);
                             }
                         };

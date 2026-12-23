@@ -596,25 +596,7 @@ public final class BslEditorHyperlinkHook implements IStartup
         try
         {
             ParameterDocumentationAt at = ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
-            {
-                if (resource == null || resource.getParseResult() == null)
-                    return null;
-                ILeafNode leaf = BslNodeLookup.findLeafNodeAtOffset(resource.getParseResult().getRootNode(), offset);
-                EObject target = new org.eclipse.xtext.resource.EObjectAtOffsetHelper()
-                    .resolveElementAt(resource, offset);
-                com._1c.g5.v8.dt.bsl.model.FormalParam parameter = formalParamAt(resource, target, leaf, offset);
-                Method method = parameter == null ? null : EcoreUtil2.getContainerOfType(parameter, Method.class);
-                if (method == null)
-                    return null;
-                INode paramNode = NodeModelUtils.findActualNodeFor(parameter);
-                boolean declaration = paramNode != null && leaf.getOffset() >= paramNode.getOffset()
-                    && leaf.getOffset() < paramNode.getOffset() + paramNode.getLength();
-                String name = parameter.getName();
-                ParameterDocumentation description = parameterDocumentation(method, name,
-                    allowInherited && declaration);
-                return description == null ? null : new ParameterDocumentationAt(
-                    new Region(leaf.getOffset(), leaf.getLength()), name, declaration, description);
-            });
+                BslNodeLookup.read(parsed -> parameterDocumentationAt(parsed, offset, allowInherited), resource));
             if (at == null)
                 return null;
             ParameterDocumentation documentation = at.documentation();
@@ -643,6 +625,30 @@ public final class BslEditorHyperlinkHook implements IStartup
         {
             return null;
         }
+    }
+
+    private static ParameterDocumentationAt parameterDocumentationAt(XtextResource resource, int offset,
+        boolean allowInherited)
+    {
+        var parse = resource == null ? null : resource.getParseResult();
+        if (parse == null)
+            return null;
+        INode root = parse.getRootNode();
+        ILeafNode leaf = BslNodeLookup.findLeafNodeAtOffset(root, offset);
+        if (leaf == null || leaf.isHidden())
+            return null;
+        EObject target = BslNodeLookup.resolveElementAt(root, leaf, offset);
+        var parameter = formalParamAt(resource, target, leaf, offset);
+        Method method = parameter == null ? null : EcoreUtil2.getContainerOfType(parameter, Method.class);
+        if (method == null)
+            return null;
+        INode paramNode = NodeModelUtils.findActualNodeFor(parameter);
+        boolean declaration = paramNode != null && leaf.getOffset() >= paramNode.getOffset()
+            && leaf.getOffset() < paramNode.getOffset() + paramNode.getLength();
+        String name = parameter.getName();
+        ParameterDocumentation description = parameterDocumentation(method, name, allowInherited && declaration);
+        return description == null ? null : new ParameterDocumentationAt(
+            new Region(leaf.getOffset(), leaf.getLength()), name, declaration, description);
     }
 
     private static ParameterDocumentation parameterDocumentation(Method method, String name, boolean allowInherited)

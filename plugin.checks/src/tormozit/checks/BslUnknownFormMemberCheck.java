@@ -7,14 +7,8 @@ import static tormozit.BslFormDynamicNames.currentFormName;
 import static tormozit.BslFormDynamicNames.knownProperty;
 
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.EnumMap;
-import java.util.EnumSet;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.List;
-import java.util.Locale;
-import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
@@ -34,13 +28,11 @@ import com._1c.g5.v8.dt.bsl.model.FeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.IndexAccess;
 import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.Module;
-import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.StringLiteral;
 import com._1c.g5.v8.dt.bsl.model.util.BslUtil;
 import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
+import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
 import com._1c.g5.v8.dt.form.model.Form;
-import com._1c.g5.v8.dt.form.model.FormAttribute;
-import com._1c.g5.v8.dt.form.model.FormItemContainer;
 import com._1c.g5.v8.dt.mcore.Environmental;
 import com.e1c.g5.v8.dt.check.BslDirectLocationIssue;
 import com.e1c.g5.v8.dt.check.CheckComplexity;
@@ -51,6 +43,7 @@ import com.e1c.g5.v8.dt.check.settings.IssueSeverity;
 import com.e1c.g5.v8.dt.check.settings.IssueType;
 
 import tormozit.BslFormDynamicNames;
+import tormozit.BslFormDynamicNames.FormMembers;
 import tormozit.BslFormDynamicNames.Reference;
 import tormozit.BslLiteralValues;
 import tormozit.BslStructureInsertCommentTypes;
@@ -59,6 +52,7 @@ import tormozit.ComfortCheckIds.FormMemberCollection;
 
 public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
 {
+    static final String TITLE = "Неизвестный элемент формы"; //$NON-NLS-1$
 
     @Override
     public String getCheckId()
@@ -69,8 +63,9 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
     @Override
     protected void configureCheck(CheckConfigurer builder)
     {
-        builder.title("Неизвестный реквизит, элемент или команда формы")
+        builder.title(TITLE)
             .description("Проверяет обращения через точку и строковый индекс к реквизитам, элементам и командам текущей формы. "
+                + "Проверяет обращения через точку к дочерним реквизитам при подтверждённой полноте их состава. "
                 + "Учитывает программное пополнение коллекций формы и неизвестные имена, общие для нескольких форм.")
             .complexity(CheckComplexity.NORMAL)
             .severity(IssueSeverity.MINOR)
@@ -91,24 +86,18 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
             return;
         var preferences = services.get(IBslPreferences.class);
         var computer = services.get(DynamicFeatureAccessComputer.class);
+        var types = services.get(TypesComputer.class);
         if (preferences == null || computer == null)
             return;
 
-        var suppressed = EnumSet.noneOf(FormMemberCollection.class);
-        for (var leaf : parsed.getRootNode().getLeafNodes())
-        {
-            if (monitor.isCanceled())
-                return;
-            if (leaf.isHidden() && leaf.getText().startsWith("//")) //$NON-NLS-1$
-                for (FormMemberCollection collection : FormMemberCollection.values())
-                    if (collection.isSuppression(leaf.getText()))
-                        suppressed.add(collection);
-        }
+        boolean suppressed = BslFormDynamicNames.isFormMemberCheckSuppressed(module, parsed.getRootNode(), monitor::isCanceled);
+        if (monitor.isCanceled())
+            return;
 
-        var dynamic = EnumSet.noneOf(FormMemberCollection.class);
-        Map<FormMemberCollection, Set<String>> declared = declaredMembers(form);
+        var members = new FormMembers(form);
         var literalPass = new BslLiteralValues.Pass();
         List<Reference> candidates = new ArrayList<>();
+        List<DynamicFeatureAccess> childAccesses = new ArrayList<>();
         Set<String> unclassified = new HashSet<>();
         var contents = module.eAllContents();
         while (contents.hasNext())
@@ -117,17 +106,13 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
                 return;
             EObject next = contents.next();
             if (next instanceof Invocation call)
-            {
-                FormMemberCollection modified = modifiedCollection(call, computer);
-                if (modified != null)
-                    dynamic.add(modified);
-            }
+                members.observe(call, computer);
             if (next instanceof StringLiteral literal)
                 BslFormDynamicNames.clearObservation(literal);
             if (next instanceof IndexAccess index && index.getIndex() != null)
             {
                 BslFormDynamicNames.clearObservation(index.getIndex());
-                Reference candidate = indexedReference(index, literalPass, computer, preferences, declared, monitor);
+                Reference candidate = indexedReference(index, literalPass, computer, preferences, members, monitor);
                 if (candidate != null)
                     candidates.add(candidate);
             }
@@ -143,7 +128,14 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
             if (collection == null && access.getSource() instanceof FeatureAccess receiver
                 && (collectionName(receiver.getName()) != null || currentFormName(receiver.getName())))
                 unclassified.add(receiver.getName());
-            if (collection == null || declared.get(collection).contains(normalize(access.getName())))
+            if (collection == null)
+            {
+                if (types != null && !suppressed && access.getSource() != null
+                    && !knownProperty(access.getFeatureEntries(), access.getName()))
+                    childAccesses.add(access);
+                continue;
+            }
+            if (members.isDeclared(collection, access.getName()))
                 continue;
             Environmental context = EcoreUtil2.getContainerOfType(access, Environmental.class);
             if (context == null)
@@ -160,13 +152,15 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
         UUID formId = mdForm == null || mdForm.eIsProxy() ? null : mdForm.getUuid();
         var project = BslStructureInsertCommentTypes.projectOf(module);
         Set<Reference> common = BslFormDynamicNames.observe(project, formId, resource.getURI(), candidates);
+        if (suppressed)
+            return;
         Set<LiteralProblem> reportedLiterals = new HashSet<>();
         for (Reference candidate : candidates)
         {
             if (monitor.isCanceled())
                 return;
             FormMemberCollection collection = candidate.collection();
-            if (suppressed.contains(collection) || dynamic.contains(collection) || common.contains(candidate))
+            if (!members.isComplete(collection) || common.contains(candidate))
                 continue;
             String message = collection.problem(candidate.name());
             if (candidate.literal() != null)
@@ -176,6 +170,19 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
             }
             else if (candidate.target() instanceof DynamicFeatureAccess access)
                 acceptor.addIssue(message, access, BslPackage.Literals.FEATURE_ACCESS__NAME);
+        }
+        for (DynamicFeatureAccess access : childAccesses)
+        {
+            if (monitor.isCanceled())
+                return;
+            Environmental context = EcoreUtil2.getContainerOfType(access, Environmental.class);
+            if (context == null)
+                continue;
+            var environments = preferences.getLoadEnvs(access).intersect(context.environments());
+            if (!environments.isEmpty()
+                && BslLiteralValues.missingFormDataProperty(access, resource, members, computer, types, environments))
+                acceptor.addIssue(FormMemberCollection.ATTRIBUTES.problem(access.getName()),
+                    access, BslPackage.Literals.FEATURE_ACCESS__NAME);
         }
     }
 
@@ -204,7 +211,7 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
 
     private static Reference indexedReference(IndexAccess index, BslLiteralValues.Pass literalPass,
         DynamicFeatureAccessComputer computer, IBslPreferences preferences,
-        Map<FormMemberCollection, Set<String>> declared, IProgressMonitor monitor)
+        FormMembers members, IProgressMonitor monitor)
     {
         FormMemberCollection collection = collection(index.getSource(), computer);
         if (collection == null && currentForm(index.getSource()))
@@ -216,7 +223,7 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
         String name = literal == null ? null : new DefaultStringLiteralTextProvider(literal).getText();
         Environmental context = EcoreUtil2.getContainerOfType(index, Environmental.class);
         boolean unknown = name != null && !name.isBlank() && name.chars().noneMatch(c -> c == '\t' || c == '\r' || c == '\n')
-            && context != null && !declared.get(collection).contains(normalize(name));
+            && context != null && !members.isDeclared(collection, name);
         if (unknown)
         {
             var environments = preferences.getLoadEnvs(index).intersect(context.environments());
@@ -225,61 +232,6 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
         if (literal != null && literal.eResource() != index.eResource())
             literal = null;
         return unknown ? new Reference(key, collection, name, literal) : null;
-    }
-
-    private static FormMemberCollection modifiedCollection(Invocation call, DynamicFeatureAccessComputer computer)
-    {
-        if (call.getMethodAccess() instanceof StaticFeatureAccess access
-            && matches(access.getName(), "ИзменитьРеквизиты", "ChangeAttributes") //$NON-NLS-1$
-            && access.getFeatureEntries().stream().noneMatch(entry ->
-                entry.getFeature() instanceof com._1c.g5.v8.dt.bsl.model.Method))
-            return FormMemberCollection.ATTRIBUTES;
-        if (call.getMethodAccess() instanceof DynamicFeatureAccess access)
-        {
-            if (matches(access.getName(), "ИзменитьРеквизиты", "ChangeAttributes") && currentForm(access.getSource())) //$NON-NLS-1$
-                return FormMemberCollection.ATTRIBUTES;
-            if (matches(access.getName(), "Добавить", "Add") || matches(access.getName(), "Вставить", "Insert")) //$NON-NLS-1$ //$NON-NLS-2$
-                return collection(access.getSource(), computer);
-        }
-        return null;
-    }
-
-    private static Map<FormMemberCollection, Set<String>> declaredMembers(Form form)
-    {
-        Map<FormMemberCollection, Set<String>> names = new EnumMap<>(FormMemberCollection.class);
-        for (FormMemberCollection collection : FormMemberCollection.values())
-            names.put(collection, new HashSet<>());
-        Set<Form> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-        for (Form current = form; current != null && !current.eIsProxy() && visited.add(current);
-            current = current.getBaseForm())
-        {
-            addItems(current, names.get(FormMemberCollection.ELEMENTS));
-            for (var command : current.getFormCommands())
-                names.get(FormMemberCollection.COMMANDS).add(normalize(command.getName()));
-            for (FormAttribute attribute : current.getAttributes())
-                names.get(FormMemberCollection.ATTRIBUTES).add(normalize(attribute.getName()));
-        }
-        return names;
-    }
-
-    private static void addItems(FormItemContainer container, Set<String> names)
-    {
-        for (var item : container.getItems())
-        {
-            names.add(normalize(item.getName()));
-            if (item instanceof FormItemContainer nested)
-                addItems(nested, names);
-        }
-    }
-
-    private static boolean matches(String name, String russian, String english)
-    {
-        return name != null && (name.equalsIgnoreCase(russian) || name.equalsIgnoreCase(english));
-    }
-
-    private static String normalize(String name)
-    {
-        return name == null ? "" : name.toLowerCase(Locale.ROOT); //$NON-NLS-1$
     }
 
 }

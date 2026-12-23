@@ -108,7 +108,8 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 + "(СправочникОбъект) в обоих направлениях; аналогично для других видов метаданных. "
                 + "Значение ЭтотОбъект (ЭтаФорма) в модуле формы — тип-расширение этой формы "
                 + "(РасширениеФормыКлиентскогоПриложенияДляСправочника для формы справочника и т. п.)."
-                + "<br><br>Динамически замещает штатную проверку bsl-legacy-check-expression-type.")
+                + "<br><br>Динамически замещает штатную проверку "
+                + ComfortCheckIds.builtinCheckLink("bsl-legacy-check-expression-type") + ".") //$NON-NLS-1$ //$NON-NLS-2$
             .complexity(CheckComplexity.NORMAL).severity(IssueSeverity.MINOR).issueType(IssueType.WARNING)
             .parameter(OpenModulesOnly.PARAMETER, Boolean.class, "true", OpenModulesOnly.TITLE) //$NON-NLS-1$
             .module().checkedObjectType(BslPackage.Literals.MODULE);

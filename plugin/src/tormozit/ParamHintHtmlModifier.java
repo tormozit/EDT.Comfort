@@ -3854,14 +3854,11 @@ public final class ParamHintHtmlModifier
         MODIFY_IN_PROGRESS.set(Boolean.TRUE);
         try
         {
-            ensureParamHintCloseButton(browser);
-
             String html = browser.getText();
-            if (html == null || html.isBlank())
-                return;
-            if (html.indexOf(HEADING_CLASS) < 0)
+            if (html == null || html.indexOf(HEADING_CLASS) < 0 || findParametersHover(browser) == null)
                 return;
 
+            ensureParamHintCloseButton(browser);
             ensureCurrentParamCaretSync(browser);
             ensureParameterBrowserFunction(browser);
             MetadataTypeMenu.installBrowser(browser);
@@ -4037,14 +4034,14 @@ public final class ParamHintHtmlModifier
         Display display = browser.getDisplay();
         if (display == null || display.isDisposed())
             return;
-        ProgressListener once = new ProgressListener()
+        class ScrollOnLoad implements ProgressListener, Runnable
         {
+            private boolean handled;
+
             @Override
             public void completed(ProgressEvent event)
             {
-                if (!browser.isDisposed())
-                    browser.removeProgressListener(this);
-                scrollParamNameIntoView(browser);
+                run();
             }
 
             @Override
@@ -4052,34 +4049,32 @@ public final class ParamHintHtmlModifier
             {
                 // не используется
             }
-        };
-        browser.addProgressListener(once);
-        display.timerExec(120, () ->
-        {
-            if (!browser.isDisposed())
+
+            @Override
+            public void run()
             {
-                try
-                {
-                    browser.removeProgressListener(once);
-                }
-                catch (Exception ignored)
-                {
-                }
+                if (handled || browser.isDisposed())
+                    return;
+                handled = true;
+                browser.removeProgressListener(this);
+                display.timerExec(-1, this);
                 scrollParamNameIntoView(browser);
             }
-        });
+        }
+        ScrollOnLoad once = new ScrollOnLoad();
+        browser.addProgressListener(once);
+        display.timerExec(120, once);
     }
 
     private static void scrollParamNameIntoView(Browser browser)
     {
-        if (browser == null || browser.isDisposed())
+        if (browser == null || browser.isDisposed() || findParametersHover(browser) == null)
             return;
         try
         {
             browser.execute(
                 "try{" //$NON-NLS-1$
-                    + "var b=document.querySelector('.contentassist-heading-content b')" //$NON-NLS-1$
-                    + "||document.querySelector('b');" //$NON-NLS-1$
+                    + "var b=document.querySelector('.contentassist-heading-content b');" //$NON-NLS-1$
                     + "if(b){" //$NON-NLS-1$
                     + "b.scrollIntoView(true);" //$NON-NLS-1$
                     + "document.documentElement.scrollLeft=0;" //$NON-NLS-1$

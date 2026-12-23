@@ -249,7 +249,6 @@ public final class BslXtextDocumentHook implements IStartup
     /** Согласованный с ранним вплетением режим проверки только незаписанной модели редактора. */
     private static final class IncrementalEditorValidation
     {
-        private static final String SCOPE_LOG = "bsl-incremental-validation"; //$NON-NLS-1$
         private static final String PREFIX = "tormozit.editorValidation.";
         private static final String SESSION = PREFIX + "session";
         private static final String JOB = "com._1c.g5.v8.dt.bsl.ui.editor.BslXtextDocumentProvider$BslValidationJob";
@@ -541,6 +540,7 @@ public final class BslXtextDocumentHook implements IStartup
             java.lang.ref.WeakReference<IParseResult> validatedParse;
             String validatedHeader;
             String validatedScopeMethod;
+            boolean validatedFormMemberCheckSuppressed;
             BodyRange range;
             final Map<String, String> editedMethods = new LinkedHashMap<>();
             final List<BodyEdit> bodyEdits = new ArrayList<>();
@@ -555,7 +555,8 @@ public final class BslXtextDocumentHook implements IStartup
         private record Session(BslResource resource, IParseResult parse, int edits, boolean partial, boolean opening,
             Method primary, boolean scopeOverride, Set<Method> methods, boolean multipleMethods,
             boolean typeRefreshScope, Map<URI, Long> typeRefresh,
-            List<BodyEdit> issueEdits, List<CheckedRange> checkedRanges) { }
+            List<BodyEdit> issueEdits, List<CheckedRange> checkedRanges,
+            boolean formMemberCheckSuppressed) { }
 
         private record CheckedRange(int start, int end)
         {
@@ -1109,6 +1110,10 @@ public final class BslXtextDocumentHook implements IStartup
                     IParseResult parse = resource.getParseResult();
                     Module parsedModule = parse != null && parse.getRootASTElement() instanceof Module module ? module : null;
                     boolean sameModel = state.edits == 0 && state.validatedParse != null && state.validatedParse.get() == parse;
+                    boolean formMemberCheckSuppressed = sameModel ? state.validatedFormMemberCheckSuppressed
+                        : BslFormDynamicNames.isFormMemberCheckSuppressed(parsedModule,
+                            parse != null ? parse.getRootNode() : null, () -> false);
+                    boolean formSuppressionChanged = formMemberCheckSuppressed != state.validatedFormMemberCheckSuppressed;
                     String scopeKey = sameModel ? state.validatedScopeMethod
                         : state.commentMethod != null ? state.commentMethod : state.declarationMethod;
                     Method method = nativeMethod;
@@ -1127,6 +1132,7 @@ public final class BslXtextDocumentHook implements IStartup
                         && method != null && state.validatedHeader.equals(header(method));
                     String expectedHeader = unchanged ? state.validatedHeader : state.header;
                     String reason = !patchesReady() ? "patches" : !state.baseline ? "baseline"
+                        : formSuppressionChanged ? "form-suppressions"
                         : expectedHeader == null ? "outside-body"
                         : stamp != 0 && stamp != -1 ? "persisted-resource"
                         : resource.getResourceSet() == null || BslUtil.isBuildOperationResourceSet(resource.getResourceSet()) ? "build"
@@ -1233,6 +1239,10 @@ public final class BslXtextDocumentHook implements IStartup
                         method = nativeMethod;
                         reason = "type-refresh-no-ranges";
                     }
+                    if (formSuppressionChanged)
+                        Global.tempLog("bsl-form-suppressions", "module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
+                            + " previous=" + state.validatedFormMemberCheckSuppressed + " current=" + formMemberCheckSuppressed //$NON-NLS-1$ //$NON-NLS-2$
+                            + " partial=" + partial + " reason=" + reason); //$NON-NLS-1$ //$NON-NLS-2$
                     boolean scopeOverride = partial && (typeRefreshScope || method != nativeMethod);
                     Long openingStamp = OPENING_DOCUMENT_STAMPS.get(document);
                     boolean opening = openingStamp != null && document instanceof IDocumentExtension4 stamped
@@ -1241,18 +1251,13 @@ public final class BslXtextDocumentHook implements IStartup
                     Session session = new Session(resource, parse, state.edits, partial, opening,
                         method, scopeOverride, methods, multipleMethods,
                         partial && typeRefreshScope, typeRefresh,
-                        partial ? List.copyOf(state.bodyEdits) : List.of(), List.copyOf(ranges));
+                        partial ? List.copyOf(state.bodyEdits) : List.of(), List.copyOf(ranges), formMemberCheckSuppressed);
                     state.active = session;
                     holder.getContext().put(SESSION, session);
-                    Global.tempLog(SCOPE_LOG, "scope module=" + resource.getURI() + " reason=" + reason
-                        + " partial=" + partial + " edits=" + state.edits + " primary="
-                        + (method == null ? null : methodKey(method)) + " affectedBefore=" + state.affectedNames
-                        + " methods=" + methods.stream().map(IncrementalEditorValidation::methodKey).toList());
                 }
-                catch (RuntimeException failure)
+                catch (RuntimeException ignored)
                 {
                     state.active = null;
-                    Global.tempLogException(SCOPE_LOG, "scope failed module=" + resource.getURI(), failure);
                 }
             }
         }
@@ -1260,28 +1265,17 @@ public final class BslXtextDocumentHook implements IStartup
         private static void addGraph(Method method, Collection<Block> callers,
             DocumentationCalls documentationCalls, Set<Method> methods)
         {
-            Set<Method> related = documentationCalls.relatedMethods(method, callers);
-            methods.addAll(related);
-            List<Method> edtCallees = List.copyOf(method.getCallees());
-            methods.addAll(edtCallees);
+            methods.addAll(documentationCalls.relatedMethods(method, callers));
+            methods.addAll(method.getCallees());
             // Список EDT пополняется при расчёте типов. Разрешённые вызовы есть в AST и до этого расчёта.
-            Set<Method> resolvedCallees = new LinkedHashSet<>();
             Resource resource = method.eResource();
             for (Invocation invocation : EcoreUtil2.getAllContentsOfType(method, Invocation.class))
                 if (invocation.getMethodAccess() instanceof StaticFeatureAccess access)
                     for (var entry : access.getFeatureEntries())
                         if (entry.getFeature() instanceof Method callee && !callee.eIsProxy()
                             && callee.eResource() == resource)
-                            resolvedCallees.add(callee);
-            methods.addAll(resolvedCallees);
+                            methods.add(callee);
             methods.add(method);
-            Global.tempLog(SCOPE_LOG, "calls module=" + resource.getURI() + " source=" + methodKey(method)
-                + " job=" + Integer.toHexString(System.identityHashCode(Job.getJobManager().currentJob()))
-                + " directCallers=" + method.getCallers().stream().filter(Method.class::isInstance)
-                    .map(Method.class::cast).map(IncrementalEditorValidation::methodKey).toList()
-                + " codeTree=" + callers.size() + " withDocumentation=" + related.size()
-                + " edt=" + edtCallees.stream().map(IncrementalEditorValidation::methodKey).toList()
-                + " resolved=" + resolvedCallees.stream().map(IncrementalEditorValidation::methodKey).toList());
         }
 
         /** Связи документации по именам методов, без удержания узлов предыдущего разбора. */
@@ -1500,8 +1494,6 @@ public final class BslXtextDocumentHook implements IStartup
                 state.prepared = complete ? session : null;
                 if (!complete)
                     state.baseline = false;
-                Global.tempLog(SCOPE_LOG, "finish module=" + resource.getURI() + " edits=" + session.edits()
-                    + " partial=" + session.partial() + " complete=" + complete);
             }
         }
 
@@ -1544,7 +1536,6 @@ public final class BslXtextDocumentHook implements IStartup
                 boolean complete = !monitor.isCanceled() && session.resource().getParseResult() == session.parse()
                     && state.edits == session.edits();
                 state.baseline = complete;
-                int freshCount = issues.size();
                 if (complete)
                 {
                     OPENING_DOCUMENT_STAMPS.remove(document);
@@ -1552,6 +1543,7 @@ public final class BslXtextDocumentHook implements IStartup
                         issues = mergeIssues(state, session, document, issues, retainCodes);
                     state.validatedIssues = List.copyOf(issues);
                     state.validatedParse = new java.lang.ref.WeakReference<>(session.parse());
+                    state.validatedFormMemberCheckSuppressed = session.formMemberCheckSuppressed();
                     session.typeRefresh().forEach(state.pendingTypeRefresh::remove);
                     if (!session.typeRefreshScope())
                     {
@@ -1576,8 +1568,6 @@ public final class BslXtextDocumentHook implements IStartup
                 }
                 else
                     monitor.setCanceled(true);
-                Global.tempLog(SCOPE_LOG, "issues module=" + session.resource().getURI() + " edits=" + session.edits()
-                    + " complete=" + complete + " fresh=" + freshCount + " merged=" + issues.size());
             }
             return issues;
         }

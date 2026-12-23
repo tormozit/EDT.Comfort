@@ -43,10 +43,11 @@ public final class BslUnknownDynamicPropertyCheck extends BasicCheck<Object>
     protected void configureCheck(CheckConfigurer builder)
     {
         builder.title("Неизвестное динамическое свойство") //$NON-NLS-1$
-            .description("Проверяет свойства, состав которых формируется во время выполнения, включая ключи структуры," //$NON-NLS-1$
-                + " колонки строки таблицы и обращения через коллекцию Колонки." //$NON-NLS-1$
+            .description("Проверяет свойства, состав которых формируется во время выполнения, включая ключи структуры и колонки таблицы." //$NON-NLS-1$
                 + " Замечание выдаётся при подтверждённой полноте состава свойств получателя." //$NON-NLS-1$
-                + " Реквизиты, элементы и команды формы проверяются отдельно.") //$NON-NLS-1$
+                + " Реквизиты, элементы и команды формы проверяет «<a href=\"#\" onclick=\"comfortOpenReplacementCheck('" //$NON-NLS-1$
+                + ComfortCheckIds.BSL_UNKNOWN_FORM_MEMBER + "');return false;\">" //$NON-NLS-1$
+                + BslUnknownFormMemberCheck.TITLE + "</a>».") //$NON-NLS-1$
             .complexity(CheckComplexity.NORMAL)
             .severity(IssueSeverity.MAJOR)
             .issueType(IssueType.WARNING)

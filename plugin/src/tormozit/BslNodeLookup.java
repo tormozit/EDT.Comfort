@@ -143,6 +143,26 @@ final class BslNodeLookup
         return leaf == null ? parsed.getRootASTElement() : NodeModelUtils.findActualSemanticObjectFor(leaf);
     }
 
+    /** Семантика EObjectAtOffsetHelper.resolveElementAt из Xtext 2.33 для уже найденного видимого листа. */
+    static EObject resolveElementAt(INode root, ILeafNode leaf, int offset)
+    {
+        return indexed(() -> new VisibleLeafLookup().resolve(root, leaf, offset));
+    }
+
+    private static final class VisibleLeafLookup extends EObjectAtOffsetHelper
+    {
+        EObject resolve(INode root, ILeafNode leaf, int offset)
+        {
+            INode crossReference = findCrossReferenceNode(leaf);
+            if (crossReference == null && leaf.getOffset() == offset)
+                crossReference = findCrossReferenceNode(findLeafNodeAtOffset(root, offset - 1));
+            else if (crossReference != null && crossReference.getEndOffset() < offset)
+                crossReference = null;
+            EObject target = crossReference == null ? null : getCrossReferencedElement(crossReference);
+            return target != null ? target : NodeModelUtils.findActualSemanticObjectFor(leaf);
+        }
+    }
+
     private static final class Session implements AutoCloseable
     {
         private final Session previous = CURRENT.get();

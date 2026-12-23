@@ -3486,31 +3486,29 @@ public final class BslModuleSpellCheckHook implements IStartup
 
     private static final class FormCollectionSuppression implements ICompletionProposal
     {
-        private final ComfortCheckIds.FormMemberCollection collection;
         private final Image icon;
 
-        private FormCollectionSuppression(ComfortCheckIds.FormMemberCollection collection, Image icon)
+        private FormCollectionSuppression(Image icon)
         {
-            this.collection = collection;
             this.icon = icon;
         }
 
         static FormCollectionSuppression from(XtextAnnotation annotation, Image icon)
         {
             var issue = annotation.getIssue();
-            var collection = issue == null ? null : ComfortCheckIds.FormMemberCollection.fromProblem(issue.getMessage());
-            return collection == null ? null : new FormCollectionSuppression(collection, icon);
+            return issue != null && ComfortCheckIds.FormMemberCollection.matchesProblem(issue.getMessage())
+                ? new FormCollectionSuppression(icon) : null;
         }
 
         @Override
         public void apply(IDocument document)
         {
-            if (document.get().lines().anyMatch(collection::isSuppression))
+            if (document.get().lines().anyMatch(ComfortCheckIds::isFormMemberSuppression))
                 return;
             String delimiter = org.eclipse.jface.text.TextUtilities.getDefaultLineDelimiter(document);
             try
             {
-                document.replace(0, 0, "//@skip-check " + collection.code() + delimiter); //$NON-NLS-1$
+                document.replace(0, 0, "//@skip-check " + ComfortCheckIds.BSL_UNKNOWN_FORM_MEMBER + delimiter); //$NON-NLS-1$
             }
             catch (org.eclipse.jface.text.BadLocationException e)
             {
@@ -3520,7 +3518,7 @@ public final class BslModuleSpellCheckHook implements IStartup
         @Override
         public String getDisplayString()
         {
-            return collection.suppressionTitle();
+            return "Подавить проверки элементов, команд и реквизитов этой формы";
         }
 
         @Override

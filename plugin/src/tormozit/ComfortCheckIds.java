@@ -50,32 +50,30 @@ public final class ComfortCheckIds
 
     public static final String BSL_UNKNOWN_FORM_MEMBER = "comfort-bsl-unknown-form-member"; //$NON-NLS-1$
 
-    /** Коллекции одной формы, для которых проверку можно подавить раздельно. */
+    /** Директива подавляет проверки имён элементов, команд и реквизитов в модуле формы. */
+    private static final Pattern FORM_MEMBER_SUPPRESSION_PATTERN =
+        Pattern.compile("^\\s*//\\s*@skip-check[ \\t]+(?:[\\w-]+[ \\t]*,[ \\t]*)*" //$NON-NLS-1$
+            + BSL_UNKNOWN_FORM_MEMBER + "(?=[ \\t,]|$)"); //$NON-NLS-1$
+
+    static boolean isFormMemberSuppression(String comment)
+    {
+        return FORM_MEMBER_SUPPRESSION_PATTERN.matcher(comment).find();
+    }
+
+    /** Коллекции элементов, команд и реквизитов одной формы. */
     public enum FormMemberCollection
     {
-        ELEMENTS("comfort-form-unknown-element", "comfort-form-elements", "Неизвестный элемент формы", "элементов"), //$NON-NLS-1$ //$NON-NLS-2$
-        COMMANDS("comfort-form-unknown-command", "comfort-form-commands", "Неизвестная команда формы", "команд"), //$NON-NLS-1$ //$NON-NLS-2$
-        ATTRIBUTES("comfort-form-unknown-attribute", "comfort-form-attributes", "Неизвестный реквизит формы", "реквизитов"); //$NON-NLS-1$ //$NON-NLS-2$
+        ELEMENTS("comfort-form-elements", "Неизвестный элемент формы"), //$NON-NLS-1$
+        COMMANDS("comfort-form-commands", "Неизвестная команда формы"), //$NON-NLS-1$
+        ATTRIBUTES("comfort-form-attributes", "Неизвестный реквизит формы"); //$NON-NLS-1$
 
-        private final String code;
         private final String cacheKey;
         private final String problem;
-        private final String collection;
-        private final Pattern suppression;
 
-        FormMemberCollection(String code, String cacheKey, String problem, String collection)
+        FormMemberCollection(String cacheKey, String problem)
         {
-            this.code = code;
             this.cacheKey = cacheKey;
             this.problem = problem;
-            this.collection = collection;
-            suppression = Pattern.compile("^\\s*//\\s*@skip-check[ \\t]+(?:[\\w-]+[ \\t]*,[ \\t]*)*" //$NON-NLS-1$
-                + code + "(?=[ \\t,]|$)"); //$NON-NLS-1$
-        }
-
-        public String code()
-        {
-            return code;
         }
 
         /** Стабильный идентификатор коллекции в файловом кэше. */
@@ -89,22 +87,12 @@ public final class ComfortCheckIds
             return problem + " «" + name + "»"; //$NON-NLS-1$ //$NON-NLS-2$
         }
 
-        String suppressionTitle()
-        {
-            return "Подавить проверку " + collection + " этой формы";
-        }
-
-        public boolean isSuppression(String comment)
-        {
-            return suppression.matcher(comment).find();
-        }
-
-        static FormMemberCollection fromProblem(String message)
+        static boolean matchesProblem(String message)
         {
             for (FormMemberCollection candidate : values())
                 if (message != null && message.startsWith(candidate.problem + " «")) //$NON-NLS-1$
-                    return candidate;
-            return null;
+                    return true;
+            return false;
         }
     }
 
@@ -134,6 +122,14 @@ public final class ComfortCheckIds
 
     /** Выполнение этих проверок динамически замещается независимо от включённости замен. */
     public static final Set<String> REPLACED_BUILTIN_CHECKS = BUILTIN_REPLACEMENTS.keySet();
+
+    /** Ссылка из описания проверки на штатную проверку EDT по её коду. */
+    public static String builtinCheckLink(String checkId)
+    {
+        return "<a href=\"#\" onclick=\"comfortOpenReplacementCheck('" + checkId //$NON-NLS-1$
+            + "');return false;\">" + checkId + "</a>"; //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
 
     private ComfortCheckIds() {}
 }

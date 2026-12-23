@@ -72,6 +72,8 @@ import com._1c.g5.v8.dt.bsl.model.BslContextDefMethod;
 import com._1c.g5.v8.dt.bsl.model.BslContextDefMockProperty;
 import com._1c.g5.v8.dt.bsl.model.BslDerivedPropertySource;
 import com._1c.g5.v8.dt.bsl.model.Conditional;
+import com._1c.g5.v8.dt.bsl.model.ForEachStatement;
+import com._1c.g5.v8.dt.bsl.model.ForToStatement;
 import com._1c.g5.v8.dt.bsl.model.IfStatement;
 import com._1c.g5.v8.dt.bsl.model.BslFactory;
 import com._1c.g5.v8.dt.bsl.model.DeclareStatement;
@@ -2572,17 +2574,6 @@ public final class BslStructureInsertCommentTypes
         }
     }
 
-    /**
-     * Единая точка для подсказки наведения и боковой подсказки списка (issue 828): ссылки
-     * «см. …» в типах свойства или параметра под указателем.
-     */
-    static List<PropertySeeLink> seeLinksAt(ITextViewer viewer, int offset)
-    {
-        List<PropertySeeLink> result = new ArrayList<>(propertySeeLinksAt(viewer, offset));
-        result.addAll(parameterSeeLinksAt(viewer, offset));
-        return result;
-    }
-
     /** То же для члена, известного объектом (предложение списка): свойство или параметр. */
     static List<PropertySeeLink> seeLinksFor(EObject object, ITextViewer viewer)
     {
@@ -2616,21 +2607,11 @@ public final class BslStructureInsertCommentTypes
         }
     }
 
-    /** Ссылки «см. …» в типах свойства под указателем, см. {@link #propertySeeLinks}. */
-    static List<PropertySeeLink> propertySeeLinksAt(ITextViewer viewer, int offset)
+    private static List<PropertySeeLink> hoverPropertySeeLinks(Property property, Resource resource)
     {
-        if (viewer == null || !(viewer.getDocument() instanceof IXtextDocument document))
-            return List.of();
         try
         {
-            List<PropertySeeLink> links = ContentAssistSessionReloader.readOnlyPeekAst(document, resource -> {
-                if (resource == null || resource.getContents().isEmpty())
-                    return List.<PropertySeeLink>of();
-                Property property = propertyAt(resource, offset);
-                return property == null ? List.<PropertySeeLink>of()
-                    : propertySeeLinks(property, resource.getContents().get(0));
-            });
-            return links != null ? links : List.of();
+            return propertySeeLinks(property, resource.getContents().get(0));
         }
         catch (Throwable ignored)
         {
@@ -2641,31 +2622,50 @@ public final class BslStructureInsertCommentTypes
     /** Слово под указателем: свойство обращения под указателем, см. {@link #propertyAt}. */
     static void completePropertyHover(Object info, ITextViewer viewer, int offset)
     {
+        completePropertyHover(info, viewer, offset, false);
+    }
+
+    static List<PropertySeeLink> completePropertyHoverWithLinks(Object info, ITextViewer viewer, int offset)
+    {
+        return completePropertyHover(info, viewer, offset, true);
+    }
+
+    private record PropertyHover(EObject object, List<PropertySeeLink> links) {}
+
+    private static List<PropertySeeLink> completePropertyHover(Object info, ITextViewer viewer, int offset,
+        boolean collectLinks)
+    {
         BslExpressionDetails.request(info, null, viewer, offset);
         if (viewer == null || !(viewer.getDocument() instanceof IXtextDocument document))
-            return;
+            return List.of();
+        PropertyHover hover = null;
         try
         {
-            EObject object = ContentAssistSessionReloader.readOnlyPeekAst(document, resource -> {
-                if (resource == null || resource.getContents().isEmpty())
-                    return null;
-                Property property = propertyAt(resource, offset);
-                if (property != null)
-                    return property;
-                var helper = resource.getResourceServiceProvider()
-                    .get(org.eclipse.xtext.resource.EObjectAtOffsetHelper.class);
-                EObject referenced = helper.resolveCrossReferencedElementAt(resource, offset);
-                Property variable = variablePropertyForHint(referenced, resource, offset);
-                if (variable != null)
-                    return variable;
-                EObject expression = BslNodeLookup.containedAt(helper, resource, offset);
-                return variablePropertyForHint(expression, resource, offset);
-            });
-            completePropertyHover(info, object, viewer);
+            hover = ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
+                BslNodeLookup.read(parsed -> {
+                    if (parsed == null || parsed.getContents().isEmpty())
+                        return null;
+                    Property property = propertyAt(parsed, offset);
+                    if (property != null)
+                    {
+                        List<PropertySeeLink> links = collectLinks ? hoverPropertySeeLinks(property, parsed) : List.of();
+                        return new PropertyHover(property, links);
+                    }
+                    var helper = parsed.getResourceServiceProvider()
+                        .get(org.eclipse.xtext.resource.EObjectAtOffsetHelper.class);
+                    EObject referenced = helper.resolveCrossReferencedElementAt(parsed, offset);
+                    Property variable = variablePropertyForHint(referenced, parsed, offset);
+                    if (variable != null)
+                        return new PropertyHover(variable, List.of());
+                    EObject expression = BslNodeLookup.containedAt(helper, parsed, offset);
+                    return new PropertyHover(variablePropertyForHint(expression, parsed, offset), List.of());
+                }, resource));
+            completePropertyHover(info, hover == null ? null : hover.object(), viewer);
         }
         catch (Throwable failure)
         {
         }
+        return hover == null ? List.of() : hover.links();
     }
 
     /**
@@ -4300,7 +4300,8 @@ public final class BslStructureInsertCommentTypes
      * без состояния сужения, объединением с типом присваивания. Поэтому внутри ветки оставляем проверенный тип
      * и для обращения к переменной.
      * <p>Тернарный оператор в модели — {@link Invocation} с именем метода {@code "?"} и тремя параметрами:
-     * условие, ветка «Тогда», ветка «Иначе». Сужается только вторая — как ветка «Тогда».
+     * условие, ветка «Тогда», ветка «Иначе». Сужается ветка «Тогда», в том числе когда сравнение
+     * типов сохранено в локальную переменную непосредственно перед условием.
      */
     private static final class TypeOfBranchNarrowing
     {
@@ -4309,13 +4310,13 @@ public final class BslStructureInsertCommentTypes
             BRANCH, ASSERTED, REJECTED
         }
 
-        private record Guard(GuardKind kind, Expression predicate, com._1c.g5.v8.dt.bsl.model.Conditional branch)
+        private record Guard(GuardKind kind, Expression predicate, EObject owner)
         {
         }
 
         static List<TypeItem> narrow(List<TypeItem> types, Expression access)
         {
-            if (types == null || types.isEmpty() || access == null)
+            if (types == null || access == null)
                 return types;
             try
             {
@@ -4328,7 +4329,7 @@ public final class BslStructureInsertCommentTypes
                         guards.add(new Guard(GuardKind.BRANCH, branch.getPredicate(), branch));
                     else if (container instanceof Invocation ternary && isTernary(ternary)
                         && ternary.getParams().get(1) == child)
-                        guards.add(new Guard(GuardKind.BRANCH, ternary.getParams().get(0), null));
+                        guards.add(new Guard(GuardKind.BRANCH, ternary.getParams().get(0), ternary));
                     else if (container instanceof BinaryExpression binary && binary.getRight() == child)
                     {
                         if (binary.getOperation() == BinaryOperation.AND)
@@ -4351,12 +4352,15 @@ public final class BslStructureInsertCommentTypes
 
         private static List<TypeItem> apply(List<TypeItem> types, Expression access, Guard guard)
         {
+            if (guard.kind == GuardKind.BRANCH && guard.predicate instanceof StaticFeatureAccess flag
+                && access instanceof StaticFeatureAccess receiver)
+                return applySavedComparison(types, receiver, flag, guard.owner);
             Set<String> positive = guard.kind == GuardKind.REJECTED ? null : positive(guard.predicate, access);
             Set<String> excluded = guard.kind == GuardKind.REJECTED ? rejected(guard.predicate, access)
                 : excluded(guard.predicate, access);
             if (positive == null && excluded.isEmpty())
                 return types;
-            if (guard.kind == GuardKind.BRANCH && guard.branch != null && reassigned(guard.branch, access))
+            if (guard.kind == GuardKind.BRANCH && guard.owner instanceof Conditional branch && reassigned(branch, access))
                 return types;
             List<TypeItem> result = types;
             if (positive != null)
@@ -4381,6 +4385,101 @@ public final class BslStructureInsertCommentTypes
                     result = filtered;
             }
             return result;
+        }
+
+        private static List<TypeItem> applySavedComparison(List<TypeItem> types, StaticFeatureAccess access,
+            StaticFeatureAccess flag, EObject owner)
+        {
+            Variable receiver = boundVariable(access);
+            Variable condition = boundVariable(flag);
+            Method method = EcoreUtil2.getContainerOfType(access, Method.class);
+            if (receiver == null || condition == null || receiver == condition || method == null
+                || EcoreUtil2.getContainerOfType(receiver, Method.class) != method
+                || EcoreUtil2.getContainerOfType(condition, Method.class) != method)
+                return types;
+
+            Statement statement;
+            if (owner instanceof Conditional part && part.eContainer() instanceof IfStatement enclosing
+                && enclosing.getIfPart() == part)
+                statement = enclosing;
+            else if (owner instanceof Invocation ternary && ternary.eContainer() instanceof SimpleStatement assignment
+                && assignment.getRight() == ternary && assignment.getLeft() instanceof StaticFeatureAccess)
+                statement = assignment;
+            else
+                return types;
+
+            List<Statement> statements = BslDocCommentComputedTypes.statementsContaining(statement);
+            int position = statements.indexOf(statement);
+            if (position <= 0 || !(statements.get(position - 1) instanceof SimpleStatement saved)
+                || !(saved.getLeft() instanceof StaticFeatureAccess left) || boundVariable(left) != condition
+                || !(saved.getRight() instanceof BinaryExpression comparison)
+                || comparison.getOperation() != BinaryOperation.EQ && comparison.getOperation() != BinaryOperation.NE)
+                return types;
+            String name = matchedTypeName(comparison, access);
+            if (name == null)
+                return types;
+            Expression tested = typeLiteral(comparison.getRight()) != null
+                ? typeOfArgument(comparison.getLeft()) : typeOfArgument(comparison.getRight());
+            if (!(tested instanceof StaticFeatureAccess checked) || boundVariable(checked) != receiver)
+                return types;
+
+            INode read = NodeModelUtils.findActualNodeFor(access);
+            EObject write = read == null ? null : writeBefore(owner, receiver, read.getOffset());
+            TypeItem type = read == null || write != null ? null : typeByName(access, name);
+            if (type == null)
+                return types;
+            if (comparison.getOperation() == BinaryOperation.EQ)
+            {
+                List<TypeItem> matching = types.stream().filter(item -> sameType(item, type)).toList();
+                return matching.isEmpty() ? List.of(type) : matching;
+            }
+            List<TypeItem> remaining = types.stream().filter(item -> !sameType(item, type)).toList();
+            return remaining.isEmpty() ? types : remaining;
+        }
+
+        private static Variable boundVariable(StaticFeatureAccess access)
+        {
+            Variable variable = sourceVariable(access);
+            return variable != null && access.getFeatureEntries().stream().allMatch(entry -> entry.getFeature() == variable)
+                ? variable : null;
+        }
+
+        private static EObject writeBefore(EObject owner, Variable variable, int offset)
+        {
+            var contents = owner.eAllContents();
+            while (contents.hasNext())
+            {
+                EObject element = contents.next();
+                if (!(element instanceof Statement || element instanceof Invocation))
+                    continue;
+                INode node = NodeModelUtils.findActualNodeFor(element);
+                if (node == null)
+                    return element;
+                if (node.getOffset() >= offset)
+                {
+                    contents.prune();
+                    continue;
+                }
+                if (element instanceof SimpleStatement assignment && assignment.getRight() != null
+                    && node.getEndOffset() <= offset
+                    && assignment.getLeft() instanceof StaticFeatureAccess left && refersTo(left, variable))
+                    return element;
+                if (element instanceof ForEachStatement loop && refersTo(loop.getVariableAccess(), variable)
+                    || element instanceof ForToStatement counted && refersTo(counted.getVariableAccess(), variable))
+                    return element;
+                if (element instanceof Invocation invocation && node.getEndOffset() <= offset)
+                    for (int i = 0; i < invocation.getParams().size(); i++)
+                        if (invocation.getParams().get(i) instanceof StaticFeatureAccess argument
+                            && refersTo(argument, variable) && !BslUndefinedOrigin.isKnownInputArgument(invocation, i))
+                            return invocation;
+            }
+            return null;
+        }
+
+        private static boolean refersTo(StaticFeatureAccess access, Variable variable)
+        {
+            return access != null && (access.getImplicitVariable() == variable
+                || access.getFeatureEntries().stream().anyMatch(entry -> entry.getFeature() == variable));
         }
 
         /** Типы, которые точно есть у пути, когда выражение истинно. {@code null} — проверка путь не сужает. */
@@ -4751,6 +4850,12 @@ public final class BslStructureInsertCommentTypes
     {
         return types == null || types.isEmpty() || occurrence == null ? types
             : TypeOfBranchNarrowing.narrow(types, occurrence);
+    }
+
+    /** Ищет проверенный тип даже до первого успешного разрешения свойства. */
+    static List<TypeItem> narrowPropertyOwners(List<TypeItem> types, StaticFeatureAccess occurrence)
+    {
+        return TypeOfBranchNarrowing.narrow(types, occurrence);
     }
 
     /** Позиция обращения, переданная штатному вычислителю; используется и проверками закрытых модулей. */
@@ -10688,10 +10793,7 @@ public final class BslStructureInsertCommentTypes
                 return;
             Method reparsed = resource.getReparseMethod();
             if (reparsed == null)
-            {
-                Global.tempLog("bsl-partial-type-states", "full module=" + resource.getURI()); //$NON-NLS-1$
                 return;
-            }
             Set<Method> methods = new LinkedHashSet<>();
             methods.add(reparsed);
             for (Object caller : CallerDeferral.callers(reparsed))
@@ -10701,23 +10803,6 @@ public final class BslStructureInsertCommentTypes
                 dropNormalStates(method);
             for (Method method : extra)
                 new TypeSystemUtil.TypeStateDiscarder(method).process(TypeSystemMode.NORMAL);
-
-            Set<Method> logged = new LinkedHashSet<>(methods);
-            logged.addAll(extra);
-            if (resource.getParseResult() instanceof PartialParseResult partial)
-                logged.addAll(partial.getCalleesMethod());
-            for (Method method : logged)
-            {
-                var parametersWithLight = method.getFormalParams().stream()
-                    .filter(parameter -> parameter.getTypeStateProvider() != null
-                        && parameter.getTypeStateProvider().get(TypeSystemMode.LIGHT) != null)
-                    .map(Variable::getName).toList();
-                Global.tempLog("bsl-partial-type-states", "reset module=" + resource.getURI() //$NON-NLS-1$
-                    + " reparsed=" + reparsed.getName() + " method=" + method.getName()
-                    + " normalReset=" + (methods.contains(method) || extra.contains(method))
-                    + " addedToNormalPass=" + extra.contains(method)
-                    + " lightParameters=" + parametersWithLight);
-            }
         }
 
         private void installTypeSystemPass(Module module, CancelIndicator cancelIndicator)

@@ -18,8 +18,10 @@ import com.e1c.g5.v8.dt.check.components.BasicCheck;
 import com.e1c.g5.v8.dt.check.settings.IssueSeverity;
 import com.e1c.g5.v8.dt.check.settings.IssueType;
 
+import tormozit.BslFormDynamicNames;
 import tormozit.BslLiteralValues;
 import tormozit.ComfortCheckIds;
+import tormozit.Global;
 
 /**
  * ПроверитьВыраженияУровня из ирКлсПолеТекстаПрограммы; список и полнота — общий анализатор.
@@ -50,7 +52,8 @@ public final class BslUnknownLiteralCheck extends BasicCheck<Object>
                 + "<br><br>Проверяет также литералы вне вызовов, списки через запятую, пути через "
                 + "точку и имена колонок во всех методах таблицы и дерева значений; полные имена форм в ОткрытьФорму, ПолучитьФорму и "
                 + "ОткрытьФормуМодально. Колонки и ключи неизвестного состава не проверяет."
-                + "<br><br>Динамически замещает штатную проверку bsl-legacy-check-string-literal.")
+                + "<br><br>Динамически замещает штатную проверку "
+                + ComfortCheckIds.builtinCheckLink("bsl-legacy-check-string-literal") + ".") //$NON-NLS-1$ //$NON-NLS-2$
             .complexity(CheckComplexity.NORMAL).severity(IssueSeverity.MINOR).issueType(IssueType.WARNING)
             .parameter(OpenModulesOnly.PARAMETER, Boolean.class, "true", OpenModulesOnly.TITLE) //$NON-NLS-1$
             .module().checkedObjectType(BslPackage.Literals.MODULE);
@@ -69,6 +72,9 @@ public final class BslUnknownLiteralCheck extends BasicCheck<Object>
             return;
         var parseResult = resource.getParseResult();
         var root = parseResult != null ? parseResult.getRootNode() : null;
+        boolean formMemberCheckSuppressed = BslFormDynamicNames.isFormMemberCheckSuppressed(module, root, monitor::isCanceled);
+        if (monitor.isCanceled())
+            return;
         try (var analysis = BslLiteralValues.validationPass(module,
             () -> monitor.isCanceled() || !TypeUtil.isStringLiteralContentTypesEnabled()))
         {
@@ -80,6 +86,15 @@ public final class BslUnknownLiteralCheck extends BasicCheck<Object>
                     continue;
                 var parts = BslLiteralValues.unknownLiteralParts(literal,
                     () -> monitor.isCanceled() || !TypeUtil.isStringLiteralContentTypesEnabled(), analysis.pass());
+                if (formMemberCheckSuppressed && !parts.isEmpty())
+                {
+                    Global.tempLog("bsl-form-suppressions", "literal module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
+                        + " candidates=" + parts.stream().map(part -> part.offset() + "=" + part.formCollection()).toList() //$NON-NLS-1$ //$NON-NLS-2$
+                        + " suppressed=" + ComfortCheckIds.BSL_UNKNOWN_FORM_MEMBER); //$NON-NLS-1$
+                    parts = parts.stream()
+                        .filter(part -> part.formCollection() == null)
+                        .toList();
+                }
                 if (!parts.isEmpty())
                 {
                     var part = parts.get(0);

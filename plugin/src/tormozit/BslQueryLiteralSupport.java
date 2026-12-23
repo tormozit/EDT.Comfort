@@ -750,7 +750,7 @@ final class BslQueryLiteralSupport
                 List<DbViewElement> fields = delegate.computeFieldsBySemanticObject(object);
                 List<DbViewElement> result = new ArrayList<>(fields.size());
                 for (DbViewElement field : fields)
-                    if (!BslTempTableSessions.isUnknownField(field))
+                    if (!BslTempTableSessions.isUnknownField(field) && !BslTempTableSessions.isReplacementField(field))
                         result.add(field);
                 return result;
             }
@@ -2614,7 +2614,7 @@ final class BslQueryLiteralSupport
                 return null;
             return document.readOnly(resource ->
             {
-                if (resource == null)
+                if (resource == null || BslTempTableSessions.isReplacementField(element))
                     return null;
                 String type = ""; //$NON-NLS-1$
                 String typeHtml = ""; //$NON-NLS-1$

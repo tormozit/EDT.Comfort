@@ -1,10 +1,13 @@
 package tormozit;
 
+import java.text.Collator;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
@@ -18,6 +21,7 @@ import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.common.util.EMap;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.util.EcoreUtil;
+import org.eclipse.emf.ecore.util.InternalEList;
 import org.eclipse.jface.internal.text.html.HTMLPrinter;
 import org.eclipse.jface.text.IDocumentExtension4;
 import org.eclipse.jface.text.ITextViewer;
@@ -32,6 +36,7 @@ import com._1c.g5.v8.dt.bsl.common.DefaultStringLiteralTextProvider;
 import com._1c.g5.v8.dt.bsl.model.BinaryExpression;
 import com._1c.g5.v8.dt.bsl.model.BinaryOperation;
 import com._1c.g5.v8.dt.bsl.model.BslContextDefMethod;
+import com._1c.g5.v8.dt.bsl.model.BslPackage;
 import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.Expression;
 import com._1c.g5.v8.dt.bsl.model.FantomVariableOccurrence;
@@ -43,12 +48,15 @@ import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.Module;
 import com._1c.g5.v8.dt.bsl.model.ModuleType;
 import com._1c.g5.v8.dt.bsl.model.NumberLiteral;
+import com._1c.g5.v8.dt.bsl.model.OperatorStyleCreator;
 import com._1c.g5.v8.dt.bsl.model.ProposalElement;
 import com._1c.g5.v8.dt.bsl.model.ReturnStatement;
 import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.StringLiteral;
 import com._1c.g5.v8.dt.bsl.model.Variable;
+import com._1c.g5.v8.dt.bsl.model.typesytem.TypeSystemMode;
+import com._1c.g5.v8.dt.bsl.model.typesytem.VariableTreeTypeStateWithSubStates;
 import com._1c.g5.v8.dt.bsl.resource.BslEventsService;
 import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
 import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
@@ -57,7 +65,11 @@ import com._1c.g5.v8.dt.core.platform.IConfigurationAware;
 import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
 import com._1c.g5.v8.dt.lcore.util.CaseInsensitiveString;
 import com._1c.g5.v8.dt.mcore.DerivedProperty;
+import com._1c.g5.v8.dt.mcore.McorePackage;
 import com._1c.g5.v8.dt.mcore.Property;
+import com._1c.g5.v8.dt.mcore.Type;
+import com._1c.g5.v8.dt.mcore.TypeContainerDef;
+import com._1c.g5.v8.dt.mcore.TypeContainerRef;
 import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.util.Environments;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
@@ -68,6 +80,11 @@ final class BslExpressionDetails
 {
     private static final String MARK = "data-comfort-expression-details"; //$NON-NLS-1$
     private static final String SUBSCRIPTION_MARK = "data-comfort-subscription-handlers"; //$NON-NLS-1$
+    private static final String PROPERTIES_MARK = "data-comfort-dynamic-properties"; //$NON-NLS-1$
+    private static final String PROPERTIES_OPEN = "<div " + PROPERTIES_MARK + ">"; //$NON-NLS-1$ //$NON-NLS-2$
+    private static final String PROPERTIES_LABEL = PROPERTIES_OPEN + "<b>Состав</b>"; //$NON-NLS-1$
+    private static final String PROPERTIES_PENDING = PROPERTIES_LABEL + ": ...</div>"; //$NON-NLS-1$
+    private static final int MAX_DISPLAYED_PROPERTIES = 10;
     private static final Pattern HEADING = Pattern.compile(
         "(?is)<div\\b[^>]*\\bclass\\s*=\\s*['\"][^'\"]*\\b(?:infocontrol-heading|contentassist-heading-content)\\b[^'\"]*['\"][^>]*>"); //$NON-NLS-1$
     private static final Map<Object, Request> REQUESTS = Collections.synchronizedMap(new WeakHashMap<>());
@@ -79,9 +96,13 @@ final class BslExpressionDetails
         return !REQUESTS.isEmpty();
     }
 
-    private record Details(String type, String footer, String subscriptions)
+    private record Details(String type, String footer, String subscriptions, String properties)
     {
-        boolean isEmpty() { return type.isEmpty() && footer.isEmpty() && subscriptions.isEmpty(); }
+        boolean isEmpty()
+        {
+            return type.isEmpty() && footer.isEmpty() && subscriptions.isEmpty()
+                && (properties == null || properties.isEmpty());
+        }
     }
 
     private record HandlerTarget(URI moduleUri, String methodName) {}
@@ -95,7 +116,8 @@ final class BslExpressionDetails
         final java.lang.ref.WeakReference<EObject> member;
         final int offset;
         final Set<org.eclipse.emf.common.util.URI> callingTargets = java.util.concurrent.ConcurrentHashMap.newKeySet();
-        volatile Details details = new Details("", "", ""); //$NON-NLS-1$
+        volatile Details details = new Details("", "", "", null); //$NON-NLS-1$
+        volatile boolean reserveProperties;
         volatile String preview = ""; //$NON-NLS-1$
 
         Request(Object index, long stamp, IXtextDocument document, ITextViewer viewer, EObject member, int offset)
@@ -132,75 +154,116 @@ final class BslExpressionDetails
                 return;
             request = new Request(index, stamp, document, viewer, member, offset);
             if (samePage)
+            {
                 request.preview = old.preview;
+                request.details = old.details;
+                request.reserveProperties = old.reserveProperties;
+            }
             REQUESTS.put(input, request);
         }
         if (request.preview.isEmpty())
             request.preview = BslValuePreview.reservedSpace(previewMember);
+        if (request.details.properties() == null && !request.reserveProperties)
+            request.reserveProperties = reserveProperties(input, document, previewMember, offset);
         Display display = viewer.getTextWidget().getDisplay();
         Job job = new Job("Comfort: индексы и подсказка выражения") //$NON-NLS-1$
         {
             @Override
             protected IStatus run(IProgressMonitor monitor)
             {
+                Set<HandlerTarget> targets = new LinkedHashSet<>();
+                try (BslStructureInsertCommentTypes.InteractiveTypesScope ignored =
+                    BslStructureInsertCommentTypes.interactiveTypes(() -> !isCurrent(monitor)))
+                {
+                    if (!isCurrent(monitor))
+                        return Status.CANCEL_STATUS;
+                    // Поиск выражения и сужение типа используют один индекс листьев под блокировкой AST.
+                    Details details = ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
+                        BslNodeLookup.read(parsed -> isCurrent(monitor)
+                            ? describe(parsed, member, offset, request, targets) : null, resource));
+                    if (!isCurrent(monitor))
+                        return Status.CANCEL_STATUS;
+                    if (details == null)
+                        details = new Details("", "", "", ""); //$NON-NLS-1$
+                    Details previous = request.details;
+                    request.details = new Details(details.type(), details.footer(), previous.subscriptions(),
+                        details.properties());
+                    if (!request.details.isEmpty() || request.reserveProperties)
+                        refresh();
+                }
+                catch (org.eclipse.core.runtime.OperationCanceledException | java.util.concurrent.CancellationException canceled)
+                {
+                    return Status.CANCEL_STATUS;
+                }
+                catch (RuntimeException | LinkageError ignored)
+                {
+                    // При ошибке описания образец может быть доступен.
+                }
+
                 try
                 {
-                    // Готовый тип влияет только на предварительное резервирование места.
-                    if (!monitor.isCanceled() && REQUESTS.get(input) == request)
+                    if (isCurrent(monitor))
                     {
-                        BslValuePreview.Target target = ContentAssistSessionReloader.readOnlyPeekAst(document, resource -> {
-                            if (stamp(document) != stamp)
-                                return null;
-                            BslValuePreview.Selection preview = BslValuePreview.select(resource, previewMember, offset);
-                            return preview == null ? null : BslValuePreview.prepare(resource, preview);
-                        });
+                        BslValuePreview.Target target = ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
+                            BslNodeLookup.read(parsed -> {
+                                if (!isCurrent(monitor))
+                                    return null;
+                                BslValuePreview.Selection preview = BslValuePreview.select(parsed, previewMember, offset);
+                                return preview == null ? null : BslValuePreview.prepare(parsed, preview);
+                            }, resource));
                         String rendered = BslValuePreview.render(target);
-                        if (!rendered.isEmpty() && !rendered.equals(request.preview)
-                            && stamp(document) == stamp && REQUESTS.get(input) == request
-                            && !monitor.isCanceled() && !display.isDisposed())
+                        if (!rendered.isEmpty() && !rendered.equals(request.preview) && isCurrent(monitor))
                         {
                             request.preview = rendered;
-                            display.asyncExec(() -> {
-                                if (stamp(document) == stamp && REQUESTS.get(input) == request)
-                                    IrBslHoverHtml.refreshExpressionDetails(input);
-                            });
+                            refresh();
                         }
                     }
                 }
                 catch (RuntimeException | LinkageError ignored)
                 {
-                    // Ошибка образца не прерывает подготовку остальных сведений.
+                    // Ошибка образца не прерывает поиск подписок.
                 }
-                try (BslStructureInsertCommentTypes.InteractiveTypesScope ignored =
-                    BslStructureInsertCommentTypes.interactiveTypes(() -> monitor.isCanceled() || stamp(document) != stamp))
+
+                if (!isCurrent(monitor))
+                    return Status.CANCEL_STATUS;
+                try
                 {
-                    Set<HandlerTarget> targets = new LinkedHashSet<>();
-                    Details details = ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
-                        stamp(document) == stamp ? describe(resource, member, offset, request, targets) : null);
-                    if (details == null || stamp(document) != stamp || REQUESTS.get(input) != request)
-                        return Status.OK_STATUS;
                     String subscriptions = subscriptionLinks(document, viewer, targets, monitor);
-                    if (monitor.isCanceled() || stamp(document) != stamp || REQUESTS.get(input) != request)
-                        return Status.OK_STATUS;
-                    details = new Details(details.type(), details.footer(), subscriptions);
-                    request.details = details;
-                    if (!details.isEmpty() && !display.isDisposed())
-                        display.asyncExec(() -> {
-                            if (stamp(document) == stamp && REQUESTS.get(input) == request)
-                                IrBslHoverHtml.refreshExpressionDetails(input);
-                        });
+                    Details current = request.details;
+                    if (isCurrent(monitor) && !subscriptions.equals(current.subscriptions()))
+                    {
+                        request.details = new Details(current.type(), current.footer(), subscriptions,
+                            current.properties());
+                        refresh();
+                    }
                 }
                 catch (org.eclipse.core.runtime.OperationCanceledException canceled)
                 {
                     return Status.CANCEL_STATUS;
                 }
-                catch (Throwable failure)
+                catch (RuntimeException | LinkageError ignored)
                 {
+                    // Сведения о выражении уже переданы на показ.
                 }
                 return Status.OK_STATUS;
             }
+
+            private boolean isCurrent(IProgressMonitor monitor)
+            {
+                return !monitor.isCanceled() && stamp(document) == stamp && REQUESTS.get(input) == request;
+            }
+
+            private void refresh()
+            {
+                if (!display.isDisposed())
+                    display.asyncExec(() -> {
+                        if (stamp(document) == stamp && REQUESTS.get(input) == request)
+                            IrBslHoverHtml.refreshExpressionDetails(input);
+                    });
+            }
         };
         job.setSystem(true);
+        job.setPriority(Job.INTERACTIVE);
         job.schedule();
     }
 
@@ -237,24 +300,158 @@ final class BslExpressionDetails
         return ((IDocumentExtension4)document).getModificationStamp();
     }
 
+    private static boolean reserveProperties(Object input, IXtextDocument document, EObject member, int offset)
+    {
+        try
+        {
+            return documentationTypeNames(input).stream().anyMatch(DynamicFeatureAccessComputerHook::hasKnownDynamicProperties)
+                || Boolean.TRUE.equals(ContentAssistSessionReloader.readOnlyPeekAst(document,
+                    resource -> hasReadyDynamicProperties(member, offset)));
+        }
+        catch (RuntimeException | LinkageError ignored)
+        {
+            return false;
+        }
+    }
+
+    /** Те же ссылки ValueContent, из которых PageUtil уже строит тип в заголовке свойства. */
+    private static Set<String> documentationTypeNames(Object input)
+    {
+        Object page = Global.invoke(input, "getViewPage"); //$NON-NLS-1$
+        Object value = Global.getField(page, "value"); //$NON-NLS-1$
+        Set<String> names = new LinkedHashSet<>();
+        if (Global.invoke(value, "getGroups") instanceof List<?> groups) //$NON-NLS-1$
+            for (Object group : groups)
+                if (Global.invoke(group, "getTypeRefs") instanceof List<?> references) //$NON-NLS-1$
+                    for (Object reference : references)
+                    {
+                        if (Global.invoke(reference, "toShortString") instanceof String name) //$NON-NLS-1$
+                            names.add(name);
+                        if (Global.getField(reference, "secondName") instanceof String name) //$NON-NLS-1$
+                            names.add(name);
+                    }
+        return names;
+    }
+
+    private static boolean hasReadyDynamicProperties(EObject object, int offset)
+    {
+        if (object == null || object.eIsProxy())
+            return false;
+        if (object instanceof ProposalElement proposal)
+            return raw(proposal.getList()).stream().anyMatch(member -> hasReadyDynamicProperties(member, offset));
+        if (object instanceof FantomVariableOccurrence occurrence)
+            return hasReadyDynamicProperties(
+                (EObject)occurrence.eGet(BslPackage.Literals.FANTOM_VARIABLE_OCCURRENCE__VARIABLE, false),
+                occurrence.getOffset());
+        if (object instanceof Variable variable)
+            return hasReadyVariableProperties(variable, offset >= 0 ? offset : start(variable));
+        if (object instanceof FeatureEntry entry)
+            return hasReadyDynamicProperties(
+                (EObject)entry.eGet(BslPackage.Literals.FEATURE_ENTRY__FEATURE, false), offset);
+        if (object instanceof Property property
+            && property.eGet(McorePackage.Literals.PROPERTY__TYPE_CONTAINER, false) instanceof TypeContainerRef ref
+            && !ref.eIsProxy())
+            return hasDynamicType(ref.getTypes());
+        if (object instanceof OperatorStyleCreator creator
+            && creator.eGet(BslPackage.Literals.OPERATOR_STYLE_CREATOR__TYPE, false) instanceof TypeItem declared
+            && DynamicFeatureAccessComputerHook.hasKnownDynamicProperties(declared))
+            return true;
+        if (object.eContainer() instanceof Invocation invocation && invocation.getMethodAccess() == object)
+            return hasDynamicType(invocation.getTypes());
+        if (object instanceof Expression expression && hasDynamicType(expression.getTypes()))
+            return true;
+        if (object instanceof StaticFeatureAccess access)
+            return raw(access.getFeatureEntries()).stream().anyMatch(entry -> hasReadyDynamicProperties(entry, offset));
+        if (object instanceof DynamicFeatureAccess access)
+            return raw(access.getFeatureEntries()).stream().anyMatch(entry -> hasReadyDynamicProperties(entry, offset));
+        return false;
+    }
+
+    private static boolean hasReadyVariableProperties(Variable variable, int offset)
+    {
+        // TypeSystemUtil.getVariableTypesAtOffset вплетает уточнение типов. Здесь нужны только сохранённые состояния.
+        var collector = variable.getTypeStateProvider();
+        if (collector == null || offset < 0)
+            return false;
+        var provider = collector.get(TypeSystemMode.LIGHT);
+        if (provider == null)
+            provider = collector.get(TypeSystemMode.NORMAL);
+        if (provider == null)
+            return false;
+        Method method = EcoreUtil2.getContainerOfType(variable, Method.class);
+        Environments environments = method == null ? Environments.ALL : method.environments();
+        var states = provider.getNearestByOffset(environments, offset);
+        if (states == null)
+            return false;
+        for (var state : states)
+        {
+            if (state instanceof VariableTreeTypeStateWithSubStates composite)
+            {
+                for (var substate : composite.getSubStates(environments))
+                    if (hasDynamicType(substate.getTypes()))
+                        return true;
+            }
+            else if (hasDynamicType(state.getTypes()))
+                return true;
+        }
+        return false;
+    }
+
+    private static boolean hasDynamicType(Iterable<TypeItem> types)
+    {
+        return hasDynamicType(types, Collections.newSetFromMap(new IdentityHashMap<>()));
+    }
+
+    private static boolean hasDynamicType(Iterable<TypeItem> types, Set<TypeItem> visited)
+    {
+        Iterable<TypeItem> ready = types instanceof InternalEList<TypeItem> list ? list.basicList() : types;
+        for (TypeItem item : ready)
+        {
+            if (item == null || !visited.add(item))
+                continue;
+            if (DynamicFeatureAccessComputerHook.hasKnownDynamicProperties(item))
+                return true;
+            if (item instanceof Type type && !type.eIsProxy()
+                && !DynamicFeatureAccessComputerHook.hasFixedMetadataProducer(type))
+            {
+                Object elements = type.eGet(McorePackage.Literals.TYPE__COLLECTION_ELEMENT_TYPES, false);
+                if (elements instanceof TypeContainerDef def && hasDynamicType(def.getTypes(), visited))
+                    return true;
+                if (elements instanceof TypeContainerRef ref && !ref.eIsProxy() && hasDynamicType(ref.getTypes(), visited))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static <T> List<T> raw(List<T> values)
+    {
+        return values instanceof InternalEList<T> list ? list.basicList() : values;
+    }
+
     /** Вызывается после остальных оформителей, поэтому фоновый результат ими не затирается. */
     static String append(Object input, String html)
     {
         Request request = REQUESTS.get(input);
         IXtextDocument document = request == null ? null : request.document.get();
         Object currentIndex = Global.invoke(input, "getIndex"); //$NON-NLS-1$
-        if (request == null || (request.details.isEmpty() && request.preview.isEmpty())
-            || document == null || stamp(document) != request.stamp
+        if (request == null || document == null || stamp(document) != request.stamp
             || !java.util.Objects.equals(request.index, currentIndex)) //$NON-NLS-1$
+            return html;
+        Details details = request.details;
+        if (details.isEmpty() && request.preview.isEmpty() && !request.reserveProperties)
             return html;
         if (html == null)
             html = IrBslHoverHtml.readHtml(input);
         if (html == null)
             return html;
         html = BslValuePreview.insert(html, request.preview);
-        Details details = request.details;
         if (!details.subscriptions().isEmpty() && !html.contains(SUBSCRIPTION_MARK))
-            html = insertSubscriptionLinks(html, details.subscriptions());
+            html = MetadataTypeMenu.style(insertAttributeBlock(html,
+                "<div " + SUBSCRIPTION_MARK + ">Обработчик для: " + details.subscriptions() + "</div>")); //$NON-NLS-1$
+        String properties = details.properties() == null
+            ? request.reserveProperties ? PROPERTIES_PENDING : "" : details.properties(); //$NON-NLS-1$
+        html = applyProperties(html, properties);
         if (html.contains(MARK))
             return html;
         if (!details.type().isEmpty())
@@ -266,9 +463,17 @@ final class BslExpressionDetails
         return end < 0 ? html + block : html.substring(0, end) + block + html.substring(end);
     }
 
-    private static String insertSubscriptionLinks(String html, String links)
+    private static String applyProperties(String html, String properties)
     {
-        String block = "<div " + SUBSCRIPTION_MARK + ">Обработчик для: " + links + "</div>"; //$NON-NLS-1$
+        int start = html.indexOf(PROPERTIES_OPEN);
+        if (start < 0)
+            return properties.isEmpty() ? html : insertAttributeBlock(html, properties);
+        int end = html.indexOf("</div>", start + PROPERTIES_OPEN.length()); //$NON-NLS-1$
+        return end < 0 ? html : html.substring(0, start) + properties + html.substring(end + "</div>".length()); //$NON-NLS-1$
+    }
+
+    private static String insertAttributeBlock(String html, String block)
+    {
         int insert = html.indexOf("<div class=\"hover-content\">"); //$NON-NLS-1$
         if (insert < 0)
         {
@@ -276,8 +481,7 @@ final class BslExpressionDetails
             int end = heading.find() ? html.indexOf("</div>", heading.end()) : -1; //$NON-NLS-1$
             insert = end < 0 ? html.lastIndexOf("</body>") : end + "</div>".length(); //$NON-NLS-1$
         }
-        String result = insert < 0 ? html + block : html.substring(0, insert) + block + html.substring(insert);
-        return MetadataTypeMenu.style(result);
+        return insert < 0 ? html + block : html.substring(0, insert) + block + html.substring(insert);
     }
 
     /** Одна разметка типа для обеих подсказок: штатный префикс перед именем члена. */
@@ -383,10 +587,14 @@ final class BslExpressionDetails
         Set<String> indexes = new LinkedHashSet<>();
         Set<String> hints = new LinkedHashSet<>();
         List<TypeItem> describedTypes = new ArrayList<>();
+        Map<String, String> dynamicProperties = new LinkedHashMap<>();
+        int dynamicValues = 0;
+        boolean completeProperties = true;
         for (EObject object : members)
         {
             collectHandlerTargets(object, resource, targets);
             int position = offset;
+            boolean proposalVariable = object instanceof FantomVariableOccurrence;
             if (object instanceof FantomVariableOccurrence occurrence)
             {
                 position = occurrence.getOffset();
@@ -402,6 +610,7 @@ final class BslExpressionDetails
             if (object.eContainer() instanceof Invocation call && call.getMethodAccess() == object)
                 object = call;
             Property property = object instanceof Property value ? value : property(object, resource);
+            boolean template = property != null && BslLiteralValues.isPropertyNameTemplate(property);
             if (property != null)
             {
                 String hint = metadataHint(property, resource);
@@ -409,7 +618,7 @@ final class BslExpressionDetails
                     hints.add(hint);
             }
             List<TypeItem> types;
-            if (object instanceof Expression expression
+            if (!template && object instanceof Expression expression
                 && (BslStructureInsertCommentTypes.interactiveTypesActive() || property == null))
             {
                 types = expressionTypes(expression, resource, environments, offset >= 0 ? position : -1);
@@ -424,11 +633,21 @@ final class BslExpressionDetails
                 else
                     types = List.of();
                 // Тип обращения внутри ветки ТипЗнч(): готовый тип переменной приходит без сужения.
-                if (offset >= 0)
+                if (offset >= 0 || proposalVariable)
                     types = BslStructureInsertCommentTypes.narrowAtOffset(types, resource, position);
             }
             if (types != null)
+            {
                 describedTypes.addAll(types);
+                var composition = dynamicProperties(object, types, resource, environments, position, proposalVariable);
+                if (composition != null)
+                {
+                    dynamicValues++;
+                    completeProperties &= composition.complete();
+                    for (String name : composition.names())
+                        dynamicProperties.putIfAbsent(name.toLowerCase(Locale.ROOT), name);
+                }
+            }
             if (types != null && types.stream().anyMatch(type -> "ValueTable".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
                 indexes.addAll(new Indexes(environments).collect(object, position));
         }
@@ -440,11 +659,48 @@ final class BslExpressionDetails
             resolvedTypes.add(ForeignModuleModel.resolveForHint(item, resource) instanceof TypeItem resolved ? resolved : item);
         String typeHtml = BslExpectedTypePremiums.typeItemsHtml(resource, resolvedTypes);
         String type = typeHtml == null || typeHtml.isBlank() ? "" : typeHtml;
+        String properties = dynamicValues == 0 ? "" //$NON-NLS-1$
+            : propertyComposition(dynamicProperties.values(), completeProperties && dynamicValues == members.size());
         if (!indexes.isEmpty())
             attribute(html, "Индексы", String.join(" ", indexes.stream().map(value -> "[" + value + "]").toList())); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
         if (!hints.isEmpty())
             attribute(html, "Подсказка", String.join("\n", hints)); //$NON-NLS-1$ //$NON-NLS-2$
-        return new Details(type, html.toString(), ""); //$NON-NLS-1$
+        return new Details(type, html.toString(), "", properties); //$NON-NLS-1$
+    }
+
+    private static String propertyComposition(java.util.Collection<String> properties, boolean complete)
+    {
+        String completeness = complete ? "строго" : "нестрого"; //$NON-NLS-1$ //$NON-NLS-2$
+        Collator alphabet = Collator.getInstance(Locale.forLanguageTag("ru")); //$NON-NLS-1$
+        alphabet.setStrength(Collator.SECONDARY);
+        String names = String.join(", ", properties.stream().sorted(alphabet).limit(MAX_DISPLAYED_PROPERTIES).toList()); //$NON-NLS-1$
+        if (properties.size() > MAX_DISPLAYED_PROPERTIES)
+            names += ", ..."; //$NON-NLS-1$
+        return PROPERTIES_LABEL + " " + completeness + ": " //$NON-NLS-1$ //$NON-NLS-2$
+            + (names.isEmpty() ? "." : HTMLPrinter.convertToHTMLContent(names)) + "</div>"; //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
+    private static DynamicFeatureAccessComputerHook.PropertyComposition dynamicProperties(EObject object,
+        List<TypeItem> types, XtextResource resource, Environments environments, int position, boolean proposalVariable)
+    {
+        try
+        {
+            Expression source = object instanceof Expression expression ? expression : null;
+            if (proposalVariable && position >= 0 && object instanceof Variable variable
+                && BslNodeLookup.resolveContainedElementAt(resource, position) instanceof StaticFeatureAccess access
+                && access.getFeatureEntries().stream().anyMatch(entry -> entry.getFeature() == variable))
+                source = access;
+            return DynamicFeatureAccessComputerHook.describeDynamicProperties(object, source, types, resource,
+                source == null ? environments : BslLiteralValues.memberValidationEnvironments(source));
+        }
+        catch (org.eclipse.core.runtime.OperationCanceledException | java.util.concurrent.CancellationException canceled)
+        {
+            throw canceled;
+        }
+        catch (RuntimeException | LinkageError ignored)
+        {
+            return null;
+        }
     }
 
     private static void collectHandlerTargets(EObject object, XtextResource context, Set<HandlerTarget> targets)

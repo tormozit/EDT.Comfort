@@ -1371,7 +1371,8 @@ public final class BslEditorHoverHook implements IStartup
 
         private void prepareNativeHoverDecorations(ITextViewer textViewer, IRegion region, Object info)
         {
-            BslStructureInsertCommentTypes.completePropertyHover(info, textViewer, region.getOffset());
+            var propertyLinks = BslStructureInsertCommentTypes.completePropertyHoverWithLinks(
+                info, textViewer, region.getOffset());
             String directive = resolveHoverDirective(region.getOffset());
             lastDirective = (directive != null && !directive.isBlank()) ? directive : null;
             lastCreationSite = isImplicitVariableCreationAt(region);
@@ -1387,7 +1388,7 @@ public final class BslEditorHoverHook implements IStartup
             }
             lastDefinedTypeLinks = resolveDefinedTypeLinks(IrBslHoverHtml.readHtml(info));
             lastFormHandlersHtml = resolveFormHandlersHtml(region);
-            lastMemberSeeLinks = resolveMemberSeeLinks(textViewer, region);
+            lastMemberSeeLinks = resolveMemberSeeLinks(textViewer, region, propertyLinks);
             lastPlatformAvailabilityHtml = PlatformWordAvailability.hoverBlock(info, platformAvailabilityColor);
             // При ИР описание слова строит ИР — как и в боковой подсказке списка.
             if (IrBslExpressionHtmlSupport.resolveConnectedSession(editor) == null)
@@ -1659,11 +1660,13 @@ public final class BslEditorHoverHook implements IStartup
             return lastCommonFormProperty ? appendCommonFormProperty(result) : result;
         }
 
-        private List<ParamHintHtmlModifier.MemberSeeLink> resolveMemberSeeLinks(ITextViewer textViewer, IRegion region)
+        private List<ParamHintHtmlModifier.MemberSeeLink> resolveMemberSeeLinks(ITextViewer textViewer, IRegion region,
+            List<BslStructureInsertCommentTypes.PropertySeeLink> propertyLinks)
         {
             try
             {
-                var links = BslStructureInsertCommentTypes.seeLinksAt(textViewer, region.getOffset());
+                var links = new ArrayList<>(propertyLinks);
+                links.addAll(BslStructureInsertCommentTypes.parameterSeeLinksAt(textViewer, region.getOffset()));
                 IXtextDocument document = editor.getDocument();
                 if (links.isEmpty() || document == null)
                     return List.of();
@@ -2110,7 +2113,8 @@ public final class BslEditorHoverHook implements IStartup
                 return false;
             Object input = control.getInput();
             Object decoratedInput = IrBslHoverHtml.withHtml(input, mergedHtml);
-            String html = BslExpectedTypePremiums.withHoverReceiverType(input, mergedHtml);
+            String html = IrBslHoverHtml.isBslBrowserInput(input)
+                ? IrBslHoverHtml.readDisplayHtml(decoratedInput) : mergedHtml;
             boolean applied = IrBslHoverHtml.applyHtmlToControl(control, html);
             if (!applied)
                 return false;

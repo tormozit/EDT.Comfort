@@ -3518,6 +3518,8 @@ public final class BslDocCommentComputedTypes
     /**
      * ИР: ОбработкаОбъект.ирКлсПолеТекстаПрограммы.ВычислитьТипПараметраМетодаМодуля,
      * ветка Оповещения: третий аргумент — последний параметр клиентского обработчика.
+     * Если есть отдельный параметр результата, добавляем ему «Произвольный»:
+     * конструктор не описывает тип значения, передаваемого при запуске обработчика.
      * Зависимость добавляется после построения состояний вызывающего блока, до расчёта графа.
      * Штатный processDependState (bsl 28.0.1.v202605050943, CreatorTreeState) сохраняет
      * выражение, связи с переменными/возвратами и очередь расчёта, как для прямого вызова.
@@ -3550,13 +3552,12 @@ public final class BslDocCommentComputedTypes
                 String name = handlerName(notification);
                 if (name == null)
                     continue;
-                List<Expression> args = notification.getParams();
                 for (Method handler : module.allMethods())
                 {
                     if (!name.equalsIgnoreCase(handler.getName()) || !handler.isExport()
                         || handler.getFormalParams().isEmpty() || !isClient(handler.environments()))
                         continue;
-                    linkArgument(creator, notification, args.get(2), handler, false);
+                    linkParameters(creator, notification, handler, false);
                 }
             }
         }
@@ -3567,7 +3568,7 @@ public final class BslDocCommentComputedTypes
             if (type == null || !isNotificationType(type.getName(), type.getNameRu()))
                 return null;
             List<Expression> args = notification.getParams();
-            if (args.size() < 3 || !(args.get(0) instanceof StringLiteral literal)
+            if (args.size() < 2 || !(args.get(0) instanceof StringLiteral literal)
                 || literal.getLines().size() != 1 || !(args.get(1) instanceof StaticFeatureAccess receiver)
                 || !isSelf(receiver.getName()))
                 return null;
@@ -3589,7 +3590,7 @@ public final class BslDocCommentComputedTypes
                 if (!handler.getName().equalsIgnoreCase(handlerName(notification))
                     || org.eclipse.xtext.EcoreUtil2.getContainerOfType(notification, Method.class) == handler)
                     continue; // Собственные вызовы ниже обрабатываются обычным исходящим проходом.
-                linkArgument(creator, notification, notification.getParams().get(2), handler, true);
+                linkParameters(creator, notification, handler, true);
             }
         }
 
@@ -3612,8 +3613,8 @@ public final class BslDocCommentComputedTypes
                 || environments.contains(Environment.CLIENT));
         }
 
-        private static void linkArgument(Object creator, OperatorStyleCreator notification,
-            Expression argument, Method handler, boolean restore)
+        private static void linkParameters(Object creator, OperatorStyleCreator notification,
+            Method handler, boolean restore)
         {
             try
             {
@@ -3621,14 +3622,16 @@ public final class BslDocCommentComputedTypes
                 var environments = TypeSystemUtil.getActualEnvironments(notification, owner);
                 if (!isClient(environments))
                     return;
-                int index = handler.getFormalParams().size() - 1;
-                if (index >= handler.getFinalInParamState().size())
+                int lastIndex = handler.getFormalParams().size() - 1;
+                if (lastIndex > 0)
+                    addResultType(creator, handler, environments);
+                List<Expression> args = notification.getParams();
+                Expression argument = args.size() > 2 ? args.get(2) : null;
+                if (argument == null)
                     return;
-                var provider = handler.getFinalInParamState().get(index).get(TypeSystemMode.NORMAL);
-                var last = provider == null ? null : provider.getLastState(environments);
-                if (!(last instanceof VariableTreeTypeStateWithSubStates states))
+                VariableTreeTypeState target = parameterState(handler, lastIndex, environments);
+                if (target == null)
                     return;
-                VariableTreeTypeState target = states.getConcreteState(environments);
                 var dynamic = (DynamicFeatureAccessComputer)Global.getField(creator, "dynamicComputer"); //$NON-NLS-1$
                 var extensions = (InvocationTypesComputerExtensionRegistry)Global.getField(creator,
                     "invTypesComputerExtension"); //$NON-NLS-1$
@@ -3643,14 +3646,8 @@ public final class BslDocCommentComputedTypes
                 {
                     var computer = (TypesComputer)Global.getField(creator, "computerTypes"); //$NON-NLS-1$
                     List<TypeItem> types = computer.computeTypes(argument, environments);
-                    target.addTypes(types);
-                    // Старый источник уже обработан и не стоит в очереди. Распространяем новый вход
-                    // сами: одного добавления рёбер недостаточно, hasNewTypes источника уже false.
-                    target.setHasNewTypes(true);
-                    @SuppressWarnings("unchecked")
-                    Deque<VariableTreeTypeState> queue =
-                        (Deque<VariableTreeTypeState>)Global.getField(creator, "allComputedState"); //$NON-NLS-1$
-                    queue.add(target);
+                    // Старый источник уже обработан и не стоит в очереди. Одних рёбер недостаточно.
+                    addTypesAndEnqueue(creator, target, types);
                 }
             }
             catch (org.eclipse.core.runtime.OperationCanceledException canceled)
@@ -3660,6 +3657,36 @@ public final class BslDocCommentComputedTypes
             catch (RuntimeException ignored)
             {
             }
+        }
+
+        private static VariableTreeTypeState parameterState(Method handler, int index, Environments environments)
+        {
+            if (index >= handler.getFinalInParamState().size())
+                return null;
+            var provider = handler.getFinalInParamState().get(index).get(TypeSystemMode.NORMAL);
+            var state = provider == null ? null : provider.getLastState(environments);
+            return state instanceof VariableTreeTypeStateWithSubStates states
+                ? states.getConcreteState(environments) : null;
+        }
+
+        private static void addResultType(Object creator, Method handler, Environments environments)
+        {
+            var scope = (IScope)Global.getField(creator, "typeScope"); //$NON-NLS-1$
+            var description = scope == null ? null : scope.getSingleElement(QualifiedName.create("Arbitrary")); //$NON-NLS-1$
+            var type = description == null ? null : description.getEObjectOrProxy();
+            VariableTreeTypeState target = parameterState(handler, 0, environments);
+            if (target != null && type instanceof TypeItem arbitrary)
+                addTypesAndEnqueue(creator, target, List.of(arbitrary));
+        }
+
+        private static void addTypesAndEnqueue(Object creator, VariableTreeTypeState target, List<TypeItem> types)
+        {
+            target.addTypes(types);
+            target.setHasNewTypes(true);
+            @SuppressWarnings("unchecked")
+            Deque<VariableTreeTypeState> queue =
+                (Deque<VariableTreeTypeState>)Global.getField(creator, "allComputedState"); //$NON-NLS-1$
+            queue.add(target);
         }
     }
 
