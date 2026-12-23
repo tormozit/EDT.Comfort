@@ -3,6 +3,7 @@ package tormozit;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.lang.ref.SoftReference;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Proxy;
 import java.net.URL;
@@ -32,7 +33,9 @@ import java.util.WeakHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -56,6 +59,7 @@ import org.eclipse.jface.layout.TableColumnLayout;
 import org.eclipse.jface.resource.ImageDescriptor;
 import org.eclipse.jface.resource.JFaceResources;
 import org.eclipse.jface.viewers.ArrayContentProvider;
+import org.eclipse.jface.viewers.ColumnLabelProvider;
 import org.eclipse.jface.viewers.ColumnPixelData;
 import org.eclipse.jface.viewers.DelegatingStyledCellLabelProvider.IStyledLabelProvider;
 import org.eclipse.jface.viewers.IBaseLabelProvider;
@@ -96,6 +100,7 @@ import org.eclipse.swt.widgets.ToolItem;
 import org.eclipse.swt.widgets.Tree;
 import org.eclipse.swt.widgets.TreeItem;
 import org.eclipse.ui.IPartListener2;
+import org.eclipse.ui.ISharedImages;
 import org.eclipse.ui.IStartup;
 import org.eclipse.ui.IViewPart;
 import org.eclipse.ui.IViewReference;
@@ -107,6 +112,8 @@ import org.eclipse.ui.IWorkbenchWindow;
 import org.eclipse.ui.PlatformUI;
 
 import com._1c.g5.v8.dt.common.ui.controls.search.SearchBox;
+import com._1c.g5.v8.dt.platform.doc.IFullTextSearchResult;
+import com._1c.g5.v8.dt.platform.doc.IFullTextSearchResults;
 import com._1c.g5.v8.dt.platform.doc.PlatformDocPage;
 import com._1c.g5.v8.dt.platform.doc.PlatformDocPageKind;
 import com._1c.g5.v8.dt.platform.doc.PlatformDocProvider;
@@ -193,6 +200,26 @@ public final class SyntaxAssistHook implements IStartup
 
     /** Как в штатном search(String): шаг порции асинхронного раскрытия/сворачивания. */
     private static final int EXPAND_STEP = 100;
+
+    static void installSearchResultOrder()
+    {
+        System.getProperties().put(SearchResultOrder.CALLBACK, (Function<Object[], Object>)SearchResultOrder::promote);
+    }
+
+    static void uninstallSearchResultOrder()
+    {
+        System.getProperties().remove(SearchResultOrder.CALLBACK);
+        SearchResultOrder.lastIndex = null;
+    }
+
+    static boolean tryCopyPageLink(IWorkbenchPart part)
+    {
+        if (!(part instanceof IViewPart view) || !VIEW_ID.equals(view.getViewSite().getId()))
+            return false;
+        Object description = Global.invoke(view, "getDescriptionPanel"); //$NON-NLS-1$
+        PageLinks.copy(view, Global.invoke(description, "getBrowser"), view.getViewSite().getShell()); //$NON-NLS-1$
+        return true;
+    }
 
     @Override
     public void earlyStartup()
@@ -873,6 +900,17 @@ public final class SyntaxAssistHook implements IStartup
 
         private record SavedTrail(int[] indexes, int cursor) {}
 
+        private record Snapshot(List<Object> nodes, int cursor)
+        {
+            SavedTrail encode(Map<Object, Integer> indexes)
+            {
+                int[] saved = new int[nodes.size()];
+                for (int i = 0; i < nodes.size(); i++)
+                    saved[i] = indexes.get(nodes.get(i));
+                return new SavedTrail(saved, cursor);
+            }
+        }
+
         synchronized List<Target> neighbors(int direction, int limit)
         {
             if (cursor < 0)
@@ -920,22 +958,9 @@ public final class SyntaxAssistHook implements IStartup
             Global.tempLog(LOG, "visit: cursor=" + cursor + ", size=" + nodes.size()); //$NON-NLS-1$ //$NON-NLS-2$
         }
 
-        synchronized SavedTrail capture(Map<Object, Integer> indexes)
+        synchronized Snapshot snapshot()
         {
-            int[] saved = new int[nodes.size()];
-            int count = 0;
-            int savedCursor = -1;
-            for (int i = 0; i < nodes.size(); i++)
-            {
-                Integer index = indexes.get(nodes.get(i));
-                if (index != null)
-                {
-                    if (i == cursor)
-                        savedCursor = count;
-                    saved[count++] = index;
-                }
-            }
-            return new SavedTrail(Arrays.copyOf(saved, count), savedCursor);
+            return new Snapshot(List.copyOf(nodes), cursor);
         }
 
         synchronized void restore(List<Object> restored, int current, SavedTrail saved, long[] lastLoaded)
@@ -1023,6 +1048,278 @@ public final class SyntaxAssistHook implements IStartup
         }
     }
 
+    private static final class PageLinks
+    {
+        private static final String BOOKMARKS_KEY = "tormozit.syntaxAssistBookmarkLinks"; //$NON-NLS-1$
+        private static final String COPY_LABEL = "Копировать ссылку"; //$NON-NLS-1$
+
+        static void installButton(IViewPart view, Object browser, ToolBar bar)
+        {
+            ToolItem button = new ToolItem(bar, SWT.PUSH);
+            button.setImage(PlatformUI.getWorkbench().getSharedImages().getImage(ISharedImages.IMG_TOOL_COPY));
+            button.setToolTipText(TooltipText.wrap(bar, COPY_LABEL + Global.pluginSignForTooltip()));
+            button.addListener(SWT.Selection, e -> copy(view, browser, bar.getShell()));
+        }
+
+        static void copy(IViewPart view, Object browser, Shell shell)
+        {
+            Object descriptor = Global.invoke(browser, "getPageDescriptor"); //$NON-NLS-1$
+            Object link = Global.invoke(descriptor, "getLink"); //$NON-NLS-1$
+            String language = BslSyntaxAssist.language();
+            PlatformDocTree tree = documentationTree(Global.getField(view, "contentsStore")); //$NON-NLS-1$
+            Object id = Global.invoke(descriptor, "getNodeId"); //$NON-NLS-1$
+            PlatformDocTreeNode node = tree != null && id instanceof PlatformDocTreeNodeId article
+                ? tree.getNode(article.toShortId()) : null;
+            if (node == null && tree != null)
+                node = bookmarkNode(tree, link);
+            Object title = link instanceof String ? Global.invoke(descriptor, "getTitle", language) : null; //$NON-NLS-1$
+            String ref = format(tree, node, language, title instanceof String text ? text : null);
+            if (ref == null || ref.isBlank())
+            {
+                ToastNotification.show(COPY_LABEL, "Откройте статью синтакс-помощника."); //$NON-NLS-1$
+                return;
+            }
+            GetRef.setClipboardText(ref, shell);
+            ToastNotification.show("Скопирована ссылка", ref, 6000); //$NON-NLS-1$
+        }
+
+        static boolean installBookmarks(IViewPart view)
+        {
+            Object navigation = Global.invoke(view, "getNavigationPanel"); //$NON-NLS-1$
+            Object panel = Global.invoke(navigation, "getBookmarksPanel"); //$NON-NLS-1$
+            if (!(Global.getField(panel, "viewer") instanceof TreeViewer viewer)) //$NON-NLS-1$
+                return false;
+            Tree widget = viewer.getTree();
+            if (widget.isDisposed() || widget.getData(BOOKMARKS_KEY) != null)
+                return true;
+
+            CopyCommandSupport.wireCopyOverride(widget);
+            Object store = Global.getField(view, "contentsStore"); //$NON-NLS-1$
+            if (viewer.getLabelProvider() instanceof ColumnLabelProvider original)
+            {
+                viewer.setLabelProvider(new ColumnLabelProvider()
+                {
+                    @Override
+                    public String getText(Object element)
+                    {
+                        String name = original.getText(element);
+                        PlatformDocTree tree = documentationTree(store);
+                        Object link = Global.invoke(element, "getLink"); //$NON-NLS-1$
+                        PlatformDocTreeNode node = tree == null ? null : bookmarkNode(tree, link);
+                        return bookmarkLabel(tree, node, name);
+                    }
+
+                    @Override
+                    public Image getImage(Object element)
+                    {
+                        return original.getImage(element);
+                    }
+                });
+                Display display = widget.getDisplay();
+                Runnable refresh = () -> display.asyncExec(() ->
+                {
+                    if (!widget.isDisposed())
+                        viewer.refresh();
+                });
+                Global.invokeVoid(store, "addChangeListener", refresh); //$NON-NLS-1$
+                widget.addDisposeListener(e -> Global.invokeVoid(store, "removeChangeListener", refresh)); //$NON-NLS-1$
+            }
+            widget.setData(BOOKMARKS_KEY, Boolean.TRUE);
+            return true;
+        }
+
+        private static PlatformDocTree documentationTree(Object store)
+        {
+            Object tree = Global.invoke(store, "getDocumentationTree"); //$NON-NLS-1$
+            return tree instanceof PlatformDocTree documentation ? documentation : null;
+        }
+
+        private static PlatformDocTreeNode bookmarkNode(PlatformDocTree tree, Object link)
+        {
+            BslSyntaxAssist.PlatformArticleLink article = link instanceof String href
+                ? BslSyntaxAssist.platformArticleLink(href) : null;
+            return article == null ? null : tree.getNode(article.path());
+        }
+
+        private static String bookmarkLabel(PlatformDocTree tree, PlatformDocTreeNode node, String name)
+        {
+            if (node == null || name == null)
+                return name;
+            if (name.equals(node.getName("ru")) || name.equals(node.getElementName(true))) //$NON-NLS-1$
+                return format(tree, node, "ru", name); //$NON-NLS-1$
+            if (name.equals(node.getName("en")) || name.equals(node.getElementName(false))) //$NON-NLS-1$
+                return format(tree, node, "en", name); //$NON-NLS-1$
+            return name;
+        }
+
+        private static String format(PlatformDocTree tree, PlatformDocTreeNode node, String language, String title)
+        {
+            PlatformDocTreeNodeId id = node == null ? null : node.getId();
+            if (id == null)
+                return title;
+            if (id.getObjectType() != PlatformDocTreeNodeId.OBJECT
+                || !(isTypeMember(id) || id.getSubObjectType() == PlatformDocTreeNodeId.EVENT))
+                return title != null && !title.isBlank() ? title : node.getName(language);
+
+            String nodeTitle = node.getName(language);
+            if (ArticleNames.templateBase(nodeTitle) != null)
+                return nodeTitle;
+            PlatformDocTreeNode owner = tree.getNode(PlatformDocTreeNodeShortId.fromType(id.getObjectCode()));
+            String ownerName = owner == null || owner.getId() == null ? null : ArticleNames.from(owner).inLanguage(language);
+            String memberName = ArticleNames.from(node).inLanguage(language);
+            return ownerName != null && !ownerName.isBlank() && memberName != null && !memberName.isBlank()
+                ? ownerName + "." + memberName : title; //$NON-NLS-1$
+        }
+    }
+
+    private static final class SearchResultOrder
+    {
+        private static final String CALLBACK = "tormozit.syntaxAssist.searchResultOrder"; //$NON-NLS-1$
+        private static final Pattern WHITESPACE = Pattern.compile("\\s+", Pattern.UNICODE_CHARACTER_CLASS); //$NON-NLS-1$
+        private static final int BATCH_SIZE = 64;
+
+        private static volatile ArticleLinkIndex lastIndex;
+
+        static Object promote(Object[] args)
+        {
+            IFullTextSearchResults results = (IFullTextSearchResults)args[0];
+            Object descriptor = args[1];
+            IProgressMonitor monitor = (IProgressMonitor)args[2];
+            String query = (String)Global.getField(descriptor, "query"); //$NON-NLS-1$
+            try
+            {
+                String language = (String)Global.getField(descriptor, "queryLanguage"); //$NON-NLS-1$
+                PlatformDocProvider provider = (PlatformDocProvider)Global.getField(descriptor, "platformDocProvider"); //$NON-NLS-1$
+                Version version = (Version)Global.getField(descriptor, "version"); //$NON-NLS-1$
+                if (query == null || language == null || provider == null || version == null || results == null)
+                    return results;
+                String key = normalize(query);
+                int count = results.getCount();
+                PlatformDocTree tree = count == 0 || key.isEmpty() ? null : provider.getTree(version);
+                Set<String> paths = tree == null ? Set.of() : exactPaths(tree, language, key, monitor);
+                for (int offset = 0; !paths.isEmpty() && offset < count; offset += BATCH_SIZE)
+                {
+                    if (monitor.isCanceled())
+                        throw new OperationCanceledException();
+                    int size = Math.min(BATCH_SIZE, count - offset);
+                    var batch = results.listResults(offset, size);
+                    if (batch == null)
+                        batch = results.doSearch(offset, size, monitor);
+                    for (int index = 0; index < batch.size(); index++)
+                    {
+                        IFullTextSearchResult article = batch.get(index);
+                        PlatformDocTreeNode node = article.getPath() == null ? null : tree.getNode(article.getPath());
+                        if (node == null || !paths.contains(node.getPath()))
+                            continue;
+                        int rank = offset + index;
+                        return rank == 0 ? results : new RankedResults(results, article, rank);
+                    }
+                }
+            }
+            catch (OperationCanceledException canceled)
+            {
+                throw canceled;
+            }
+            catch (RuntimeException ignored)
+            {
+                return results;
+            }
+            return results;
+        }
+
+        private static Set<String> exactPaths(PlatformDocTree tree, String language, String query, IProgressMonitor monitor)
+        {
+            ArticleLinkIndex index = lastIndex;
+            if (index == null || index.tree().get() != tree || !language.equals(index.language()))
+            {
+                Map<String, Set<String>> paths = new HashMap<>();
+                Deque<PlatformDocTreeNode> pending = new ArrayDeque<>();
+                pending.add(tree.getRootNode());
+                while (!pending.isEmpty())
+                {
+                    if (monitor.isCanceled())
+                        throw new OperationCanceledException();
+                    PlatformDocTreeNode node = pending.removeFirst();
+                    pending.addAll(node.getChildren());
+                    if (node.getPath() == null)
+                        continue;
+                    String link = PageLinks.format(tree, node, language, node.getName(language));
+                    if (link != null && !link.isBlank())
+                        paths.computeIfAbsent(normalize(link), key -> new HashSet<>()).add(node.getPath());
+                }
+                index = new ArticleLinkIndex(new WeakReference<>(tree), language, paths);
+                lastIndex = index;
+            }
+            return index.paths().getOrDefault(query, Set.of());
+        }
+
+        private static String normalize(String text)
+        {
+            return WHITESPACE.matcher(text).replaceAll(" ").strip().toLowerCase(Locale.ROOT); //$NON-NLS-1$
+        }
+
+        private record ArticleLinkIndex(WeakReference<PlatformDocTree> tree, String language, Map<String, Set<String>> paths) {}
+
+        private record RankedResults(IFullTextSearchResults original, IFullTextSearchResult promoted, int rank)
+            implements IFullTextSearchResults
+        {
+            @Override
+            public int getCount()
+            {
+                return original.getCount();
+            }
+
+            @Override
+            public Collection<String> getHighlightTerms()
+            {
+                return original.getHighlightTerms();
+            }
+
+            @Override
+            public List<? extends IFullTextSearchResult> listResults(int offset, int count)
+            {
+                return page(offset, count, original::listResults);
+            }
+
+            @Override
+            public List<? extends IFullTextSearchResult> doSearch(int offset, int count, IProgressMonitor monitor)
+            {
+                return page(offset, count, (start, size) -> original.doSearch(start, size, monitor));
+            }
+
+            private List<? extends IFullTextSearchResult> page(int offset, int count,
+                BiFunction<Integer, Integer, List<? extends IFullTextSearchResult>> read)
+            {
+                if (count == 0)
+                    return List.of();
+                if (offset > rank)
+                    return read.apply(offset, count);
+
+                // Первая запись берётся с позиции rank, перед ней в исходном списке остался сдвинутый на одну позицию диапазон.
+                List<IFullTextSearchResult> page = new ArrayList<>(count);
+                if (offset == 0)
+                    page.add(promoted);
+                int start = Math.max(0, offset - 1);
+                int before = Math.min(rank - start, count - page.size());
+                if (before > 0)
+                {
+                    var items = read.apply(start, before);
+                    if (items == null)
+                        return null;
+                    page.addAll(items);
+                }
+                if (page.size() < count)
+                {
+                    var items = read.apply(rank + 1, count - page.size());
+                    if (items == null)
+                        return null;
+                    page.addAll(items);
+                }
+                return page;
+            }
+        }
+    }
+
     private static final class BrowserMenu
     {
         private static final String KEY = "tormozit.syntaxAssistBrowserMenu"; //$NON-NLS-1$
@@ -1052,9 +1349,10 @@ public final class SyntaxAssistHook implements IStartup
                 return toolbar instanceof ToolBar closedBar && closedBar.isDisposed();
             }
             if (bar.getData(KEY) != null)
-                return true;
+                return PageLinks.installBookmarks(view);
 
             HistoryMenu.install(description, browser, bar);
+            PageLinks.installButton(view, browser, bar);
 
             ToolItem button = new ToolItem(bar, SWT.DROP_DOWN);
             button.setImage(Global.comfortIcon());
@@ -1086,7 +1384,7 @@ public final class SyntaxAssistHook implements IStartup
             bar.addDisposeListener(e -> menu.dispose());
             bar.setData(KEY, button);
             bar.getParent().layout(true);
-            return true;
+            return PageLinks.installBookmarks(view);
         }
 
         private static void bindSearch(MenuItem item, ToolBar bar, IViewPart view, Object browser, String tooltip,
@@ -2918,6 +3216,7 @@ public final class SyntaxAssistHook implements IStartup
             {
                 Path file = workspaceFile();
                 boolean exists = Files.isRegularFile(file);
+                Global.tempLog(LOG, "read file=" + file + " exists=" + exists); //$NON-NLS-1$ //$NON-NLS-2$
                 if (exists)
                 {
                     StoredState state = JSON.readValue(file.toFile(), StoredState.class);
@@ -2926,10 +3225,12 @@ public final class SyntaxAssistHook implements IStartup
                     state.search().loadDocumentation(pages);
                     loadedPages = pages;
                     writtenState = workspaceState = state;
+                    Global.tempLog(LOG, "read " + state.historyCounts()); //$NON-NLS-1$
                 }
             }
             catch (IOException | RuntimeException | LinkageError error)
             {
+                Global.tempLogException(LOG, "read workspace navigation state", error); //$NON-NLS-1$
             }
         }
 
@@ -2953,9 +3254,11 @@ public final class SyntaxAssistHook implements IStartup
                     Files.move(pending, file, StandardCopyOption.REPLACE_EXISTING);
                 }
                 writtenState = state;
+                Global.tempLog(LOG, "wrote " + state.historyCounts()); //$NON-NLS-1$
             }
             catch (IOException | RuntimeException | LinkageError error)
             {
+                Global.tempLogException(LOG, "write workspace navigation state", error); //$NON-NLS-1$
             }
         }
 
@@ -3021,6 +3324,7 @@ public final class SyntaxAssistHook implements IStartup
             }
             catch (RuntimeException | LinkageError error)
             {
+                Global.tempLogException(LOG, "install navigation state", error); //$NON-NLS-1$
                 return false;
             }
         }
@@ -3056,11 +3360,16 @@ public final class SyntaxAssistHook implements IStartup
             state.tab = capturePart("tab", () -> (Integer)Global.invoke(navigation, "getSelectedTab"), //$NON-NLS-1$ //$NON-NLS-2$
                 previous != null ? previous.tab : null);
             state.query = capturePart("query", () -> searchBox(search).getText(), previous != null ? previous.query : null); //$NON-NLS-1$
-            state.descriptionHistory = capturePart("description", () -> BrowserHistory.capture(browser), //$NON-NLS-1$
-                previous != null ? previous.descriptionHistory : null);
-            state.searchHistory = capturePart("search", () -> BrowserHistory.capture(searchBrowser), //$NON-NLS-1$
-                previous != null ? previous.searchHistory : null);
+            state.descriptionHistory = captureHistory("description", browser, //$NON-NLS-1$
+                previous == null ? null : previous.descriptionHistory);
+            state.searchHistory = captureHistory("search", searchBrowser, previous == null ? null : previous.searchHistory); //$NON-NLS-1$
             return state;
+        }
+
+        private static BrowserHistory captureHistory(String name, Object browser, BrowserHistory previous)
+        {
+            BrowserHistory history = capturePart(name, () -> BrowserHistory.capture(browser, name), previous);
+            return history == null ? previous : history;
         }
 
         private static <T> T capturePart(String name, Supplier<T> capture, T previous)
@@ -3071,6 +3380,7 @@ public final class SyntaxAssistHook implements IStartup
             }
             catch (RuntimeException | LinkageError error)
             {
+                Global.tempLogException(LOG, "capture or decode " + name, error); //$NON-NLS-1$
                 return previous;
             }
         }
@@ -3122,6 +3432,7 @@ public final class SyntaxAssistHook implements IStartup
             }
             catch (RuntimeException | LinkageError error)
             {
+                Global.tempLogException(LOG, "restore " + name, error); //$NON-NLS-1$
             }
         }
 
@@ -3129,6 +3440,7 @@ public final class SyntaxAssistHook implements IStartup
             Object targetBrowser, Object highlighters)
         {
             boolean hasPage = Global.invoke(browser, "getHistoryNode") != null; //$NON-NLS-1$
+            Global.tempLog(LOG, "restore " + name + " pages=" + pageCount(history) + " alreadyOpened=" + hasPage); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             if (history == null || hasPage)
                 return;
             try
@@ -3137,6 +3449,7 @@ public final class SyntaxAssistHook implements IStartup
             }
             catch (ReflectiveOperationException | RuntimeException | LinkageError error)
             {
+                Global.tempLogException(LOG, "restore browser " + name, error); //$NON-NLS-1$
             }
         }
 
@@ -3311,6 +3624,11 @@ public final class SyntaxAssistHook implements IStartup
         private record StoredState(TreePosition tree, Integer tab, String query, StoredHistory description,
             StoredHistory search)
         {
+            String historyCounts()
+            {
+                return "description=" + description.pageCount() + " search=" + search.pageCount(); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+
             static StoredState capture(NavigationState state)
             {
                 return new StoredState(state.tree, state.tab, state.query, StoredHistory.capture(state.descriptionHistory),
@@ -3334,6 +3652,11 @@ public final class SyntaxAssistHook implements IStartup
         private record StoredHistory(List<StoredPage> pages, int[] parents, int[] next, int current, long[] lastLoaded,
             NavigationTrail.SavedTrail trail)
         {
+            long pageCount()
+            {
+                return pages.stream().filter(Objects::nonNull).count();
+            }
+
             static StoredHistory capture(BrowserHistory history)
             {
                 if (history == null)
@@ -3381,7 +3704,7 @@ public final class SyntaxAssistHook implements IStartup
                     }
                     indexes[i] = restored.size();
                     retained[i] = true;
-                    restoredParents[restored.size()] = parent >= 0 || restored.isEmpty() ? parent : 0;
+                    restoredParents[restored.size()] = parents[i] >= 0 && parent < 0 && !restored.isEmpty() ? 0 : parent;
                     if (lastLoaded != null && i < lastLoaded.length)
                         restoredLoads[restored.size()] = lastLoaded[i];
                     restored.add(decoded);
@@ -3511,42 +3834,31 @@ public final class SyntaxAssistHook implements IStartup
         private record BrowserHistory(Class<?> nodeClass, List<SavedPage> pages,
             int[] parents, int[] next, int current, long[] lastLoaded, NavigationTrail.SavedTrail trail)
         {
-            static BrowserHistory capture(Object browser)
+            static BrowserHistory capture(Object browser, String name)
             {
                 Object current = Global.invoke(browser, "getHistoryNode"); //$NON-NLS-1$
                 if (current == null)
-                    return new BrowserHistory(null, List.of(), new int[0], new int[0], -1, new long[0], null);
-                Object root = current;
-                Object previous;
-                while ((previous = Global.invoke(root, "getPrevious")) != null) //$NON-NLS-1$
-                    root = previous;
+                {
+                    Global.tempLog(LOG, "capture " + name + " current page unavailable"); //$NON-NLS-1$ //$NON-NLS-2$
+                    return null;
+                }
                 List<Object> nodes = new ArrayList<>();
                 Map<Object, Integer> indexes = new IdentityHashMap<>();
-                nodes.add(root);
-                indexes.put(root, 0);
-                for (int i = 0; i < nodes.size(); i++)
-                {
-                    Object children = Global.invoke(nodes.get(i), "getNexts"); //$NON-NLS-1$
-                    if (children instanceof List<?> list)
-                        for (Object child : list)
-                            if (!indexes.containsKey(child))
-                            {
-                                indexes.put(child, nodes.size());
-                                nodes.add(child);
-                            }
-                }
-                // Новый узел попадает в nexts родителя только после успешной загрузки.
-                // Закрытие во время загрузки сохраняет и текущую запрошенную страницу.
-                if (!indexes.containsKey(current))
-                {
-                    indexes.put(current, nodes.size());
-                    nodes.add(current);
-                }
+                includeBranch(current, nodes, indexes);
+                int currentTreeSize = nodes.size();
+                PageLoadTimes times = PageLoadTimes.find(browser);
+                NavigationTrail.Snapshot visits = times == null ? null : times.trail.snapshot();
+                // При прерванном восстановлении текущая страница EDT может получить новый корень.
+                // Журнал при этом ещё содержит узлы предыдущего дерева.
+                if (visits != null)
+                    for (Object visited : visits.nodes())
+                        includeBranch(visited, nodes, indexes);
+                Global.tempLog(LOG, "capture " + name + " currentTree=" + currentTreeSize + " additionalNodes=" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    + (nodes.size() - currentTreeSize) + " trail=" + (visits == null ? 0 : visits.nodes().size())); //$NON-NLS-1$
                 List<SavedPage> pages = new ArrayList<>();
                 int[] parents = new int[nodes.size()];
                 int[] next = new int[nodes.size()];
                 long[] lastLoaded = new long[nodes.size()];
-                PageLoadTimes times = PageLoadTimes.find(browser);
                 for (int i = 0; i < nodes.size(); i++)
                 {
                     Object node = nodes.get(i);
@@ -3557,7 +3869,35 @@ public final class SyntaxAssistHook implements IStartup
                     next[i] = indexes.getOrDefault(Global.invoke(node, "getLastVisitedNext"), -1); //$NON-NLS-1$
                 }
                 return new BrowserHistory(current.getClass(), pages, parents, next, indexes.get(current), lastLoaded,
-                    times == null ? null : times.trail.capture(indexes));
+                    visits == null ? null : visits.encode(indexes));
+            }
+
+            private static void includeBranch(Object node, List<Object> nodes, Map<Object, Integer> indexes)
+            {
+                if (indexes.containsKey(node))
+                    return;
+                int start = nodes.size();
+                Deque<Object> missing = new ArrayDeque<>();
+                for (Object ancestor = node; ancestor != null && !indexes.containsKey(ancestor);
+                    ancestor = Global.invoke(ancestor, "getPrevious")) //$NON-NLS-1$
+                    missing.addFirst(ancestor);
+                // Запрошенная страница попадает в nexts только после загрузки.
+                for (Object ancestor : missing)
+                {
+                    indexes.put(ancestor, nodes.size());
+                    nodes.add(ancestor);
+                }
+                for (int i = start; i < nodes.size(); i++)
+                {
+                    Object children = Global.invoke(nodes.get(i), "getNexts"); //$NON-NLS-1$
+                    if (children instanceof List<?> list)
+                        for (Object child : list)
+                            if (!indexes.containsKey(child))
+                            {
+                                indexes.put(child, nodes.size());
+                                nodes.add(child);
+                            }
+                }
             }
 
             void restore(Object browser, Object targetBrowser, Object highlighters) throws ReflectiveOperationException

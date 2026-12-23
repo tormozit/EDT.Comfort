@@ -21,6 +21,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
 import java.util.regex.Pattern;
@@ -79,6 +80,8 @@ public final class BslFormDynamicNames
     private static final Pattern IDENTIFIER = Pattern.compile("[\\p{L}_][\\p{L}\\p{N}_]*"); //$NON-NLS-1$
     private static final int HINT_MODULE_LIMIT = 256;
     private static final Map<URI, ModuleHints> HINT_MODULES = new LinkedHashMap<>(16, 0.75f, true);
+    private static final Map<Expression, MemberCorrection> CORRECTIONS =
+        Collections.synchronizedMap(new WeakHashMap<>());
     private static final IResourceChangeListener BUILD_LISTENER = BslFormDynamicNames::beforeBuild;
 
     private BslFormDynamicNames() {}
@@ -92,6 +95,7 @@ public final class BslFormDynamicNames
     {
         ResourcesPlugin.getWorkspace().removeResourceChangeListener(BUILD_LISTENER);
         PROJECTS.clear();
+        CORRECTIONS.clear();
         synchronized (HINT_MODULES)
         {
             HINT_MODULES.clear();
@@ -210,7 +214,7 @@ public final class BslFormDynamicNames
     /** Объявленные члены формы и коллекции, состав которых меняется в её модуле. */
     public static final class FormMembers
     {
-        private final Map<FormMemberCollection, Set<String>> declared = new EnumMap<>(FormMemberCollection.class);
+        private final Map<FormMemberCollection, Map<String, String>> declared = new EnumMap<>(FormMemberCollection.class);
         private final Set<FormAttribute> attributes = Collections.newSetFromMap(new IdentityHashMap<>());
         private final Set<FormMemberCollection> modified = EnumSet.noneOf(FormMemberCollection.class);
         private final boolean attributeHierarchyComplete;
@@ -218,18 +222,18 @@ public final class BslFormDynamicNames
         public FormMembers(Form form)
         {
             for (FormMemberCollection collection : FormMemberCollection.values())
-                declared.put(collection, new HashSet<>());
+                declared.put(collection, new LinkedHashMap<>());
             Set<Form> visited = Collections.newSetFromMap(new IdentityHashMap<>());
             Form current = form;
             for (; current != null && !current.eIsProxy() && visited.add(current); current = current.getBaseForm())
             {
                 addItems(current, declared.get(FormMemberCollection.ELEMENTS));
                 for (var command : current.getFormCommands())
-                    declared.get(FormMemberCollection.COMMANDS).add(normalize(command.getName()));
+                    addName(declared.get(FormMemberCollection.COMMANDS), command.getName());
                 for (FormAttribute attribute : current.getAttributes())
                 {
                     attributes.add(attribute);
-                    declared.get(FormMemberCollection.ATTRIBUTES).add(normalize(attribute.getName()));
+                    addName(declared.get(FormMemberCollection.ATTRIBUTES), attribute.getName());
                 }
             }
             // FormBackRefInferrer ставит ссылку BaseForm и для собственных форм.
@@ -247,7 +251,12 @@ public final class BslFormDynamicNames
 
         public boolean isDeclared(FormMemberCollection collection, String name)
         {
-            return declared.get(collection).contains(normalize(name));
+            return declared.get(collection).containsKey(normalize(name));
+        }
+
+        public void prepareCorrection(Expression target, FormMemberCollection collection, String name)
+        {
+            rememberCorrection(target, name, declared.get(collection).values());
         }
 
         boolean hasDeclaredAttributeRoot(EObject receiver, DynamicFeatureAccessComputer computer)
@@ -317,14 +326,19 @@ public final class BslFormDynamicNames
             return null;
         }
 
-        private static void addItems(FormItemContainer container, Set<String> names)
+        private static void addItems(FormItemContainer container, Map<String, String> names)
         {
             for (var item : container.getItems())
             {
-                names.add(normalize(item.getName()));
+                addName(names, item.getName());
                 if (item instanceof FormItemContainer nested)
                     addItems(nested, names);
             }
+        }
+
+        private static void addName(Map<String, String> names, String name)
+        {
+            names.putIfAbsent(normalize(name), name);
         }
 
         private static String normalize(String name)
@@ -556,9 +570,25 @@ public final class BslFormDynamicNames
 
     public static void clearObservation(Expression access)
     {
+        CORRECTIONS.remove(access);
         var old = EcoreUtil.getExistingAdapter(access, ObservedName.class);
         if (old != null)
             access.eAdapters().remove(old);
+    }
+
+    private record MemberCorrection(String original, String replacement) {}
+
+    static void rememberCorrection(Expression access, String name, Iterable<String> candidates)
+    {
+        String replacement = BslModuleSpellCheckHook.similarNameCorrection(candidates, name);
+        if (replacement != null)
+            CORRECTIONS.put(access, new MemberCorrection(name, replacement));
+    }
+
+    static String correction(Expression access, String original)
+    {
+        MemberCorrection correction = CORRECTIONS.get(access);
+        return correction != null && correction.original().equals(original) ? correction.replacement() : null;
     }
 
     /** Только готовый результат проверки, без загрузки индекса и расчёта типов для подсказки. */

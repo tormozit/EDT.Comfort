@@ -6716,10 +6716,20 @@ public final class BslStructureInsertCommentTypes
         }
     }
 
-    private static boolean hasStructureKeys(TypeItem item)
+    static boolean hasStructureKeys(TypeItem item)
     {
-        String name = McoreUtil.getTypeName(item);
+        String name = item == null ? null : McoreUtil.getTypeName(item);
         return "Structure".equals(name) || "FixedStructure".equals(name); //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
+    /** Имена из тех же предшествующих вставок, которые уточняют тип получателя в автодополнении. */
+    static Set<String> reachingStructureKeys(Expression expression, Environments environments)
+    {
+        if (!(expression instanceof StaticFeatureAccess access))
+            return Set.of();
+        Variable variable = sourceVariable(access);
+        return variable == null || variable.eIsProxy() ? Set.of()
+            : ClosedStructureKeys.reachingInsertions(access, variable, environments).keySet();
     }
 
     private static final class ClosedStructureKeys

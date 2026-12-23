@@ -1,5 +1,6 @@
 package tormozit;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -22,6 +23,8 @@ import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import org.osgi.framework.Bundle;
 
 import com._1c.g5.v8.dt.bsl.ui.hover.BslEObjectHoverProvider;
+import com._1c.g5.v8.dt.platform.doc.PlatformDocPage;
+import com._1c.g5.v8.dt.platform.doc.PlatformDocProvider;
 import com._1c.g5.v8.dt.platform.version.IRuntimeVersionSupport;
 import com._1c.g5.v8.dt.platform.version.Version;
 import com.google.inject.Injector;
@@ -211,19 +214,7 @@ public final class BslSyntaxAssist
         try
         {
             Object provider = documentationProvider();
-            if (provider == null)
-                return List.of();
-            Object version = Global.invoke(provider, "getVersion", context); //$NON-NLS-1$
-            String href = virtualTypeHref(typeName, version);
-            if (href == null)
-            {
-                Object reference = Global.invoke(provider, "getReferenceByTypeName", typeName, //$NON-NLS-1$
-                    context.eResource(), Boolean.TRUE, version, Boolean.FALSE);
-                Object nativeHref = Global.invoke(reference, "getHref"); //$NON-NLS-1$
-                if (nativeHref instanceof String link)
-                    href = link;
-            }
-            PlatformArticleLink article = platformArticleLink(href);
+            PlatformArticleLink article = typeArticle(provider, typeName, context);
             if (article == null)
                 return List.of();
             Object page = Global.invoke(provider, "getDocByPlatformDocPath", article.path(), article.version(), //$NON-NLS-1$
@@ -234,6 +225,56 @@ public final class BslSyntaxAssist
         {
             return List.of();
         }
+    }
+
+    private static PlatformArticleLink typeArticle(Object provider, String typeName, EObject context)
+    {
+        if (provider == null || context == null)
+            return null;
+        Object version = Global.invoke(provider, "getVersion", context); //$NON-NLS-1$
+        String href = virtualTypeHref(typeName, version);
+        if (href == null)
+        {
+            Object reference = Global.invoke(provider, "getReferenceByTypeName", typeName, //$NON-NLS-1$
+                context.eResource(), Boolean.TRUE, version, Boolean.FALSE);
+            if (Global.invoke(reference, "getHref") instanceof String link) //$NON-NLS-1$
+                href = link;
+        }
+        return platformArticleLink(href);
+    }
+
+    /** Два раздела статьи типа для наведения и боковой подсказки в {@code Тип("…")}. */
+    static String typeLiteralHover(String name, IDocument document)
+    {
+        if (name == null || name.isBlank() || !(document instanceof IXtextDocument xtext))
+            return null;
+        Object documentation = documentationProvider();
+        PlatformArticleLink article = ContentAssistSessionReloader.readOnlyPeekAst(xtext, resource ->
+            typeArticle(documentation, name, BslNodeLookup.rootAst(resource)));
+        String locale = language();
+        if (article == null || !(injected(PlatformDocProvider.class.getName()) instanceof PlatformDocProvider provider))
+            return null;
+        PlatformDocPage page;
+        try
+        {
+            page = provider.loadPage(article.path(), article.version(), locale);
+        }
+        catch (IOException ignored)
+        {
+            return null;
+        }
+        String description = page.getValue(PlatformDocPage.DESCRIPTION);
+        String availability = page.getValue("availability"); //$NON-NLS-1$
+        boolean russian = "ru".equals(locale); //$NON-NLS-1$
+        String sections = typeSection(russian ? "Описание" : "Description", description) //$NON-NLS-1$ //$NON-NLS-2$
+            + typeSection(russian ? "Доступность" : "Availability", availability); //$NON-NLS-1$ //$NON-NLS-2$
+        return sections.isEmpty() ? null : IrBslHoverHtml.wrapForAssistBrowser(sections);
+    }
+
+    private static String typeSection(String title, String content)
+    {
+        return content == null || content.isBlank() ? "" //$NON-NLS-1$
+            : "<div><b>" + title + "</b>: " + content + "</div>"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
     }
 
     record PlatformArticleLink(String path, Version version) {}

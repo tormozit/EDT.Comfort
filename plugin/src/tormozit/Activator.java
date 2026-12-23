@@ -182,6 +182,7 @@ public class Activator extends AbstractUIPlugin
         RollbackTransactionFix.start();
         UnknownFormParameterAccessFix.start();
         DocCommentLinks.start();
+        SyntaxAssistHook.installSearchResultOrder();
         CreateParameterQuickfixProvider.installVariableQuickfix();
         UiWaitCheckDeferral.start();
         QueryNullCastFix.start();
@@ -384,6 +385,7 @@ public class Activator extends AbstractUIPlugin
         RollbackTransactionFix.stop();
         UnknownFormParameterAccessFix.stop();
         DocCommentLinks.stop();
+        SyntaxAssistHook.uninstallSearchResultOrder();
         CreateParameterQuickfixProvider.uninstallVariableQuickfix();
         UiWaitCheckDeferral.stop();
         RightsEditDialogHook.stop();

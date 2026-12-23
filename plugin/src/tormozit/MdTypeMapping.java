@@ -6,6 +6,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 
+import com._1c.g5.v8.dt.mcore.TypeItem;
+import com._1c.g5.v8.dt.mcore.util.McoreUtil;
+
 /**
  * Единственный источник правды для маппинга имён типов метаданных 1С
  * во всех формах написания.
@@ -443,6 +446,26 @@ public final class MdTypeMapping
             result.append(ru(parts[i]));
         }
         return result.toString();
+    }
+
+    /** Имя первого типа для диагностики, с «Неопределено» в качестве запасного варианта. */
+    public static String diagnosticTypeName(Iterable<?> types)
+    {
+        String undefinedName = null;
+        for (Object candidate : types)
+        {
+            if (!(candidate instanceof TypeItem type))
+                continue;
+            String english = McoreUtil.getTypeName(type);
+            String russian = McoreUtil.getTypeNameRu(type);
+            String displayName = translateDottedToRu(russian == null || russian.isBlank() ? english : russian);
+            if (displayName == null || displayName.isBlank())
+                continue;
+            if (!"Undefined".equals(english)) //$NON-NLS-1$
+                return displayName;
+            undefinedName = displayName;
+        }
+        return undefinedName;
     }
 
     public static String anyToEnSing(String type)

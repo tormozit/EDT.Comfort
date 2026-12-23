@@ -1239,10 +1239,6 @@ public final class BslXtextDocumentHook implements IStartup
                         method = nativeMethod;
                         reason = "type-refresh-no-ranges";
                     }
-                    if (formSuppressionChanged)
-                        Global.tempLog("bsl-form-suppressions", "module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                            + " previous=" + state.validatedFormMemberCheckSuppressed + " current=" + formMemberCheckSuppressed //$NON-NLS-1$ //$NON-NLS-2$
-                            + " partial=" + partial + " reason=" + reason); //$NON-NLS-1$ //$NON-NLS-2$
                     boolean scopeOverride = partial && (typeRefreshScope || method != nativeMethod);
                     Long openingStamp = OPENING_DOCUMENT_STAMPS.get(document);
                     boolean opening = openingStamp != null && document instanceof IDocumentExtension4 stamped

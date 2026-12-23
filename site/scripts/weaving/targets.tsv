@@ -79,6 +79,7 @@ early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.bsl.ui.syntaxcoloring.BslHighligh
 early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.internal.bsl.ui.documentation.BslDocumentationProvider	tormozit.early.PlatformDocWeaving$ArrayTypeReferenceWeaving
 early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.internal.bsl.ui.documentation.BslDocumentationProvider	tormozit.early.Activator$FormDataWeaving
 early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.internal.bsl.ui.documentation.page.PageUtil	tormozit.early.Activator$FormDataWeaving
+early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.internal.bsl.ui.syntaxassist.navigation.search.SearchResultsPageDescriptor$SearchJob	tormozit.early.PlatformDocWeaving
 early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor$InnerDragSourceAdapter	tormozit.early.Activator$BslEditorDragFoldingWeaving
 early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor$InnerDragSourceAdapter	tormozit.early.Activator$BslEditorTextDragWeaving
 early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor$InnerDropTargetAdapter	tormozit.early.Activator$BslEditorDragFoldingWeaving

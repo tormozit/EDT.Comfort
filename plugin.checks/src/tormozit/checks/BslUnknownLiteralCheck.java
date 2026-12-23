@@ -21,7 +21,6 @@ import com.e1c.g5.v8.dt.check.settings.IssueType;
 import tormozit.BslFormDynamicNames;
 import tormozit.BslLiteralValues;
 import tormozit.ComfortCheckIds;
-import tormozit.Global;
 
 /**
  * ПроверитьВыраженияУровня из ирКлсПолеТекстаПрограммы; список и полнота — общий анализатор.
@@ -87,14 +86,9 @@ public final class BslUnknownLiteralCheck extends BasicCheck<Object>
                 var parts = BslLiteralValues.unknownLiteralParts(literal,
                     () -> monitor.isCanceled() || !TypeUtil.isStringLiteralContentTypesEnabled(), analysis.pass());
                 if (formMemberCheckSuppressed && !parts.isEmpty())
-                {
-                    Global.tempLog("bsl-form-suppressions", "literal module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                        + " candidates=" + parts.stream().map(part -> part.offset() + "=" + part.formCollection()).toList() //$NON-NLS-1$ //$NON-NLS-2$
-                        + " suppressed=" + ComfortCheckIds.BSL_UNKNOWN_FORM_MEMBER); //$NON-NLS-1$
                     parts = parts.stream()
                         .filter(part -> part.formCollection() == null)
                         .toList();
-                }
                 if (!parts.isEmpty())
                 {
                     var part = parts.get(0);

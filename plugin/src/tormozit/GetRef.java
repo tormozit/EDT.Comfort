@@ -121,6 +121,8 @@ public class GetRef extends AbstractHandler implements IElementUpdater
                 return null;
             }
         }
+        if (SyntaxAssistHook.tryCopyPageLink(part))
+            return null;
         String ref = getRefFromPart(part);
         if (ref == null || ref.isBlank())
         {
@@ -201,8 +203,7 @@ public class GetRef extends AbstractHandler implements IElementUpdater
         if (methodRef != null)
         {
             Global.log("GetRef (" + logKind + ", method): " + methodRef); //$NON-NLS-1$ //$NON-NLS-2$
-            setClipboardText(methodRef, shell);
-            ToastNotification.show("Скопировано имя метода", methodRef);
+            copyMethodRef(methodRef, shell);
             return;
         }
         String ref1 = ctx.buildRef1(true);
@@ -293,13 +294,7 @@ public class GetRef extends AbstractHandler implements IElementUpdater
     {
         if (bslEditor == null || methodName == null || methodName.isBlank())
             return null;
-        IEditorInput input = bslEditor.getEditorInput();
-        if (input == null)
-            return null;
-        IFile file = input.getAdapter(IFile.class);
-        if (file == null)
-            return null;
-        ModuleRef moduleRef = pathToModuleRef(file.getProjectRelativePath().toString());
+        ModuleRef moduleRef = moduleRefForEditor(bslEditor);
         if (moduleRef == null)
             return null;
         ISourceViewer viewer = bslEditor.getInternalSourceViewer();
@@ -313,6 +308,22 @@ public class GetRef extends AbstractHandler implements IElementUpdater
             return null;
         int lineNumber = line0 + 1;
         return "{" + moduleRef.toRefPrefix() + "(" + lineNumber + ",0:" + methodName + ",0)}"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+    }
+
+    /** Ссылка в формате «см.» без префикса, как у глобальной команды на строке объявления. */
+    static String buildMethodRef(BslXtextEditor editor, String methodName)
+    {
+        if (editor == null || methodName == null || methodName.isBlank())
+            return null;
+        ModuleRef moduleRef = moduleRefForEditor(editor);
+        return moduleRef == null ? null : moduleRef.toMethodRef(methodName);
+    }
+
+    private static ModuleRef moduleRefForEditor(BslXtextEditor editor)
+    {
+        IEditorInput input = editor.getEditorInput();
+        IFile file = input == null ? null : input.getAdapter(IFile.class);
+        return file == null ? null : pathToModuleRef(file.getProjectRelativePath().toString());
     }
 
     static int findMethodDeclarationLine(IDocument doc, String methodName)
@@ -1062,6 +1073,12 @@ public class GetRef extends AbstractHandler implements IElementUpdater
     // Буфер обмена
     // =========================================================================
 
+    static void copyMethodRef(String reference, Shell shell)
+    {
+        setClipboardText(reference, shell);
+        ToastNotification.show("Скопировано имя метода", reference);
+    }
+
     static void setClipboardText(String text, Shell shell)
     {
         Clipboard cb = new Clipboard(shell.getDisplay());
@@ -1119,9 +1136,7 @@ public class GetRef extends AbstractHandler implements IElementUpdater
             if (method == null || lineNumber != method.declarationLine1
                 || !METHOD_START.matcher(markedLine).find())
                 return null;
-            String directName = MdTypeMapping.directModuleName(moduleRef.modulePath);
-            String owner = directName != null && !directName.isBlank() ? directName : moduleRef.modulePath;
-            return owner + "." + method.name; //$NON-NLS-1$
+            return moduleRef.toMethodRef(method.name);
         }
     }
 
@@ -1131,6 +1146,13 @@ public class GetRef extends AbstractHandler implements IElementUpdater
         final String modulePath;
 
         ModuleRef(String ext, String path) { extensionName=ext; modulePath=path; }
+
+        String toMethodRef(String methodName)
+        {
+            String directName = MdTypeMapping.directModuleName(modulePath);
+            String owner = directName != null && !directName.isBlank() ? directName : modulePath;
+            return owner + "." + methodName; //$NON-NLS-1$
+        }
 
         String toRefPrefix()
         { return extensionName != null ? extensionName + " " + modulePath : modulePath; } //$NON-NLS-1$

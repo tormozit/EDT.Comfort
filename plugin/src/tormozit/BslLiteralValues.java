@@ -586,6 +586,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             + " completeForm=" + completeForm + " types=" //$NON-NLS-1$ //$NON-NLS-2$
             + (receiverTypes == null ? List.of() : receiverTypes.stream().map(McoreUtil::getTypeName).toList())
             + " arbitrary=" + arbitrary + " composition=" + composition + " missing=" + missing); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        if (missing)
+            BslFormDynamicNames.rememberCorrection(access, access.getName(), composition.names());
         return missing;
     }
 
@@ -933,6 +935,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         /** Штатные значения литерала заменены колонками, найденными у владельца. */
         boolean columnReplacement;
         boolean treeSort;
+        boolean typeNameLiteral;
         /** Тексты вставки ключей JSON, для которых регистр и пробелы значимы. */
         final Set<String> jsonMapReplacements = new HashSet<>();
         /** Описание строки провайдера по тексту вставки: свойство с типом значения. */
@@ -971,6 +974,12 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
      * Строки списка не переопределяют {@code equals}: слабые ключи по тождеству.
      */
     private static final Map<ICompletionProposal, Boolean> RAISED = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<ICompletionProposal, String> TYPE_LITERAL_NAMES = Collections.synchronizedMap(new WeakHashMap<>());
+
+    static String typeLiteralProposalName(ICompletionProposal proposal)
+    {
+        return TYPE_LITERAL_NAMES.get(SmartContentAssistProcessor.unwrapProposal(proposal));
+    }
 
     /**
      * Премия значения литерала: ИР {@code ДобавитьПростыеСловаВТаблицу} с {@code ЛиПовышенныйРейтинг} —
@@ -1049,8 +1058,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
     private static void describeProposal(ConfigurableCompletionProposal proposal, Object info,
         ITextViewer viewer, XtextResource resource, IEObjectHover hover)
     {
-        // Описание значения с известным типом точнее служебного описания строки EDT.
-        if (info instanceof Property property && !property.getTypes().isEmpty() || info instanceof Method
+        // Объект модели точнее служебного описания строки EDT.
+        if (info instanceof Property property && !property.getTypes().isEmpty() || info instanceof Method || info instanceof Event
             || Global.getField(proposal, "additionalProposalInfo") == null) //$NON-NLS-1$
             proposal.setAdditionalProposalInfo(info);
         if (Global.getField(proposal, "hover") == null && hover != null) //$NON-NLS-1$
@@ -1094,7 +1103,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             return null;
         try
         {
-            return ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
+            Object result = ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
             {
                 EObject object = BslNodeLookup.containedAt(new org.eclipse.xtext.resource.EObjectAtOffsetHelper(), resource, offset);
                 StringLiteral literal = EcoreUtil2.getContainerOfType(object, StringLiteral.class);
@@ -1105,6 +1114,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 EObject target = literal.eContainer();
                 List<Expression> args = argumentsOf(target);
                 int index = args.indexOf(literal);
+                if (isTypeNameArgument(target, index))
+                    return name;
                 if (target instanceof Invocation invocation && index == 0
                     && BslQueryResultTypes.queryParameterReceiver(invocation) != null)
                 {
@@ -1144,11 +1155,26 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     ? extension.getHoverControlCreator() : null;
                 return info == null ? null : new BslEditorHoverHook.ContentHover(info, creator);
             });
+            if (result instanceof String typeName)
+            {
+                String html = BslSyntaxAssist.typeLiteralHover(typeName, document);
+                return html == null ? null : new BslEditorHoverHook.ContentHover(html,
+                    parent -> new org.eclipse.jface.internal.text.html.BrowserInformationControl(parent,
+                        org.eclipse.jface.resource.JFaceResources.DIALOG_FONT, false));
+            }
+            return result instanceof BslEditorHoverHook.ContentHover hover ? hover : null;
         }
         catch (RuntimeException | LinkageError failure)
         {
             return null;
         }
+    }
+
+    private static boolean isTypeNameArgument(EObject target, int index)
+    {
+        return index == 0 && target instanceof Invocation invocation
+            && invocation.getMethodAccess() instanceof StaticFeatureAccess access
+            && in(access.getName(), "Тип", "Type"); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     // ------------------------------------------------------------------------------------------
@@ -1175,6 +1201,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         String typed = prefix != null ? prefix : ""; //$NON-NLS-1$
         List<Expression> args = context.getSecond() != null ? context.getSecond() : List.of();
         int index = context.getThird() != null ? context.getThird() : -1;
+        request.typeNameLiteral |= isTypeNameArgument(target, index);
         Expression literal = index >= 0 && index < args.size() ? args.get(index) : null;
         Analysis analysis = new Analysis(resource, request.manual, russian, typed,
             literal != null ? offsetOf(literal) : offsetOf(target));
@@ -1420,9 +1447,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                         || item.getName() != null && (item.getName().startsWith("Structure.") //$NON-NLS-1$
                             || item.getName().startsWith("FixedStructure."))))) //$NON-NLS-1$
                     return raw;
-                Analysis analysis = new Analysis(resource, false, false, "", offset); //$NON-NLS-1$
-                analysis.addGuardedStructureKeys(receiver, receiver);
-                if (analysis.values.isEmpty())
+                List<String> guardedKeys = guardedStructureKeys(receiver, resource);
+                if (guardedKeys.isEmpty())
                     return raw;
                 List<ICompletionProposal> result = new ArrayList<>();
                 Set<String> names = new HashSet<>();
@@ -1436,7 +1462,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                         else if (plain instanceof BslAddedWordProposal added)
                             names.add(lower(added.getWord()));
                     }
-                for (String name : analysis.values.values())
+                for (String name : guardedKeys)
                     if (names.add(lower(name)))
                     {
                         // Это член получателя, а не слово снимка премий: withAddedWords его сохраняет.
@@ -1457,6 +1483,13 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         {
             return raw;
         }
+    }
+
+    static List<String> guardedStructureKeys(Expression receiver, XtextResource resource)
+    {
+        Analysis analysis = new Analysis(resource, false, false, "", offsetOf(receiver)); //$NON-NLS-1$
+        analysis.addGuardedStructureKeys(receiver, receiver);
+        return List.copyOf(analysis.values.values());
     }
 
     /** Владелец штатного члена: те же ProposalElement/ParamSet, которые читает список EDT. */
@@ -1578,6 +1611,17 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 && !request.fullValues.contains(dedupeKey(proposal, doc, quote)));
         int afterFilter = result.size();
         result = new ArrayList<>(Arrays.asList(dedupe(result, request, doc, quote)));
+        if (request.typeNameLiteral)
+            for (ICompletionProposal proposal : result)
+            {
+                String name = literalProposalValue(proposal, doc, quote);
+                if (name != null)
+                {
+                    if (name.endsWith("\"")) //$NON-NLS-1$
+                        name = name.substring(0, name.length() - 1).trim();
+                    TYPE_LITERAL_NAMES.put(SmartContentAssistProcessor.unwrapProposal(proposal), name);
+                }
+            }
         // Из двух одинаковых строк остаётся строка EDT: рейтинг — по тексту значения, а не по источнику строки.
         if (!request.raisedValues.isEmpty())
             for (ICompletionProposal proposal : result)
@@ -1785,6 +1829,12 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
      */
     private static String dedupeKey(ICompletionProposal proposal, IDocument doc, int quote)
     {
+        String value = literalProposalValue(proposal, doc, quote);
+        return value == null ? null : lower(value);
+    }
+
+    private static String literalProposalValue(ICompletionProposal proposal, IDocument doc, int quote)
+    {
         ICompletionProposal raw = SmartContentAssistProcessor.unwrapProposal(proposal);
         if (!(raw instanceof ConfigurableCompletionProposal configurable))
             return null;
@@ -1802,7 +1852,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             return null;
         }
         value = value.startsWith("\"") ? value.substring(1).trim() : value.trim(); //$NON-NLS-1$
-        return value.isEmpty() ? null : lower(value);
+        return value.isEmpty() ? null : value;
     }
 
     /** ИР: список свойств в литерале без запятой; заменяется весь контекст внутри кавычек. */
@@ -1987,8 +2037,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         String formParameterKey;
         Map<String, EObject> formParameterTargets;
         Map<String, List<TypeItem>> jsonMapKeys = Map.of();
-        /** Значение — имя метода модуля: боковая подсказка показывает обычное описание метода. */
-        final Map<String, Method> valueMethods = new HashMap<>();
+        /** Методы и события для общего описания значения литерала. */
+        final Map<String, EObject> valueDescriptions = new HashMap<>();
         /** Типы слева от {@code [Имя]} и {@code .Свойство(Имя)}: по ним ищется источник в метаданных. */
         final List<TypeItem> indexedOwners = new ArrayList<>();
         /** Имя объекта метаданных → его URI, если значение собрано обходом модели, а не свойством. */
@@ -2047,16 +2097,22 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
 
         void addMethod(Method method)
         {
-            add(method.getName());
-            if (method.getName() != null && !method.getName().isBlank())
-                valueMethods.putIfAbsent(lower(method.getName().trim()), method);
+            addDescribedValue(method.getName(), method);
         }
 
-        /** Объект описания строки списка: метод модуля или свойство с типом значения. */
+        private void addDescribedValue(String name, EObject object)
+        {
+            if (name == null || name.isBlank())
+                return;
+            add(name);
+            valueDescriptions.putIfAbsent(lower(name.trim()), object);
+        }
+
+        /** Объект описания строки списка и подсказки при наведении. */
         EObject describe(String name)
         {
-            Method method = valueMethods.get(lower(name));
-            return method != null ? method : info(name);
+            EObject description = valueDescriptions.get(lower(name));
+            return description != null ? description : info(name);
         }
         /** {@code ЛиНаборЗначенийПолный}. */
         boolean full;
@@ -2454,11 +2510,9 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             }
             if (structureType.isEmpty() && index >= 0 && !(target instanceof IndexAccess))
                 stockContext = Tuples.create(target, args, index);
-            if (structureType.isEmpty() && index == 0 && target instanceof Invocation invocation
-                && invocation.getMethodAccess() instanceof StaticFeatureAccess access
-                && in(access.getName(), "Тип", "Type")) //$NON-NLS-1$ //$NON-NLS-2$
+            if (structureType.isEmpty() && isTypeNameArgument(target, index))
             {
-                typeNameLiteral(invocation);
+                typeNameLiteral((Invocation)target);
                 return;
             }
             if (target instanceof IndexAccess access)
@@ -3729,12 +3783,12 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 handlerNames(call, handlerModule);
             else if ("ИмяСобытия".equalsIgnoreCase(parameter) && !GLOBAL_CONTEXT.equals(context)) //$NON-NLS-1$
             {
-                for (TypeItem item : objectTypes)
+                for (Event event : eventsOf(objectTypes))
                 {
-                    Type type = resolve(item);
-                    if (type != null)
-                        for (Event event : type.allEvents())
-                            add(dualName(event));
+                    addDescribedValue(dualName(event), event);
+                    String alias = event.getName();
+                    if (alias != null && !alias.isBlank())
+                        valueDescriptions.putIfAbsent(lower(alias.trim()), event);
                 }
             }
             else if ("Найти".equalsIgnoreCase(method) && hasType(objectTypes, "MetadataObjectCollection")) //$NON-NLS-1$ //$NON-NLS-2$
@@ -3806,7 +3860,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     if (!entry.getValue().containsAll(required))
                     {
                         values.remove(entry.getKey());
-                        valueMethods.remove(entry.getKey());
+                        valueDescriptions.remove(entry.getKey());
                     }
             completeHandlerNames = found && (clientAction || !required.isEmpty());
             if (!found)
@@ -3824,23 +3878,32 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if (name.isEmpty())
                 return false;
             boolean found = false;
-            for (TypeItem item : call.sourceTypes)
+            for (Event event : eventsOf(call.sourceTypes))
             {
-                Type type = resolve(item);
-                if (type == null)
+                if (event.getName() == null)
                     continue;
-                for (Event event : type.allEvents())
-                {
-                    if (event.getName() == null)
-                        continue;
-                    if (!name.equalsIgnoreCase(event.getName()) && !name.equalsIgnoreCase(event.getNameRu()))
-                        continue;
-                    found = true;
-                    if (!event.getName().endsWith("AtServer")) //$NON-NLS-1$
-                        return false;
-                }
+                if (!name.equalsIgnoreCase(event.getName()) && !name.equalsIgnoreCase(event.getNameRu()))
+                    continue;
+                found = true;
+                if (!event.getName().endsWith("AtServer")) //$NON-NLS-1$
+                    return false;
             }
             return found;
+        }
+
+        /** События базового типа элемента формы и применимых расширений его вида. */
+        private List<Event> eventsOf(List<TypeItem> owners)
+        {
+            List<TypeItem> expanded = FormItemTypes.expand(owners);
+            List<Event> events = new ArrayList<>();
+            for (TypeItem item : expanded)
+            {
+                checkCanceled();
+                Type type = resolve(item);
+                if (type != null)
+                    events.addAll(type.allEvents());
+            }
+            return events;
         }
 
         /** Процедура, которую платформа может вызвать на клиенте: {@code &НаКлиенте} или клиентский контекст. */
@@ -6525,7 +6588,9 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             return true;
         return property.eContainer() instanceof ContextDef context
             && context.eContainer() instanceof Type declaration
-            && (("EnumValueName".equals(property.getName()) //$NON-NLS-1$
+            && ((BslStructureInsertCommentTypes.hasStructureKeys(declaration)
+                && BslDocCommentTypeMerge.isStructureKeyPlaceholder(property))
+                || ("EnumValueName".equals(property.getName()) //$NON-NLS-1$
                 && "EnumManagerEnumerationName".equals(declaration.getName())) //$NON-NLS-1$
                 || ("ParameterName".equals(property.getName()) //$NON-NLS-1$
                     && ("SpreadsheetDocumentTemplateParameters".equals(declaration.getName()) //$NON-NLS-1$

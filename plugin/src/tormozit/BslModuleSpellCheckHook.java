@@ -3614,8 +3614,9 @@ public final class BslModuleSpellCheckHook implements IStartup
                 if (!(annotation instanceof XtextAnnotation live))
                     continue;
                 ICompletionProposal proposal = FormCollectionSuppression.from(live, null);
-                if (proposal == null)
-                    proposal = similarNameProposalForUnresolvedReference(live, null, true);
+                if (proposal != null)
+                    result.add(proposal);
+                proposal = similarNameProposalForUnresolvedReference(live, null, true);
                 if (proposal != null)
                     result.add(proposal);
             }
@@ -3698,6 +3699,8 @@ public final class BslModuleSpellCheckHook implements IStartup
             boolean queryFieldCheck = false;
             boolean literalCheck = false;
             boolean unknownMethodCheck = false;
+            boolean dynamicPropertyCheck = false;
+            boolean formMemberCheck = false;
             if (onlyComfortCheck || !(isLinking || isDeclaredNameCode))
             {
                 Integer checkKind = ContentAssistSessionReloader.readOnlyPeekAst(document, resource -> {
@@ -3715,6 +3718,10 @@ public final class BslModuleSpellCheckHook implements IStartup
                         return 3;
                     if (new CheckUid(ComfortCheckIds.BSL_GOTO_LABEL, "tormozit.comfort.checks").equals(uid)) //$NON-NLS-1$
                         return 4;
+                    if (new CheckUid(ComfortCheckIds.BSL_UNKNOWN_DYNAMIC_PROPERTY, "tormozit.comfort.checks").equals(uid)) //$NON-NLS-1$
+                        return 5;
+                    if (new CheckUid(ComfortCheckIds.BSL_UNKNOWN_FORM_MEMBER, "tormozit.comfort.checks").equals(uid)) //$NON-NLS-1$
+                        return 6;
                     return 0;
                 });
                 if (checkKind == null)
@@ -3723,11 +3730,15 @@ public final class BslModuleSpellCheckHook implements IStartup
                 literalCheck = checkKind == 2;
                 unknownMethodCheck = checkKind == 3;
                 labelCheck |= checkKind == 4;
+                dynamicPropertyCheck = checkKind == 5;
+                formMemberCheck = checkKind == 6;
             }
             if (labelCheck)
                 return similarLabelProposal(document, offset, icon);
             if (literalCheck)
                 return similarLiteralProposal(document, offset, icon);
+            if (dynamicPropertyCheck || formMemberCheck)
+                return similarMemberProposal(document, offset, length, icon, formMemberCheck);
             if (onlyComfortCheck ? !queryFieldCheck
                 : !(isLinking || isDeclaredNameCode || queryFieldCheck || unknownMethodCheck))
                 return null;
@@ -3737,6 +3748,28 @@ public final class BslModuleSpellCheckHook implements IStartup
         {
             return null;
         }
+    }
+
+    private static ICompletionProposal similarMemberProposal(IXtextDocument document, int offset, int length,
+        Image icon, boolean formMember)
+    {
+        return ContentAssistSessionReloader.readOnlyPeekAst(document, resource -> {
+            ILeafNode leaf = resource == null || resource.getParseResult() == null ? null
+                : BslNodeLookup.leafAt(resource.getParseResult().getRootNode(), offset);
+            DynamicFeatureAccess access = findFeatureAccessForNameLeaf(leaf) instanceof DynamicFeatureAccess dynamic
+                ? dynamic : null;
+            String original = document.get(offset, length);
+            String replacement = null;
+            if (access != null && leaf.getOffset() == offset && leaf.getLength() == length && leaf.getText().equals(original))
+                replacement = formMember ? BslFormDynamicNames.correction(access, original)
+                    : DynamicFeatureAccessComputerHook.structureKeyCorrection(access);
+            else if (formMember && leaf != null && NodeModelUtils.findActualSemanticObjectFor(leaf) instanceof StringLiteral literal)
+                replacement = BslFormDynamicNames.correction(literal, original);
+            if (!isIdentifierLike(replacement))
+                return null;
+            return new CompletionProposal(replacement, offset, length, replacement.length(), icon,
+                ISSUE176_PROPOSAL_PREFIX + replacement + "'", null, null); //$NON-NLS-1$
+        });
     }
 
     /** Общий поиск по Левенштейну, ограниченный допустимыми значениями текущего литерала. */
@@ -5165,6 +5198,10 @@ public final class BslModuleSpellCheckHook implements IStartup
         Job.createSystem("Комфорт: исправления для подсказки проблемы", monitor -> {
             long started = System.nanoTime();
             ICompletionProposal[] proposals = base;
+            Issue issue = annotation instanceof XtextAnnotation xtext ? xtext.getIssue() : null;
+            Global.tempLog("bsl-problem-hover-dispatch", issue == null ? "text=" + annotation.getText() //$NON-NLS-1$ //$NON-NLS-2$
+                : "code=" + issue.getCode() + " uri=" + issue.getUriToProblem() + " offset=" + issue.getOffset() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    + " text=" + issue.getMessage()); //$NON-NLS-1$
             try
             {
                 if (!monitor.isCanceled() && document.getModificationStamp() == stamp)

@@ -2055,10 +2055,10 @@ public final class BslDocCommentComputedTypes
                 org.eclipse.xtext.nodemodel.util.NodeModelUtils.findActualNodeFor(loop);
             Environmental owner = org.eclipse.xtext.EcoreUtil2.getContainerOfType(loop, Environmental.class);
             Environments environments = owner == null ? Environments.ALL : owner.environments();
-            List<TypeItem> commentTypes = ITERATOR_COMMENT_TYPES.get(variable);
-            if (commentTypes != null && !commentTypes.isEmpty())
+            List<TypeItem> commentTypes = iteratorCommentTypes(variable);
+            if (!commentTypes.isEmpty())
             {
-                boolean replace = isReplaceTypesByDocumentationComment(resolveProject(variable));
+                boolean replace = replaceTypesByDocumentationComment(variable);
                 VariableTypeStateProvider provider =
                     TypeSystemUtil.getOrInitVariableProvider(variable, TypeSystemMode.NORMAL);
                 org.eclipse.xtext.nodemodel.ICompositeNode collectionNode =
@@ -2082,9 +2082,8 @@ public final class BslDocCommentComputedTypes
                     // элемента коллекции. При замещении его снимаем.
                     Global.invokeVoid(state, "setDependOnCollection", Boolean.FALSE); //$NON-NLS-1$
                 }
-            }
-            if (commentTypes != null && !commentTypes.isEmpty())
                 clearTypeCaches(variable);
+            }
         }
         catch (Throwable ignored)
         {
@@ -2096,24 +2095,18 @@ public final class BslDocCommentComputedTypes
     {
         try
         {
-            String variable = "?"; //$NON-NLS-1$
-            String types = ""; //$NON-NLS-1$
-            if (target instanceof VariableTypeState state)
+            if (target instanceof VariableTypeState state && state.getVariable() != null
+                && collection instanceof Expression expression
+                && expression.eContainer() instanceof com._1c.g5.v8.dt.bsl.model.ForEachStatement loop
+                && loop.getCollection() == expression && loop.getVariableAccess() != null
+                && !loop.getVariableAccess().getFeatureEntries().isEmpty()
+                && loop.getVariableAccess().getFeatureEntries().get(0).getFeature() == state.getVariable()
+                && state.hasTypes())
             {
-                variable = state.getVariable() == null ? "?" : state.getVariable().getName(); //$NON-NLS-1$
-                types = names(state.getTypes());
-                if (state.getVariable() != null && state.hasTypes()
-                    && collection instanceof Expression expression
-                    && expression.eContainer() instanceof com._1c.g5.v8.dt.bsl.model.ForEachStatement loop
-                    && loop.getCollection() == expression && loop.getVariableAccess() != null
-                    && !loop.getVariableAccess().getFeatureEntries().isEmpty()
-                    && loop.getVariableAccess().getFeatureEntries().get(0).getFeature() == state.getVariable())
-                {
-                    List<TypeItem> captured = new ArrayList<>();
-                    for (TypeItem item : state.getTypes())
-                        captured.add(item);
-                    ITERATOR_COMMENT_TYPES.put(state.getVariable(), captured);
-                }
+                List<TypeItem> captured = new ArrayList<>();
+                for (TypeItem item : state.getTypes())
+                    captured.add(item);
+                ITERATOR_COMMENT_TYPES.put(state.getVariable(), captured);
             }
         }
         catch (Throwable ignored)
@@ -4434,6 +4427,10 @@ public final class BslDocCommentComputedTypes
                         public void visitCode()
                         {
                             super.visitCode();
+                            visitVarInsn(Opcodes.ALOAD, 1);
+                            visitVarInsn(Opcodes.ALOAD, 2);
+                            visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL, "probeDepend", //$NON-NLS-1$
+                                "(Ljava/lang/Object;Ljava/lang/Object;)V", false); //$NON-NLS-1$
                             org.objectweb.asm.Label proceed = new org.objectweb.asm.Label();
                             visitVarInsn(Opcodes.ALOAD, 0);
                             visitVarInsn(Opcodes.ALOAD, 1);
@@ -4498,21 +4495,6 @@ public final class BslDocCommentComputedTypes
                                 touched.set(true);
                             }
                             super.visitInsn(opcode);
-                        }
-                    };
-                if (mv != null && "processDependState".equals(name) //$NON-NLS-1$
-                    && "(Lcom/_1c/g5/v8/dt/bsl/model/typesytem/VariableTreeTypeState;Lcom/_1c/g5/v8/dt/bsl/model/Expression;Ljava/util/List;ZLcom/_1c/g5/v8/dt/mcore/util/Environments;)V".equals(descriptor)) //$NON-NLS-1$
-                    return new MethodVisitor(Opcodes.ASM9, mv)
-                    {
-                        @Override
-                        public void visitCode()
-                        {
-                            super.visitCode();
-                            visitVarInsn(Opcodes.ALOAD, 1);
-                            visitVarInsn(Opcodes.ALOAD, 2);
-                            visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL, "probeDepend", //$NON-NLS-1$
-                                "(Ljava/lang/Object;Ljava/lang/Object;)V", false); //$NON-NLS-1$
-                            touched.set(true);
                         }
                     };
                 if (mv != null && "doProcess".equals(name) //$NON-NLS-1$

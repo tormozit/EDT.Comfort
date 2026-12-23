@@ -1627,13 +1627,16 @@ public class SmartCompletionProposal implements
     {
         if (usesTemplateHintCreator())
             return TEMPLATE_HINT_CREATOR;
+        ContentAssistant assistant = ContentAssistSessionReloader.getActiveAssistant();
+        if (BslLiteralValues.typeLiteralProposalName(delegate) != null)
+            return IrBslHoverHtml.wrapCreator(BslCompletionSideHintResolver.resolveAssistBrowserCreatorForProposal(
+                assistant, delegate));
         if (BslSyntaxAssist.virtualTypeName(delegate.getDisplayString()) != null)
         {
             var creator = BslSyntaxAssist.virtualTypeHoverCreator(false);
             if (creator != null)
                 return IrBslHoverHtml.wrapCreator(creator);
         }
-        ContentAssistant assistant = ContentAssistSessionReloader.getActiveAssistant();
         if (delegate instanceof IrCompletionProposal)
             return IrBslHoverHtml.wrapCreator(BslCompletionSideHintResolver.resolveAssistBrowserCreatorForProposal(
                 assistant, delegate));
@@ -1759,6 +1762,14 @@ public class SmartCompletionProposal implements
             return templateSideHint(monitor);
         if (delegate instanceof IrCompletionProposal ir)
             return resolveIrAdditionalProposalInfo(ir);
+        String literalType = BslLiteralValues.typeLiteralProposalName(delegate);
+        if (literalType != null && (monitor == null || !monitor.isCanceled()))
+        {
+            var viewer = ContentAssistSessionReloader.getActiveViewer();
+            String html = BslSyntaxAssist.typeLiteralHover(literalType, viewer == null ? null : viewer.getDocument());
+            if (html != null)
+                return html;
+        }
         String name = delegate.getDisplayString();
         if (BslSyntaxAssist.virtualTypeName(name) != null && BslSyntaxAssist.virtualTypeHoverCreator(false) != null)
         {

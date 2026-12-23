@@ -166,10 +166,17 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
             if (candidate.literal() != null)
             {
                 if (reportedLiterals.add(new LiteralProblem(candidate.literal(), collection)))
+                {
+                    if (candidate.target() == candidate.literal())
+                        members.prepareCorrection(candidate.literal(), collection, candidate.name());
                     reportLiteral(acceptor, parsed.getRootNode(), candidate.literal(), message);
+                }
             }
             else if (candidate.target() instanceof DynamicFeatureAccess access)
+            {
+                members.prepareCorrection(access, collection, candidate.name());
                 acceptor.addIssue(message, access, BslPackage.Literals.FEATURE_ACCESS__NAME);
+            }
         }
         for (DynamicFeatureAccess access : childAccesses)
         {

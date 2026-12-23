@@ -1,5 +1,6 @@
 package tormozit.checks;
 
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -32,6 +33,7 @@ import com.e1c.g5.v8.dt.check.settings.IssueType;
 import tormozit.BslNumericIndexTypes;
 import tormozit.BslUndefinedOrigin;
 import tormozit.ComfortCheckIds;
+import tormozit.MdTypeMapping;
 
 /**
  * Условие «НедопустимыйИндекс» из ИР, задача #892. Реестр 8.3.27 взят из выгрузки ИР;
@@ -75,12 +77,25 @@ public final class BslNumericIndexCheck extends BasicCheck<Object>
                 continue;
             Environments envs = preferences.getLoadEnvs(access).intersect(owner.environments());
             Environments invalid = Environments.EMPTY;
+            List<TypeItem> invalidTypes = new ArrayList<>();
             for (Environment environment : envs.toArray())
-                if (isInvalid(access, types, new Environments(environment)))
+            {
+                List<TypeItem> unsupported = unsupportedTypes(access, types, new Environments(environment));
+                if (!unsupported.isEmpty())
+                {
                     invalid = invalid.add(environment);
+                    invalidTypes.addAll(unsupported);
+                }
+            }
             if (!invalid.isEmpty())
             {
-                StringBuilder message = new StringBuilder("Обращение по числовому индексу не поддерживается типами значения. [");
+                String typeName = MdTypeMapping.diagnosticTypeName(invalidTypes);
+                StringBuilder message = new StringBuilder("Обращение по числовому индексу не поддерживается ");
+                if (typeName == null)
+                    message.append("типами значения");
+                else
+                    message.append("типом '").append(typeName).append('\'');
+                message.append(". ["); //$NON-NLS-1$
                 for (Environment environment : invalid.toArray())
                 {
                     if (message.charAt(message.length() - 1) != '[')
@@ -92,11 +107,11 @@ public final class BslNumericIndexCheck extends BasicCheck<Object>
         }
     }
 
-    private static boolean isInvalid(IndexAccess access, TypesComputer types, Environments envs)
+    private static List<TypeItem> unsupportedTypes(IndexAccess access, TypesComputer types, Environments envs)
     {
         Expression source = access.getSource();
         List<TypeItem> parents = types.computeTypes(source, envs);
-        Boolean allowed = null;
+        List<TypeItem> unsupported = new ArrayList<>();
         Set<String> visited = new HashSet<>();
         for (TypeItem item : parents)
         {
@@ -111,15 +126,13 @@ public final class BslNumericIndexCheck extends BasicCheck<Object>
                 continue;
             Boolean current = BslNumericIndexTypes.allows(type, access.eResource());
             if (Boolean.TRUE.equals(current))
-            {
-                allowed = true;
-                break;
-            }
+                return List.of();
             if (Boolean.FALSE.equals(current))
-                allowed = false;
+                unsupported.add(type);
         }
-        List<TypeItem> indexTypes = Boolean.FALSE.equals(allowed)
-            ? types.computeTypes(access.getIndex(), envs) : List.of();
+        if (unsupported.isEmpty())
+            return unsupported;
+        List<TypeItem> indexTypes = types.computeTypes(access.getIndex(), envs);
         boolean number = false;
         boolean string = false;
         for (TypeItem item : indexTypes)
@@ -131,8 +144,7 @@ public final class BslNumericIndexCheck extends BasicCheck<Object>
                 string |= "String".equals(McoreUtil.getTypeName(type)); //$NON-NLS-1$
             }
         }
-        boolean invalid = Boolean.FALSE.equals(allowed) && number && !string;
-        return invalid;
+        return number && !string ? unsupported : List.of();
     }
 
 }

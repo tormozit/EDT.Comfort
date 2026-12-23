@@ -35,6 +35,11 @@ public final class PlatformDocWeaving implements WeavingHook
     private static final String MODEL = "org.eclipse.emf.ecore.xmi.impl.XMLResourceImpl";
     private static final String DOCUMENTATION = "com._1c.g5.v8.dt.internal.platform.doc.PlatformDocLoader";
     private static final String BSL_DOCUMENTATION = "com._1c.g5.v8.dt.internal.bsl.ui.documentation.BslDocumentationProvider";
+    private static final String SYNTAX_SEARCH =
+        "com._1c.g5.v8.dt.internal.bsl.ui.syntaxassist.navigation.search.SearchResultsPageDescriptor";
+    private static final String SYNTAX_SEARCH_JOB = SYNTAX_SEARCH + "$SearchJob";
+    private static final String SEARCH_RESULTS = "com/_1c/g5/v8/dt/platform/doc/IFullTextSearchResults";
+    private static final String PROGRESS_MONITOR = "Lorg/eclipse/core/runtime/IProgressMonitor;";
     private static final String BRIDGE = "tormozit/early/PlatformDocWeaving";
     private static final String STREAM = "Ljava/io/InputStream;";
     private static final String PLATFORM_MODEL_PREFIX = "platform:/plugin/com._1c.g5.v8.dt.platform_";
@@ -134,7 +139,8 @@ public final class PlatformDocWeaving implements WeavingHook
     {
         String name = woven.getClassName();
         if (woven.getState() != WovenClass.TRANSFORMING
-            || (!MODEL.equals(name) && !DOCUMENTATION.equals(name) && !BSL_DOCUMENTATION.equals(name)))
+            || (!MODEL.equals(name) && !DOCUMENTATION.equals(name) && !BSL_DOCUMENTATION.equals(name)
+                && !SYNTAX_SEARCH_JOB.equals(name)))
             return;
 
         try
@@ -156,6 +162,8 @@ public final class PlatformDocWeaving implements WeavingHook
 
     static byte[] transform(String className, byte[] bytes)
     {
+        if (SYNTAX_SEARCH_JOB.equals(className))
+            return transformSearchJob(bytes);
         boolean model = MODEL.equals(className);
         boolean bsl = BSL_DOCUMENTATION.equals(className);
         String owner = className.replace('.', '/');
@@ -221,6 +229,55 @@ public final class PlatformDocWeaving implements WeavingHook
             }
         }, 0);
         return changed.get() ? writer.toByteArray() : null;
+    }
+
+    private static byte[] transformSearchJob(byte[] bytes)
+    {
+        String provider = "com/_1c/g5/v8/dt/platform/doc/PlatformDocProvider";
+        String search = "(Ljava/lang/String;" + PROGRESS_MONITOR
+            + "Lcom/_1c/g5/v8/dt/platform/version/Version;Ljava/lang/String;Z)L" + SEARCH_RESULTS + ";";
+        ClassReader reader = new ClassReader(bytes);
+        ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+        AtomicBoolean changed = new AtomicBoolean();
+        reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+        {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String desc, String signature,
+                String[] exceptions)
+            {
+                MethodVisitor visitor = super.visitMethod(access, name, desc, signature, exceptions);
+                if (!"run".equals(name) || !("(" + PROGRESS_MONITOR + ")Lorg/eclipse/core/runtime/IStatus;").equals(desc))
+                    return visitor;
+                return new MethodVisitor(Opcodes.ASM9, visitor)
+                {
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String name, String desc, boolean isInterface)
+                    {
+                        super.visitMethodInsn(opcode, owner, name, desc, isInterface);
+                        if (opcode != Opcodes.INVOKEVIRTUAL || !provider.equals(owner)
+                            || !"doFullTextSearch".equals(name) || !search.equals(desc))
+                            return;
+                        mv.visitVarInsn(Opcodes.ALOAD, 0);
+                        mv.visitFieldInsn(Opcodes.GETFIELD, SYNTAX_SEARCH_JOB.replace('.', '/'), "this$0",
+                            "L" + SYNTAX_SEARCH.replace('.', '/') + ";");
+                        mv.visitVarInsn(Opcodes.ALOAD, 1);
+                        mv.visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE, "rankSyntaxSearchResults",
+                            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", false);
+                        mv.visitTypeInsn(Opcodes.CHECKCAST, SEARCH_RESULTS);
+                        changed.set(true);
+                    }
+                };
+            }
+        }, 0);
+        return changed.get() ? writer.toByteArray() : null;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static Object rankSyntaxSearchResults(Object results, Object descriptor, Object monitor)
+    {
+        Object callback = System.getProperties().get("tormozit.syntaxAssist.searchResultOrder");
+        return callback instanceof Function<?, ?> function
+            ? ((Function<Object[], Object>)function).apply(new Object[] { results, descriptor, monitor }) : results;
     }
 
     private static void emitCorrection(MethodVisitor mv)
