@@ -91,6 +91,7 @@ import com._1c.g5.v8.dt.bsl.model.FantomVariableOccurrence;
 import com._1c.g5.v8.dt.bsl.model.BslPackage;
 import com._1c.g5.v8.dt.bsl.model.FeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.FeatureEntry;
+import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.Module;
 import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
@@ -216,6 +217,12 @@ public final class BslEditorHyperlinkHook implements IStartup
                     if (described != null && described.declaration())
                         property = described.link();
                 }
+                if (property == null && !stock.any())
+                {
+                    pending = textLink(editor, page, viewer, offset);
+                    if (pending == null)
+                        property = deferredPropertyDefinition(editor, page, viewer, offset);
+                }
                 if (property != null)
                 {
                     Command command = event.getCommand();
@@ -225,9 +232,6 @@ public final class BslEditorHyperlinkHook implements IStartup
                     command.setHandler(propertyHandler);
                     return;
                 }
-                if (stock.any())
-                    return;
-                pending = textLink(editor, page, viewer, offset);
             }
             catch (RuntimeException | LinkageError e)
             {
@@ -365,7 +369,7 @@ public final class BslEditorHyperlinkHook implements IStartup
                 if (member != null)
                     return member;
                 return BslQueryResultTypes.isQueryFieldAt(resource, offset)
-                    ? new DeferredQueryPropertyHyperlink(region, document, offset, editor, page) : null;
+                    ? new DeferredPropertyHyperlink(region, document, offset, editor, page, true) : null;
             });
         }
         catch (RuntimeException | LinkageError failure)
@@ -770,8 +774,26 @@ public final class BslEditorHyperlinkHook implements IStartup
         }
     }
 
-    /** Первый переход также запускает общий досчёт; UI-поток не разбирает запрос. */
-    private static final class DeferredQueryPropertyHyperlink implements IHyperlink
+    private static IHyperlink deferredPropertyDefinition(BslXtextEditor editor, IWorkbenchPage page,
+        ITextViewer viewer, int offset)
+    {
+        if (!(viewer.getDocument() instanceof IXtextDocument document))
+            return null;
+        return ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
+        {
+            if (!BslStructureInsertCommentTypes.isDynamicPropertyNameAt(resource, offset))
+                return null;
+            var parsed = resource.getParseResult();
+            ILeafNode leaf = parsed == null ? null : BslNodeLookup.leafAt(parsed.getRootNode(), offset);
+            if (leaf == null || leaf.isHidden())
+                return null;
+            return new DeferredPropertyHyperlink(new Region(leaf.getOffset(), leaf.getLength()), document,
+                offset, editor, page, false);
+        });
+    }
+
+    /** Первый переход запускает общий расчёт в фоне, если готовой ссылки ещё нет. */
+    private static final class DeferredPropertyHyperlink implements IHyperlink
     {
         private final IRegion region;
         private final IXtextDocument document;
@@ -779,36 +801,45 @@ public final class BslEditorHyperlinkHook implements IStartup
         private final BslXtextEditor editor;
         private final IWorkbenchPage page;
 
-        DeferredQueryPropertyHyperlink(IRegion region, IXtextDocument document, int offset,
-            BslXtextEditor editor, IWorkbenchPage page)
+        private final boolean queryField;
+
+        DeferredPropertyHyperlink(IRegion region, IXtextDocument document, int offset,
+            BslXtextEditor editor, IWorkbenchPage page, boolean queryField)
         {
             this.region = region;
             this.document = document;
             this.offset = offset;
             this.editor = editor;
             this.page = page;
+            this.queryField = queryField;
         }
 
         @Override public IRegion getHyperlinkRegion() { return region; }
         @Override public String getTypeLabel() { return null; }
-        @Override public String getHyperlinkText() { return "Перейти к определению поля запроса"; }
+        @Override public String getHyperlinkText()
+        {
+            return queryField ? "Перейти к определению поля запроса" : "Перейти к определению свойства"; //$NON-NLS-1$ //$NON-NLS-2$
+        }
 
         @Override
         public void open()
         {
             long stamp = ((org.eclipse.jface.text.IDocumentExtension4)document).getModificationStamp();
             org.eclipse.core.runtime.jobs.Job job = org.eclipse.core.runtime.jobs.Job.create(
-                "Переход к определению поля запроса", monitor -> //$NON-NLS-1$
+                getHyperlinkText(), monitor ->
                 {
                     try
                     {
-                        var target = document.readOnly(resource ->
+                        var target = queryField ? document.readOnly(resource ->
                         {
                             if (monitor.isCanceled() || !unchanged(stamp))
                                 return null;
                             BslStructureInsertCommentTypes.refreshTypesForAssist(resource, offset, status -> {});
                             return BslStructureInsertCommentTypes.propertySourceUriAt(resource, offset);
-                        });
+                        }) : ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
+                            BslNodeLookup.read(parsed -> monitor.isCanceled() || !unchanged(stamp) ? null
+                                : BslStructureInsertCommentTypes.resolvePropertySourceAt(parsed, offset,
+                                    () -> monitor.isCanceled() || !unchanged(stamp)), resource));
                         if (target != null && !monitor.isCanceled())
                             Display.getDefault().asyncExec(() ->
                             {
@@ -818,7 +849,10 @@ public final class BslEditorHyperlinkHook implements IStartup
                                     new PropertyHyperlink(region, target, editor, page).open();
                             });
                     }
-                    catch (RuntimeException | LinkageError failure)
+                    catch (org.eclipse.core.runtime.OperationCanceledException canceled)
+                    {
+                    }
+                    catch (RuntimeException | LinkageError ignored)
                     {
                     }
                 });
@@ -2849,7 +2883,8 @@ public final class BslEditorHyperlinkHook implements IStartup
                 boolean wholeModule = target instanceof DerivedProperty || target instanceof Variable
                     && EcoreUtil2.getContainerOfType(target, Module.class) == module
                     && EcoreUtil2.getContainerOfType(target, Method.class) == null;
-                EObject scope = wholeModule ? module : method;
+                boolean memberAtModuleLevel = target instanceof DynamicFeatureAccess && method == null;
+                EObject scope = wholeModule || memberAtModuleLevel ? module : method;
                 if (target == null || scope == null)
                     return links;
 
@@ -2859,7 +2894,8 @@ public final class BslEditorHyperlinkHook implements IStartup
                 {
                     BslNodeLookup.checkCanceled();
                     EObject object = contents.next();
-                    if (object instanceof Expression || object instanceof SimpleStatement)
+                    if (object instanceof Expression || object instanceof SimpleStatement
+                        || memberAtModuleLevel && object instanceof Method)
                         contents.prune();
                     if (!(object instanceof SimpleStatement statement) || statement.getRight() == null)
                         continue;
@@ -2920,6 +2956,9 @@ public final class BslEditorHyperlinkHook implements IStartup
                 && BslFormTypeContextEnrichment.refersToAttribute(access, property))
                 return property;
         }
+        if (access instanceof DynamicFeatureAccess
+            && !(access.eContainer() instanceof Invocation call && call.getMethodAccess() == access))
+            return access;
         return access instanceof StaticFeatureAccess bare ? bare.getImplicitVariable() : null;
     }
 
@@ -2927,6 +2966,8 @@ public final class BslEditorHyperlinkHook implements IStartup
     {
         if (target instanceof DerivedProperty property)
             return BslFormTypeContextEnrichment.refersToAttribute(left, property);
+        if (target instanceof DynamicFeatureAccess access)
+            return BslStructureInsertCommentTypes.sameAccessPath(left, access);
         return target instanceof Variable variable && left instanceof StaticFeatureAccess access
             && (variable.getName() == null || variable.getName().equalsIgnoreCase(access.getName()))
             && (access.getImplicitVariable() == target

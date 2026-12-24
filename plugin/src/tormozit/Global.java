@@ -1085,6 +1085,12 @@ public final class Global
     /** Папка временных логов. На Linux создаётся при первой записи и принадлежит текущему процессу EDT. */
     private static File tempLogDir = fixedTempLogDirectory();
 
+    static java.nio.file.Path tempLogParent()
+    {
+        File directory = tempLogDir;
+        return directory == null ? null : directory.toPath().getParent();
+    }
+
     private static File fixedTempLogDirectory()
     {
         Object auditRoot = System.getProperties().get("tormozit.weaving.auditLogRoot"); //$NON-NLS-1$

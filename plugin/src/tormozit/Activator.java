@@ -1712,7 +1712,8 @@ public class Activator extends AbstractUIPlugin
 
                 // Проверка и фоновое задание разделяют расчёт, запущенный первым из них в собственном ResourceSet.
                 // Ожидающий не захватывает блокировку кэша и отменяет только собственное ожидание.
-                SharedLoad loaded = awaitSharedLoad(current, checkCanceled);
+                SharedLoad loaded = BslLiteralValues.measureLiteralValidationModulePreparation(true,
+                    () -> awaitSharedLoad(current, checkCanceled));
                 if (loaded == null || loaded.stamp() != file.getModificationStamp()
                     || loaded.revision() != modelsRevision() || loaded.projectModel() != activeProjectModel(file))
                     continue;
@@ -2440,6 +2441,11 @@ public class Activator extends AbstractUIPlugin
         }
 
         private static Model load(URI uri, org.eclipse.core.resources.IFile file)
+        {
+            return BslLiteralValues.measureLiteralValidationModulePreparation(false, () -> loadModel(uri, file));
+        }
+
+        private static Model loadModel(URI uri, org.eclipse.core.resources.IFile file)
         {
             URI resourceUri = uri.trimFragment();
             IBmModel projectModel = activeProjectModel(file);

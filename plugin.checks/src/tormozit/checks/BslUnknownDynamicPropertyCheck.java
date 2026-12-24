@@ -13,7 +13,6 @@ import com._1c.g5.v8.dt.bsl.model.FeatureEntry;
 import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.Module;
 import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
-import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
 import com._1c.g5.v8.dt.bsl.validation.IMessages;
 import com._1c.g5.v8.dt.mcore.DerivedProperty;
 import com._1c.g5.v8.dt.mcore.Environmental;
@@ -27,6 +26,7 @@ import com.e1c.g5.v8.dt.check.components.BasicCheck;
 import com.e1c.g5.v8.dt.check.settings.IssueSeverity;
 import com.e1c.g5.v8.dt.check.settings.IssueType;
 
+import tormozit.BslStructureInsertCommentTypes;
 import tormozit.BslXtextDocumentHook;
 import tormozit.ComfortCheckIds;
 import tormozit.DynamicFeatureAccessComputerHook;
@@ -64,9 +64,8 @@ public final class BslUnknownDynamicPropertyCheck extends BasicCheck<Object>
         if (services == null)
             return;
         IBslPreferences preferences = services.get(IBslPreferences.class);
-        TypesComputer types = services.get(TypesComputer.class);
         DynamicFeatureAccessComputer members = services.get(DynamicFeatureAccessComputer.class);
-        if (preferences == null || types == null || members == null)
+        if (preferences == null || members == null)
             return;
 
         var contents = BslXtextDocumentHook.validationContents(module);
@@ -83,7 +82,7 @@ public final class BslUnknownDynamicPropertyCheck extends BasicCheck<Object>
             Environments environments = preferences.getLoadEnvs(access).intersect(scope.environments());
             if (environments.isEmpty())
                 continue;
-            var receivers = types.computeTypes(access.getSource(), environments);
+            var receivers = BslStructureInsertCommentTypes.expressionTypes(access.getSource(), environments, monitor::isCanceled);
             String message = DynamicFeatureAccessComputerHook.unknownDynamicPropertyDiagnostic(access,
                 IMessages.INSTANCE.unknown_feature_for_left_part_of_expression(), environments,
                 receivers == null ? List.of() : receivers);

@@ -35,6 +35,7 @@ public final class PlatformDocWeaving implements WeavingHook
     private static final String MODEL = "org.eclipse.emf.ecore.xmi.impl.XMLResourceImpl";
     private static final String DOCUMENTATION = "com._1c.g5.v8.dt.internal.platform.doc.PlatformDocLoader";
     private static final String BSL_DOCUMENTATION = "com._1c.g5.v8.dt.internal.bsl.ui.documentation.BslDocumentationProvider";
+    private static final String PLATFORM_DOC_NODE_ID = "com/_1c/g5/v8/dt/platform/doc/PlatformDocTreeNodeId";
     private static final String SYNTAX_SEARCH =
         "com._1c.g5.v8.dt.internal.bsl.ui.syntaxassist.navigation.search.SearchResultsPageDescriptor";
     private static final String SYNTAX_SEARCH_JOB = SYNTAX_SEARCH + "$SearchJob";
@@ -181,6 +182,10 @@ public final class PlatformDocWeaving implements WeavingHook
                 String[] exceptions)
             {
                 MethodVisitor original = super.visitMethod(access, name, desc, signature, exceptions);
+                if (bsl && "getDocByNotDerivedProperty".equals(name)
+                    && ("(Lcom/_1c/g5/v8/dt/mcore/Property;Ljava/lang/String;)"
+                        + "Lcom/_1c/g5/v8/dt/internal/bsl/ui/documentation/page/IBslDocumentationViewPage;").equals(desc))
+                    return correctPropertyDocumentationLookup(original, changed);
                 if (!methodName.equals(name) || !descriptor.equals(desc))
                     return original;
 
@@ -229,6 +234,34 @@ public final class PlatformDocWeaving implements WeavingHook
             }
         }, 0);
         return changed.get() ? writer.toByteArray() : null;
+    }
+
+    private static MethodVisitor correctPropertyDocumentationLookup(MethodVisitor original, AtomicBoolean changed)
+    {
+        return new MethodVisitor(Opcodes.ASM9, original)
+        {
+            @Override
+            public void visitMethodInsn(int opcode, String owner, String name, String desc, boolean isInterface)
+            {
+                if (opcode == Opcodes.INVOKESTATIC && PLATFORM_DOC_NODE_ID.equals(owner) && "fromProperty".equals(name)
+                    && ("(Lcom/_1c/g5/v8/dt/platform/version/Version;II)L" + PLATFORM_DOC_NODE_ID + ";").equals(desc))
+                {
+                    // version, ownerCode, propertyCode -> version, propertyCode, ownerCode, propertyCode
+                    mv.visitInsn(Opcodes.DUP_X1);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE, "propertyDocumentationOwner", "(II)I", false);
+                    mv.visitInsn(Opcodes.SWAP);
+                    changed.set(true);
+                }
+                super.visitMethodInsn(opcode, owner, name, desc, isInterface);
+            }
+        };
+    }
+
+    public static int propertyDocumentationOwner(int ownerCode, int propertyCode)
+    {
+        // У MetadataObjectWithStandardPropertiesAndTabularSections (1730) статьи нет.
+        // Описание общего свойства совпадает со статьёй метаданных плана счетов (1532).
+        return ownerCode == 1730 && propertyCode == 7524 ? 1532 : ownerCode;
     }
 
     private static byte[] transformSearchJob(byte[] bytes)

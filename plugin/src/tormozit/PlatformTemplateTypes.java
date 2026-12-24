@@ -179,8 +179,14 @@ public final class PlatformTemplateTypes
      */
     private static String pageTypeName(Object info, String rowName)
     {
-        Object page = info == null || !IrBslHoverHtml.isBslBrowserInput(info) ? null
-            : Global.invoke(info, "getHoverPage"); //$NON-NLS-1$
+        if (!IrBslHoverHtml.isBslBrowserInput(info))
+            return rowName;
+        Object group = Global.getField(info, "pageGroup"); //$NON-NLS-1$
+        List<?> pages = BslSyntaxAssist.pagesOf(group);
+        if (pages.isEmpty() || !(Global.invoke(info, "getIndex") instanceof Integer index) //$NON-NLS-1$
+            || index < 0 || index >= pages.size())
+            return rowName;
+        Object page = pages.get(index);
         if (page != null && "TypeBslDocumentationPage".equals(page.getClass().getSimpleName())) //$NON-NLS-1$
         {
             for (String field : new String[] { "firstName", "secondName" }) //$NON-NLS-1$ //$NON-NLS-2$

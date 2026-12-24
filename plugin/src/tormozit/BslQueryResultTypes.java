@@ -2368,7 +2368,8 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         @Override
         public boolean isAppropriate(Triple<EObject, List<Expression>, Integer> context)
         {
-            return !columnTables(context).isEmpty();
+            return BslLiteralValues.measureStockColumnProposals(BslLiteralValues.ValidationPhase.COLUMN_APPLICABILITY,
+                () -> !columnTables(context, BslLiteralValues.ValidationPhase.COLUMN_APPLICABILITY_TYPES).isEmpty());
         }
 
         @Override
@@ -2376,14 +2377,24 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             Triple<EObject, List<Expression>, Integer> context, String prefix,
             IScopeProvider scope, IIndexSlicePredicateService slices, boolean russian)
         {
-            var proposals = new ArrayList<Triple<String, String, IBslStringLiteralProposalImageProvider>>();
             int tokenStart = prefix.lastIndexOf(',') + 1;
             while (tokenStart < prefix.length() && Character.isWhitespace(prefix.charAt(tokenStart)))
                 tokenStart++;
             String typed = lower(prefix.substring(tokenStart));
             String before = "\"" + prefix.substring(0, tokenStart); //$NON-NLS-1$
+            List<Type> tables = BslLiteralValues.measureStockColumnProposals(
+                BslLiteralValues.ValidationPhase.COLUMN_PROPOSAL_TABLES,
+                () -> columnTables(context, BslLiteralValues.ValidationPhase.COLUMN_PROPOSAL_TYPES));
+            return BslLiteralValues.measureStockColumnProposals(BslLiteralValues.ValidationPhase.COLUMN_PROPOSAL_NAMES,
+                () -> columnNames(tables, typed, before, russian));
+        }
+
+        private static List<Triple<String, String, IBslStringLiteralProposalImageProvider>> columnNames(
+            List<Type> tables, String typed, String before, boolean russian)
+        {
+            var proposals = new ArrayList<Triple<String, String, IBslStringLiteralProposalImageProvider>>();
             Set<String> names = new java.util.LinkedHashSet<>();
-            for (Type table : columnTables(context))
+            for (Type table : tables)
                 for (TypeItem item : rowTypes(table))
                     if (item instanceof Type row && row.getContextDef() != null)
                         for (var property : row.getContextDef().allProperties())
@@ -2400,7 +2411,8 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             return proposals;
         }
 
-        private static List<Type> columnTables(Triple<EObject, List<Expression>, Integer> context)
+        private static List<Type> columnTables(Triple<EObject, List<Expression>, Integer> context,
+            BslLiteralValues.ValidationPhase receiverTypesPhase)
         {
             EObject target = context.getFirst();
             int argument = context.getThird();
@@ -2430,8 +2442,9 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 return List.of();
             int parameterIndex = argument;
             List<Type> tables = new ArrayList<>();
-            for (TypeItem item : rsp.get(TypesComputer.class)
-                .computeTypes(access.getSource(), method.environments()))
+            var receiverTypes = BslLiteralValues.measureStockColumnProposals(receiverTypesPhase,
+                () -> rsp.get(TypesComputer.class).computeTypes(access.getSource(), method.environments()));
+            for (TypeItem item : receiverTypes)
             {
                 EObject resolved = EcoreUtil.resolve(item, invocation);
                 if (!(resolved instanceof Type table) || table.eIsProxy()
@@ -2780,8 +2793,9 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                         return null;
                     int position = start(invocation);
                     Expression text = queryTextExpression(access.getSource(), invocation, position, false);
-                    Expression replacedText = replacedTextSource(text);
-                    StringLiteral literal = queryTextLiteral(replacedText == null ? text : replacedText, false);
+                    Expression textSource = queryTextCopySource(text);
+                    Expression replacedText = replacedTextSource(textSource);
+                    StringLiteral literal = queryTextLiteral(replacedText == null ? textSource : replacedText, false);
                     if (literal == null)
                         return null;
                     List<Result> results = originsOnly
@@ -3057,6 +3071,25 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                     return dominates(textAssignment, use) ? textAssignment.getRight() : null;
             }
             return creator != null && creator.getParams().size() == 1 ? creator.getParams().get(0) : null;
+        }
+
+        /** Копия хранит значение источника на момент присваивания. */
+        private Expression queryTextCopySource(Expression expression)
+        {
+            Expression source = expression;
+            for (Variable target = variable(source); target != null; target = variable(source))
+            {
+                SimpleStatement assignment = lastAssignment(target, source, false, -1);
+                if (assignment == null || !dominates(assignment, source) || hasLoopWrite(target, source, false))
+                    break;
+                Expression value = assignment.getRight();
+                if (value instanceof StringLiteral || replacedTextSource(value) != null)
+                    return value;
+                if (variable(value) == null)
+                    break;
+                source = value;
+            }
+            return source == expression ? expression : null;
         }
 
         private Expression replacedTextSource(Expression expression)

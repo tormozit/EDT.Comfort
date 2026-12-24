@@ -105,7 +105,6 @@ import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.Variable;
 import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
-import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
 import com._1c.g5.v8.dt.bsl.typesystem.util.TypeSystemUtil;
 import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
 import com._1c.g5.v8.dt.form.model.FormVisualEntity;
@@ -321,7 +320,7 @@ final class BslExpectedTypePremiums
     private record Scene(Expectation expectation, String statisticsContext, boolean insideExpression,
         Map<String, Integer> frequencies, String receiverLine, String expectedTypeText, Map<String, String> predefinedTypes,
         Facts facts, List<String> literalTypes, List<String> parentDisplayTypes, Map<String, String> memberNames,
-        Map<String, List<String>> memberTypes, String legacyStatisticsContext, String specializedParentLabel)
+        Map<String, List<String>> memberTypes, Set<String> rowColumns, String legacyStatisticsContext, String specializedParentLabel)
     {
         /** Типы приёмника без слишком широких ({@link #BROAD_TYPES}), в нижнем регистре. */
         Set<String> strongReceiverTypes()
@@ -585,13 +584,15 @@ final class BslExpectedTypePremiums
     {
         if (raw == null)
             return null;
-        List<BslAddedWordProposal> added = snapshot != null ? snapshot.added() : List.of();
+        if (snapshot == null)
+            return raw;
+        List<BslAddedWordProposal> added = snapshot.added();
         Set<String> stockNames = new HashSet<>();
         for (ICompletionProposal proposal : raw)
             if (!(SmartContentAssistProcessor.unwrapProposal(proposal) instanceof BslAddedWordProposal word)
-                || word.isFormModuleMember())
+                || word.isFormModuleMember() || word.isRowColumn())
                 stockNames.add(lower(SmartContentAssistProcessor.filterMatchName(proposal)));
-        added = added.stream().filter(word -> !word.isGhostMember()
+        added = added.stream().filter(word -> !(word.isGhostMember() || word.isRowColumn())
             || !stockNames.contains(lower(word.getWord()))).toList();
         SmartContentAssistProcessor processor = ContentAssistSessionReloader.getActiveProcessor();
         // В ИР разбор предыдущей инструкции отделён условием мЯзыкПрограммы = 0.
@@ -599,13 +600,17 @@ final class BslExpectedTypePremiums
         boolean query = containsQueryProposals(raw);
         if (query || processor != null && processor.hasIrProposalsForCurrentContext())
             added = List.of();
+        Set<String> replacements = new HashSet<>();
+        for (BslAddedWordProposal proposal : added)
+            replacements.add(lower(proposal.getWord()));
         boolean changed = false;
         Set<ICompletionProposal> present = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         for (ICompletionProposal proposal : raw)
         {
             if (proposal instanceof BslAddedWordProposal word)
             {
-                if (word.isSuppliedByLiteralProvider() || word.isFormModuleMember())
+                if (word.isSuppliedByLiteralProvider() || word.isFormModuleMember() || word.isRowColumn()
+                    || keepProvisionalMember(word, stockNames, replacements, query))
                 {
                     continue;
                 }
@@ -621,7 +626,8 @@ final class BslExpectedTypePremiums
         for (ICompletionProposal proposal : raw)
         {
             if (!(proposal instanceof BslAddedWordProposal word) || word.isSuppliedByLiteralProvider()
-                || word.isFormModuleMember()
+                || word.isFormModuleMember() || word.isRowColumn()
+                || keepProvisionalMember(word, stockNames, replacements, query)
                 || present.contains(proposal))
                 result.add(proposal);
         }
@@ -631,6 +637,13 @@ final class BslExpectedTypePremiums
                 result.add(proposal);
         }
         return result.toArray(new ICompletionProposal[result.size()]);
+    }
+
+    private static boolean keepProvisionalMember(BslAddedWordProposal word, Set<String> stock,
+        Set<String> replacements, boolean query)
+    {
+        String key = lower(word.getWord());
+        return !query && word.isGhostMember() && !stock.contains(key) && !replacements.contains(key);
     }
 
     /** В объявлении переменной EDT может не вернуть ни одного штатного слова. */
@@ -933,7 +946,8 @@ final class BslExpectedTypePremiums
     }
 
     /** Ранжирование штатных вариантов и добавление базовых слов, после освобождения чтения EDT. */
-    static void prepareInitialPremiums(IDocument document, int caret, ICompletionProposal[] list, IProject project)
+    static List<BslAddedWordProposal> prepareInitialPremiums(IDocument document, int caret, ICompletionProposal[] list,
+        IProject project)
     {
         long started = System.nanoTime();
         Context context = initialContextAt(document, caret);
@@ -947,8 +961,10 @@ final class BslExpectedTypePremiums
             if (known)
             {
                 result = premiums(context, initial.scene(), project, list, Map.of(), added, false);
+                List<BslAddedWordProposal> addedWords = List.copyOf(added.values());
                 initialSnapshot = new Snapshot(context, initial.scene(), project, Map.of(), result, Set.of(),
-                    List.copyOf(added.values()), Set.of(), Map.of());
+                    addedWords, Set.of(), Map.of());
+                return addedWords;
             }
         }
         catch (java.util.concurrent.CancellationException | org.eclipse.core.runtime.OperationCanceledException canceled)
@@ -958,9 +974,15 @@ final class BslExpectedTypePremiums
         catch (RuntimeException failure)
         {
         }
-        finally
-        {
-        }
+        return List.of();
+    }
+
+    static boolean hasInitialRowColumns(IDocument document, int caret)
+    {
+        InitialContextRead read = INITIAL_CONTEXT_READ.get();
+        InitialContext initial = read == null ? null : read.captured;
+        return initial != null && !initial.scene().rowColumns().isEmpty()
+            && initial.context().sameAs(initialContextAt(document, caret));
     }
 
     private static Context initialContextAt(IDocument document, int caret)
@@ -1314,6 +1336,12 @@ final class BslExpectedTypePremiums
                         return work.exec(resource);
                     }));
         }
+        catch (BslStructureInsertCommentTypes.ExpressionTypesPending busy)
+        {
+            if (monitor != null)
+                monitor.setCanceled(true);
+            return null;
+        }
         catch (RuntimeException e)
         {
             return null;
@@ -1362,7 +1390,7 @@ final class BslExpectedTypePremiums
             // ИР: РассчитатьОжидаемыйТипВыражения — ветка мЭтоТекстовыйЛитерал / Тип(;
             // РассчитатьИмяОжидаемогоТипа(ЛиВложенныйТип=Истина) → ИменаВложенныхТипов.
             int start = context.precedingStart() + literal.start(1);
-            List<TypeItem> items = expressionTypeItems(resource, start, start + literal.group(1).length(), literal.group(1));
+            List<TypeItem> items = expressionTypeItems(resource, start, start + literal.group(1).length());
             List<String> names = typeNames(items);
             List<String> aliases = new ArrayList<>(names);
             for (TypeItem item : items)
@@ -1375,22 +1403,19 @@ final class BslExpectedTypePremiums
             // ИменаВложенныхТипов не проходят фильтр Expectation: «Неопределено» тоже имя типа.
             return new Scene(null, literalStatisticsContext(literal.group(2)), true, Collections.emptyMap(), null,
                 String.join(", ", names), //$NON-NLS-1$
-                Collections.emptyMap(), null, aliases, List.of(), Map.of(), Map.of(), null, null);
+                Collections.emptyMap(), null, aliases, List.of(), Map.of(), Map.of(), Set.of(), null, null);
         }
         if (context.loopCollection() != null)
             return new Scene(null, null, false, Map.of(), null, "", Map.of(), //$NON-NLS-1$
                 facts(resource, context, null, null, List.of(), detailed), List.of(), List.of(), Map.of(), Map.of(),
-                null, null);
+                Set.of(), null, null);
         ParamHintHtmlModifier.CallSiteInfo site = contextCallSite(resource, context);
         Expectation expectation = expectation(resource, context, site, list);
-        Expression parent = context.parent().isEmpty() ? null : findExpression(resource, context.start(), context.anchor() - 1);
-        List<TypeItem> parentTypes = context.parent().isEmpty() ? List.of()
-            : detailed ? expressionTypeItems(resource, context.start(), context.anchor() - 1, context.parent())
-                : readyExpressionTypes(parent);
-        // Внутри ветки ТипЗнч() список после точки — по проверенному типу, а не по объединению
-        // с типом присваивания: строка «Родитель» показывает именно его.
-        if (!parentTypes.isEmpty())
-            parentTypes = BslStructureInsertCommentTypes.narrowFor(parentTypes, parent);
+        Expression parent = context.parent().isEmpty() ? null : SmartContentAssistProcessor.ReceiverTypeLabel
+            .receiverInResource(resource, context.anchor() - 1, context.caret());
+        if (parent == null && !context.parent().isEmpty())
+            parent = findExpression(resource, context.start(), context.anchor() - 1);
+        List<TypeItem> parentTypes = detailed ? expressionTypeItems(parent) : readyExpressionTypes(parent);
         String statisticsContext = statisticsContext(resource, context, parentTypes, detailed);
         String legacyStatisticsContext = statisticsContext != null && !statisticsContext.startsWith("Форма.") //$NON-NLS-1$
             && !context.parent().isEmpty() ? formStatisticsContext(resource,
@@ -1408,8 +1433,23 @@ final class BslExpectedTypePremiums
         Map<String, Integer> frequencies = comment || typeName || context.parent().isEmpty()
             ? Collections.emptyMap() : memberFrequencies(resource, context, list, memberNames);
         excludeKnownProcedures(resource, parentTypes, memberNames);
-        Map<String, List<String>> memberTypes = detailed && !memberNames.isEmpty()
-            ? collectMemberTypes(resource, context, memberNames, list) : Map.of();
+        Map<String, List<String>> columnTypes = new LinkedHashMap<>();
+        if (!comment && Display.getCurrent() == null)
+        {
+            for (var column : BslStructureInsertCommentTypes.readyRowColumns(parent, parentTypes))
+            {
+                String key = "p:" + lower(column.name()); //$NON-NLS-1$
+                memberNames.putIfAbsent(key, column.name());
+                columnTypes.put(key, displayTypeNames(column.types(), resource));
+            }
+        }
+        Map<String, List<String>> memberTypes = new LinkedHashMap<>(columnTypes);
+        if (detailed && memberNames.size() > columnTypes.size())
+        {
+            Map<String, String> unconfirmed = new LinkedHashMap<>(memberNames);
+            unconfirmed.keySet().removeAll(columnTypes.keySet());
+            memberTypes.putAll(collectMemberTypes(resource, context, unconfirmed, list));
+        }
         List<TypeItem> receiverItems = receiverTypeItems(expectation, resource);
         String receiverLine = comment ? null : receiverTypeLine(expectation, receiverItems, resource, context);
         String expectedTypeText = receiverItems.isEmpty()
@@ -1432,43 +1472,24 @@ final class BslExpectedTypePremiums
                     specializedParents.add(FunctionReturnTypes.typeName(item));
         String specializedParentLabel = specializedParents.size() == 1 ? specializedParents.iterator().next() : null;
         return new Scene(expectation, statisticsContext, insideExpression, frequencies, receiverLine, expectedTypeText,
-            predefined, facts, List.of(), parentDisplayTypes, memberNames, memberTypes, legacyStatisticsContext,
+            predefined, facts, List.of(), parentDisplayTypes, memberNames, memberTypes, columnTypes.keySet(), legacyStatisticsContext,
             specializedParentLabel);
     }
 
     private static List<TypeItem> readyExpressionTypes(Expression expression)
     {
-        return expression == null ? List.of()
-            : expression.getTypes().stream().filter(item -> item != null && !item.eIsProxy()).toList();
+        if (expression == null)
+            return List.of();
+        List<TypeItem> types = BslStructureInsertCommentTypes.readyExpressionTypes(expression,
+            BslLiteralValues.memberValidationEnvironments(expression));
+        return types == null ? List.of() : types;
     }
-
     /** Оперативный проход: не звать вычислитель типов и не обходить тела модуля. */
     private static final ThreadLocal<Boolean> READY_TYPES_ONLY = new ThreadLocal<>();
 
     private static boolean readyTypesOnly()
     {
         return Boolean.TRUE.equals(READY_TYPES_ONLY.get());
-    }
-
-    /** Типы, которые EDT уже проставила на узле или на переменной. Без {@link TypesComputer}. */
-    private static List<TypeItem> readyExpressionTypeItems(XtextResource resource, Expression expression, int offset)
-    {
-        if (expression instanceof StaticFeatureAccess access)
-        {
-            for (FeatureEntry entry : access.getFeatureEntries())
-            {
-                if (entry != null && entry.getFeature() instanceof Variable variable)
-                {
-                    List<TypeItem> types = variableTypeItemsAt(variable, offset, environmentsOf(resource, variable));
-                    if (!types.isEmpty())
-                        return types;
-                }
-            }
-        }
-        List<TypeItem> ready = readyExpressionTypes(expression);
-        if (!ready.isEmpty())
-            return new ArrayList<>(ready);
-        return featureTypes(resource, expression, offset);
     }
 
     /** Приставка ключа {@link Scene#predefinedTypes} для предопределённых значений ссылочного типа. */
@@ -1668,7 +1689,7 @@ final class BslExpectedTypePremiums
                 {
                     int exprStart = context.precedingStart() + matcher.start(1);
                     List<TypeItem> collection = expressionTypeItems(resource, exprStart,
-                        exprStart + matcher.group(1).length(), matcher.group(1));
+                        exprStart + matcher.group(1).length());
                     // Сборка частых имен ключевого свойства коллекции — для нечёткого подбора приёмника
                     return new Expectation(typeNames(indexTypes(resource, collection)), matcher.group(1) + ".ИмяКлючИндекс", //$NON-NLS-1$
                         token, callMethod, parameterIndex, false, null);
@@ -1748,7 +1769,7 @@ final class BslExpectedTypePremiums
         String methodName = access != null && access.getName() != null ? access.getName() : ""; //$NON-NLS-1$
         List<Expression> args = invocation.getParams();
         Expression source = access instanceof DynamicFeatureAccess dynamic ? dynamic.getSource() : null;
-        List<TypeItem> sourceTypes = source != null ? expressionTypeItems(resource, source, offset) : List.of();
+        List<TypeItem> sourceTypes = expressionTypeItems(source);
         List<TypeItem> types = new ArrayList<>();
         CallExpectation formal = parameterExpectation(resource, invocation, index, types);
         String receiver = formal != null ? formal.receiver() : ""; //$NON-NLS-1$
@@ -1765,7 +1786,7 @@ final class BslExpectedTypePremiums
         if (FILL_PROPERTY_VALUES.equalsIgnoreCase(methodName) && index == 1 && !args.isEmpty() && args.get(0) != null)
         {
             types.clear();
-            List<TypeItem> firstTypes = expressionTypeItems(resource, args.get(0), offset);
+            List<TypeItem> firstTypes = expressionTypeItems(args.get(0));
             if (!containsIgnoreCase(typeNames(firstTypes), STRUCTURE))
             {
                 types.addAll(firstTypes);
@@ -1941,7 +1962,7 @@ final class BslExpectedTypePremiums
                 Expression arg = args.get(i);
                 if (arg == null)
                     continue;
-                List<String> actual = typeNames(offset >= 0 ? expressionTypeItems(resource, arg, offset) : arg.getTypes());
+                List<String> actual = typeNames(expressionTypeItems(arg));
                 if (actual.isEmpty())
                     continue;
                 for (List<Parameter> variant : withIndex)
@@ -2050,14 +2071,12 @@ final class BslExpectedTypePremiums
         Expression left = expression != null ? expression : findExpression(resource, start, end);
         if (left instanceof DynamicFeatureAccess access && access.getSource() != null)
         {
-            List<TypeItem> owners = access.getSource().getTypes();
-            if (owners.isEmpty())
-                owners = featureTypes(resource, access.getSource(), start);
+            List<TypeItem> owners = expressionTypeItems(access.getSource());
             List<TypeItem> declared = concreteMetadataPropertyTypes(resource, owners, access.getName());
             if (!declared.isEmpty())
                 return declared;
         }
-        return expressionTypeItems(resource, start, end, text);
+        return expressionTypeItems(resource, start, end);
     }
 
     /**
@@ -2090,98 +2109,17 @@ final class BslExpectedTypePremiums
         return List.of();
     }
 
-    /** Типы выражения {@code text} в {@code [start, end)}: переменная — по состоянию в точке, иначе — тип узла AST. */
-    private static List<TypeItem> expressionTypeItems(XtextResource resource, int start, int end, String text)
+    /** Типы выражения в {@code [start, end)} берутся по его узлу AST. */
+    private static List<TypeItem> expressionTypeItems(XtextResource resource, int start, int end)
     {
-        if (IDENTIFIER.matcher(text).matches())
-        {
-            Variable variable = findVariable(resource, text, start);
-            if (variable != null)
-            {
-                List<TypeItem> types = variableTypeItemsAt(variable, end, environmentsOf(resource, variable));
-                if (!types.isEmpty())
-                    return types;
-            }
-        }
-        Expression expression = findExpression(resource, start, end);
-        if (expression == null)
-            return new ArrayList<>();
-        return expressionTypeItems(resource, expression, end);
+        return expressionTypeItems(findExpression(resource, start, end));
     }
 
-    /**
-     * Типы обращения, у узла которого EDT типов не проставила ({@code стр.Колонка = |}): типы самого
-     * свойства (колонки, реквизита), а у переменной — её состояние в точке.
-     */
-    private static List<TypeItem> featureTypes(XtextResource resource, Expression expression, int offset)
+    /** Первый список читает готовые типы, фоновое уточнение может заполнить кэш снимка. */
+    private static List<TypeItem> expressionTypeItems(Expression expression)
     {
-        List<TypeItem> result = new ArrayList<>();
-        if (!(expression instanceof FeatureAccess access))
-            return result;
-        List<FeatureEntry> entries = featureEntries(access);
-        if (entries.isEmpty() && access instanceof DynamicFeatureAccess && !readyTypesOnly())
-        {
-            var provider = resource.getResourceServiceProvider();
-            DynamicFeatureAccessComputer computer = provider != null
-                ? provider.get(DynamicFeatureAccessComputer.class) : null;
-            if (computer != null)
-                entries = DynamicFeatureAccessComputer.resolveDynamicFeatureAccess(access, computer);
-        }
-        for (FeatureEntry entry : entries)
-        {
-            EObject feature = entry != null ? entry.getFeature() : null;
-            if (feature instanceof Property property && !property.eIsProxy())
-                result.addAll(property.getTypes());
-            else if (feature instanceof Variable variable)
-                result.addAll(variableTypeItemsAt(variable, offset, environmentsOf(resource, variable)));
-        }
-        return result;
-    }
-
-    /** Типы выражения AST: переменная — по состоянию в точке {@code offset}, иначе — тип узла. */
-    private static List<TypeItem> expressionTypeItems(XtextResource resource, Expression expression, int offset)
-    {
-        if (readyTypesOnly())
-            return readyExpressionTypeItems(resource, expression, offset);
-        if (BslStructureInsertCommentTypes.interactiveTypesActive())
-        {
-            List<TypeItem> deep = BslStructureInsertCommentTypes.interactiveExpressionTypes(expression,
-                environmentsOf(resource, expression));
-            if (!deep.isEmpty())
-                return BslStructureInsertCommentTypes.withUntypedValueColumn(deep, expression);
-        }
-        if (expression instanceof StaticFeatureAccess access)
-        {
-            for (FeatureEntry entry : access.getFeatureEntries())
-            {
-                if (entry != null && entry.getFeature() instanceof Variable variable)
-                {
-                    List<TypeItem> types = variableTypeItemsAt(variable, offset, environmentsOf(resource, variable));
-                    if (!types.isEmpty())
-                        return types;
-                }
-            }
-        }
-        if (!expression.getTypes().isEmpty())
-            return BslStructureInsertCommentTypes.withUntypedValueColumn(
-                new ArrayList<>(expression.getTypes()), expression);
-        List<TypeItem> result = featureTypes(resource, expression, offset);
-        if (!result.isEmpty())
-            return BslStructureInsertCommentTypes.withUntypedValueColumn(result, expression);
-        // У незавершённого сравнения тип узла может ещё отсутствовать. Как в других
-        // читателях типов плагина, запрашиваем его у штатного вычислителя EDT.
-        var provider = resource.getResourceServiceProvider();
-        TypesComputer computer = provider != null ? provider.get(TypesComputer.class) : null;
-        com._1c.g5.v8.dt.bsl.model.Method method = EcoreUtil2.getContainerOfType(expression,
-            com._1c.g5.v8.dt.bsl.model.Method.class);
-        Environments environments = method != null ? method.environments() : moduleEnvironments(resource);
-        if (computer != null && environments != null)
-        {
-            List<TypeItem> computed = computer.computeTypes(expression, environments);
-            if (computed != null)
-                result.addAll(computed);
-        }
-        return BslStructureInsertCommentTypes.withUntypedValueColumn(result, expression);
+        return readyTypesOnly() || Display.getCurrent() != null ? readyExpressionTypes(expression)
+            : BslStructureInsertCommentTypes.editorExpressionTypes(expression);
     }
 
     /** Типы переменной выражения {@code expression} в конце её метода (для ключей структуры). */
@@ -2206,7 +2144,7 @@ final class BslExpectedTypePremiums
     /** {@code ПеременнаяКонструктора}: типы переменной, которой присваивается {@code Новый Структура(…)}. */
     private static List<TypeItem> constructedVariableTypes(XtextResource resource, OperatorStyleCreator creator)
     {
-        List<TypeItem> result = new ArrayList<>(creator.getTypes());
+        List<TypeItem> result = new ArrayList<>(expressionTypeItems(creator));
         SimpleStatement statement = EcoreUtil2.getContainerOfType(creator, SimpleStatement.class);
         if (statement != null && statement.getRight() == creator && statement.getLeft() != null)
             result.addAll(variableTypesAtMethodEnd(resource, statement.getLeft()));
@@ -2552,7 +2490,7 @@ final class BslExpectedTypePremiums
                 continue;
             try
             {
-                List<String> types = typeNames(expressionTypeItems(resource, value, valueNode.getEndOffset()));
+                List<String> types = typeNames(expressionTypeItems(value));
                 List<String> merged = result.computeIfAbsent(key, ignored -> new ArrayList<>());
                 for (String type : types)
                     if (!containsIgnoreCase(merged, type))
@@ -2645,7 +2583,7 @@ final class BslExpectedTypePremiums
         {
             int start = context.precedingStart() + typeOf.start(1);
             int end = start + typeOf.group(1).length();
-            nestedTypes.addAll(typeNames(detailed ? expressionTypeItems(resource, start, end, typeOf.group(1))
+            nestedTypes.addAll(typeNames(detailed ? expressionTypeItems(resource, start, end)
                 : readyExpressionTypes(findExpression(resource, start, end))));
         }
         else if (context.parent().isEmpty()
@@ -2686,7 +2624,7 @@ final class BslExpectedTypePremiums
             int lead = text.length() - text.stripLeading().length();
             int start = context.caret() + lead;
             String trimmed = text.strip();
-            selectionTypes.addAll(typeNames(expressionTypeItems(resource, start, start + trimmed.length(), trimmed)));
+            selectionTypes.addAll(typeNames(expressionTypeItems(resource, start, start + trimmed.length())));
         }
         List<String> queryTotals = detailed && "РезультатЗапроса".equals(typeName(parentType)) //$NON-NLS-1$
             ? BslQueryResultTypes.totalColumnsOf(findExpression(resource, context.start(), context.anchor() - 1))
@@ -2716,7 +2654,7 @@ final class BslExpectedTypePremiums
         int end = loop.offset() + loop.text().length();
         boolean readyOnly = readyTypesOnly();
         List<TypeItem> types = readyOnly ? readyExpressionTypes(findExpression(resource, loop.offset(), end))
-            : expressionTypeItems(resource, loop.offset(), end, loop.text());
+            : expressionTypeItems(resource, loop.offset(), end);
         Type collection = types.isEmpty() ? null
             : readyOnly ? (types.get(0) instanceof Type type ? type : null) : resolveType(resource, types.get(0));
         TypeContainer elements = collection == null ? null : collection.getCollectionElementTypes();
@@ -3008,7 +2946,7 @@ final class BslExpectedTypePremiums
             return result;
         String object = firstFragment(receiver, '.');
         int start = context.precedingStart() + before.length() - receiver.length();
-        List<TypeItem> types = expressionTypeItems(resource, start, start + object.length(), object);
+        List<TypeItem> types = expressionTypeItems(resource, start, start + object.length());
         Type type = types.isEmpty() ? null : resolveType(resource, types.get(0));
         ContextDef def = type != null ? type.getContextDef() : null;
         if (def == null)
@@ -3200,7 +3138,7 @@ final class BslExpectedTypePremiums
         if (expression == null)
             return null;
         Set<ContextDef> visited = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
-        for (TypeItem item : detailed ? expressionTypeItems(resource, expression, offset) : readyExpressionTypes(expression))
+        for (TypeItem item : detailed ? expressionTypeItems(expression) : readyExpressionTypes(expression))
         {
             Type type = resolveType(resource, item);
             AbstractForm form = type != null ? statisticsForm(type.getContextDef(), visited) : null;
@@ -3473,12 +3411,16 @@ final class BslExpectedTypePremiums
         for (Map.Entry<String, String> member : scene.memberNames().entrySet())
         {
             String key = member.getKey().substring(2);
-            if (words.containsKey(key))
+            boolean column = scene.rowColumns().contains(member.getKey());
+            if (words.containsKey(key) && (!column || Arrays.stream(list).anyMatch(proposal ->
+                !(SmartContentAssistProcessor.unwrapProposal(proposal) instanceof BslAddedWordProposal)
+                    && key.equals(lower(SmartContentAssistProcessor.filterMatchName(proposal))))))
                 continue;
             boolean method = member.getKey().startsWith("m:"); //$NON-NLS-1$
             List<String> types = scene.memberTypes().getOrDefault(member.getKey(), List.of());
             words.put(key, new Word(key, member.getValue(), types, method, false));
-            added.put(key, BslAddedWordProposal.ghostMember(member.getValue(), method, types));
+            added.put(key, column ? BslAddedWordProposal.rowColumn(member.getValue(), types)
+                : BslAddedWordProposal.ghostMember(member.getValue(), method, types));
         }
         AddedWords adder = scene.facts() != null ? new AddedWords(result, words, added, context, scene, list)
             : null;
@@ -5803,7 +5745,7 @@ final class BslExpectedTypePremiums
         if (names.size() == 1 && "Неопределено".equalsIgnoreCase(names.get(0))) //$NON-NLS-1$
         {
             List<TypeItem> parents = context.parent().isEmpty() ? List.of()
-                : expressionTypeItems(resource, context.start(), context.anchor() - 1, context.parent());
+                : expressionTypeItems(resource, context.start(), context.anchor() - 1);
             Set<String> dynamicRows = Set.of("строкатаблицызначений", "строкадеревазначений", //$NON-NLS-1$ //$NON-NLS-2$
                 "данныеформыэлементдерева", "данныеформыэлементколлекции", //$NON-NLS-1$ //$NON-NLS-2$
                 "данныеформыструктура", "данныеформыструктурасколлекцией"); //$NON-NLS-1$ //$NON-NLS-2$
@@ -5930,7 +5872,7 @@ final class BslExpectedTypePremiums
     }
 
     /** Порядок только для показа: общий с подсказками и полями типа, без смены главного типа в Facts. */
-    private static List<String> displayTypeNames(List<TypeItem> items, XtextResource resource)
+    static List<String> displayTypeNames(List<TypeItem> items, XtextResource resource)
     {
         EObject root = BslNodeLookup.rootAst(resource);
         int[] order = items.size() >= 2 && root != null

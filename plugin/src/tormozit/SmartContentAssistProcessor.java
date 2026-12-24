@@ -92,6 +92,8 @@ import com._1c.g5.v8.dt.mcore.Property;
 import com._1c.g5.v8.dt.mcore.Type;
 import com._1c.g5.v8.dt.mcore.TypeItem;
 
+import tormozit.early.BslSyntaxErrors;
+
 /**
  * Обёртка над {@link IContentAssistProcessor}.
  *
@@ -522,8 +524,11 @@ public class SmartContentAssistProcessor implements IContentAssistProcessor
 
     /** Результат фонового расчёта вместе с контекстом, для которого он посчитан. */
     private record BackgroundStock(int dot, int gen, String receiver, ICompletionProposal[] list,
-        java.util.Map<Object, Object> dataEvents, long dependencyRevision, boolean refined)
+        java.util.Map<Object, Object> dataEvents, long dependencyRevision, boolean refined, List<String> parentTypes)
     {}
+
+    private record MemberStockParent(IDocument document, int dot, long dependencyRevision, List<String> types) {}
+    private MemberStockParent memberStockParent;
 
     private Job memberStockBackgroundJob;
     /**
@@ -623,7 +628,11 @@ public class SmartContentAssistProcessor implements IContentAssistProcessor
      */
     public String resolveReceiverTypeLabel(IDocument document, int caret)
     {
-        List<String> fullTypes = BslExpectedTypePremiums.parentTypeNamesAt(document, caret);
+        MemberStockParent parent = memberStockParent;
+        boolean matchesStock = parent != null && parent.document() == document
+            && parent.dot() == ReceiverTypeLabel.findMemberAccessDot(document, caret)
+            && parent.dependencyRevision() == FunctionReturnTypes.localContextRevision(document);
+        List<String> fullTypes = matchesStock ? parent.types() : BslExpectedTypePremiums.parentTypeNamesAt(document, caret);
         if (fullTypes == null)
             return ""; //$NON-NLS-1$
         java.util.LinkedHashSet<String> types = new java.util.LinkedHashSet<>(fullTypes);
@@ -3972,7 +3981,7 @@ return;
         if (stock.dependencyRevision() != FunctionReturnTypes.localContextRevision(viewer.getDocument()))
             return false;
         publishMemberStock(viewer, stock.dot(), stock.gen(), stock.receiver(), stock.list(),
-            stock.dataEvents(), stock.refined());
+            stock.dataEvents(), stock.refined(), stock.dependencyRevision(), stock.parentTypes());
         return hasMemberStock(dot);
     }
 
@@ -6433,8 +6442,16 @@ return EMPTY;
         return true;
     }
 
-    private record MemberReceiverTypes(IDocument document, int dot, String members, int generation)
+    private record ResolvedMemberReceiver(String signature, Map<String, BslAddedWordProposal> columns,
+        List<String> types) {}
+
+    private record MemberReceiverTypes(IDocument document, long stamp, int dot, String members, long revision,
+        ResolvedMemberReceiver resolved)
     {
+        static long stamp(IDocument document)
+        {
+            return document instanceof IDocumentExtension4 stamped ? stamped.getModificationStamp() : -1;
+        }
     }
 
     private volatile MemberReceiverTypes memberReceiverTypes;
@@ -6462,8 +6479,7 @@ return EMPTY;
     }
 
     /**
-     * Глобальное обновление типов не меняет состав словаря. После точки оно лишь запускает
-     * фоновую сверку типов родителя и имён его членов; типы самих членов сюда не входят.
+     * После правки проверяем тип родителя и имена его членов в фоне.
      * UI читает готовый список, без чтения модели и ожидания сверки.
      */
     void refreshMemberReceiverTypes(ITextViewer viewer)
@@ -6472,38 +6488,64 @@ return EMPTY;
         int caret = resolveWidgetCaret(viewer);
         int dot = ReceiverTypeLabel.findMemberAccessDot(document, caret);
         MemberReceiverTypes previous = memberReceiverTypes;
-        int generation = BslDocCommentComputedTypes.typesGeneration();
+        long revision = FunctionReturnTypes.localContextRevision(document);
+        long stamp = MemberReceiverTypes.stamp(document);
         if (dot < 0 || !(document instanceof IXtextDocument xtext)
-            || previous == null || previous.document() != document || previous.dot() != dot
-            || previous.generation() == generation
+            || previous == null || previous.document() != document || previous.stamp() != stamp || previous.dot() != dot
+            || previous.resolved() != null && previous.revision() == revision
             || memberReceiverTypesJob != null && memberReceiverTypesJob.getState() != Job.NONE)
             return;
         org.eclipse.swt.widgets.Display display = viewer.getTextWidget().getDisplay();
         Job job = new Job("Комфорт: тип родителя списка членов")
         {
+            private int retries;
+
             @Override
             protected IStatus run(org.eclipse.core.runtime.IProgressMonitor monitor)
             {
-                String members = ContentAssistSessionReloader.readOnlyPeekAstLowPriority(xtext, monitor,
-                    resource -> ReceiverTypeLabel.memberTypesSignature(resource, dot));
-                int afterGeneration = BslDocCommentComputedTypes.typesGeneration();
-                if (monitor.isCanceled() || members == null || generation != afterGeneration
-                    || !ContentAssistSessionReloader.isModelCurrent(document))
+                var readMonitor = new org.eclipse.core.runtime.NullProgressMonitor()
+                {
+                    @Override
+                    public boolean isCanceled()
+                    {
+                        return super.isCanceled() || monitor.isCanceled() || memberReceiverTypes != previous;
+                    }
+                };
+                ResolvedMemberReceiver resolved;
+                try (var scope = BslStructureInsertCommentTypes.interactiveTypes(monitor::isCanceled))
+                {
+                    resolved = ContentAssistSessionReloader.readOnlyPeekAstLowPriority(xtext, readMonitor,
+                        resource -> ReceiverTypeLabel.resolveMemberReceiver(resource, dot));
+                }
+                catch (BslStructureInsertCommentTypes.ExpressionTypesPending busy)
+                {
+                    resolved = null;
+                }
+                if (monitor.isCanceled() || memberReceiverTypes != previous || MemberReceiverTypes.stamp(document) != stamp
+                    || revision != FunctionReturnTypes.localContextRevision(document))
                     return Status.CANCEL_STATUS;
+                if (resolved == null || readMonitor.isCanceled() || !ContentAssistSessionReloader.isModelCurrent(document))
+                {
+                    if (retries++ < 10)
+                        schedule(75);
+                    return Status.OK_STATUS;
+                }
                 if (display.isDisposed())
                     return Status.CANCEL_STATUS;
+                ResolvedMemberReceiver result = resolved;
                 display.asyncExec(() -> {
                     int liveCaret = resolveWidgetCaret(viewer);
-                    if (viewer.getDocument() != document || memberReceiverTypes != previous
+                    if (viewer.getDocument() != document || MemberReceiverTypes.stamp(document) != stamp
+                        || memberReceiverTypes != previous
                         || ReceiverTypeLabel.findMemberAccessDot(document, liveCaret) != dot
-                        || BslDocCommentComputedTypes.typesGeneration() != generation
+                        || FunctionReturnTypes.localContextRevision(document) != revision
                         || !ContentAssistSessionReloader.isModelCurrent(document))
                         return;
-                    memberReceiverTypes = new MemberReceiverTypes(document, dot, members, generation);
-                    boolean changed = !previous.members().equals(members);
-                    if (!changed)
-                        return;
-                    recomputeMemberStock(viewer, dot);
+                    memberReceiverTypes = new MemberReceiverTypes(document, stamp, dot, result.signature(), revision, result);
+                    if (!result.columns().isEmpty())
+                        promoteRowColumns(viewer, dot, revision, result);
+                    else if (!previous.members().equals(result.signature()))
+                        recomputeMemberStock(viewer, dot);
                 });
                 return Status.OK_STATUS;
             }
@@ -6532,24 +6574,140 @@ return EMPTY;
         scheduleMemberStockCapture(viewer, dot);
     }
 
+    private void promoteRowColumns(ITextViewer viewer, int dot, long revision, ResolvedMemberReceiver receiver)
+    {
+        MemberReceiverTypes resolved = memberReceiverTypes;
+        IDocument document = viewer.getDocument();
+        String context = memberAccessReceiver(document, resolveWidgetCaret(viewer));
+        BackgroundStock background = backgroundStock;
+        boolean useBackground = background != null && background.dot() == dot && background.receiver().equals(context)
+            && background.dependencyRevision() == revision;
+        ICompletionProposal[] current = memberStockFullListDot == dot ? memberStockFullList : EMPTY;
+        boolean takeBackground = useBackground && (current.length == 0
+            || nativeMemberCount(background.list()) > nativeMemberCount(current));
+        if (takeBackground)
+            current = background.list();
+        MemberStockParent currentParent = memberStockParent;
+        boolean fullStock = nativeMemberCount(current) > 0 && (takeBackground ? !background.parentTypes().isEmpty()
+            : currentParent != null && currentParent.document() == document && currentParent.dot() == dot
+                && currentParent.dependencyRevision() == revision && !currentParent.types().isEmpty());
+        ICompletionProposal[] promoted = withRowColumns(current, receiver.columns());
+        if (useBackground)
+            backgroundStock = new BackgroundStock(dot, background.gen(), context, promoted, background.dataEvents(),
+                revision, true, receiver.types());
+        Global.tempLog("bsl-assist-ready-receiver", "promote dot=" + dot + " columns=" + receiver.columns().keySet()
+            + " previous=" + current.length + " result=" + promoted.length);
+        publishMemberStock(viewer, dot, memberStockContextGen, context, promoted,
+            takeBackground ? background.dataEvents() : Map.of(), true, revision,
+            receiver.types(), false);
+        if (!fullStock && memberReceiverTypes == resolved)
+            completeReadyMemberStock(viewer, context, resolved);
+    }
+
+    private void completeReadyMemberStock(ITextViewer viewer, String context, MemberReceiverTypes resolved)
+    {
+        org.eclipse.swt.widgets.Display display = viewer.getTextWidget().getDisplay();
+        Runnable start = () -> {
+            if (memberReceiverTypes != resolved || viewer.getDocument() != resolved.document()
+                || viewer.getTextWidget() == null || viewer.getTextWidget().isDisposed()
+                || MemberReceiverTypes.stamp(resolved.document()) != resolved.stamp()
+                || ReceiverTypeLabel.findMemberAccessDot(resolved.document(), resolveWidgetCaret(viewer)) != resolved.dot()
+                || FunctionReturnTypes.localContextRevision(resolved.document()) != resolved.revision())
+                return;
+            Global.tempLog("bsl-assist-ready-receiver", "complete stock dot=" + resolved.dot()
+                + " popup=" + isPopupVisible() + " parent=" + resolved.resolved().types());
+            runMemberStockCaptureInBackground(viewer, display, resolved.dot(), memberStockContextGen, context, false);
+        };
+        Job pending = memberStockBackgroundDot == resolved.dot() ? memberStockBackgroundJob : null;
+        if (pending == null || pending.getState() == Job.NONE)
+        {
+            start.run();
+            return;
+        }
+        var queued = new java.util.concurrent.atomic.AtomicBoolean();
+        var afterPending = new org.eclipse.core.runtime.jobs.JobChangeAdapter()
+        {
+            @Override
+            public void done(org.eclipse.core.runtime.jobs.IJobChangeEvent event)
+            {
+                pending.removeJobChangeListener(this);
+                if (queued.compareAndSet(false, true) && !display.isDisposed())
+                    display.asyncExec(start);
+            }
+        };
+        pending.addJobChangeListener(afterPending);
+        if (pending.getState() == Job.NONE)
+            afterPending.done(null);
+    }
+
+    private static ICompletionProposal[] withRowColumns(ICompletionProposal[] proposals,
+        Map<String, BslAddedWordProposal> columns)
+    {
+        Map<String, BslAddedWordProposal> remaining = new LinkedHashMap<>(columns);
+        for (ICompletionProposal proposal : proposals)
+        {
+            ICompletionProposal raw = unwrapProposal(proposal);
+            if (!(raw instanceof BslAddedWordProposal))
+            {
+                BslAddedWordProposal column = remaining.remove(filterMatchName(raw).toLowerCase(java.util.Locale.ROOT));
+                if (column != null && raw instanceof ConfigurableCompletionProposal configurable)
+                {
+                    String original = configurable.getDisplayString();
+                    int parent = original == null ? -1 : original.lastIndexOf(" ~ "); //$NON-NLS-1$
+                    applyIrDisplayToEdt(configurable, injectIrTypeIntoEdtDisplay(original, null,
+                        String.join(" | ", column.getInferredTypes()), parent < 0 ? null : original.substring(parent + 3))); //$NON-NLS-1$
+                }
+            }
+        }
+        List<ICompletionProposal> result = new ArrayList<>(proposals.length + remaining.size());
+        for (ICompletionProposal proposal : proposals)
+        {
+            if (unwrapProposal(proposal) instanceof BslAddedWordProposal word
+                && (word.isRowColumn() || word.isGhostMember() && !word.isMethod()))
+            {
+                String key = word.getWord().toLowerCase(java.util.Locale.ROOT);
+                if (columns.containsKey(key))
+                {
+                    BslAddedWordProposal column = remaining.remove(key);
+                    if (column != null)
+                        result.add(word.isRowColumn() && word.getInferredTypes().equals(column.getInferredTypes())
+                            ? proposal : column);
+                    continue;
+                }
+            }
+            result.add(proposal);
+        }
+        result.addAll(remaining.values());
+        return result.toArray(ICompletionProposal[]::new);
+    }
+
     /** Типы родителя той модели, по которой штатный расчёт только что построил членов. */
-    private void rememberMemberReceiverTypes(IDocument document, int caret)
+    private void rememberMemberReceiverTypes(ITextViewer viewer, IDocument document, int caret)
     {
         int dot = ReceiverTypeLabel.findMemberAccessDot(document, caret);
         if (dot < 0 || !(document instanceof IXtextDocument xtext))
             return;
-        int generation = BslDocCommentComputedTypes.typesGeneration();
+        long revision = FunctionReturnTypes.localContextRevision(document);
+        long stamp = MemberReceiverTypes.stamp(document);
         String members = ContentAssistSessionReloader.readOnlyPeekAst(xtext,
             resource -> ReceiverTypeLabel.memberTypesSignature(resource, dot));
         MemberReceiverTypes previous = memberReceiverTypes;
-        boolean sameBase = previous != null && previous.document() == document && previous.dot() == dot;
+        boolean sameBase = previous != null && previous.document() == document && previous.stamp() == stamp && previous.dot() == dot;
         // Более короткий ответ EDT ещё может быть вытеснен старым запасом. Пока он жив,
         // сохраняем его прежний тип, чтобы новый зонд не замаскировал смену родителя.
-        boolean keepPrevious = sameBase && !previous.members().equals(members)
-            && (hasMemberListForDot(dot) || fullListContextKey == dot && fullListCache.length > 0);
-        if (members != null && !keepPrevious
-            && generation == BslDocCommentComputedTypes.typesGeneration())
-            memberReceiverTypes = new MemberReceiverTypes(document, dot, members, generation);
+        boolean keepPrevious = sameBase && (previous.revision() == revision && (previous.resolved() != null
+            || previous.members().equals(members == null ? "" : members))
+            || !previous.members().equals(members)
+                && (hasMemberListForDot(dot) || fullListContextKey == dot && fullListCache.length > 0));
+        if (!keepPrevious && revision == FunctionReturnTypes.localContextRevision(document)
+            && MemberReceiverTypes.stamp(document) == stamp)
+            memberReceiverTypes = new MemberReceiverTypes(document, stamp, dot, members == null ? "" : members, revision, null);
+        var display = org.eclipse.swt.widgets.Display.getDefault();
+        if (!display.isDisposed())
+            display.asyncExec(() -> {
+                if (viewer.getDocument() == document && viewer.getTextWidget() != null && !viewer.getTextWidget().isDisposed())
+                    refreshMemberReceiverTypes(viewer);
+            });
     }
 
     /**
@@ -9952,8 +10110,8 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
         // В общем словаре EDT спрашивает типы сотен ещё не выбранных слов.
         // Уточнение каждого из них обходило тела почти всего модуля (471 метод,
         // 725–799 мс в логе). Здесь нужен тот же штатный словарь, что в 1.0.9.
-        // Уточняем конкретного получателя после точки и аргумент внутри литерала;
-        // сведения выбранной строки и ожидаемый тип считаются своими фоновыми путями.
+        // Для получателя после точки первый список использует готовый результат общего расчёта.
+        // Если результата ещё нет, уточнение получателя идёт после первого показа списка.
         boolean expressionTypes = !onUi && completionDocument != null
             && (memberDot >= 0 || isStringLiteralAssistContext(completionDocument, off));
         try (BslStructureInsertCommentTypes.InteractiveTypesScope ignored = expressionTypes
@@ -9967,8 +10125,8 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
             finally
             {
             }
-            if (raw != null && raw.length > 0 && !containsOnlyTemplateProposals(raw))
-                rememberMemberReceiverTypes(completionDocument, off);
+            if (memberDot >= 0)
+                rememberMemberReceiverTypes(viewer, completionDocument, off);
             if (memberDot >= 0)
                 raw = dropQuerySelectionFieldPlaceholder(raw);
             raw = dropTemplateTypesInLiteral(viewer, off, raw);
@@ -10218,6 +10376,7 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
         memberStockFullList = EMPTY;
         memberStockFullListDot = -1;
         memberStockFullListComplete = false;
+        memberStockParent = null;
     }
 
     private IDocument memberDependencyDocument;
@@ -10281,6 +10440,7 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
         if (unwrapped.length > memberStockFullList.length)
         {
             memberStockFullList = unwrapped;
+            memberStockParent = null;
         }
     }
 
@@ -10580,6 +10740,12 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
         org.eclipse.swt.widgets.Display display, int dotContextKey, int contextGen,
         String contextReceiver)
     {
+        return runMemberStockCaptureInBackground(viewer, display, dotContextKey, contextGen, contextReceiver, true);
+    }
+
+    private boolean runMemberStockCaptureInBackground(ITextViewer viewer, org.eclipse.swt.widgets.Display display,
+        int dotContextKey, int contextGen, String contextReceiver, boolean openIfClosed)
+    {
         IDocument doc = viewer.getDocument();
         final long dependencyRevision = FunctionReturnTypes.localContextRevision(doc);
         if (doc == null || !(doc instanceof IXtextDocument))
@@ -10634,6 +10800,7 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                 {
                     uiBlockLog("memberStock.bg.run", "dot=" + dotContextKey); //$NON-NLS-1$ //$NON-NLS-2$
                     ICompletionProposal[] raw = EMPTY;
+                    List<String> rawParentTypes = List.of();
                     java.util.Map<Object, Object> dataEvents = java.util.Collections.emptyMap();
                     // «База_.» — группа общих модулей (issue 891): у EDT такого имени нет, члены — свои
                     ICompletionProposal[] group = CommonModuleAssistGroups.members(viewer, (IXtextDocument)doc,
@@ -10671,6 +10838,7 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                                         () -> computeMemberStockViaSelectionProxy(viewer, probeOffset));
                                     return list;
                                 });
+                            rawParentTypes = external.receiverTypes();
                             dataEvents = BslDataEventGuard.drainIsolated(doc);
                             if (raw == null)
                                 break;
@@ -10697,7 +10865,8 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                         // ограниченные повторы, что и для пустого ответа EDT.
                         if (containsOnlyTemplateProposals(raw))
                             raw = EMPTY;
-                        if (raw != null && (raw.length > 0 || external.hasSources()))
+                        if (raw != null && (raw.length > 0 || external.hasSources()
+                            || BslExpectedTypePremiums.hasInitialRowColumns(doc, probeOffset)))
                             break;
                         // Пусто — значит разбор ещё не догнал текст (типичный случай сразу после
                         // набранной точки: тип локальной переменной ещё не выведен). Повторять
@@ -10722,7 +10891,7 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                     if (refine)
                     {
                         if (raw.length > 0)
-                            publish(raw, dataEvents, false);
+                            publish(raw, dataEvents, false, rawParentTypes);
                         java.util.function.BooleanSupplier stale = () -> monitor.isCanceled()
                             || memberStockBackgroundDot != dotContextKey || contextGen != memberStockContextGen
                             || dependencyRevision != FunctionReturnTypes.localContextRevision(doc);
@@ -10736,6 +10905,7 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                                 ICompletionProposal[] enriched = ContentAssistSessionReloader.withMemberModelReady(
                                     (IXtextDocument)doc, probeOffset, stale, () -> BslDataEventGuard.runIsolated(
                                         () -> computeMemberStockViaSelectionProxy(viewer, probeOffset)));
+                                List<String> enrichedParentTypes = external.receiverTypes();
                                 dataEvents = BslDataEventGuard.drainIsolated(doc);
                                 if (stale.getAsBoolean())
                                     return Status.CANCEL_STATUS;
@@ -10746,7 +10916,7 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                                     break;
                                 if (enriched.length > 0 && !templates)
                                 {
-                                    publish(enriched, dataEvents, true);
+                                    publish(enriched, dataEvents, true, enrichedParentTypes);
                                     return Status.OK_STATUS;
                                 }
                                 // Открытие окна из готового списка тоже сбрасывает режим EDT.
@@ -10774,14 +10944,14 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                         uiBlockLog("memberStock.bg.lockBusyGiveUp", "dot=" + dotContextKey); //$NON-NLS-1$ //$NON-NLS-2$
                         return Status.CANCEL_STATUS;
                     }
-                    if (raw.length == 0)
+                    if (!publish(raw, dataEvents, false, rawParentTypes))
                     {
-                        runWordListOnUi(viewer, display, "member", //$NON-NLS-1$
-                            () -> dropStalePopupForEmptyMemberStock(viewer, dotContextKey, contextGen,
-                                contextReceiver));
+                        if (openIfClosed)
+                            runWordListOnUi(viewer, display, "member", //$NON-NLS-1$
+                                () -> dropStalePopupForEmptyMemberStock(viewer, dotContextKey, contextGen,
+                                    contextReceiver));
                         return Status.CANCEL_STATUS;
                     }
-                    publish(raw, dataEvents, false);
                     return Status.OK_STATUS;
                 }
                 finally
@@ -10797,16 +10967,33 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                 }
             }
 
-            private void publish(ICompletionProposal[] result, java.util.Map<Object, Object> events, boolean refined)
+            private boolean publish(ICompletionProposal[] raw, java.util.Map<Object, Object> events, boolean refined,
+                List<String> parentTypes)
             {
-                BslExpectedTypePremiums.prepareInitialPremiums(doc, probeOffset, result, choiceProject);
-                backgroundStock = new BackgroundStock(dotContextKey, contextGen, contextReceiver,
-                    result, events, dependencyRevision, refined);
-                uiBlockLog("memberStock.bg.result", "dot=" + dotContextKey + " n=" + result.length + " refined=" + refined);
+                List<BslAddedWordProposal> added =
+                    BslExpectedTypePremiums.prepareInitialPremiums(doc, probeOffset, raw, choiceProject);
+                List<BslAddedWordProposal> ghosts = added.stream()
+                    .filter(word -> (word.isGhostMember() || word.isRowColumn()) && !containsProposalName(raw, word.getWord())).toList();
+                if (raw.length == 0 && ghosts.isEmpty())
+                    return false;
+                ICompletionProposal[] result = ghosts.isEmpty() ? raw : Arrays.copyOf(raw, raw.length + ghosts.size());
+                for (int i = 0; i < ghosts.size(); i++)
+                    result[raw.length + i] = ghosts.get(i);
+                var stockEvents = raw.length == 0 ? java.util.Map.<Object, Object>of() : events;
+                BackgroundStock previous = backgroundStock;
+                if (previous == null || previous.dot() != dotContextKey || previous.gen() != contextGen
+                    || previous.dependencyRevision() != dependencyRevision || !previous.receiver().equals(contextReceiver)
+                    || nativeMemberCount(previous.list()) <= nativeMemberCount(result))
+                    backgroundStock = new BackgroundStock(dotContextKey, contextGen, contextReceiver,
+                        result, stockEvents, dependencyRevision, refined, parentTypes);
+                uiBlockLog("memberStock.bg.result", "dot=" + dotContextKey + " n=" + result.length + " refined=" + refined
+                    + " parentTypes=" + parentTypes);
                 runWordListOnUi(viewer, display, "member", () -> {
                     if (dependencyRevision == FunctionReturnTypes.localContextRevision(doc))
-                        publishMemberStock(viewer, dotContextKey, contextGen, contextReceiver, result, events, refined);
+                        publishMemberStock(viewer, dotContextKey, contextGen, contextReceiver, result, stockEvents, refined,
+                            dependencyRevision, parentTypes, openIfClosed);
                 });
+                return true;
             }
         };
         job.setSystem(true);
@@ -10817,7 +11004,7 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
     }
 
     /**
-     * Членов для новой точки нет — окно не должно показывать список прошлого контекста.
+     * Для новой точки нет ни штатных членов, ни призрачных — закрываем список прошлого контекста.
      *
      * <p>Пустота здесь именно от EDT, а не от нашей механики. Замер 05.09.2026 для
      * {@code стр.}: восемь попыток за 922 мс дали восемь нулей, каждый вызов 4–36 мс (внутри
@@ -10869,7 +11056,16 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
      */
     private void publishMemberStock(ITextViewer viewer, int dotContextKey, int contextGen,
                                     String contextReceiver, ICompletionProposal[] result,
-                                    java.util.Map<Object, Object> dataEvents, boolean refined)
+                                    java.util.Map<Object, Object> dataEvents, boolean refined,
+                                    long dependencyRevision, List<String> parentTypes)
+    {
+        publishMemberStock(viewer, dotContextKey, contextGen, contextReceiver, result, dataEvents, refined,
+            dependencyRevision, parentTypes, true);
+    }
+
+    private void publishMemberStock(ITextViewer viewer, int dotContextKey, int contextGen, String contextReceiver,
+        ICompletionProposal[] result, Map<Object, Object> dataEvents, boolean refined, long dependencyRevision,
+        List<String> parentTypes, boolean openIfClosed)
     {
         // Поколение контекста результат больше не бракует: годность решает живой контекст
         // (точка и получатель проверяются ниже). По поколению выбрасывался уже посчитанный
@@ -10919,6 +11115,14 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                 + " liveRcv=\"" + liveReceiver + "\" ctxRcv=\"" + contextReceiver + "\""); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             return;
         }
+        MemberReceiverTypes receiver = memberReceiverTypes;
+        if (receiver != null && receiver.document() == liveDoc && receiver.stamp() == MemberReceiverTypes.stamp(liveDoc)
+            && receiver.dot() == dotContextKey && receiver.revision() == dependencyRevision && receiver.resolved() != null
+            && !receiver.resolved().columns().isEmpty())
+        {
+            result = withRowColumns(result, receiver.resolved().columns());
+            parentTypes = receiver.resolved().types();
+        }
         // Контекст на экране жив, а кэш его уже забыл — восстанавливаем ключ. Без этого
         // следующий расчёт снова уйдёт в ветку смены контекста и сотрёт (`resetMemberStock-
         // FullList`) ровно то, что мы сейчас публикуем.
@@ -10933,21 +11137,25 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
         {
             BslDataEventGuard.mergeIntoReal(liveDoc, dataEvents);
         }
-        int prev = memberStockFullListDot == dotContextKey ? memberStockFullList.length : 0;
-        if (refined && prev > 0)
+        if (memberStockFullListDot == dotContextKey)
         {
+            int previousStockCount = nativeMemberCount(memberStockFullList);
+            int stockCount = nativeMemberCount(result);
+            if (!refined && (stockCount < previousStockCount
+                || stockCount == previousStockCount && result.length <= memberStockFullList.length))
+                return;
             memberStockFullList = unwrapProposals(result);
-        }
-        else if (result.length <= prev)
-        {
-            return;
         }
         else
         {
             captureMemberStockFullList(result, dotContextKey);
         }
         if (memberStockFullListDot == dotContextKey)
+        {
             memberStockFullListComplete = true;
+            memberStockParent = parentTypes.isEmpty() ? null
+                : new MemberStockParent(liveDoc, dotContextKey, dependencyRevision, parentTypes);
+        }
         // Положить список в поле мало — его никто не спросит. Расчёт, уже сходивший к делегату
         // в этом контексте, помечен `markDelegateSyncProbed` и на следующем заходе выходит по
         // «delegateProbed» → EMPTY, не заглянув в список членов вовсе. Именно поэтому Ctrl+Space
@@ -10964,7 +11172,7 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
             return;
         if (isPopupVisible())
             ContentAssistSessionReloader.refreshPopupIfOpen();
-        else if (hasMemberStock(dotContextKey))
+        else if (openIfClosed && hasMemberStock(dotContextKey))
         {
             uiBlockLog("memberStock.publish.open", "dot=" + dotContextKey //$NON-NLS-1$ //$NON-NLS-2$
                 + " n=" + memberStockFullList.length + " caller=" + uiBlockCaller()); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
@@ -10974,6 +11182,17 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
         // обновятся по снимку ожидаемого типа, который считает фоновый читатель.
         if (isPopupVisible())
             BslExpectedTypePremiums.ensure(liveDoc, liveCaret, result, true);
+    }
+
+    /** При сравнении списков дополнительные строки не считаются результатом EDT. */
+    private static int nativeMemberCount(ICompletionProposal[] proposals)
+    {
+        int count = 0;
+        for (ICompletionProposal proposal : proposals)
+            if (unwrapProposal(proposal) instanceof BslAddedWordProposal word ? word.isFormModuleMember()
+                : !isTemplateProposal(proposal))
+                count++;
+        return count;
     }
 
     private void runMemberStockCapture(ITextViewer viewer, int dotContextKey, int attempt,
@@ -13435,10 +13654,29 @@ private static int compareDelegateOrder(ICompletionProposal p1, ICompletionPropo
         private static String memberTypesSignature(XtextResource resource, int dotOffset)
         {
             Expression receiver = findReceiverExpression(resource, dotOffset, dotOffset + 1);
-            if (receiver == null || receiver.getTypes().isEmpty())
+            return receiver == null ? null : memberTypesSignature(receiver.getTypes());
+        }
+
+        private static ResolvedMemberReceiver resolveMemberReceiver(XtextResource resource, int dotOffset)
+        {
+            Expression receiver = findReceiverExpression(resource, dotOffset, dotOffset + 1);
+            if (receiver == null)
                 return null;
+            List<TypeItem> types = BslStructureInsertCommentTypes.editorExpressionTypes(receiver);
+            String signature = memberTypesSignature(types);
+            if (signature == null)
+                return null;
+            Map<String, BslAddedWordProposal> columns = new LinkedHashMap<>();
+            for (var column : BslStructureInsertCommentTypes.readyRowColumns(receiver, types))
+                columns.put(column.name().toLowerCase(java.util.Locale.ROOT), BslAddedWordProposal.rowColumn(column.name(),
+                    BslExpectedTypePremiums.displayTypeNames(column.types(), resource)));
+            return new ResolvedMemberReceiver(signature, columns, BslExpectedTypePremiums.displayTypeNames(types, resource));
+        }
+
+        private static String memberTypesSignature(List<TypeItem> receiverTypes)
+        {
             java.util.TreeSet<String> types = new java.util.TreeSet<>();
-            for (TypeItem item : receiver.getTypes())
+            for (TypeItem item : receiverTypes)
             {
                 if (item == null || item.eIsProxy())
                     return null;
@@ -13490,7 +13728,7 @@ private static int compareDelegateOrder(ICompletionProposal p1, ICompletionPropo
             if (resource == null)
                 return "resource=null"; //$NON-NLS-1$
             sb.append("parseErrors=").append(resource.getParseResult() == null ? "noParse" //$NON-NLS-1$ //$NON-NLS-2$
-                : String.valueOf(resource.getParseResult().hasSyntaxErrors()));
+                : String.valueOf(BslSyntaxErrors.hasErrors(resource.getParseResult())));
             INode dotNode = findNodeAtOffset(resource, dotOffset);
             sb.append(" dotNode=").append(dotNode == null ? "null" //$NON-NLS-1$ //$NON-NLS-2$
                 : "'" + dotNode.getText() + "'@" + dotNode.getOffset() //$NON-NLS-1$ //$NON-NLS-2$

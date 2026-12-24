@@ -54,16 +54,37 @@ final class BslSourceModelCache
         return version(resource).state;
     }
 
+    <T> T getOrCreate(Object key, Resource resource, Supplier<T> create)
+    {
+        @SuppressWarnings("unchecked")
+        T value = (T)version(resource).state.values.computeIfAbsent(new Key(this, key), ignored -> create.get());
+        return value;
+    }
+
+    <T> T ready(Object key, Resource resource, Class<T> type)
+    {
+        SourceVersion snapshot = (SourceVersion)EcoreUtil.getAdapter(resource.eAdapters(), SourceVersion.class);
+        if (snapshot == null || !snapshot.matches(resource))
+            return null;
+        return type.cast(snapshot.state.values.get(new Key(this, key)));
+    }
+
     private static SourceVersion version(Resource resource)
     {
         SourceVersion version = (SourceVersion)EcoreUtil.getAdapter(resource.eAdapters(), SourceVersion.class);
-        if (version == null)
+        if (version != null && version.matches(resource))
+            return version;
+        synchronized (resource)
         {
-            version = new SourceVersion();
-            resource.eAdapters().add(version);
+            version = (SourceVersion)EcoreUtil.getAdapter(resource.eAdapters(), SourceVersion.class);
+            if (version == null)
+            {
+                version = new SourceVersion();
+                resource.eAdapters().add(version);
+            }
+            version.checkRoots(resource);
+            return version;
         }
-        version.checkRoots(resource);
-        return version;
     }
 
     /** У этих служебных полей EDT derived=false/transient=false; это подтверждено API и логом прогона. */
@@ -115,8 +136,14 @@ final class BslSourceModelCache
     {
         volatile State state = new State();
         volatile State boundState = new State();
-        private List<EObject> roots = List.of();
-        private Object parseResult;
+        private volatile List<EObject> roots = List.of();
+        private volatile Object parseResult;
+
+        boolean matches(Resource resource)
+        {
+            return roots.equals(resource.getContents())
+                && (!(resource instanceof XtextResource xtext) || parseResult == xtext.getParseResult());
+        }
 
         /** ResourceImpl не обязан сообщать об изменении списка корней: перепарсинг проверяем и при чтении. */
         void checkRoots(Resource resource)
@@ -124,16 +151,17 @@ final class BslSourceModelCache
             Object parsed = resource instanceof XtextResource xtext ? xtext.getParseResult() : null;
             if (roots.equals(resource.getContents()) && parsed == parseResult)
                 return;
-            parseResult = parsed;
             for (EObject previous : roots)
                 if (!resource.getContents().contains(previous))
                     previous.eAdapters().remove(this);
-            roots = List.copyOf(resource.getContents());
-            for (EObject root : roots)
+            List<EObject> currentRoots = List.copyOf(resource.getContents());
+            for (EObject root : currentRoots)
                 if (!root.eAdapters().contains(this))
                     root.eAdapters().add(this);
             state = new State();
             boundState = new State();
+            roots = currentRoots;
+            parseResult = parsed;
         }
 
         @Override

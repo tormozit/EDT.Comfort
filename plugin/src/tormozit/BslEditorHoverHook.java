@@ -674,10 +674,11 @@ public final class BslEditorHoverHook implements IStartup
         if (!(raw instanceof ConfigurableCompletionProposal configurable))
             return;
         Object hover = Global.getField(configurable, "hover"); //$NON-NLS-1$
+        int proposalOffset = configurable.getReplacementOffset();
         if (hover instanceof SideHintHover installed)
-            installed.proposalViewer = viewer;
+            installed.setContext(viewer, proposalOffset);
         else if (hover instanceof IEObjectHover original)
-            configurable.setHover(new SideHintHover(original, viewer));
+            configurable.setHover(new SideHintHover(original, viewer, proposalOffset));
     }
 
     /** Общая цепочка обработчиков боковой подсказки; новые обработчики добавляются здесь. */
@@ -685,11 +686,18 @@ public final class BslEditorHoverHook implements IStartup
     {
         private final IEObjectHover delegate;
         private ITextViewer proposalViewer;
+        private int proposalOffset;
 
-        SideHintHover(IEObjectHover delegate, ITextViewer proposalViewer)
+        SideHintHover(IEObjectHover delegate, ITextViewer proposalViewer, int proposalOffset)
         {
             this.delegate = delegate;
+            setContext(proposalViewer, proposalOffset);
+        }
+
+        void setContext(ITextViewer proposalViewer, int proposalOffset)
+        {
             this.proposalViewer = proposalViewer;
+            this.proposalOffset = proposalOffset;
         }
 
         @Override
@@ -697,7 +705,7 @@ public final class BslEditorHoverHook implements IStartup
         {
             // EDT не всегда задаёт viewer предложения; используем контекст общего чтения описания.
             ITextViewer context = viewer != null ? viewer : proposalViewer;
-            return readSideHint(delegate, object, viewer, region, context, () -> false);
+            return readSideHint(delegate, object, viewer, region, context, () -> false, proposalOffset);
         }
 
         @Override
@@ -712,11 +720,17 @@ public final class BslEditorHoverHook implements IStartup
     static Object readSideHint(IEObjectHover hover, EObject member, ITextViewer viewer,
         IRegion region, ITextViewer context, BooleanSupplier canceled)
     {
+        return readSideHint(hover, member, viewer, region, context, canceled, -1);
+    }
+
+    private static Object readSideHint(IEObjectHover hover, EObject member, ITextViewer viewer,
+        IRegion region, ITextViewer context, BooleanSupplier canceled, int proposalOffset)
+    {
         if (canceled.getAsBoolean() || !SmartCompletionProposal.isEdtDocumentationObjectReady(member))
             return null;
         Object info = interactiveDocumentation(canceled,
             () -> hover.getHoverInfo(member, viewer, region));
-        return canceled.getAsBoolean() ? null : completeSideHint(info, member, context);
+        return canceled.getAsBoolean() ? null : completeSideHint(info, member, context, proposalOffset);
     }
 
     static Object readSideHint(BslDispatchingEObjectTextHover hover, ITextViewer viewer,
@@ -726,12 +740,25 @@ public final class BslEditorHoverHook implements IStartup
             return null;
         NativeDocumentation nativeInfo = readNativeDocumentation(hover, viewer, region, document, canceled);
         return nativeInfo == null || canceled.getAsBoolean() ? null
-            : completeSideHint(nativeInfo.info(), nativeInfo.member(), viewer);
+            : completeSideHint(nativeInfo.info(), nativeInfo.member(), viewer, -1);
     }
 
-    private static Object completeSideHint(Object info, EObject member, ITextViewer viewer)
+    private static Object completeSideHint(Object info, EObject member, ITextViewer viewer, int proposalOffset)
     {
         Object recovered = recoverMemberDocumentation(viewer, member, -1, info);
+        if (recovered == null && viewer != null && proposalOffset >= 0)
+        {
+            List<? extends EObject> members = member instanceof ProposalElement proposal
+                ? proposal.getList() : member == null ? List.of() : List.of(member);
+            for (EObject candidate : members)
+                if (candidate instanceof com._1c.g5.v8.dt.mcore.DerivedProperty property && property.getSource() != null)
+                {
+                    recovered = BslSyntaxAssist.hoverBrowserInput(null, property.getName());
+                    break;
+                }
+        }
+        if (proposalOffset > 0)
+            BslExpressionDetails.requestForProposal(recovered, member, viewer, proposalOffset);
         BslStructureInsertCommentTypes.completePropertyHover(recovered, member, viewer);
         Object decorated = PlatformTemplateTypes.withNote(decorateSideHint(recovered, member, viewer), member);
         return withCommonFormProperty(
@@ -1014,7 +1041,7 @@ public final class BslEditorHoverHook implements IStartup
         java.util.function.Supplier<Object> work)
     {
         try (BslStructureInsertCommentTypes.InteractiveTypesScope ignored = Display.getCurrent() == null
-            ? BslStructureInsertCommentTypes.interactiveTypes(canceled) : null)
+            ? BslStructureInsertCommentTypes.interactiveTypes(canceled, true) : null)
         {
             return work.get();
         }
@@ -1280,7 +1307,7 @@ public final class BslEditorHoverHook implements IStartup
             if (!IrBslHoverHtml.isBslBrowserInput(info))
                 return info;
             final int offset = hoverRegion.getOffset();
-            info = recoverMemberDocumentation(textViewer, offset, info);
+            info = recoverMemberDocumentation(textViewer, nativeInfo.member(), offset, info);
             BslExpressionDetails.request(info, nativeInfo.member(), textViewer, offset);
             prepareNativeHoverDecorations(textViewer, hoverRegion, info);
             scheduleFunctionTypeSync(info, offset);

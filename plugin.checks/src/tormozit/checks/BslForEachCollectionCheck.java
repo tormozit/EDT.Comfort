@@ -1,5 +1,6 @@
 package tormozit.checks;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
@@ -14,7 +15,6 @@ import com._1c.g5.v8.dt.bsl.model.BslPackage;
 import com._1c.g5.v8.dt.bsl.model.Expression;
 import com._1c.g5.v8.dt.bsl.model.ForEachStatement;
 import com._1c.g5.v8.dt.bsl.model.Module;
-import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
 import com._1c.g5.v8.dt.bsl.validation.IMessages;
 import com._1c.g5.v8.dt.mcore.Environmental;
 import com._1c.g5.v8.dt.mcore.Type;
@@ -27,11 +27,13 @@ import com.e1c.g5.v8.dt.check.settings.IssueSeverity;
 import com.e1c.g5.v8.dt.check.settings.IssueType;
 
 import tormozit.BslUndefinedOrigin;
+import tormozit.BslStructureInsertCommentTypes;
 import tormozit.ComfortCheckIds;
+import tormozit.MdTypeMapping;
 
 /**
  * Копия {@code BslJavaValidator.checkForEachStatetementCollection} из бандла
- * {@code com._1c.g5.v8.dt.bsl 28.0.1.v202605050943} (в {@code 28.0.1.v202607090722} метод тот же) с одним отличием.
+ * {@code com._1c.g5.v8.dt.bsl 28.0.1.v202605050943} (в {@code 28.0.1.v202607090722} метод тот же).
  * Штатная считает {@code Неопределено} среди типов выражения неизвестным типом и молчит. Но в методах
  * и свойствах платформы оно указывается только как конечное значение, которое обойти нельзя;
  * неизвестным (предварительным) оно бывает только в методах модулей. Поэтому здесь {@code Неопределено}
@@ -68,37 +70,41 @@ public final class BslForEachCollectionCheck extends BasicCheck<Object>
     protected void check(Object object, ResultAcceptor acceptor, ICheckParameters parameters,
         IProgressMonitor monitor)
     {
-        if (!(object instanceof Module module) || !(module.eResource() instanceof XtextResource resource))
-            return;
-        TypesComputer types = resource.getResourceServiceProvider().get(TypesComputer.class);
-        if (types == null)
+        if (!(object instanceof Module module) || !(module.eResource() instanceof XtextResource))
             return;
         TreeIterator<EObject> all = tormozit.BslXtextDocumentHook.validationContents(module);
         while (all.hasNext() && !monitor.isCanceled())
         {
-            if (all.next() instanceof ForEachStatement loop && loop.getCollection() != null
-                && !isCollection(loop, types))
-                acceptor.addIssue(IMessages.INSTANCE.possible_expression_is_not_collection(), loop.getCollection());
+            if (all.next() instanceof ForEachStatement loop && loop.getCollection() != null)
+            {
+                String message = collectionIssue(loop, monitor);
+                if (message != null)
+                    acceptor.addIssue(message, loop.getCollection());
+            }
         }
     }
 
-    private static boolean isCollection(ForEachStatement loop, TypesComputer types)
+    private static String collectionIssue(ForEachStatement loop, IProgressMonitor monitor)
     {
         Expression collection = loop.getCollection();
         Environmental environmental = EcoreUtil2.getContainerOfType(loop, Environmental.class);
-        List<TypeItem> computed = types.computeTypes(collection,
-            environmental == null ? null : environmental.environments());
+        List<TypeItem> computed = BslStructureInsertCommentTypes.expressionTypes(collection,
+            environmental == null ? null : environmental.environments(), monitor::isCanceled);
         if (computed.isEmpty())
-            return true;
+            return null;
+        List<TypeItem> candidates = new ArrayList<>(computed.size());
         for (TypeItem item : computed)
         {
             TypeItem resolved = (TypeItem)EcoreUtil.resolve(item, loop);
             String name = McoreUtil.getTypeName(resolved);
             if (resolved instanceof Type type && type.isIterable() || COLLECTION_NAMES.contains(name))
-                return true;
+                return null;
             if ("Undefined".equals(name) && !BslUndefinedOrigin.isKnownValue(collection)) //$NON-NLS-1$
-                return true;
+                return null;
+            candidates.add(resolved);
         }
-        return false;
+        String typeName = MdTypeMapping.diagnosticTypeName(candidates);
+        return typeName == null ? IMessages.INSTANCE.possible_expression_is_not_collection()
+            : "Тип '" + typeName + "' не является коллекцией";
     }
 }

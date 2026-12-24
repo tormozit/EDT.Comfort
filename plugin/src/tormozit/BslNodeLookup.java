@@ -119,13 +119,21 @@ final class BslNodeLookup
         Session session = CURRENT.get();
         if (session == null || !session.modelRead)
             return NodeModelUtils.findLeafNodeAtOffset(node, offset);
-        LeafIndex index = session.indices.get(node);
-        if (index == null)
-        {
-            index = new LeafIndex(node);
-            session.indices.put(node, index);
-        }
-        return index.find(offset);
+        return leafIndex(node).find(offset);
+    }
+
+    /** Индекс можно сохранить в плане, пока план относится к тому же узлу той же модели. */
+    static LeafIndex leafIndex(INode node)
+    {
+        Session session = CURRENT.get();
+        if (session == null || !session.modelRead)
+            return new LeafIndex(node);
+        LeafIndex existing = session.indices.get(node);
+        if (existing != null)
+            return existing;
+        LeafIndex index = new LeafIndex(node);
+        session.indices.put(node, index);
+        return index;
     }
 
     /** Семантика EObjectAtOffsetHelper.resolveContainedElementAt из Xtext 2.33. */
@@ -187,7 +195,7 @@ final class BslNodeLookup
         }
     }
 
-    private static final class LeafIndex
+    static final class LeafIndex
     {
         private final List<ILeafNode> leaves = new ArrayList<>();
         private final int[] starts;

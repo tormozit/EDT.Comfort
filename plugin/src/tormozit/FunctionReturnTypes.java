@@ -991,6 +991,11 @@ final class FunctionReturnTypes
         return CONTEXT_REVISIONS.computeIfAbsent(module, key -> 0L);
     }
 
+    static long knownContextRevision(URI module)
+    {
+        return module == null ? 0L : CONTEXT_REVISIONS.getOrDefault(module, 0L);
+    }
+
     /** Правки других модулей обесценивают также тип получателя и запас его членов. */
     static long localContextRevision(org.eclipse.jface.text.IDocument document)
     {
@@ -1696,6 +1701,10 @@ final class FunctionReturnTypes
                     return readyFromNative(resource, request, nativeDone, pending);
                 });
             }
+            catch (BslStructureInsertCommentTypes.ExpressionTypesPending busy)
+            {
+                monitor.setCanceled(true);
+            }
             catch (Throwable error)
             {
                 // Запрос окончится как неизвестный (ниже).
@@ -2057,6 +2066,8 @@ final class FunctionReturnTypes
         if (!(object instanceof com._1c.g5.v8.dt.bsl.model.Variable variable)
             || variable.getName() == null || !variable.getName().equalsIgnoreCase(target.name()))
         {
+            Global.tempLog("bsl-assist-variable-type", "binding missing module=" + target.module() + " name=" + target.name()
+                + " offset=" + offset + " fragment=" + target.fragment());
             storeNative(request, new VariableComputed(stamp, offset, "")); //$NON-NLS-1$
             publish();
             return 1;
@@ -2090,11 +2101,7 @@ final class FunctionReturnTypes
     }
 
     /**
-     * Готовый тип переменной в точке — тот же вызов, что у боковой подсказки EDT
-     * ({@code BslDocumentationProvider.getDocByNotFormalParamVariable}):
-     * {@code TypeSystemUtil.getVariableTypesAtOffset} — ближайшее состояние для сред метода и его
-     * подсостояния этих сред. При включённом расширенном расчёте тип дополняется элементами массива
-     * через общий {@link BslStructureInsertCommentTypes#arrayVariableTypes}.
+     * Тип переменной в точке ввода берётся из общего расчёта на текущем AST.
      * Части типа — {@link #partOf} (имена и адреса не загруженных ссылок); {@code null} — готового нет.
      */
     private static List<Object> readyVariableType(com._1c.g5.v8.dt.bsl.model.Variable variable, int offset,
@@ -2102,10 +2109,10 @@ final class FunctionReturnTypes
     {
         try
         {
-            List<TypeItem> types = com._1c.g5.v8.dt.bsl.typesystem.util.TypeSystemUtil.getVariableTypesAtOffset(
-                variable, offset, environments);
-            // TypeSystemUtil может загрузиться до раннего хука; строка использует тот же расчёт явно.
-            types = BslStructureInsertCommentTypes.arrayVariableTypes(types, variable, offset, environments);
+            List<TypeItem> types = BslStructureInsertCommentTypes.editorVariableTypes(variable, offset, environments);
+            Global.tempLog("bsl-assist-variable-type", "module=" + variable.eResource().getURI()
+                + " name=" + variable.getName() + " offset=" + offset + " environments=" + environments
+                + " types=" + types.stream().map(FunctionReturnTypes::typeName).toList());
             if (types == null || types.isEmpty())
             {
                 return null;
@@ -2122,8 +2129,13 @@ final class FunctionReturnTypes
             }
             return parts;
         }
+        catch (BslStructureInsertCommentTypes.ExpressionTypesPending busy)
+        {
+            throw busy;
+        }
         catch (RuntimeException error)
         {
+            Global.tempLog("bsl-assist-variable-type", "failed name=" + variable.getName() + " offset=" + offset + " error=" + error);
             return null;
         }
     }

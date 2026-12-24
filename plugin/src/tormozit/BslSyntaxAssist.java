@@ -351,12 +351,21 @@ public final class BslSyntaxAssist
         List<?> pages = pagesOf(group);
         if (pages.isEmpty() || pages.get(0).getClass().getName().endsWith(".ErrorBslDocumentationPage")) //$NON-NLS-1$
             return null;
+        return hoverBrowserInput(group, null);
+    }
+
+    /** Пустая группа оставляет EDT-контрол для фонового описания свойства. */
+    static Object hoverBrowserInput(Object group, String searchQuery)
+    {
         try
         {
             var input = bslUiClass("com._1c.g5.v8.dt.bsl.ui.hover.BslHoverBrowserInput"); //$NON-NLS-1$
             var groupType = bslUiClass("com._1c.g5.v8.dt.internal.bsl.ui.documentation.page.BslDocumentationPageGroup"); //$NON-NLS-1$
-            return input == null || groupType == null ? null
-                : input.getConstructor(input, groupType, int.class).newInstance(null, group, 0);
+            if (input == null || groupType == null)
+                return null;
+            Object pages = group != null ? group : groupType.getConstructor(List.class, String.class)
+                .newInstance(List.of(), searchQuery);
+            return input.getConstructor(input, groupType, int.class).newInstance(null, pages, 0);
         }
         catch (ReflectiveOperationException | LinkageError failure)
         {

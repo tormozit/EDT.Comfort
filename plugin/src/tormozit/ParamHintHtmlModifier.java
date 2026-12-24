@@ -1431,7 +1431,7 @@ public final class ParamHintHtmlModifier
             Global.setFieldForce(input, "pageGroup", replacement); //$NON-NLS-1$
             Global.invoke(input, "setIndex", Integer.valueOf(0)); //$NON-NLS-1$
         }
-        catch (Exception | LinkageError ex)
+        catch (Exception | LinkageError ignored)
         {
             // Штатная страница остаётся.
         }
@@ -1478,7 +1478,7 @@ public final class ParamHintHtmlModifier
                 recovered.addAll(memberPages);
             }
         }
-        catch (Exception | LinkageError ex)
+        catch (Exception | LinkageError ignored)
         {
             // Штатная страница остаётся.
         }
@@ -1490,6 +1490,21 @@ public final class ParamHintHtmlModifier
         com._1c.g5.v8.dt.mcore.Property property, Resource contextResource, String language)
     {
         Type owner = EcoreUtil2.getContainerOfType(property, Type.class);
+        if ("StandardTabularSections".equalsIgnoreCase(property.getName()) //$NON-NLS-1$
+            || "СтандартныеТабличныеЧасти".equalsIgnoreCase(property.getName()) //$NON-NLS-1$
+            || "СтандартныеТабличныеЧасти".equalsIgnoreCase(property.getNameRu())) //$NON-NLS-1$
+        {
+            List<Object> sections = standardTabularSectionsDocumentation(provider, property, contextResource, language);
+            if (!sections.isEmpty())
+                return sections;
+        }
+        if (owner != null && DynamicFeatureAccessComputerHook.isRowsPropertyName(property.getName())
+            && property.getTypes().stream().anyMatch(type -> "ValueTreeRowCollection".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
+        {
+            List<Object> rows = treeRowsDocumentation(provider, owner.getName(), contextResource, language);
+            if (!rows.isEmpty())
+                return rows;
+        }
         if (owner != null && property.getCode() == -1 && "StandardAttributeDescriptions".equals(owner.getName())) //$NON-NLS-1$
         {
             // Именованные элементы коллекции не имеют собственных статей. Открываем статью типа элемента.
@@ -1540,8 +1555,23 @@ public final class ParamHintHtmlModifier
         List<Object> formParameter = informationRegisterFormParameterPages(provider, property, language);
         if (!formParameter.isEmpty())
             return formParameter;
-        if (owner == null || owner.getCode() != -1 || contextResource == null
-            || property instanceof com._1c.g5.v8.dt.mcore.DerivedProperty)
+        if (property instanceof com._1c.g5.v8.dt.mcore.DerivedProperty)
+        {
+            if (contextResource == null || contextResource.getContents().isEmpty())
+                return List.of();
+            // Тот же вызов поставщика EDT, который обрабатывает члены выражения и ProposalElement.
+            Object pages = Global.invoke(provider, "getHoverDocBySemanticObject", property, language, //$NON-NLS-1$
+                contextResource.getContents().get(0));
+            if (!(pages instanceof List<?> list))
+                return List.of();
+            List<Object> documentedPages = new ArrayList<>();
+            // PropertyLikeBslDocumentationPage.getHoverPages() возвращает саму страницу свойства.
+            for (Object page : list)
+                if (BslStructureInsertCommentTypes.completePropertyPage(page, property, contextResource))
+                    documentedPages.add(page);
+            return documentedPages;
+        }
+        if (owner == null || owner.getCode() != -1 || contextResource == null)
             return List.of();
         try
         {
@@ -1580,6 +1610,51 @@ public final class ParamHintHtmlModifier
             // Штатная страница остаётся.
         }
         return List.of();
+    }
+
+    /** В satree.xml статья свойства 7524 есть только у метаданных плана счетов и плана видов расчёта. */
+    private static List<Object> standardTabularSectionsDocumentation(Object provider,
+        com._1c.g5.v8.dt.mcore.Property property, Resource context, String language)
+    {
+        boolean platformProperty = property.getCode() == 7524 || property.getTypes().stream()
+            .anyMatch(type -> "StandardTabularSectionDescriptions".equals(McoreUtil.getTypeName(type))); //$NON-NLS-1$
+        Resource declared = property.eResource();
+        URI uri = declared == null ? null : declared.getURI();
+        EObject versionContext = context != null && !context.getContents().isEmpty() ? context.getContents().get(0) : property;
+        Object version = platformProperty ? Global.invoke(provider, "getVersion", versionContext) : null; //$NON-NLS-1$
+        List<Object> pages = new ArrayList<>();
+        if (version instanceof Version runtime)
+        {
+            // У обеих статей одинаковые описание и тип. Для общего свойства берём статью плана счетов.
+            int ownerCode = uri != null && uri.lastSegment() != null && uri.lastSegment().startsWith("$ChartOfCalculationTypes$") //$NON-NLS-1$
+                ? 1529 : 1532;
+            var node = PlatformDocTreeNodeId.fromProperty(runtime, ownerCode, 7524);
+            Object view = Global.invoke(provider, "getPlatformDocumentationPage", node, runtime, language); //$NON-NLS-1$
+            if (Global.invoke(view, "getHoverPages") instanceof List<?> hoverPages) //$NON-NLS-1$
+                for (Object page : hoverPages)
+                    addDocumentationPage(pages, page);
+        }
+        return pages;
+    }
+
+    /** Идентификаторы штатных статей Строки в platform-doc/satree.xml. */
+    private static List<Object> treeRowsDocumentation(Object provider, String owner, Resource context, String language)
+    {
+        boolean tree = "ValueTree".equals(owner); //$NON-NLS-1$
+        if ((!tree && !"ValueTreeRow".equals(owner)) || context == null || context.getContents().isEmpty()) //$NON-NLS-1$
+            return List.of();
+        Object version = Global.invoke(provider, "getVersion", context.getContents().get(0)); //$NON-NLS-1$
+        List<Object> pages = new ArrayList<>();
+        if (version instanceof Version runtime)
+        {
+            var node = tree ? PlatformDocTreeNodeId.fromProperty(runtime, 265, 1186)
+                : PlatformDocTreeNodeId.fromProperty(runtime, 266, 1174);
+            Object view = Global.invoke(provider, "getPlatformDocumentationPage", node, runtime, language); //$NON-NLS-1$
+            if (Global.invoke(view, "getHoverPages") instanceof List<?> hoverPages) //$NON-NLS-1$
+                for (Object page : hoverPages)
+                    addDocumentationPage(pages, page);
+        }
+        return pages;
     }
 
     /**

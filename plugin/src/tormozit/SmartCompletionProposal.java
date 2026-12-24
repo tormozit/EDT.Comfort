@@ -458,9 +458,13 @@ public class SmartCompletionProposal implements
         if (!variableTargetResolved)
         {
             variableTargetResolved = true;
-            variableTarget = delegate instanceof ConfigurableCompletionProposal configurable
-                ? FunctionReturnTypes.variableTargetOf(Global.getField(configurable, "additionalProposalInfo")) //$NON-NLS-1$
-                : null;
+            Object info = delegate instanceof ConfigurableCompletionProposal configurable
+                ? Global.getField(configurable, "additionalProposalInfo") : null; //$NON-NLS-1$
+            variableTarget = FunctionReturnTypes.variableTargetOf(info);
+            String name = SmartContentAssistProcessor.filterMatchName(delegate);
+            if ("ОписаниеКласса".equalsIgnoreCase(name) || "ОписаниеКласса.ИндексКартинки".equalsIgnoreCase(name))
+                Global.tempLog("bsl-assist-variable-type", "proposal=" + name + " source=" + delegate.getClass().getSimpleName()
+                    + " info=" + (info == null ? "none" : info.getClass().getSimpleName()) + " target=" + variableTarget);
         }
         return variableTarget;
     }

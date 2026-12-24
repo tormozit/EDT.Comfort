@@ -296,6 +296,8 @@ import com._1c.g5.v8.dt.ui.util.ContentUtil;
 import com._1c.g5.v8.dt.ui.util.DtImageDataRenderer;
 import com._1c.g5.v8.dt.ui.util.OpenHelper;
 
+import tormozit.early.BslSyntaxErrors;
+
 /**
  * Объединяет поведения редактора форм EDT:
  *
@@ -5649,7 +5651,7 @@ public class FormEditorHook implements IStartup
         {
             return document.readOnly((IUnitOfWork<Integer, XtextResource>) resource -> {
                 if (resource == null || resource.getParseResult() == null
-                    || resource.getParseResult().hasSyntaxErrors()
+                    || BslSyntaxErrors.hasErrors(resource.getParseResult())
                     || !(resource.getParseResult().getRootASTElement() instanceof com._1c.g5.v8.dt.bsl.model.Module module))
                     throw new IllegalStateException("Модуль не разобран или содержит синтаксические ошибки.");
                 int offset = document.getLength();
@@ -5684,7 +5686,7 @@ public class FormEditorHook implements IStartup
         {
             return document.readOnly((IUnitOfWork<Map<String, String>, XtextResource>) resource -> {
                 if (resource == null || resource.getParseResult() == null
-                    || resource.getParseResult().hasSyntaxErrors()
+                    || BslSyntaxErrors.hasErrors(resource.getParseResult())
                     || !(resource.getParseResult().getRootASTElement() instanceof com._1c.g5.v8.dt.bsl.model.Module module))
                     throw new IllegalStateException("Модуль не разобран или содержит синтаксические ошибки.");
                 Map<String, String> methods = new LinkedHashMap<>();

@@ -1,5 +1,10 @@
 package tormozit;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -14,6 +19,7 @@ import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
+import java.util.function.Predicate;
 
 import org.eclipse.core.commands.ExecutionEvent;
 import org.eclipse.core.commands.ExecutionException;
@@ -21,10 +27,12 @@ import org.eclipse.core.commands.IExecutionListener;
 import org.eclipse.core.commands.NotHandledException;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
+import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.Path;
+import org.eclipse.core.runtime.QualifiedName;
 import org.eclipse.core.runtime.jobs.IJobChangeEvent;
 import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.core.runtime.jobs.JobChangeAdapter;
@@ -47,7 +55,6 @@ import org.eclipse.xtext.nodemodel.ICompositeNode;
 import org.eclipse.xtext.nodemodel.INode;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.parser.IParseResult;
-import org.eclipse.xtext.parser.ParseResult;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import org.eclipse.xtext.ui.editor.model.XtextDocument;
 import org.eclipse.xtext.ui.editor.validation.AnnotationIssueProcessor;
@@ -95,6 +102,7 @@ import com._1c.g5.v8.dt.bsl.resource.BslLightClusteringBuilderStateCallback;
 import com._1c.g5.v8.dt.bsl.resource.BslResource;
 import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
 import com._1c.g5.v8.dt.bsl.util.BslUtil;
+import com._1c.g5.v8.dt.bsl.validation.BslCancelableDiagnostician;
 import com._1c.g5.v8.dt.bsl.validation.IBslValidationContributor.ContextHolderAdapter;
 import com._1c.g5.v8.dt.mcore.McorePackage;
 import com._1c.g5.v8.dt.core.bm.launch.IBmLaunchLifecycleListenerContributor;
@@ -111,6 +119,8 @@ import com._1c.g5.v8.dt.validation.marker.MarkerSeverity;
 import com._1c.g5.v8.dt.validation.marker.StandardExtraInfo;
 import com._1c.g5.v8.dt.validation.marker.v2.IMarkerManagerV2;
 import com.e1c.g5.dt.core.api.naming.INamingService;
+
+import tormozit.early.BslSyntaxErrors;
 
 /**
  * Штатная EDT в {@code CustomXtextDocumentLocker.waitUpdatingDataModel} на UI-потоке
@@ -190,6 +200,7 @@ public final class BslXtextDocumentHook implements IStartup
         System.getProperties().put("tormozit.globalExport.copyUri", //$NON-NLS-1$
             (BiFunction<Object, Object, Object>) BslXtextDocumentHook::normalizeGlobalExportUri);
         IncrementalEditorValidation.install();
+        SavedModuleValidation.install();
         System.getProperties().put(PROP_SKIP_WAIT,
             (BooleanSupplier) BslXtextDocumentHook::skipWaitUpdatingDataModel);
         // #region agent log
@@ -235,6 +246,160 @@ public final class BslXtextDocumentHook implements IStartup
             long revision = ++state.typeRefreshRevision;
             for (URI consumer : consumers)
                 state.pendingTypeRefresh.put(consumer, revision);
+        }
+    }
+
+    static void recordStructureCopyTiming(Module module, String phases)
+    {
+        if (StructureCopyComparison.DIRECTORY != null)
+            StructureCopyComparison.recordTiming(IncrementalEditorValidation.validationSession(module), phases);
+    }
+
+    /** Замер обычного открытия и сравнение опубликованных замечаний с сохранённым эталоном. */
+    private static final class StructureCopyComparison
+    {
+        private static final String TOPIC = "bsl-structure-copy-comparison";
+        private static final java.nio.file.Path DIRECTORY = comparisonDirectory();
+        private static volatile boolean captured = DIRECTORY != null && Files.isRegularFile(DIRECTORY.resolve("optimized.tsv"));
+        private static java.lang.ref.WeakReference<IncrementalEditorValidation.Session> timingSession;
+        private static String timing;
+
+        private static java.nio.file.Path comparisonDirectory()
+        {
+            java.nio.file.Path parent = Global.tempLogParent();
+            java.nio.file.Path directory = parent == null ? null : parent.resolve("structure-copy-ab").resolve("clean");
+            return directory != null && Files.isRegularFile(directory.resolve("enabled")) ? directory : null;
+        }
+
+        private static boolean opening(IncrementalEditorValidation.Session session)
+        {
+            return session != null && session.opening() && session.resource().getURI() != null
+                && URI.decode(session.resource().getURI().toString())
+                    .equals("platform:/resource/БСП_3/src/CommonModules/УправлениеДоступомСлужебный/Module.bsl");
+        }
+
+        private static synchronized void recordTiming(IncrementalEditorValidation.Session session, String phases)
+        {
+            if (!captured && opening(session))
+            {
+                timingSession = new java.lang.ref.WeakReference<>(session);
+                timing = phases;
+            }
+        }
+
+        private static synchronized void capture(IncrementalEditorValidation.Session session, IDocument document,
+            long openingStamp, List<Issue> issues)
+        {
+            if (DIRECTORY == null || captured || !opening(session))
+                return;
+            URI module = session.resource().getURI();
+            String run = "module=" + module;
+            java.nio.file.Path output = DIRECTORY.resolve("optimized.tsv");
+            if (Files.exists(output))
+                return;
+            if (timingSession == null || timingSession.get() != session)
+            {
+                Global.tempLog(TOPIC, run + " status=noOpeningTiming");
+                return;
+            }
+            if (!(document instanceof IDocumentExtension4 stamped))
+            {
+                Global.tempLog(TOPIC, run + " status=noDocumentStamp");
+                return;
+            }
+            try
+            {
+                long stamp = stamped.getModificationStamp();
+                if (stamp != openingStamp)
+                {
+                    Global.tempLog(TOPIC, run + " status=documentChanged");
+                    return;
+                }
+                String header = module + "\t" + sourceDigest(document);
+                if (stamp != stamped.getModificationStamp())
+                {
+                    Global.tempLog(TOPIC, run + " status=documentChangedDuringCapture");
+                    return;
+                }
+                List<String> snapshot = new ArrayList<>(issues.size() + 1);
+                for (Issue issue : issues)
+                    snapshot.add(issueRow(issue));
+                snapshot.sort(String::compareTo);
+                snapshot.add(0, header);
+                saveSnapshot(DIRECTORY.resolve("timing.log"), List.of(timing));
+                saveSnapshot(output, snapshot);
+                captured = true;
+                timingSession = null;
+                timing = null;
+                Global.tempLog(TOPIC, run + " issues=" + issues.size() + " saved=true");
+                java.nio.file.Path baseline = DIRECTORY.getParent().resolve("baseline.tsv");
+                if (Files.isRegularFile(baseline))
+                    compare(run, Files.readAllLines(baseline, StandardCharsets.UTF_8), snapshot);
+                else
+                    Global.tempLog(TOPIC, run + " status=noBaselineIssues");
+            }
+            catch (IOException | NoSuchAlgorithmException | BadLocationException failure)
+            {
+                Global.tempLogException(TOPIC, run, failure);
+            }
+        }
+
+        private static void compare(String run, List<String> before, List<String> after)
+        {
+            if (before.isEmpty() || !after.get(0).equals(before.get(0)))
+            {
+                Global.tempLog(TOPIC, run + " status=sourceMismatch");
+                return;
+            }
+            int added = 0;
+            int removed = 0;
+            if (!before.equals(after))
+            {
+                Map<String, Integer> differences = new java.util.TreeMap<>();
+                for (String row : before.subList(1, before.size()))
+                    differences.merge(row, -1, Integer::sum);
+                for (String row : after.subList(1, after.size()))
+                    differences.merge(row, 1, Integer::sum);
+                for (var entry : differences.entrySet())
+                {
+                    int count = entry.getValue();
+                    if (count > 0) added += count;
+                    if (count < 0) removed -= count;
+                    if (count != 0)
+                        Global.tempLog(TOPIC, run + " difference=" + count + "\t" + entry.getKey());
+                }
+            }
+            Global.tempLog(TOPIC, run + " sameSource=true before=" + (before.size() - 1)
+                + " after=" + (after.size() - 1) + " added=" + added + " removed=" + removed);
+        }
+
+        private static void saveSnapshot(java.nio.file.Path output, List<String> snapshot) throws IOException
+        {
+            java.nio.file.Path pending = output.resolveSibling(output.getFileName() + ".tmp");
+            Files.write(pending, snapshot, StandardCharsets.UTF_8);
+            Files.move(pending, output, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+
+        private static String sourceDigest(IDocument document) throws NoSuchAlgorithmException, BadLocationException
+        {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            int length = document.getLength();
+            for (int offset = 0; offset < length; offset += 4096)
+                digest.update(document.get(offset, Math.min(4096, length - offset)).getBytes(StandardCharsets.UTF_16BE));
+            return java.util.HexFormat.of().formatHex(digest.digest());
+        }
+
+        private static String issueRow(Issue issue)
+        {
+            return String.join("\t", cell(issue.getCode()), cell(issue.getOffset()), cell(issue.getLength()),
+                cell(issue.getSeverity()), cell(issue.getUriToProblem()), cell(issue.getMessage()));
+        }
+
+        private static String cell(Object value)
+        {
+            return value == null ? "\\0" : value.toString().replace("\\", "\\\\").replace("\t", "\\t")
+                .replace("\r", "\\r").replace("\n", "\\n");
         }
     }
 
@@ -603,7 +768,11 @@ public final class BslXtextDocumentHook implements IStartup
             properties.put(PREFIX + "diagnosticPhase", (BiConsumer<Object, Object>) (target, phase) ->
             {
                 if (target instanceof Module module && module.eResource() != null)
-                    logValidationJob(String.valueOf(phase), module.eResource().getURI(), Job.getJobManager().currentJob());
+                {
+                    String name = String.valueOf(phase);
+                    logValidationJob(name, module.eResource().getURI(), Job.getJobManager().currentJob());
+                    BslStructureInsertCommentTypes.validationTypeRepeatsPhase(module, name);
+                }
             });
             properties.put(PREFIX + "mark", (java.util.function.BiConsumer<Object, Object>) IncrementalEditorValidation::mark);
             properties.put(PREFIX + "filter", (java.util.function.BiFunction<Object, Object, Object>) IncrementalEditorValidation::filter);
@@ -623,6 +792,8 @@ public final class BslXtextDocumentHook implements IStartup
             properties.put(PREFIX + "module", (java.util.function.Consumer<Object[]>) event ->
             {
                 boolean entering = Boolean.TRUE.equals(event[2]);
+                if (event[0] instanceof Module module)
+                    BslStructureInsertCommentTypes.validationTypeRepeatsCheck(module, event[1], entering);
                 Session scope = entering && event[0] instanceof Module ? validationSession(event[0]) : null;
                 if (scope == null)
                     CHECK_SCOPE.remove();
@@ -972,8 +1143,12 @@ public final class BslXtextDocumentHook implements IStartup
                             // При принудительной синхронизации Handly вызывает update(0, 0, "").
                             // BslPartialParsingHelper оставляет прежний результат, а BslResource с частичным
                             // результатом сохраняет старые ошибки на живых узлах. Передаём тот же AST целиком.
-                            if (resource.isOnlyMethodReparse())
-                                resource.setParseResult(new ParseResult(parse.getRootASTElement(), root, parse.hasSyntaxErrors()));
+                            boolean partialParse = resource.isOnlyMethodReparse();
+                            if (partialParse)
+                                resource.setParseResult(BslSyntaxErrors.copyAsFullResult(parse, root));
+                            logValidationJob("baseline.invalidate reason=forced-reconcile previous=" + state.baseline
+                                + " partialParse=" + partialParse + " edits=" + state.edits, resource.getURI(),
+                                Job.getJobManager().currentJob());
                             state.baseline = false;
                         }
                         return;
@@ -1096,6 +1271,7 @@ public final class BslXtextDocumentHook implements IStartup
             if (!(candidate instanceof ContextHolderAdapter holder) || !(target instanceof Object[] values)
                 || !(values[0] instanceof BslResource resource) || !(values[1] instanceof IDocument document))
                 return;
+            boolean fullModuleRequested = values.length > 3 && values[3] == BslCancelableDiagnostician.ALL_FOR_FULL_MODULE;
             State state = state(resource);
             DOCUMENT_STATES.put(document, new java.lang.ref.WeakReference<>(state));
             if (document instanceof IXtextDocument xtext && values.length > 2
@@ -1131,7 +1307,8 @@ public final class BslXtextDocumentHook implements IStartup
                     boolean unchanged = sameModel && state.validatedHeader != null
                         && method != null && state.validatedHeader.equals(header(method));
                     String expectedHeader = unchanged ? state.validatedHeader : state.header;
-                    String reason = !patchesReady() ? "patches" : !state.baseline ? "baseline"
+                    String reason = fullModuleRequested ? "full-command"
+                        : !patchesReady() ? "patches" : !state.baseline ? "baseline"
                         : formSuppressionChanged ? "form-suppressions"
                         : expectedHeader == null ? "outside-body"
                         : stamp != 0 && stamp != -1 ? "persisted-resource"
@@ -1158,7 +1335,7 @@ public final class BslXtextDocumentHook implements IStartup
                     }
                     Map<URI, Long> typeRefresh = Map.copyOf(state.pendingTypeRefresh);
                     List<Method> refreshed = List.of();
-                    if (!typeRefresh.isEmpty())
+                    if (!fullModuleRequested && !typeRefresh.isEmpty())
                     {
                         reason = "type-refresh-full";
                         if (patchesReady() && state.baseline && sameModel && (stamp == 0 || stamp == -1)
@@ -1250,6 +1427,11 @@ public final class BslXtextDocumentHook implements IStartup
                         partial ? List.copyOf(state.bodyEdits) : List.of(), List.copyOf(ranges), formMemberCheckSuppressed);
                     state.active = session;
                     holder.getContext().put(SESSION, session);
+                    logValidationJob("scope reason=" + reason + " partial=" + partial + " edits=" + state.edits
+                        + " sameModel=" + sameModel + " methods="
+                        + (partial ? methods.size() : parsedModule == null ? 0 : parsedModule.allMethods().size())
+                        + " primary=" + (method == null ? null : methodKey(method)), resource.getURI(),
+                        Job.getJobManager().currentJob());
                 }
                 catch (RuntimeException ignored)
                 {
@@ -1486,10 +1668,17 @@ public final class BslXtextDocumentHook implements IStartup
                 state.active = null;
                 if (session == null)
                     return;
-                complete = !cancel.isCanceled() && resource.getParseResult() == session.parse() && state.edits == session.edits();
+                boolean canceled = cancel.isCanceled();
+                boolean sameParse = resource.getParseResult() == session.parse();
+                complete = !canceled && sameParse && state.edits == session.edits();
                 state.prepared = complete ? session : null;
                 if (!complete)
+                {
+                    logValidationJob("baseline.invalidate reason=validation-incomplete canceled=" + canceled
+                        + " sameParse=" + sameParse + " validationEdits=" + session.edits() + " edits=" + state.edits,
+                        resource.getURI(), Job.getJobManager().currentJob());
                     state.baseline = false;
+                }
             }
         }
 
@@ -1506,7 +1695,12 @@ public final class BslXtextDocumentHook implements IStartup
             synchronized (state)
             {
                 // Предыдущий createIssues не вернул результат: его слияние могло оборваться.
-                if (state.prepared != null) state.baseline = false;
+                if (state.prepared != null)
+                {
+                    logValidationJob("baseline.invalidate reason=issues-not-published edits=" + state.edits,
+                        state.prepared.resource().getURI(), Job.getJobManager().currentJob());
+                    state.baseline = false;
+                }
                 state.prepared = null;
             }
         }
@@ -1534,9 +1728,11 @@ public final class BslXtextDocumentHook implements IStartup
                 state.baseline = complete;
                 if (complete)
                 {
-                    OPENING_DOCUMENT_STAMPS.remove(document);
+                    Long openingStamp = OPENING_DOCUMENT_STAMPS.remove(document);
                     if (session.partial())
                         issues = mergeIssues(state, session, document, issues, retainCodes);
+                    else if (session.opening() && openingStamp != null)
+                        StructureCopyComparison.capture(session, document, openingStamp, issues);
                     state.validatedIssues = List.copyOf(issues);
                     state.validatedParse = new java.lang.ref.WeakReference<>(session.parse());
                     state.validatedFormMemberCheckSuppressed = session.formMemberCheckSuppressed();
@@ -1563,7 +1759,13 @@ public final class BslXtextDocumentHook implements IStartup
                     state.originalMethodCount = -1;
                 }
                 else
+                {
+                    logValidationJob("baseline.invalidate reason=issues-incomplete canceled=" + monitor.isCanceled()
+                        + " sameParse=" + (session.resource().getParseResult() == session.parse())
+                        + " validationEdits=" + session.edits() + " edits=" + state.edits,
+                        session.resource().getURI(), Job.getJobManager().currentJob());
                     monitor.setCanceled(true);
+                }
             }
             return issues;
         }
@@ -1820,7 +2022,7 @@ public final class BslXtextDocumentHook implements IStartup
                 ForeignModuleModel.readFresh(uri, file, resource ->
                 {
                     if (!(resource instanceof BslResource bsl) || bsl.getParseResult() == null
-                        || bsl.getParseResult().hasSyntaxErrors()
+                        || BslSyntaxErrors.hasErrors(bsl.getParseResult())
                         || !(bsl.getParseResult().getRootASTElement() instanceof Module module)
                         || !(module.getOwner() instanceof CommonModule owner)
                         || !(module.getContextDef() instanceof BslContextDef context)
@@ -2230,6 +2432,82 @@ public final class BslXtextDocumentHook implements IStartup
         @Override public void elementMoved(Object originalElement, Object movedElement) {}
         @Override public void elementStateChanging(Object element) {}
         @Override public void elementStateChangeFailed(Object element) {}
+    }
+
+    private static final class SavedModuleValidation
+    {
+        private static final QualifiedName SAVE_STAMP = new QualifiedName("tormozit.comfort", "bslSaveStamp"); //$NON-NLS-1$ //$NON-NLS-2$
+        private static final String LOG = "bsl-save-validation"; //$NON-NLS-1$
+
+        static void install()
+        {
+            var properties = System.getProperties();
+            properties.put("tormozit.editorValidation.savedModule", //$NON-NLS-1$
+                (java.util.function.Consumer<Object>) SavedModuleValidation::saved);
+            properties.put("tormozit.editorValidation.deepAnalysisModules", //$NON-NLS-1$
+                (BiFunction<Object, Object, Object>) SavedModuleValidation::filter);
+            properties.put("tormozit.editorValidation.skipSynchronizedModule", //$NON-NLS-1$
+                (Predicate<Object>) file -> file instanceof IFile resource && skipSavedVersion(resource, "sync", true)); //$NON-NLS-1$
+        }
+
+        private static void saved(Object input)
+        {
+            if (!(input instanceof IFileEditorInput fileInput))
+            {
+                Global.tempLog(LOG, "save.untracked input=" + (input == null ? null : input.getClass().getName())); //$NON-NLS-1$
+                return;
+            }
+            IFile file = fileInput.getFile();
+            long stamp = file.getModificationStamp();
+            try
+            {
+                if (stamp != IResource.NULL_STAMP)
+                    file.setSessionProperty(SAVE_STAMP, stamp);
+                Global.tempLog(LOG, "save file=" + file.getFullPath() + " stamp=" + stamp); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+            catch (CoreException error)
+            {
+                Global.tempLog(LOG, "save.error file=" + file.getFullPath() + " error=" + error.getMessage()); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+        }
+
+        private static Object filter(Object original, Object buildType)
+        {
+            if (!(original instanceof Collection<?> modules) || modules.isEmpty())
+                return original;
+            boolean incremental = buildType instanceof Enum<?> type && "INCREMENTAL".equals(type.name()); //$NON-NLS-1$
+            var remaining = new ArrayList<Object>(modules.size());
+            for (Object module : modules)
+            {
+                if (module instanceof URI uri && uri.isPlatformResource())
+                {
+                    IFile file = ResourcesPlugin.getWorkspace().getRoot().getFile(new Path(uri.toPlatformString(true)));
+                    if (skipSavedVersion(file, "build type=" + buildType, incremental)) //$NON-NLS-1$
+                        continue;
+                }
+                remaining.add(module);
+            }
+            return remaining.size() == modules.size() ? original : remaining;
+        }
+
+        private static boolean skipSavedVersion(IFile file, String source, boolean canSkip)
+        {
+            try
+            {
+                Object saved = file.getSessionProperty(SAVE_STAMP);
+                long current = file.getModificationStamp();
+                // Синхронизация модели и сборка Xtext независимо читают один штамп записи.
+                boolean skip = canSkip && saved instanceof Long stamp && current == stamp.longValue();
+                Global.tempLog(LOG, source + " file=" + file.getFullPath() + " saved=" + saved //$NON-NLS-1$ //$NON-NLS-2$
+                    + " current=" + current + " skip=" + skip); //$NON-NLS-1$ //$NON-NLS-2$
+                return skip;
+            }
+            catch (CoreException error)
+            {
+                Global.tempLog(LOG, source + ".error file=" + file.getFullPath() + " error=" + error.getMessage()); //$NON-NLS-1$ //$NON-NLS-2$
+                return false;
+            }
+        }
     }
 
     private static final class SaveDebug

@@ -48,6 +48,8 @@ import com._1c.g5.v8.dt.bsl.ui.quickfix.BslQuickFixUtil;
 import com.e1c.g5.v8.dt.check.settings.CheckUid;
 import com.e1c.g5.v8.dt.check.settings.ICheckRepository;
 
+import tormozit.early.BslSyntaxErrors;
+
 /**
  * Добавление параметров в сигнатуру метода: по неопределённой переменной в теле метода (issue #846)
  * и по лишним фактическим параметрам вызова метода того же модуля (issue #861).
@@ -375,7 +377,7 @@ public final class CreateParameterQuickfixProvider extends AbstractExternalQuick
             return null;
         for (INode node : methodNode.getAsTreeIterable())
         {
-            if (node.getSyntaxErrorMessage() != null)
+            if (BslSyntaxErrors.message(node) != null)
                 return null;
         }
         // Ищем скобки именно сигнатуры, не текст в директивах, строках и комментариях.

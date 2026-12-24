@@ -50,6 +50,8 @@ import com.e1c.g5.v8.dt.check.qfix.IFixVariant;
 import com.e1c.g5.v8.dt.check.settings.CheckUid;
 import com.e1c.g5.v8.dt.check.settings.ICheckRepository;
 
+import tormozit.early.BslSyntaxErrors;
+
 /**
  * Исправление «Метод доступен НаКлиенте» (issue #711).
  * Реестр проверок связывает полный CheckUid с проектным Issue.code (SU...).
@@ -384,7 +386,7 @@ public final class ModuleAccessibilityAtClientFix extends AbstractExternalQuickf
         boolean found = false;
         for (INode node : methodNode.getAsTreeIterable())
         {
-            if (node.getSyntaxErrorMessage() != null)
+            if (BslSyntaxErrors.message(node) != null)
             {
                 found = true;
                 break;

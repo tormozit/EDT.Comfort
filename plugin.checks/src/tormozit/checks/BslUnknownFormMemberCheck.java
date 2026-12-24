@@ -49,6 +49,7 @@ import tormozit.BslLiteralValues;
 import tormozit.BslStructureInsertCommentTypes;
 import tormozit.ComfortCheckIds;
 import tormozit.ComfortCheckIds.FormMemberCollection;
+import tormozit.early.BslSyntaxErrors;
 
 public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
 {
@@ -82,7 +83,7 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
             return;
         var parsed = resource.getParseResult();
         var services = resource.getResourceServiceProvider();
-        if (parsed == null || parsed.hasSyntaxErrors() || services == null)
+        if (parsed == null || BslSyntaxErrors.hasErrors(parsed) || services == null)
             return;
         var preferences = services.get(IBslPreferences.class);
         var computer = services.get(DynamicFeatureAccessComputer.class);

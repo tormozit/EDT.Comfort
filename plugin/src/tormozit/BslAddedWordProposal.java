@@ -101,6 +101,7 @@ final class BslAddedWordProposal implements ICompletionProposal, ICompletionProp
     }
     /** Член найден в тексте метода, его наличие у приёмника EDT не подтверждает. */
     private boolean ghostMember;
+    private boolean rowColumn;
     private boolean formModuleMember;
     private boolean formLiteralMember;
     private List<String> inferredTypes = List.of();
@@ -152,6 +153,15 @@ final class BslAddedWordProposal implements ICompletionProposal, ICompletionProp
         return proposal.rankedWithStock();
     }
 
+    static BslAddedWordProposal rowColumn(String name, List<String> types)
+    {
+        BslAddedWordProposal proposal = new BslAddedWordProposal(name, Kind.PROPERTY, name,
+            Absorb.WORD, -1, null, null, false, true, false);
+        proposal.rowColumn = true;
+        proposal.inferredTypes = List.copyOf(types);
+        return proposal.rankedWithStock();
+    }
+
     static BslAddedWordProposal formModuleMember(String name, boolean literal)
     {
         BslAddedWordProposal proposal = ghostMember(name, false, List.of());
@@ -194,6 +204,11 @@ final class BslAddedWordProposal implements ICompletionProposal, ICompletionProp
     boolean isGhostMember()
     {
         return ghostMember;
+    }
+
+    boolean isRowColumn()
+    {
+        return rowColumn;
     }
 
     List<String> getInferredTypes()

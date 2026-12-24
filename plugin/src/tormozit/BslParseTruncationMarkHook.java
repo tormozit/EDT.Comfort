@@ -40,6 +40,8 @@ import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
 import com._1c.g5.v8.dt.md.ui.editor.base.DtGranularEditor;
 import com._1c.g5.v8.dt.md.ui.editor.base.DtGranularEditorXtextEditorPage;
 
+import tormozit.early.BslSyntaxErrors;
+
 /**
  * Особая пометка синтаксической ошибки, которая обрывает разбор модуля, — чтобы её было видно
  * среди остальных ошибок на полосах редактора.
@@ -324,10 +326,7 @@ public final class BslParseTruncationMarkHook implements IStartup
         private void onModelChanged(XtextResource resource)
         {
             IParseResult parse = resource != null ? resource.getParseResult() : null;
-            List<INode> errors = new ArrayList<>();
-            if (parse != null)
-                for (INode error : parse.getSyntaxErrors())
-                    errors.add(error);
+            List<INode> errors = BslSyntaxErrors.nodes(parse);
             int signature = syntaxErrorSignature(errors);
             List<Integer> offsets = misplacedPreprocessorOffsets(errors);
             boolean errorsChanged = signature != knownErrorSignature;
@@ -391,7 +390,7 @@ public final class BslParseTruncationMarkHook implements IStartup
                 if (error == null)
                     continue;
                 count++;
-                SyntaxErrorMessage message = error.getSyntaxErrorMessage();
+                SyntaxErrorMessage message = BslSyntaxErrors.message(error);
                 String text = message != null ? message.getMessage() : null;
                 messages += text != null ? text.hashCode() : 0;
             }
@@ -437,7 +436,7 @@ public final class BslParseTruncationMarkHook implements IStartup
          */
         private static boolean mentionsPreprocessorToken(INode error)
         {
-            SyntaxErrorMessage message = error.getSyntaxErrorMessage();
+            SyntaxErrorMessage message = BslSyntaxErrors.message(error);
             String token = quotedToken(message != null ? message.getMessage() : null);
             return "#Если".equalsIgnoreCase(token) || "#If".equalsIgnoreCase(token); //$NON-NLS-1$ //$NON-NLS-2$
         }
@@ -570,7 +569,7 @@ public final class BslParseTruncationMarkHook implements IStartup
         {
             if (error == null)
                 return null;
-            SyntaxErrorMessage message = error.getSyntaxErrorMessage();
+            SyntaxErrorMessage message = BslSyntaxErrors.message(error);
             return new Mark(error.getOffset(), Math.max(1, error.getLength()),
                 message != null ? message.getMessage() : null);
         }

@@ -59,7 +59,6 @@ import com._1c.g5.v8.dt.bsl.model.typesytem.TypeSystemMode;
 import com._1c.g5.v8.dt.bsl.model.typesytem.VariableTreeTypeStateWithSubStates;
 import com._1c.g5.v8.dt.bsl.resource.BslEventsService;
 import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
-import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
 import com._1c.g5.v8.dt.bsl.typesystem.util.TypeSystemUtil;
 import com._1c.g5.v8.dt.core.platform.IConfigurationAware;
 import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
@@ -96,12 +95,12 @@ final class BslExpressionDetails
         return !REQUESTS.isEmpty();
     }
 
-    private record Details(String type, String footer, String subscriptions, String properties)
+    private record Details(String type, String footer, String subscriptions, String properties, String propertyHtml)
     {
         boolean isEmpty()
         {
             return type.isEmpty() && footer.isEmpty() && subscriptions.isEmpty()
-                && (properties == null || properties.isEmpty());
+                && (properties == null || properties.isEmpty()) && propertyHtml.isEmpty();
         }
     }
 
@@ -115,12 +114,15 @@ final class BslExpressionDetails
         final java.lang.ref.WeakReference<ITextViewer> viewer;
         final java.lang.ref.WeakReference<EObject> member;
         final int offset;
+        final int proposalOffset;
         final Set<org.eclipse.emf.common.util.URI> callingTargets = java.util.concurrent.ConcurrentHashMap.newKeySet();
-        volatile Details details = new Details("", "", "", null); //$NON-NLS-1$
+        volatile Details details = new Details("", "", "", null, ""); //$NON-NLS-1$
         volatile boolean reserveProperties;
+        boolean restorePropertyPage;
         volatile String preview = ""; //$NON-NLS-1$
 
-        Request(Object index, long stamp, IXtextDocument document, ITextViewer viewer, EObject member, int offset)
+        Request(Object index, long stamp, IXtextDocument document, ITextViewer viewer, EObject member, int offset,
+            int proposalOffset)
         {
             this.index = index;
             this.stamp = stamp;
@@ -128,15 +130,22 @@ final class BslExpressionDetails
             this.viewer = new java.lang.ref.WeakReference<>(viewer);
             this.member = new java.lang.ref.WeakReference<>(member);
             this.offset = offset;
+            this.proposalOffset = proposalOffset;
         }
     }
 
     static void request(Object input, EObject member, ITextViewer viewer, int offset)
     {
-        request(input, member, viewer, offset, false);
+        request(input, member, viewer, offset, -1, false);
     }
 
-    private static void request(Object input, EObject member, ITextViewer viewer, int offset, boolean refresh)
+    static void requestForProposal(Object input, EObject member, ITextViewer viewer, int proposalOffset)
+    {
+        request(input, member, viewer, -1, proposalOffset, false);
+    }
+
+    private static void request(Object input, EObject member, ITextViewer viewer, int offset, int proposalOffset,
+        boolean refresh)
     {
         if (!IrBslHoverHtml.isBslBrowserInput(input) || viewer == null
             || !(viewer.getDocument() instanceof IXtextDocument document))
@@ -152,7 +161,9 @@ final class BslExpressionDetails
             boolean samePage = old != null && old.stamp == stamp && java.util.Objects.equals(old.index, index);
             if (!refresh && samePage)
                 return;
-            request = new Request(index, stamp, document, viewer, member, offset);
+            request = new Request(index, stamp, document, viewer, member, offset, proposalOffset);
+            request.restorePropertyPage = ParamHintHtmlModifier.needsMemberDocumentationRecovery(input)
+                || samePage && old.restorePropertyPage;
             if (samePage)
             {
                 request.preview = old.preview;
@@ -172,24 +183,33 @@ final class BslExpressionDetails
             protected IStatus run(IProgressMonitor monitor)
             {
                 Set<HandlerTarget> targets = new LinkedHashSet<>();
-                try (BslStructureInsertCommentTypes.InteractiveTypesScope ignored =
-                    BslStructureInsertCommentTypes.interactiveTypes(() -> !isCurrent(monitor)))
+                try (var external = new BslStructureInsertCommentTypes.ExportedMemberTypesPreparation(new LinkedHashSet<>()))
                 {
                     if (!isCurrent(monitor))
                         return Status.CANCEL_STATUS;
-                    // Поиск выражения и сужение типа используют один индекс листьев под блокировкой AST.
-                    Details details = ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
-                        BslNodeLookup.read(parsed -> isCurrent(monitor)
-                            ? describe(parsed, member, offset, request, targets) : null, resource));
+                    Details details = readDetails(monitor, targets);
+                    if (external.hasSources() && isCurrent(monitor))
+                    {
+                        external.prepare(() -> !isCurrent(monitor));
+                        Details refined = readDetails(monitor, targets);
+                        if (refined != null)
+                            details = refined;
+                    }
                     if (!isCurrent(monitor))
                         return Status.CANCEL_STATUS;
                     if (details == null)
-                        details = new Details("", "", "", ""); //$NON-NLS-1$
+                        details = new Details("", "", "", "", ""); //$NON-NLS-1$
                     Details previous = request.details;
                     request.details = new Details(details.type(), details.footer(), previous.subscriptions(),
-                        details.properties());
+                        details.properties(), details.propertyHtml());
                     if (!request.details.isEmpty() || request.reserveProperties)
                         refresh();
+                }
+                catch (BslStructureInsertCommentTypes.ExpressionTypesPending busy)
+                {
+                    if (isCurrent(monitor))
+                        schedule(75);
+                    return Status.OK_STATUS;
                 }
                 catch (org.eclipse.core.runtime.OperationCanceledException | java.util.concurrent.CancellationException canceled)
                 {
@@ -233,7 +253,7 @@ final class BslExpressionDetails
                     if (isCurrent(monitor) && !subscriptions.equals(current.subscriptions()))
                     {
                         request.details = new Details(current.type(), current.footer(), subscriptions,
-                            current.properties());
+                            current.properties(), current.propertyHtml());
                         refresh();
                     }
                 }
@@ -246,6 +266,16 @@ final class BslExpressionDetails
                     // Сведения о выражении уже переданы на показ.
                 }
                 return Status.OK_STATUS;
+            }
+
+            private Details readDetails(IProgressMonitor monitor, Set<HandlerTarget> targets)
+            {
+                try (var scope = BslStructureInsertCommentTypes.interactiveDetailsTypes(() -> !isCurrent(monitor)))
+                {
+                    return ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
+                        BslNodeLookup.read(parsed -> isCurrent(monitor)
+                            ? describe(parsed, member, offset, request, targets, input) : null, resource));
+                }
             }
 
             private boolean isCurrent(IProgressMonitor monitor)
@@ -290,7 +320,7 @@ final class BslExpressionDetails
                     || document == null || stamp(document) != previous.stamp || REQUESTS.get(input) != previous
                     || !java.util.Objects.equals(previous.index, Global.invoke(input, "getIndex")))
                     continue;
-                request(input, previous.member.get(), viewer, previous.offset, true);
+                request(input, previous.member.get(), viewer, previous.offset, previous.proposalOffset, true);
             }
         });
     }
@@ -445,6 +475,8 @@ final class BslExpressionDetails
             html = IrBslHoverHtml.readHtml(input);
         if (html == null)
             return html;
+        if (!details.propertyHtml().isEmpty())
+            html = withPropertyDocumentation(html, details.propertyHtml());
         html = BslValuePreview.insert(html, request.preview);
         if (!details.subscriptions().isEmpty() && !html.contains(SUBSCRIPTION_MARK))
             html = MetadataTypeMenu.style(insertAttributeBlock(html,
@@ -461,6 +493,16 @@ final class BslExpressionDetails
         String block = "<div " + MARK + ">" + details.footer() + "</div>"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         int end = html.toLowerCase(java.util.Locale.ROOT).lastIndexOf("</body>"); //$NON-NLS-1$
         return end < 0 ? html + block : html.substring(0, end) + block + html.substring(end);
+    }
+
+    /** При восстановлении страницы сохраняем строки перед штатным заголовком, включая «Приемник». */
+    private static String withPropertyDocumentation(String html, String documentation)
+    {
+        var oldHeading = HEADING.matcher(html);
+        var nativeHeading = HEADING.matcher(documentation);
+        if (oldHeading.find() && nativeHeading.find())
+            return html.substring(0, oldHeading.start()) + documentation.substring(nativeHeading.start());
+        return documentation;
     }
 
     private static String applyProperties(String html, String properties)
@@ -560,18 +602,16 @@ final class BslExpressionDetails
     static List<TypeItem> expressionTypes(Expression expression, XtextResource resource,
         Environments environments, int offset)
     {
-        List<TypeItem> types = BslStructureInsertCommentTypes.interactiveTypesActive()
-            ? BslStructureInsertCommentTypes.interactiveExpressionTypes(expression, environments)
-            : resource.getResourceServiceProvider().get(TypesComputer.class).computeTypes(expression, environments);
+        List<TypeItem> types = BslStructureInsertCommentTypes.editorExpressionTypes(expression);
         return offset < 0 ? types : BslStructureInsertCommentTypes.narrowAtOffset(types, resource, offset);
     }
 
     private static Details describe(XtextResource resource, EObject member, int offset, Request request,
-        Set<HandlerTarget> targets)
+        Set<HandlerTarget> targets, Object input)
     {
         if (resource == null || resource.getContents().isEmpty())
             return null;
-        if (offset >= 0)
+                if (offset >= 0)
         {
             EObject object = BslNodeLookup.resolveContainedElementAt(resource, offset);
             member = object;
@@ -587,6 +627,7 @@ final class BslExpressionDetails
         Set<String> indexes = new LinkedHashSet<>();
         Set<String> hints = new LinkedHashSet<>();
         List<TypeItem> describedTypes = new ArrayList<>();
+        List<Property> resolvedProperties = new ArrayList<>();
         Map<String, String> dynamicProperties = new LinkedHashMap<>();
         int dynamicValues = 0;
         boolean completeProperties = true;
@@ -609,7 +650,10 @@ final class BslExpressionDetails
             // При наведении на имя функции узел имени — часть вызова; описываем его результат.
             if (object.eContainer() instanceof Invocation call && call.getMethodAccess() == object)
                 object = call;
-            Property property = object instanceof Property value ? value : property(object, resource);
+            BslStructureInsertCommentTypes.ExpressionResolution resolution = object instanceof DynamicFeatureAccess access
+                ? BslStructureInsertCommentTypes.editorPropertyResolution(access) : null;
+            Property property = object instanceof Property value ? value : resolution == null ? property(object, resource)
+                : BslStructureInsertCommentTypes.propertyForHint(resolution.properties(), resource);
             boolean template = property != null && BslLiteralValues.isPropertyNameTemplate(property);
             if (property != null)
             {
@@ -618,18 +662,25 @@ final class BslExpressionDetails
                     hints.add(hint);
             }
             List<TypeItem> types;
-            if (!template && object instanceof Expression expression
-                && (BslStructureInsertCommentTypes.interactiveTypesActive() || property == null))
+            if (!template && object instanceof Expression expression)
             {
-                types = expressionTypes(expression, resource, environments, offset >= 0 ? position : -1);
+                types = resolution == null ? BslStructureInsertCommentTypes.editorExpressionTypes(expression) : resolution.types();
+                if (resolution != null)
+                    resolvedProperties.addAll(resolution.properties());
+                Global.tempLog("bsl-hover-expression-types", "module=" + resource.getURI() + " offset=" + position
+                    + " types=" + BslExpectedTypePremiums.displayTypeNames(types != null ? types : List.of(), resource));
             }
             else
             {
                 if (object instanceof Variable variable)
-                    types = TypeSystemUtil.getVariableTypesAtOffset(variable, position, environments);
+                    types = BslStructureInsertCommentTypes.interactiveVariableTypes(variable, position, environments);
                 else if (property != null)
-                    types = BslStructureInsertCommentTypes.interactivePropertyTypes(property,
+                {
+                    resolution = BslStructureInsertCommentTypes.editorPropertyResolution(property,
                         resource.getContents().get(0), environments);
+                    types = resolution.types();
+                    resolvedProperties.addAll(resolution.properties());
+                }
                 else
                     types = List.of();
                 // Тип обращения внутри ветки ТипЗнч(): готовый тип переменной приходит без сужения.
@@ -639,7 +690,8 @@ final class BslExpressionDetails
             if (types != null)
             {
                 describedTypes.addAll(types);
-                var composition = dynamicProperties(object, types, resource, environments, position, proposalVariable);
+                var composition = dynamicProperties(object, types, resource, environments, position, proposalVariable,
+                    request);
                 if (composition != null)
                 {
                     dynamicValues++;
@@ -665,7 +717,20 @@ final class BslExpressionDetails
             attribute(html, "Индексы", String.join(" ", indexes.stream().map(value -> "[" + value + "]").toList())); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
         if (!hints.isEmpty())
             attribute(html, "Подсказка", String.join("\n", hints)); //$NON-NLS-1$ //$NON-NLS-2$
-        return new Details(type, html.toString(), "", properties); //$NON-NLS-1$
+        String propertyHtml = recoverResolvedPropertyPage(input, request, resolvedProperties, resource);
+        return new Details(type, html.toString(), "", properties, propertyHtml); //$NON-NLS-1$
+    }
+
+    private static String recoverResolvedPropertyPage(Object input, Request request, List<Property> properties,
+        XtextResource resource)
+    {
+        if (!request.restorePropertyPage)
+            return ""; //$NON-NLS-1$
+        Property property = BslStructureInsertCommentTypes.propertyForHint(properties, resource);
+        if (property != null)
+            ParamHintHtmlModifier.recoverMemberDocumentation(input, property, resource);
+        boolean recovered = !ParamHintHtmlModifier.needsMemberDocumentationRecovery(input);
+        return recovered ? IrBslHoverHtml.readHtml(input) : ""; //$NON-NLS-1$
     }
 
     private static String propertyComposition(java.util.Collection<String> properties, boolean complete)
@@ -681,7 +746,8 @@ final class BslExpressionDetails
     }
 
     private static DynamicFeatureAccessComputerHook.PropertyComposition dynamicProperties(EObject object,
-        List<TypeItem> types, XtextResource resource, Environments environments, int position, boolean proposalVariable)
+        List<TypeItem> types, XtextResource resource, Environments environments, int position, boolean proposalVariable,
+        Request request)
     {
         try
         {
@@ -690,7 +756,10 @@ final class BslExpressionDetails
                 && BslNodeLookup.resolveContainedElementAt(resource, position) instanceof StaticFeatureAccess access
                 && access.getFeatureEntries().stream().anyMatch(entry -> entry.getFeature() == variable))
                 source = access;
-            return DynamicFeatureAccessComputerHook.describeDynamicProperties(object, source, types, resource,
+            Expression rowsOwner = source == null && object instanceof Property property
+                && DynamicFeatureAccessComputerHook.isRowsPropertyName(property.getName())
+                    ? proposedRowsOwner(resource, request) : null;
+            return DynamicFeatureAccessComputerHook.describeDynamicProperties(object, source, rowsOwner, types, resource,
                 source == null ? environments : BslLiteralValues.memberValidationEnvironments(source));
         }
         catch (org.eclipse.core.runtime.OperationCanceledException | java.util.concurrent.CancellationException canceled)
@@ -698,6 +767,21 @@ final class BslExpressionDetails
             throw canceled;
         }
         catch (RuntimeException | LinkageError ignored)
+        {
+            return null;
+        }
+    }
+
+    private static Expression proposedRowsOwner(XtextResource resource, Request request)
+    {
+        int dot = request.proposalOffset - 1;
+        IXtextDocument document = request.document.get();
+        try
+        {
+            return dot >= 0 && document != null && document.getChar(dot) == '.'
+                ? SmartContentAssistProcessor.ReceiverTypeLabel.receiverInResource(resource, dot, dot + 1) : null;
+        }
+        catch (org.eclipse.jface.text.BadLocationException ignored)
         {
             return null;
         }

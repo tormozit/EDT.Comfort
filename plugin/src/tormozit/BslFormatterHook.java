@@ -117,6 +117,8 @@ import com._1c.g5.v8.dt.bsl.model.StringLiteral;
 import com._1c.g5.v8.dt.bsl.model.WhileStatement;
 import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
 
+import tormozit.early.BslSyntaxErrors;
+
 /**
  * Доработки штатной команды «Форматировать» модуля BSL, issue 427.
  *
@@ -1397,7 +1399,7 @@ public final class BslFormatterHook implements IStartup
             IParseResult parseResult = resource.getParseResult();
             if (parseResult == null || parseResult.getRootASTElement() == null)
                 return "noTree"; //$NON-NLS-1$
-            for (INode error : parseResult.getSyntaxErrors())
+            for (INode error : BslSyntaxErrors.nodes(parseResult))
             {
                 int offset = error.getOffset();
                 if (offset >= from && offset <= to)

@@ -45,9 +45,11 @@ import com._1c.g5.v8.dt.validation.ISubordinateObjectsProvider;
 import com._1c.g5.v8.dt.validation.marker.IMarkerInfo;
 import com._1c.g5.v8.dt.validation.marker.IMarkerManager;
 import com._1c.g5.v8.dt.validation.marker.Marker;
+import com._1c.g5.v8.dt.validation.marker.MarkerException;
 import com._1c.g5.v8.dt.validation.marker.MarkerFilter;
 import com._1c.g5.v8.dt.validation.marker.MarkerIndex;
 import com._1c.g5.v8.dt.validation.marker.MarkerSeverity;
+import com._1c.g5.v8.dt.validation.marker.StandardExtraInfo;
 import com._1c.g5.v8.dt.validation.marker.v2.IMarkerManagerV2;
 import com.e1c.g5.v8.dt.check.ICheck;
 import com.e1c.g5.v8.dt.check.ICheckScheduler;
@@ -76,7 +78,7 @@ import com.e1c.g5.v8.dt.check.settings.ICheckRepository;
  * делал ничего: проблемы модуля обновлялись только при изменении его текста (единственный путь,
  * который эти контексты собирает, — синхронизация файлов рабочей области). Поэтому вместе с
  * объектом помечаются все {@code *.bsl} его папки — модуль объекта, модуль менеджера, модули форм
- * и команд, — см. {@link #markLanguageFullRebuild}.
+ * и команд, — см. {@link #markLanguageSelectedChecks}.
  * <p>
  * Ручной запуск не должен глушиться режимом «Отключить массовые проверки», поэтому перед
  * пометкой открывается окно исключения ({@link MassiveChecksExemptionHook#openManualWindow}).
@@ -806,9 +808,10 @@ public final class ComfortCheckRecompute
             "Запущен пересчет всех проверок " + objectsLabel
                 + " с вложенными. По окончании будет показано уведомление.");
 
-        // Проверки текста модулей живут в языковых сегментах и заводятся не на BM-объект, а на
-        // путь файла — модельной пометки объекта для них недостаточно.
+        // Языковые проверки ставятся по пути файла одним списком обычных и расширенных проверок.
         List<IFile> moduleFiles = collectModuleFiles(sources);
+        Set<String> languageCheckIds = moduleFiles.isEmpty() ? Set.of() : enabledLanguageCheckIds(project);
+        boolean traceLanguageChecks = objectsLabel.contains("ВыгрузкаЗагрузкаДанныхXML");
 
         // Режим «Отключить массовые проверки» не должен глушить то, что пользователь запросил сам.
         MassiveChecksExemptionHook.openManualWindow(project);
@@ -841,9 +844,13 @@ public final class ComfortCheckRecompute
 
                 for (IFile moduleFile : moduleFiles)
                 {
-                    boolean okL = markLanguageFullRebuild(session, moduleFile, L_CHECKS_SEGMENT, checkIds);
-                    boolean okCl = markLanguageFullRebuild(session, moduleFile, CL_CHECKS_SEGMENT, checkIds);
-                    if (okL || okCl)
+                    // При fullRebuild сегмент подставляет свой список вместо переданного.
+                    boolean queued = !languageCheckIds.isEmpty()
+                        && markLanguageSelectedChecks(session, moduleFile, L_CHECKS_SEGMENT, languageCheckIds);
+                    if (traceLanguageChecks)
+                        Global.tempLog("bsl-warning-count", "queue module=" + moduleFile.getFullPath()
+                            + " segment=" + L_CHECKS_SEGMENT + " checks=" + languageCheckIds + " queued=" + queued);
+                    if (queued)
                         marked[0]++;
                 }
             }
@@ -936,17 +943,37 @@ public final class ComfortCheckRecompute
         Collection<? extends EObject> objects, List<IBmObject> targets, Map<Object, Long> durationsBefore, long sinceMs)
     {
         long startMs = System.currentTimeMillis();
+        boolean trace = objectsLabel.contains("ВыгрузкаЗагрузкаДанныхXML");
         Job waitJob = Job.create("Комфорт: перепроверка конфигурации", monitor -> //$NON-NLS-1$
         {
             monitor.beginTask("Перепроверка конфигурации", org.eclipse.core.runtime.IProgressMonitor.UNKNOWN); //$NON-NLS-1$
             try
             {
+                if (trace)
+                    traceWarningCount(sinceMs, "wait.begin object=" + objectsLabel);
                 boolean completed = manager.waitAllComputations(WAIT_COMPLETION_TIMEOUT_MS);
+                if (trace)
+                    traceWarningCount(sinceMs, "wait.end completed=" + completed + " idle=" + manager.isIdle());
                 if (completed)
                 {
                     long durationMs = System.currentTimeMillis() - startMs;
                     Set<Object> topIds = checkedTopIds(project, targets, objects);
-                    int[] counts = countProblems(project, targets, objects, topIds);
+                    int[] counts;
+                    try
+                    {
+                        counts = countProblems(project, targets, objects, topIds, trace ? sinceMs : 0L);
+                    }
+                    catch (MarkerException failure)
+                    {
+                        if (trace)
+                            traceWarningCount(sinceMs, "count.failed " + failure);
+                        Global.logError(Debug.TAG, "подсчёт результатов перепроверки", failure); //$NON-NLS-1$
+                        toastWithAction("Запустить проверки", "Перепроверка завершена. Итоговое число проблем недоступно.", //$NON-NLS-1$
+                            () -> ProblemViewMarkers.showChecked(project, objects, topIds), "Показать результаты"); //$NON-NLS-1$
+                        return org.eclipse.core.runtime.Status.OK_STATUS;
+                    }
+                    if (trace)
+                        traceWarningCount(sinceMs, "toast warnings=" + counts[1]);
                     toastWithAction("Запустить проверки", "Завершен пересчет всех проверок " + objectsLabel //$NON-NLS-1$
                         + " с вложенными за " + LongOperationNotifyHook.formatDuration(durationMs) //$NON-NLS-1$
                         + ". Ошибок: " + counts[0] //$NON-NLS-1$
@@ -993,7 +1020,7 @@ public final class ComfortCheckRecompute
      * @return массив из двух чисел: ошибки и предупреждения
      */
     private static int[] countProblems(IProject project, List<IBmObject> targets,
-        Collection<? extends EObject> sources, Set<Object> topIds)
+        Collection<? extends EObject> sources, Set<Object> topIds, long traceRun)
     {
         IMarkerManager markerManager = Global.getOsgiService(IMarkerManager.class);
         IMarkerManagerV2 markers = Global.getOsgiService(IMarkerManagerV2.class);
@@ -1006,11 +1033,72 @@ public final class ComfortCheckRecompute
         MarkerFilter filter = MarkerFilter.createProjectFilter(project);
         for (Object topId : topIds)
             filter.addValue(MarkerIndex.TOP_OBJECT_ID, topId);
+        // Производные данные уже посчитаны, но EDT публикует изменения маркеров отдельной пачкой.
+        // commit синхронно обновляет поисковый индекс перед чтением результата.
+        if (traceRun != 0L)
+            traceWarningCount(traceRun, "marker.commit.begin"); //$NON-NLS-1$
+        markers.commit(List.of(project));
+        if (traceRun != 0L)
+            traceWarningCount(traceRun, "count.begin filter=" + filter);
         int[] counts = errorsAndWarnings(markers.createReader(project).getMarkerInfo(filter));
+        if (traceRun != 0L)
+        {
+            traceWarningCount(traceRun, "count.end errors=" + counts[0] + " warnings=" + counts[1]);
+            traceWarningMarkers(traceRun, "at-count", project, markers, filter);
+            Display display = Display.getDefault();
+            display.asyncExec(() -> display.timerExec((int)SETTLE_PAUSE_MS, () ->
+            {
+                var page = Global.getActivePage();
+                var view = page == null ? null : page.findView(ProblemViewMarkers.PROBLEM_VIEW_ID);
+                var panelFilter = view == null ? null : ProblemViewMarkers.currentFilter(view);
+                traceWarningCount(traceRun, "panel.filter=" + panelFilter);
+                Job.create("Диагностика предупреждений", monitor ->
+                {
+                    traceWarningMarkers(traceRun, "later-same-scope", project, markers, filter);
+                    if (panelFilter != null)
+                        traceWarningMarkers(traceRun, "later-panel-scope", project, markers, panelFilter);
+                    return org.eclipse.core.runtime.Status.OK_STATUS;
+                }).schedule();
+            }));
+        }
         Debug.log("счёт по объекту: отбор=" + filter + ", ошибок=" + counts[0] //$NON-NLS-1$ //$NON-NLS-2$
             + ", предупреждений=" + counts[1]); //$NON-NLS-1$
         logRelatedMarkers(markerManager, project, objectIds, sources);
         return counts;
+    }
+
+    private static void traceWarningCount(long run, String detail)
+    {
+        Global.tempLog("bsl-warning-count", "run=" + run + " " + detail); //$NON-NLS-1$
+    }
+
+    private static void traceWarningMarkers(long run, String stage, IProject project, IMarkerManagerV2 markers,
+        MarkerFilter filter)
+    {
+        try
+        {
+            var reader = markers.createReader(project);
+            int warnings = errorsAndWarnings(reader.getMarkerInfo(filter))[1];
+            try (var stream = reader.markers(filter))
+            {
+                List<String> rows = stream.filter(marker -> marker.getSeverity() != null
+                    && marker.getSeverity() != MarkerSeverity.ERRORS && marker.getSeverity() != MarkerSeverity.NONE)
+                    .limit(150)
+                    .map(marker -> "id=" + marker.getMarkerId() + " check=" + marker.getCheckId()
+                        + " severity=" + marker.getSeverity() + " source=" + marker.getSourceObjectId()
+                        + " object=" + marker.getMarkerObjectId() + " top=" + marker.getTopObjectId()
+                        + " line=" + StandardExtraInfo.TEXT_LINE.get(marker)
+                        + " offset=" + StandardExtraInfo.TEXT_OFFSET.get(marker)
+                        + " message=" + String.valueOf(marker.getMessage()).replace('\n', ' ').replace('\r', ' '))
+                    .toList();
+                traceWarningCount(run, stage + " warnings=" + warnings + " sampled=" + rows.size() + " filter=" + filter);
+                rows.forEach(row -> traceWarningCount(run, stage + " " + row));
+            }
+        }
+        catch (RuntimeException failure)
+        {
+            traceWarningCount(run, stage + " failed=" + failure);
+        }
     }
 
     /**
@@ -1517,6 +1605,21 @@ public final class ComfortCheckRecompute
         Display display = Display.getDefault();
         if (display != null && !display.isDisposed())
             display.asyncExec(() -> ToastNotification.show(title, message, 5_000, action, actionLabel));
+    }
+
+    private static Set<String> enabledLanguageCheckIds(IProject project)
+    {
+        ICheckRepository repository = Global.getOsgiService(ICheckRepository.class);
+        if (repository == null)
+            return Set.of();
+        return repository.getLanguageChecks().stream()
+            .filter(uid ->
+            {
+                var settings = repository.getSettings(uid, project);
+                return settings != null && settings.isEnabled();
+            })
+            .map(CheckUid::getCheckId)
+            .collect(Collectors.toSet());
     }
 
     /** Идентификаторы проверок, включённых в профиле проекта. */

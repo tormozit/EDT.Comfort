@@ -891,7 +891,6 @@ public final class SyntaxAssistHook implements IStartup
     /** Хронология успешных показов. Узлы браузера EDT используются только как цели открытия. */
     private static final class NavigationTrail
     {
-        private static final String LOG = "syntax-assist-navigation-history"; //$NON-NLS-1$
         private final List<Object> nodes = new ArrayList<>();
         private int cursor = -1;
         private Target pending;
@@ -945,7 +944,6 @@ public final class SyntaxAssistHook implements IStartup
             if (target != null && target.node() == node)
             {
                 cursor = target.index();
-                Global.tempLog(LOG, "navigation: cursor=" + cursor + ", size=" + nodes.size()); //$NON-NLS-1$ //$NON-NLS-2$
                 return;
             }
             if (cursor >= 0 && nodes.get(cursor) == node)
@@ -955,7 +953,6 @@ public final class SyntaxAssistHook implements IStartup
                 nodes.add(nodes.get(cursor));
             nodes.add(node);
             cursor = nodes.size() - 1;
-            Global.tempLog(LOG, "visit: cursor=" + cursor + ", size=" + nodes.size()); //$NON-NLS-1$ //$NON-NLS-2$
         }
 
         synchronized Snapshot snapshot()
@@ -998,8 +995,6 @@ public final class SyntaxAssistHook implements IStartup
                 nodes.add(currentNode);
                 cursor = nodes.size() - 1;
             }
-            Global.tempLog(LOG, "restore: saved=" + (saved != null) + ", cursor=" + cursor //$NON-NLS-1$ //$NON-NLS-2$
-                + ", size=" + nodes.size()); //$NON-NLS-1$
         }
     }
 
@@ -3149,7 +3144,6 @@ public final class SyntaxAssistHook implements IStartup
     private static final class NavigationState
     {
         private static final String KEY = "tormozit.syntaxAssistNavigationState"; //$NON-NLS-1$
-        private static final String LOG = "syntax-assist-navigation"; //$NON-NLS-1$
         private static final String BROWSER_PACKAGE = "com._1c.g5.v8.dt.internal.bsl.ui.syntaxassist.browser."; //$NON-NLS-1$
         private static final Map<IWorkbenchWindow, NavigationState> SAVED = new IdentityHashMap<>();
         private static final ObjectMapper JSON = new ObjectMapper();
@@ -3215,9 +3209,7 @@ public final class SyntaxAssistHook implements IStartup
             try
             {
                 Path file = workspaceFile();
-                boolean exists = Files.isRegularFile(file);
-                Global.tempLog(LOG, "read file=" + file + " exists=" + exists); //$NON-NLS-1$ //$NON-NLS-2$
-                if (exists)
+                if (Files.isRegularFile(file))
                 {
                     StoredState state = JSON.readValue(file.toFile(), StoredState.class);
                     Map<StoredPage, Object> pages = new IdentityHashMap<>();
@@ -3225,12 +3217,10 @@ public final class SyntaxAssistHook implements IStartup
                     state.search().loadDocumentation(pages);
                     loadedPages = pages;
                     writtenState = workspaceState = state;
-                    Global.tempLog(LOG, "read " + state.historyCounts()); //$NON-NLS-1$
                 }
             }
             catch (IOException | RuntimeException | LinkageError error)
             {
-                Global.tempLogException(LOG, "read workspace navigation state", error); //$NON-NLS-1$
             }
         }
 
@@ -3254,11 +3244,9 @@ public final class SyntaxAssistHook implements IStartup
                     Files.move(pending, file, StandardCopyOption.REPLACE_EXISTING);
                 }
                 writtenState = state;
-                Global.tempLog(LOG, "wrote " + state.historyCounts()); //$NON-NLS-1$
             }
             catch (IOException | RuntimeException | LinkageError error)
             {
-                Global.tempLogException(LOG, "write workspace navigation state", error); //$NON-NLS-1$
             }
         }
 
@@ -3299,7 +3287,7 @@ public final class SyntaxAssistHook implements IStartup
                     NavigationState state = capture(navigation, contents, search, browser, searchBrowser, viewer,
                         SAVED.get(window));
                     SAVED.put(window, state);
-                    restorePart("checkpoint", () -> //$NON-NLS-1$
+                    restorePart(() ->
                     {
                         workspaceState = StoredState.capture(state);
                         CompletableFuture.runAsync(NavigationState::writeWorkspaceState);
@@ -3324,7 +3312,6 @@ public final class SyntaxAssistHook implements IStartup
             }
             catch (RuntimeException | LinkageError error)
             {
-                Global.tempLogException(LOG, "install navigation state", error); //$NON-NLS-1$
                 return false;
             }
         }
@@ -3355,24 +3342,24 @@ public final class SyntaxAssistHook implements IStartup
             Object browser, Object searchBrowser, TreeViewer viewer, NavigationState previous)
         {
             NavigationState state = new NavigationState();
-            state.tree = capturePart("tree", () -> TreePosition.capture(contents, viewer), //$NON-NLS-1$
+            state.tree = capturePart(() -> TreePosition.capture(contents, viewer),
                 previous != null ? previous.tree : null);
-            state.tab = capturePart("tab", () -> (Integer)Global.invoke(navigation, "getSelectedTab"), //$NON-NLS-1$ //$NON-NLS-2$
+            state.tab = capturePart(() -> (Integer)Global.invoke(navigation, "getSelectedTab"), //$NON-NLS-1$
                 previous != null ? previous.tab : null);
-            state.query = capturePart("query", () -> searchBox(search).getText(), previous != null ? previous.query : null); //$NON-NLS-1$
-            state.descriptionHistory = captureHistory("description", browser, //$NON-NLS-1$
+            state.query = capturePart(() -> searchBox(search).getText(), previous != null ? previous.query : null);
+            state.descriptionHistory = captureHistory(browser,
                 previous == null ? null : previous.descriptionHistory);
-            state.searchHistory = captureHistory("search", searchBrowser, previous == null ? null : previous.searchHistory); //$NON-NLS-1$
+            state.searchHistory = captureHistory(searchBrowser, previous == null ? null : previous.searchHistory);
             return state;
         }
 
-        private static BrowserHistory captureHistory(String name, Object browser, BrowserHistory previous)
+        private static BrowserHistory captureHistory(Object browser, BrowserHistory previous)
         {
-            BrowserHistory history = capturePart(name, () -> BrowserHistory.capture(browser, name), previous);
+            BrowserHistory history = capturePart(() -> BrowserHistory.capture(browser), previous);
             return history == null ? previous : history;
         }
 
-        private static <T> T capturePart(String name, Supplier<T> capture, T previous)
+        private static <T> T capturePart(Supplier<T> capture, T previous)
         {
             try
             {
@@ -3380,14 +3367,8 @@ public final class SyntaxAssistHook implements IStartup
             }
             catch (RuntimeException | LinkageError error)
             {
-                Global.tempLogException(LOG, "capture or decode " + name, error); //$NON-NLS-1$
                 return previous;
             }
-        }
-
-        private static int pageCount(BrowserHistory history)
-        {
-            return history != null ? history.pages().size() : 0;
         }
 
         private static SearchBox searchBox(Object search)
@@ -3399,19 +3380,19 @@ public final class SyntaxAssistHook implements IStartup
             Object searchBrowser, TreeViewer viewer)
         {
             Object highlighters = Global.getField(search, "highlightersStore"); //$NON-NLS-1$
-            restorePart("tree", () -> //$NON-NLS-1$
+            restorePart(() ->
             {
                 if (tree != null)
                     tree.restore(contents, viewer);
             });
-            restorePart("query", () -> //$NON-NLS-1$
+            restorePart(() ->
             {
                 if (query != null && !query.isEmpty() && Global.invoke(searchBrowser, "getHistoryNode") == null) //$NON-NLS-1$
                     restoreQuery(searchBox(search), query);
             });
-            restoreBrowser("description", descriptionHistory, browser, browser, highlighters); //$NON-NLS-1$
-            restoreBrowser("search", searchHistory, searchBrowser, browser, highlighters); //$NON-NLS-1$
-            restorePart("tab", () -> //$NON-NLS-1$
+            restoreBrowser(descriptionHistory, browser, browser, highlighters);
+            restoreBrowser(searchHistory, searchBrowser, browser, highlighters);
+            restorePart(() ->
             {
                 if (tab == null)
                     return;
@@ -3424,7 +3405,7 @@ public final class SyntaxAssistHook implements IStartup
             });
         }
 
-        private static void restorePart(String name, Runnable restore)
+        private static void restorePart(Runnable restore)
         {
             try
             {
@@ -3432,15 +3413,13 @@ public final class SyntaxAssistHook implements IStartup
             }
             catch (RuntimeException | LinkageError error)
             {
-                Global.tempLogException(LOG, "restore " + name, error); //$NON-NLS-1$
             }
         }
 
-        private static void restoreBrowser(String name, BrowserHistory history, Object browser,
+        private static void restoreBrowser(BrowserHistory history, Object browser,
             Object targetBrowser, Object highlighters)
         {
             boolean hasPage = Global.invoke(browser, "getHistoryNode") != null; //$NON-NLS-1$
-            Global.tempLog(LOG, "restore " + name + " pages=" + pageCount(history) + " alreadyOpened=" + hasPage); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             if (history == null || hasPage)
                 return;
             try
@@ -3449,7 +3428,6 @@ public final class SyntaxAssistHook implements IStartup
             }
             catch (ReflectiveOperationException | RuntimeException | LinkageError error)
             {
-                Global.tempLogException(LOG, "restore browser " + name, error); //$NON-NLS-1$
             }
         }
 
@@ -3624,11 +3602,6 @@ public final class SyntaxAssistHook implements IStartup
         private record StoredState(TreePosition tree, Integer tab, String query, StoredHistory description,
             StoredHistory search)
         {
-            String historyCounts()
-            {
-                return "description=" + description.pageCount() + " search=" + search.pageCount(); //$NON-NLS-1$ //$NON-NLS-2$
-            }
-
             static StoredState capture(NavigationState state)
             {
                 return new StoredState(state.tree, state.tab, state.query, StoredHistory.capture(state.descriptionHistory),
@@ -3643,8 +3616,8 @@ public final class SyntaxAssistHook implements IStartup
                 state.query = query;
                 Object store = Global.invoke(contents, "getContentsStore"); //$NON-NLS-1$
                 Object platform = Global.invoke(store, "getDocProvider"); //$NON-NLS-1$
-                state.descriptionHistory = capturePart("decode description", () -> description.restore(platform), null); //$NON-NLS-1$
-                state.searchHistory = capturePart("decode search", () -> search.restore(platform), null); //$NON-NLS-1$
+                state.descriptionHistory = capturePart(() -> description.restore(platform), null);
+                state.searchHistory = capturePart(() -> search.restore(platform), null);
                 return state;
             }
         }
@@ -3652,18 +3625,13 @@ public final class SyntaxAssistHook implements IStartup
         private record StoredHistory(List<StoredPage> pages, int[] parents, int[] next, int current, long[] lastLoaded,
             NavigationTrail.SavedTrail trail)
         {
-            long pageCount()
-            {
-                return pages.stream().filter(Objects::nonNull).count();
-            }
-
             static StoredHistory capture(BrowserHistory history)
             {
                 if (history == null)
                     return new StoredHistory(List.of(), new int[0], new int[0], -1, new long[0], null);
                 List<StoredPage> pages = new ArrayList<>();
                 for (SavedPage page : history.pages())
-                    pages.add(capturePart("encode history page", () -> StoredPage.capture(page), null)); //$NON-NLS-1$
+                    pages.add(capturePart(() -> StoredPage.capture(page), null));
                 return new StoredHistory(pages, history.parents(), history.next(), history.current(), history.lastLoaded(),
                     history.trail());
             }
@@ -3672,7 +3640,7 @@ public final class SyntaxAssistHook implements IStartup
             {
                 for (StoredPage page : pages)
                     if (page != null && (page.group() != null || page.link() != null))
-                        restorePart("load documentation page", () -> loaded.put(page, page.loadDocumentation())); //$NON-NLS-1$
+                        restorePart(() -> loaded.put(page, page.loadDocumentation()));
             }
 
             BrowserHistory restore(Object platform)
@@ -3695,7 +3663,7 @@ public final class SyntaxAssistHook implements IStartup
                 {
                     StoredPage page = pages.get(i);
                     SavedPage decoded = page == null ? null
-                        : capturePart("decode history page", () -> page.restore(provider, platform), null); //$NON-NLS-1$
+                        : capturePart(() -> page.restore(provider, platform), null);
                     int parent = parents[i] >= 0 ? indexes[parents[i]] : -1;
                     if (decoded == null)
                     {
@@ -3834,18 +3802,14 @@ public final class SyntaxAssistHook implements IStartup
         private record BrowserHistory(Class<?> nodeClass, List<SavedPage> pages,
             int[] parents, int[] next, int current, long[] lastLoaded, NavigationTrail.SavedTrail trail)
         {
-            static BrowserHistory capture(Object browser, String name)
+            static BrowserHistory capture(Object browser)
             {
                 Object current = Global.invoke(browser, "getHistoryNode"); //$NON-NLS-1$
                 if (current == null)
-                {
-                    Global.tempLog(LOG, "capture " + name + " current page unavailable"); //$NON-NLS-1$ //$NON-NLS-2$
                     return null;
-                }
                 List<Object> nodes = new ArrayList<>();
                 Map<Object, Integer> indexes = new IdentityHashMap<>();
                 includeBranch(current, nodes, indexes);
-                int currentTreeSize = nodes.size();
                 PageLoadTimes times = PageLoadTimes.find(browser);
                 NavigationTrail.Snapshot visits = times == null ? null : times.trail.snapshot();
                 // При прерванном восстановлении текущая страница EDT может получить новый корень.
@@ -3853,8 +3817,6 @@ public final class SyntaxAssistHook implements IStartup
                 if (visits != null)
                     for (Object visited : visits.nodes())
                         includeBranch(visited, nodes, indexes);
-                Global.tempLog(LOG, "capture " + name + " currentTree=" + currentTreeSize + " additionalNodes=" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                    + (nodes.size() - currentTreeSize) + " trail=" + (visits == null ? 0 : visits.nodes().size())); //$NON-NLS-1$
                 List<SavedPage> pages = new ArrayList<>();
                 int[] parents = new int[nodes.size()];
                 int[] next = new int[nodes.size()];

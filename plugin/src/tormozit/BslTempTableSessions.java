@@ -582,7 +582,7 @@ public final class BslTempTableSessions
     }
 
     /**
-     * Убирает ложные ошибки для внешних ВТ в Имя.* и УНИЧТОЖИТЬ, а также для неизвестных
+     * Убирает ложные ошибки для внешних ВТ в Имя.* и УНИЧТОЖИТЬ, таблиц-параметров в Имя.*, а также для неизвестных
      * выходных колонок при сортировке и итогах после ВЫБРАТЬ *.
      */
     static List<Issue> filterExternalTableIssues(XtextResource resource, List<Issue> issues)
@@ -608,7 +608,13 @@ public final class BslTempTableSessions
             EObject target = resource.getEObject(uri.fragment());
             if (sourceIssue)
             {
-                DbViewElement resolvedTable = resolveWildcardTable(resource, target);
+                if (!(target instanceof SinglePartCommonExpression reference)
+                    || !(reference.eContainer() instanceof NestedTableAllFieldsExpression wildcard)
+                    || wildcard.getTable() != reference)
+                    return false;
+                if (isParameterTableWildcard(reference))
+                    return true;
+                DbViewElement resolvedTable = resolveWildcardTable(resource, reference);
                 return resolvedTable instanceof DbViewDescriptionTempTable
                     && !(resolvedTable instanceof DbViewOuterParamTable);
             }
@@ -678,13 +684,25 @@ public final class BslTempTableSessions
                 && replacedParameter(expression, replacements));
     }
 
-    /** CommonExpressionChecker ошибочно отвергает DbViewDescriptionTempTable в выражении Имя.* (#1199). */
-    private static DbViewElement resolveWildcardTable(XtextResource resource, EObject target)
+    /** Псевдоним в Имя.* должен однозначно указывать на таблицу-параметр из того же оператора. */
+    private static boolean isParameterTableWildcard(SinglePartCommonExpression reference)
     {
-        if (!(target instanceof SinglePartCommonExpression reference)
-            || !(reference.eContainer() instanceof NestedTableAllFieldsExpression wildcard)
-            || wildcard.getTable() != reference)
-            return null;
+        QuerySchemaOperator operator = fieldOperator(reference);
+        String alias = reference.getFullContent();
+        if (operator == null || alias == null || alias.isBlank())
+            return false;
+        var matches = operator.getDbViewByFrom().stream()
+            .filter(source -> alias.equalsIgnoreCase(source.getName()) || alias.equalsIgnoreCase(source.getNameRu()))
+            .limit(2)
+            .toList();
+        return matches.size() == 1 && matches.get(0) instanceof DbViewOuterParamTable parameter
+            && parameter.getMdObject() instanceof QuerySchemaTempTableDescription description
+            && !parameterName(description).isEmpty();
+    }
+
+    /** CommonExpressionChecker ошибочно отвергает DbViewDescriptionTempTable в выражении Имя.* (#1199). */
+    private static DbViewElement resolveWildcardTable(XtextResource resource, SinglePartCommonExpression reference)
+    {
         var computer = resource.getResourceServiceProvider().get(IDynamicDbViewFieldComputer.class);
         DbViewElement table = computer.computeDbView(reference);
         return table instanceof DbViewFromQuery from ? computer.computeDbView(from.getMdObject()) : table;

@@ -17,6 +17,8 @@ import com._1c.g5.v8.dt.bsl.compare.BslCompareUtils;
 import com._1c.g5.v8.dt.compare.core.IComparisonSession;
 import com.google.inject.Injector;
 
+import tormozit.early.BslSyntaxErrors;
+
 /**
  * Разбор текста BSL-модуля в дерево секций (методы/процедуры, препроцессорные регионы,
  * объявления) для панели «Структура» попарного {@code CompareDialog}
@@ -152,7 +154,7 @@ final class BslModuleStructureParser
              * структурно (см. BslCompareParseErrorSuppressor).
              */
             SyntaxErrorInfo syntaxError = parseResult instanceof IParseResult result
-                && BslAstCompleteness.isTruncated(result) ? extractSyntaxError(parseResult) : null;
+                && BslAstCompleteness.isTruncated(result) ? toSyntaxErrorInfo(BslAstCompleteness.truncatingError(result)) : null;
 
             Object module = Global.call(parseResult, "getRootASTElement"); //$NON-NLS-1$
             Class<?> moduleClass = Class.forName(MODULE_CLASS);
@@ -198,62 +200,14 @@ final class BslModuleStructureParser
         }
     }
 
-    private static final String[] BLOCK_END_KEYWORDS =
-        { "КонецПроцедуры", "КонецФункции", "КонецЕсли", "КонецЦикла", "КонецПопытки", "КонецОбласти" }; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$ //$NON-NLS-5$ //$NON-NLS-6$
-
-    /**
-     * {@code BslCompareUtils.parseBslModuleContent} строже интерактивного редактора BSL: перед
-     * закрывающим ключевым словом конструкции (КонецПроцедуры/КонецФункции/...) точку с запятой
-     * разрешается не ставить — это НЕ ошибка (подтверждено на реальном примере из редактора
-     * EDT — тот же код там не подсвечивается). Наш разбор этот случай ошибочно считает
-     * синтаксической ошибкой — фильтруем именно этот конкретный паттерн ложного срабатывания,
-     * не синтаксические ошибки вообще (другие формулировки/места по-прежнему считаются реальными).
-     */
-    static boolean isBenignMissingSemicolonBeforeBlockEnd(String message)
-    {
-        if (message == null || !message.contains("Пропущена лексема \";\"")) //$NON-NLS-1$
-            return false;
-        for (String keyword : BLOCK_END_KEYWORDS)
-            if (message.contains(keyword))
-                return true;
-        return false;
-    }
-
-    /**
-     * Берём ту ошибку, что оборвала дерево ({@link BslAstCompleteness#truncatingError}), а не
-     * первую по тексту: в модуле их обычно несколько, и первая обычно безобидная — разбор
-     * после неё восстановился. Показав её, мы отправили бы пользователя править не то место
-     * (а то и другой метод).
-     *
-     * <p>Доброкачественный паттерн «пропущена {@code ;} перед КонецПроцедуры» (см.
-     * {@link #isBenignMissingSemicolonBeforeBlockEnd}) в подпись не пускаем и здесь: если
-     * обрыв «назначен» именно на него, берём ближайшую содержательную формулировку.
-     */
-    private static SyntaxErrorInfo extractSyntaxError(Object parseResult)
-    {
-        if (!(parseResult instanceof IParseResult result) || !result.hasSyntaxErrors())
-            return null;
-
-        INode truncating = BslAstCompleteness.truncatingError(result);
-        SyntaxErrorInfo info = toSyntaxErrorInfo(truncating);
-        if (info != null && !isBenignMissingSemicolonBeforeBlockEnd(info.message))
-            return info;
-
-        for (INode node : result.getSyntaxErrors())
-        {
-            SyntaxErrorInfo candidate = toSyntaxErrorInfo(node);
-            if (candidate != null && !isBenignMissingSemicolonBeforeBlockEnd(candidate.message))
-                return candidate;
-        }
-        return info; // все формулировки доброкачественные — показываем оборвавшую как есть
-    }
-
     private static SyntaxErrorInfo toSyntaxErrorInfo(INode node)
     {
         if (node == null)
             return null;
-        SyntaxErrorMessage errorMessage = node.getSyntaxErrorMessage();
-        String message = errorMessage != null ? errorMessage.getMessage() : null;
+        SyntaxErrorMessage errorMessage = BslSyntaxErrors.message(node);
+        if (errorMessage == null)
+            return null;
+        String message = errorMessage.getMessage();
         String text = message != null && !message.isBlank() ? message : "Синтаксическая ошибка"; //$NON-NLS-1$
         return new SyntaxErrorInfo(text, Math.max(0, node.getOffset()));
     }

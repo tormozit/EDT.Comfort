@@ -17,7 +17,6 @@ import com._1c.g5.v8.dt.bsl.model.BslPackage;
 import com._1c.g5.v8.dt.bsl.model.Expression;
 import com._1c.g5.v8.dt.bsl.model.IndexAccess;
 import com._1c.g5.v8.dt.bsl.model.Module;
-import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
 import com._1c.g5.v8.dt.mcore.Environmental;
 import com._1c.g5.v8.dt.mcore.Type;
 import com._1c.g5.v8.dt.mcore.TypeItem;
@@ -31,6 +30,7 @@ import com.e1c.g5.v8.dt.check.settings.IssueSeverity;
 import com.e1c.g5.v8.dt.check.settings.IssueType;
 
 import tormozit.BslNumericIndexTypes;
+import tormozit.BslStructureInsertCommentTypes;
 import tormozit.BslUndefinedOrigin;
 import tormozit.ComfortCheckIds;
 import tormozit.MdTypeMapping;
@@ -65,7 +65,6 @@ public final class BslNumericIndexCheck extends BasicCheck<Object>
     {
         if (!(object instanceof Module module) || !(module.eResource() instanceof XtextResource resource))
             return;
-        TypesComputer types = resource.getResourceServiceProvider().get(TypesComputer.class);
         IBslPreferences preferences = resource.getResourceServiceProvider().get(IBslPreferences.class);
         TreeIterator<EObject> all = tormozit.BslXtextDocumentHook.validationContents(module);
         while (all.hasNext() && !monitor.isCanceled())
@@ -80,7 +79,7 @@ public final class BslNumericIndexCheck extends BasicCheck<Object>
             List<TypeItem> invalidTypes = new ArrayList<>();
             for (Environment environment : envs.toArray())
             {
-                List<TypeItem> unsupported = unsupportedTypes(access, types, new Environments(environment));
+                List<TypeItem> unsupported = unsupportedTypes(access, new Environments(environment), monitor);
                 if (!unsupported.isEmpty())
                 {
                     invalid = invalid.add(environment);
@@ -107,10 +106,10 @@ public final class BslNumericIndexCheck extends BasicCheck<Object>
         }
     }
 
-    private static List<TypeItem> unsupportedTypes(IndexAccess access, TypesComputer types, Environments envs)
+    private static List<TypeItem> unsupportedTypes(IndexAccess access, Environments envs, IProgressMonitor monitor)
     {
         Expression source = access.getSource();
-        List<TypeItem> parents = types.computeTypes(source, envs);
+        List<TypeItem> parents = BslStructureInsertCommentTypes.expressionTypes(source, envs, monitor::isCanceled);
         List<TypeItem> unsupported = new ArrayList<>();
         Set<String> visited = new HashSet<>();
         for (TypeItem item : parents)
@@ -132,7 +131,7 @@ public final class BslNumericIndexCheck extends BasicCheck<Object>
         }
         if (unsupported.isEmpty())
             return unsupported;
-        List<TypeItem> indexTypes = types.computeTypes(access.getIndex(), envs);
+        List<TypeItem> indexTypes = BslStructureInsertCommentTypes.expressionTypes(access.getIndex(), envs, monitor::isCanceled);
         boolean number = false;
         boolean string = false;
         for (TypeItem item : indexTypes)

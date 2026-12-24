@@ -202,6 +202,8 @@ import com._1c.g5.v8.dt.metadata.mdclass.MdClassPackage;
 import com._1c.g5.v8.dt.platform.IEObjectProvider;
 import com._1c.g5.v8.dt.platform.version.Version;
 
+import tormozit.early.BslSyntaxErrors;
+
 /**
  * Орфография Hunspell в редакторе модуля BSL: видимый диапазон, non-keyword листья
  * node model, camelCase-сегменты, {@link SpellingAnnotation}. Платформенные методы/
@@ -3236,7 +3238,7 @@ public final class BslModuleSpellCheckHook implements IStartup
                 return null;
             for (INode node : methodNode.getAsTreeIterable())
             {
-                if (node.getSyntaxErrorMessage() != null)
+                if (BslSyntaxErrors.message(node) != null)
                     return null;
             }
             String ruStart = toFunction ? "Процедура" : "Функция"; //$NON-NLS-1$ //$NON-NLS-2$

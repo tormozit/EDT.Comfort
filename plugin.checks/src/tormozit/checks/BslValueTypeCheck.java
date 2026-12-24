@@ -42,8 +42,9 @@ import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
 import com._1c.g5.v8.dt.bsl.model.Statement;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.StringLiteral;
+import com._1c.g5.v8.dt.bsl.resource.BslResource;
 import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
-import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
+import com._1c.g5.v8.dt.bsl.typesystem.ValueTreeDynamicContextDefProvider;
 import com._1c.g5.v8.dt.bsl.util.BslUtil;
 import com._1c.g5.v8.dt.bsl.validation.BslJavaValidator.ErrorDescr;
 import com._1c.g5.v8.dt.bsl.validation.TypesChecker;
@@ -64,12 +65,14 @@ import com.e1c.g5.v8.dt.check.settings.IssueSeverity;
 import com.e1c.g5.v8.dt.check.settings.IssueType;
 
 import tormozit.BslQueryResultTypes;
+import tormozit.BslStructureInsertCommentTypes;
 import tormozit.BslLiteralValues;
 import tormozit.BslMethodParameterTypes;
 import tormozit.BslDocCommentTypeMerge;
 import tormozit.BslReferenceObjectType;
 import tormozit.ComfortCheckIds;
 import tormozit.FormItemTypes;
+import tormozit.Global;
 import tormozit.PlatformTemplateTypes;
 import tormozit.TypeDescriptionPresentationHook;
 
@@ -141,11 +144,11 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
         private enum ImplicitConversions { ALLOWED, DISALLOWED }
 
         private final TypesChecker legacy;
-        private final TypesComputer types;
         private final DynamicFeatureAccessComputer dynamic;
         private final IBslPreferences preferences;
         private final ResultAcceptor acceptor;
         private final boolean projectValidation;
+        private final boolean traceManagerAssignment;
         private final CancelIndicator cancellation;
         private final BslQueryResultTypes.ParameterCheckPass queryParameters = new BslQueryResultTypes.ParameterCheckPass();
         private final Set<IssueKey> reported = new HashSet<>();
@@ -163,16 +166,31 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
         {
             var services = resource.getResourceServiceProvider();
             legacy = services.get(TypesChecker.class);
-            types = services.get(TypesComputer.class);
             dynamic = services.get(DynamicFeatureAccessComputer.class);
             preferences = services.get(IBslPreferences.class);
             this.acceptor = acceptor;
             this.cancellation = cancellation;
             projectValidation = BslLiteralValues.isProjectValidation(resource);
+            traceManagerAssignment = resource.getURI().toString()
+                .endsWith("/DataProcessors/ВыгрузкаЗагрузкаДанныхXML/ObjectModule.bsl"); //$NON-NLS-1$
+        }
+
+        private List<TypeItem> expressionTypes(EObject expression, Environments environments)
+        {
+            return BslStructureInsertCommentTypes.expressionTypes(expression, environments, cancellation::isCanceled);
         }
 
         void check(Module module, IProgressMonitor monitor)
         {
+            if (traceManagerAssignment)
+            {
+                BslResource resource = (BslResource)module.eResource();
+                var holder = resource.getContextHolder();
+                var context = holder == null ? null : holder.getContext().get("LANGUAGE_VALIDATION_CONTEXT"); //$NON-NLS-1$
+                traceManager("begin uri=" + resource.getURI() + " projectValidation=" + projectValidation
+                    + " linkedBatch=" + resource.isLinkedBatch() + " initialized=" + resource.isFullyInitialized()
+                    + " contextHolder=" + holder + " requestedChecks=" + Global.invoke(context, "getCheckIds"));
+            }
             // Сохраняем арифметику, условия, возврат, передачу клиент/сервер и остальные ветки EDT.
             TreeIterator<EObject> all = tormozit.BslXtextDocumentHook.validationContents(module);
             while (all.hasNext() && !monitor.isCanceled())
@@ -189,7 +207,8 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                     List<ErrorDescr> errors;
                     try
                     {
-                        errors = legacy.checkTypes(next, current);
+                        errors = BslStructureInsertCommentTypes.withValidationTypes(module, monitor::isCanceled,
+                            () -> legacy.checkTypes(next, current));
                     }
                     catch (NullPointerException failure)
                     {
@@ -198,6 +217,8 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                     }
                     for (var error : errors)
                     {
+                        if (traceManagerAssignment && isManagerAssignment(next))
+                            traceManager("legacy env=" + current + " code=" + error.errorCode + " message=" + error.message);
                         boolean typeError = error.errorCode == null || WRONG_TYPE.equals(error.errorCode);
                         // EDT проверяет каждый метод родительского типа отдельно. Аргументы
                         // перепроверяем ниже по объединению всех подходящих сигнатур.
@@ -230,6 +251,106 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                         checkAssignment(access, assignment.getRight(), envs);
                 }
             }
+            if (traceManagerAssignment && !monitor.isCanceled())
+                traceManagerSources(module);
+        }
+
+        private static boolean isManagerAssignment(EObject statement)
+        {
+            return statement instanceof SimpleStatement assignment
+                && assignment.getLeft() instanceof DynamicFeatureAccess access
+                && "Менеджер".equalsIgnoreCase(access.getName())
+                && assignment.getRight() instanceof StaticFeatureAccess value
+                && "ПланыВидовРасчета".equalsIgnoreCase(value.getName());
+        }
+
+        private static void traceManager(String detail)
+        {
+            Global.tempLog("bsl-manager-assignment", "thread=" + Thread.currentThread().getName() + " " + detail); //$NON-NLS-1$
+        }
+
+        private static String traceTypeNames(List<TypeItem> items)
+        {
+            return items == null ? "null" : items.stream().map(McoreUtil::getTypeName).toList().toString(); //$NON-NLS-1$
+        }
+
+        private void traceManagerSources(Module module)
+        {
+            Environments server = new Environments(Environment.SERVER);
+            try
+            {
+                for (var method : module.allMethods())
+                {
+                    if ("КоллекцияОписанийМетаданных".equals(method.getName())
+                        || "НоваяСтрокаОписанияМетаданных".equals(method.getName()))
+                        traceManagerTypes(method.getName(), expressionTypes(method, server));
+                }
+                for (var nodes = module.eAllContents(); nodes.hasNext();)
+                {
+                    if (!(nodes.next() instanceof SimpleStatement assignment) || assignment.getRight() == null)
+                        continue;
+                    if (isManagerAssignment(assignment))
+                    {
+                        var access = (DynamicFeatureAccess)assignment.getLeft();
+                        traceManagerTypes("receiver", expressionTypes(access.getSource(), server)); //$NON-NLS-1$
+                        continue;
+                    }
+                    var node = NodeModelUtils.getNode(assignment);
+                    if (node != null && node.getStartLine() == 2077
+                        && assignment.getRight() instanceof DynamicFeatureAccess rows)
+                        traceRowsResolution(rows, server);
+                    else if (node != null && (node.getStartLine() == 2075 || node.getStartLine() == 2266))
+                        traceManagerTypes("line=" + node.getStartLine(), expressionTypes(assignment.getRight(), server));
+                }
+            }
+            catch (RuntimeException failure)
+            {
+                traceManager("source trace failed: " + failure); //$NON-NLS-1$
+            }
+        }
+
+        private void traceRowsResolution(DynamicFeatureAccess rows, Environments envs)
+        {
+            for (FeatureEntry entry : rows.getFeatureEntries())
+                if (entry.getFeature() instanceof Property property)
+                    traceManagerTypes("rows cached env=" + entry.getEnvironments(), property.getTypes());
+            traceManagerTypes("rows expression", expressionTypes(rows, envs)); //$NON-NLS-1$
+            List<TypeItem> owners = expressionTypes(rows.getSource(), envs);
+            traceManagerTypes("rows receiver expression", owners); //$NON-NLS-1$
+            for (FeatureEntry entry : dynamic.getObjectFromContextDefOfTypes(owners, envs, rows.getName(),
+                true, rows.eResource(), cancellation))
+                if (entry.getFeature() instanceof Property property)
+                    traceManagerTypes("rows fresh lookup env=" + entry.getEnvironments(), property.getTypes());
+        }
+
+        private void traceManagerTypes(String label, List<TypeItem> items)
+        {
+            traceManager(label + " types=" + traceTypeNames(items) + " ids="
+                + items.stream().map(System::identityHashCode).toList());
+            for (TypeItem item : items)
+            {
+                if (!(item instanceof Type type) || type.eIsProxy())
+                    continue;
+                var rows = "ValueTree".equals(McoreUtil.getTypeName(type)) //$NON-NLS-1$
+                    ? ValueTreeDynamicContextDefProvider.getValueTreeCollectionElementType(type)
+                    : type.getCollectionElementTypes();
+                if (rows != null)
+                    for (TypeItem row : rows.allTypes())
+                        if (row instanceof Type rowType && !rowType.eIsProxy())
+                            traceManagerColumn(label, rowType);
+                traceManagerColumn(label, type);
+            }
+        }
+
+        private void traceManagerColumn(String label, Type type)
+        {
+            var context = type.getContextDef();
+            if (context == null || context.eIsProxy())
+                return;
+            for (Property property : context.allProperties())
+                if ("Менеджер".equalsIgnoreCase(property.getName()) || "Менеджер".equalsIgnoreCase(property.getNameRu()))
+                    traceManager(label + " column owner=" + McoreUtil.getTypeName(type)
+                        + " property=" + property.eClass().getName() + " types=" + traceTypeNames(property.getTypes()));
         }
 
         /** При сложении со строкой другой операнд преобразуется в строковое представление. */
@@ -253,7 +374,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             if (expression instanceof BinaryExpression binary && binary.getOperation() == BinaryOperation.PLUS
                 && (canBeString(binary.getLeft(), envs) || canBeString(binary.getRight(), envs)))
                 return true;
-            List<TypeItem> computed = resolve(types.computeTypes(expression, envs), expression);
+            List<TypeItem> computed = resolve(expressionTypes(expression, envs), expression);
             return computed != null && hasType(computed, "String"); //$NON-NLS-1$
         }
 
@@ -266,7 +387,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             if (!(parent instanceof SimpleStatement assignment && assignment.getRight() == value)
                 && !(parent instanceof Invocation invocation && invocation.getParams().contains(value)))
                 return false;
-            List<TypeItem> actual = resolve(types.computeTypes(value, envs), value);
+            List<TypeItem> actual = resolve(expressionTypes(value, envs), value);
             return actual != null && !actual.isEmpty()
                 && actual.stream().allMatch(item -> "Undefined".equals(McoreUtil.getTypeName(item))); //$NON-NLS-1$
         }
@@ -458,7 +579,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 || !("УстановитьЗначение".equalsIgnoreCase(access.getName()) //$NON-NLS-1$
                     || "SetValue".equalsIgnoreCase(access.getName()))) //$NON-NLS-1$
                 return false;
-            List<TypeItem> sourceTypes = resolve(types.computeTypes(access.getSource(), envs), invocation);
+            List<TypeItem> sourceTypes = resolve(expressionTypes(access.getSource(), envs), invocation);
             if (sourceTypes == null || !hasType(sourceTypes, "DataLockItem") //$NON-NLS-1$
                 || invocation.getParams().size() != 2
                 || !(invocation.getParams().get(0) instanceof StringLiteral literal)
@@ -474,6 +595,9 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
         private void checkAssignment(FeatureAccess access, Expression value, Environments envs)
         {
             List<TypeItem> expected = assignmentTypes(access, envs);
+            if (traceManagerAssignment && isManagerAssignment(value.eContainer()))
+                traceManager("assignment env=" + envs + " rawExpected=" + traceTypeNames(expected)
+                    + " alreadyReported=" + typeIssues.getOrDefault(value, Environments.EMPTY).containsAny(envs));
             if (expected != null)
                 checkValue(value, expected, envs, ImplicitConversions.ALLOWED);
         }
@@ -492,7 +616,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
         /** null — присваивание остаётся в ведении штатной проверки EDT. */
         private List<TypeItem> assignmentTypes(FeatureAccess access, Environments envs)
         {
-            List<TypeItem> expected = new ArrayList<>();
+            boolean propertyFound = false;
             for (FeatureEntry entry : entries(access, envs))
             {
                 if (!envs.containsAny(entry.getEnvironments()))
@@ -500,9 +624,9 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 if (!(entry.getFeature() instanceof Property property) || property.eIsProxy()
                     || property instanceof BslContextDefProperty)
                     return null;
-                expected.addAll(property.getTypes());
+                propertyFound = true;
             }
-            return expected;
+            return propertyFound ? expressionTypes(access, envs) : List.of();
         }
 
         private void checkValue(Expression value, List<TypeItem> expected, Environments envs,
@@ -517,8 +641,11 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             if (resolvedExpected != null && resolvedExpected.stream()
                 .allMatch(item -> "Undefined".equals(McoreUtil.getTypeName(item)))) //$NON-NLS-1$
                 return;
-            List<TypeItem> actual = resolve(types.computeTypes(value, envs), value);
+            List<TypeItem> actual = resolve(expressionTypes(value, envs), value);
             actual = formObjectTypes(value, actual);
+            if (traceManagerAssignment && isManagerAssignment(value.eContainer()))
+                traceManager("comparison env=" + envs + " expected=" + traceTypeNames(resolvedExpected)
+                    + " actual=" + traceTypeNames(actual));
             if (resolvedExpected == null || actual == null || actual.isEmpty())
                 return;
             List<TypeItem> concreteActual = new ArrayList<>(actual);
@@ -895,11 +1022,23 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
         private void issue(String message, EObject source, EStructuralFeature feature, String code,
             Environments envs, boolean appendEnvironments)
         {
+            if (traceManagerAssignment && isManagerAssignment(source.eContainer()))
+                traceManager("issue env=" + envs + " legacy=" + appendEnvironments + " message="
+                    + message.replace('\n', ' '));
             if (!reported.add(new IssueKey(source, feature, code, message, envs)))
                 return;
             if (WRONG_TYPE.equals(code))
                 typeIssues.merge(source, envs, Environments::add);
             String text = appendEnvironments ? message + " [" + environmentsText(envs) + "]" : message; //$NON-NLS-1$ //$NON-NLS-2$
+            if (traceManagerAssignment)
+            {
+                var node = NodeModelUtils.getNode(source);
+                Global.tempLog("bsl-warning-count", "emitted thread=" + Thread.currentThread().getName()
+                    + " check=" + ComfortCheckIds.BSL_VALUE_TYPE
+                    + " line=" + (node == null ? -1 : node.getStartLine())
+                    + " offset=" + (node == null ? -1 : node.getOffset())
+                    + " message=" + text.replace('\n', ' ').replace('\r', ' '));
+            }
             if (feature == null)
                 acceptor.addIssue(text, source);
             else

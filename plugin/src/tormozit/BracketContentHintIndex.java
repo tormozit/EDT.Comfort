@@ -28,6 +28,8 @@ import com._1c.g5.v8.dt.bsl.model.RegionPreprocessor;
 import com._1c.g5.v8.dt.bsl.model.TryExceptStatement;
 import com._1c.g5.v8.dt.bsl.model.WhileStatement;
 
+import tormozit.early.BslSyntaxErrors;
+
 /**
  * Строит индекс блочных конструкций BSL (Процедура/Функция, Если, циклы,
  * Попытка, #Область, #Если) для {@link BracketContentHintHook} — для каждой
@@ -72,7 +74,7 @@ final class BracketContentHintIndex
         // После синтаксической ошибки разбор восстанавливается по-своему и отдаёт закрывающее
         // слово чужой конструкции — подсказка у неё была бы неверной, лучше никакой.
         List<Integer> errorOffsets = new ArrayList<>();
-        for (INode error : resource.getParseResult().getSyntaxErrors())
+        for (INode error : BslSyntaxErrors.nodes(resource.getParseResult()))
             errorOffsets.add(error.getOffset());
 
         List<Entry> entries = new ArrayList<>();

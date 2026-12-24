@@ -39,6 +39,7 @@ import tormozit.BslAstCompleteness;
 import tormozit.ComfortCheckIds;
 import tormozit.GitBaselineFilterHook;
 import tormozit.Global;
+import tormozit.early.BslSyntaxErrors;
 
 /**
  * Проверка «Обрыв разбора модуля»: синтаксическая ошибка, после которой разбор не восстановился
@@ -526,7 +527,7 @@ public class BslAstTruncationCheck
     /** К общему тексту добавляется формулировка самого разбора — чтобы не искать её отдельно. */
     private static String message(INode error)
     {
-        SyntaxErrorMessage syntaxError = error.getSyntaxErrorMessage();
+        SyntaxErrorMessage syntaxError = BslSyntaxErrors.message(error);
         String detail = syntaxError != null ? syntaxError.getMessage() : null;
         return detail != null && !detail.isBlank() ? MESSAGE + ". Ошибка разбора: " + detail : MESSAGE; //$NON-NLS-1$
     }

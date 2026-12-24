@@ -14,6 +14,8 @@ import org.eclipse.xtext.resource.XtextResource;
 
 import com._1c.g5.v8.dt.bsl.model.Module;
 
+import tormozit.early.BslSyntaxErrors;
+
 /**
  * Целиком ли разобран модуль после синтаксической ошибки.
  *
@@ -137,7 +139,7 @@ public final class BslAstCompleteness
              * Ниже идёт обход узлов синтаксических ошибок (их единицы) с разбором их текста —
              * незачем делать это на каждый пересчёт в модуле без ошибок.
              */
-            if (!parseResult.hasSyntaxErrors())
+            if (!BslSyntaxErrors.hasErrors(parseResult))
                 return Boolean.FALSE;
             EObject root = parseResult.getRootASTElement();
             if (!(root instanceof Module))
@@ -233,10 +235,7 @@ public final class BslAstCompleteness
 
     private static INode errorNodeSwallowingDeclaration(IParseResult parseResult)
     {
-        Iterable<INode> errors = parseResult != null ? parseResult.getSyntaxErrors() : null;
-        if (errors == null)
-            return null;
-        for (INode error : errors)
+        for (INode error : BslSyntaxErrors.nodes(parseResult))
             if (error != null && countDeclarations(error.getText()) > 0)
                 return error;
         return null;
@@ -264,13 +263,10 @@ public final class BslAstCompleteness
         if (swallowing != null)
             return swallowing;
 
-        Iterable<INode> errors = parseResult != null ? parseResult.getSyntaxErrors() : null;
-        if (errors == null)
-            return null;
 
         int parsedStart = lastParsedMethodStart(parseResult);
         INode last = null;
-        for (INode error : errors)
+        for (INode error : BslSyntaxErrors.nodes(parseResult))
         {
             if (error == null)
                 continue;

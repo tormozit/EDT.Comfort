@@ -1779,14 +1779,15 @@ public final class BslDocCommentComputedTypes
     {
         if (function == null || !isReplaceTypesByDocumentationComment(resolveProject(function)))
             return false;
-        Collection<?> types = methodReturnCommentTypes(function);
+        Collection<?> types = methodReturnCommentTypes(function, false);
         if (types == null || types.isEmpty())
             return false;
         return true;
     }
 
-    /** Типы секции «Возвращаемое значение», когда комментарий допускает замещение. */
-    private static Collection<?> methodReturnCommentTypes(com._1c.g5.v8.dt.bsl.model.Function function)
+    /** Типы секции «Возвращаемое значение». При замещении исключается секция со знаком ^. */
+    private static Collection<?> methodReturnCommentTypes(com._1c.g5.v8.dt.bsl.model.Function function,
+        boolean merging)
     {
         if (function == null || Boolean.TRUE.equals(READING_EXCLUSIVE_RETURN.get())
             || !(function.eContainer() instanceof Module module))
@@ -1801,8 +1802,75 @@ public final class BslDocCommentComputedTypes
         {
             READING_EXCLUSIVE_RETURN.remove();
         }
-        return comment == null || returnMark(comment) == MARK_FORCE
+        return comment == null || !merging && returnMark(comment) == MARK_FORCE
             ? null : computedCommentReturnTypes(comment, function, module);
+    }
+
+    /**
+     * Если расчёт тела дал только Произвольный, сохраняем документированный набор. В штатном
+     * результате EDT расчётный тип мог уже примешаться, поэтому убираем его и оттуда.
+     * Явно объявленный Произвольный остаётся в результате.
+     */
+    static List<TypeItem> documentedReturnOverArbitrary(com._1c.g5.v8.dt.bsl.model.Function function,
+        List<TypeItem> nativeTypes, List<TypeItem> inferred)
+    {
+        if (!pureArbitraryReturn(inferred))
+            return null;
+        List<TypeItem> result = retainDocumentedTypes(nativeTypes, methodReturnCommentTypes(function, true));
+        if (result != null)
+            traceArbitraryReturn(function, "types", inferred, settingReturnTypes(result)); //$NON-NLS-1$
+        return result;
+    }
+
+    /** Расчётный «Произвольный» может остаться в состоянии EDT после уточнения типов вызовов. */
+    static List<TypeItem> documentedParameterOverArbitrary(Method method, Module module, String name,
+        List<TypeItem> nativeTypes, List<TypeItem> inferred)
+    {
+        if (name == null || name.isEmpty() || module == null)
+            return null;
+        boolean onlyArbitrary = pureArbitraryReturn(inferred);
+        boolean concreteCalls = !onlyArbitrary && !inferred.isEmpty()
+            && nativeTypes.stream().anyMatch(BslDocCommentComputedTypes::arbitraryReturnType)
+            && inferred.stream().noneMatch(BslDocCommentComputedTypes::arbitraryReturnType);
+        if (!onlyArbitrary && !concreteCalls)
+            return null;
+        boolean oldFormat = BslStructureInsertCommentTypes.oldCommentFormat(module);
+        BslDocumentationComment comment = BslStructureInsertCommentTypes.parseMethodComment(method, module, oldFormat);
+        Collection<?> documented = comment == null ? null : computedCommentTypes(comment, method, module, name);
+        if (!oldFormat && (documented == null || documented.isEmpty()))
+        {
+            comment = BslStructureInsertCommentTypes.parseMethodComment(method, module, true);
+            documented = comment == null ? null : computedCommentTypes(comment, method, module, name);
+        }
+        return retainDocumentedTypes(nativeTypes, documented);
+    }
+
+    private static List<TypeItem> retainDocumentedTypes(List<TypeItem> nativeTypes, Collection<?> commentTypes)
+    {
+        if (commentTypes == null || commentTypes.isEmpty())
+            return null;
+        List<TypeItem> documented = commentTypes.stream().filter(TypeItem.class::isInstance)
+            .map(TypeItem.class::cast).toList();
+        if (documented.isEmpty() || documented.stream().anyMatch(BslDocCommentComputedTypes::arbitraryReturnType))
+            return null;
+        List<TypeItem> retained = nativeTypes.stream().filter(type -> !arbitraryReturnType(type)).toList();
+        return retained.isEmpty() ? documented : retained;
+    }
+
+    static boolean pureArbitraryReturn(List<TypeItem> types)
+    {
+        return !types.isEmpty() && types.stream().allMatch(BslDocCommentComputedTypes::arbitraryReturnType);
+    }
+
+    static boolean arbitraryReturnType(TypeItem type)
+    {
+        return "Arbitrary".equals(McoreUtil.getTypeName(type)); //$NON-NLS-1$
+    }
+
+    private static void traceArbitraryReturn(EObject context, String stage, List<TypeItem> inferred, String retained)
+    {
+        Global.tempLog("bsl-doc-return-arbitrary", "stage=" + stage + " method=" + EcoreUtil.getURI(context)
+            + " inferred=" + settingReturnTypes(inferred) + " retained=" + retained);
     }
 
     /**
@@ -1842,9 +1910,15 @@ public final class BslDocCommentComputedTypes
     private static Collection<?> computedCommentReturnTypes(BslDocumentationComment comment,
         com._1c.g5.v8.dt.bsl.model.Function function, Module module)
     {
+        return computedCommentTypes(comment, function, module, null);
+    }
+
+    private static Collection<?> computedCommentTypes(BslDocumentationComment comment, Method method, Module module,
+        String parameterName)
+    {
         try
         {
-            Resource resource = function.eResource();
+            Resource resource = method.eResource();
             IResourceServiceProvider services = resource == null || resource.getURI() == null
                 ? null
                 : IResourceServiceProvider.Registry.INSTANCE.getResourceServiceProvider(resource.getURI());
@@ -1857,11 +1931,14 @@ public final class BslDocCommentComputedTypes
             IV8ProjectManager projects = services.get(IV8ProjectManager.class);
             if (scopeProvider == null || names == null || comments == null || projects == null)
                 return null;
-            IScope scope = scopeProvider.getScope(function, McorePackage.Literals.ABSTRACT_METHOD__RET_VAL_TYPE);
+            IScope scope = scopeProvider.getScope(parameterName == null ? method : module,
+                McorePackage.Literals.ABSTRACT_METHOD__RET_VAL_TYPE);
             for (boolean oldFormat : new boolean[] { false, true })
             {
-                Collection<?> types = comment.computeReturnTypes(scope, scopeProvider, names, comments, projects,
-                    oldFormat, module, null);
+                Collection<?> types = parameterName == null
+                    ? comment.computeReturnTypes(scope, scopeProvider, names, comments, projects, oldFormat, module, null)
+                    : comment.computeParameterTypes(parameterName, scope, scopeProvider, names, comments, projects,
+                        oldFormat, module, null);
                 if (types != null && !types.isEmpty())
                     return types;
             }
@@ -2346,6 +2423,12 @@ public final class BslDocCommentComputedTypes
         // Объявленный возврат не замещаем, а дополняем: EDT объединяет все секции типов
         // возврата, поэтому своя секция просто встаёт рядом с написанной руками.
         ReturnSection existing = documentation.getReturnSection();
+        if (pureArbitraryReturn(items) && existing != null
+            && existing.getReturnTypes().stream().anyMatch(section -> !section.getTypeDefinitions().isEmpty()))
+        {
+            traceArbitraryReturn(context, "description", items, declaredSignature(existing)); //$NON-NLS-1$
+            return;
+        }
         // До штатного fill: он разворачивает свойства вложенных типов без защиты от циклов, а
         // слитый тип самоссылающейся структуры (ОписаниеУзла: поля «см. ОписаниеУзла») замкнут
         // сам на себя — сборка висела в рекурсии fill глубже 1000 кадров (дамп 18.10).

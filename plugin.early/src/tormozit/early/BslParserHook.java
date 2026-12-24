@@ -91,7 +91,7 @@ public final class BslParserHook
         ParseState state = STATE.get();
         if (!state.cut)
         {
-            if (!(result instanceof IParseResult parsed) || !parsed.hasSyntaxErrors()
+            if (!(result instanceof IParseResult parsed) || !BslSyntaxErrors.hasErrors(parsed)
                 || !(input[0] instanceof IParseResult previous) || !(input[1] instanceof ReplaceRegion edit)
                 || !(input[2] instanceof ICompositeNode oldChunk))
                 return result;
@@ -108,7 +108,7 @@ public final class BslParserHook
         String replacement = edit.getText();
         if (edit.getLength() <= replacement.length()
             || !(PROCEDURE_BLOCK.matcher(replacement).matches() || FUNCTION_BLOCK.matcher(replacement).matches())
-            || previous.hasSyntaxErrors())
+            || BslSyntaxErrors.hasErrors(previous))
             return false;
         String source = previous.getRootNode().getText();
         int offset = edit.getOffset();
@@ -121,7 +121,7 @@ public final class BslParserHook
     /** Единственная ошибка куска попала на уже существовавшее объявление после раскомментированного блока. */
     private static boolean hasErrorOnFollowingDeclaration(IParseResult parsed, ICompositeNode oldChunk, ReplaceRegion edit)
     {
-        var errors = parsed.getSyntaxErrors().iterator();
+        var errors = BslSyntaxErrors.nodes(parsed).iterator();
         if (!errors.hasNext())
             return false;
         int newOffset = oldChunk.getTotalOffset() + errors.next().getOffset();

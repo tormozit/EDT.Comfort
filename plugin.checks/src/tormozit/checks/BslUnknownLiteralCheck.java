@@ -1,5 +1,7 @@
 package tormozit.checks;
 
+import java.util.function.BooleanSupplier;
+
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.emf.common.util.TreeIterator;
 import org.eclipse.emf.ecore.EObject;
@@ -74,17 +76,16 @@ public final class BslUnknownLiteralCheck extends BasicCheck<Object>
         boolean formMemberCheckSuppressed = BslFormDynamicNames.isFormMemberCheckSuppressed(module, root, monitor::isCanceled);
         if (monitor.isCanceled())
             return;
-        try (var analysis = BslLiteralValues.validationPass(module,
-            () -> monitor.isCanceled() || !TypeUtil.isStringLiteralContentTypesEnabled()))
+        BooleanSupplier canceled = () -> monitor.isCanceled() || !TypeUtil.isStringLiteralContentTypesEnabled();
+        try (var analysis = BslLiteralValues.validationPass(module, canceled))
         {
             TreeIterator<EObject> all = tormozit.BslXtextDocumentHook.validationContents(module);
-            while (all.hasNext() && !monitor.isCanceled() && TypeUtil.isStringLiteralContentTypesEnabled())
+            while (all.hasNext() && !canceled.getAsBoolean())
             {
                 EObject next = all.next();
                 if (!(next instanceof StringLiteral literal))
                     continue;
-                var parts = BslLiteralValues.unknownLiteralParts(literal,
-                    () -> monitor.isCanceled() || !TypeUtil.isStringLiteralContentTypesEnabled(), analysis.pass());
+                var parts = BslLiteralValues.unknownLiteralParts(literal, canceled, analysis.pass());
                 if (formMemberCheckSuppressed && !parts.isEmpty())
                     parts = parts.stream()
                         .filter(part -> part.formCollection() == null)
@@ -105,7 +106,7 @@ public final class BslUnknownLiteralCheck extends BasicCheck<Object>
                         acceptor.addIssue(new BslDirectLocationIssue(message, location));
                     }
                 }
-                var stock = BslLiteralValues.stockOutsideMessages(literal);
+                var stock = BslLiteralValues.stockOutsideMessages(literal, analysis.pass());
                 for (String message : stock)
                 {
                     acceptor.addIssue(message, literal);
