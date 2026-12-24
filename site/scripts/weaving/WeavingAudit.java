@@ -21,6 +21,8 @@ import java.util.zip.ZipFile;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FrameNode;
+import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.analysis.Analyzer;
 import org.objectweb.asm.tree.analysis.BasicVerifier;
@@ -265,6 +267,7 @@ public final class WeavingAudit {
                 return;
             }
             for (MethodNode method : after.methods) {
+                verifyAllocationLabels(method);
                 if ((method.access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) == 0)
                     new Analyzer<>(new BasicVerifier()).analyze(after.name, method);
             }
@@ -273,6 +276,29 @@ public final class WeavingAudit {
         } catch (Exception | LinkageError failure) {
             woven.bytes = original;
             failure("ОШИБКА БАЙТКОДА", label, failure.toString());
+        }
+    }
+
+    private static void verifyAllocationLabels(MethodNode method) {
+        for (var instruction : method.instructions) {
+            if (instruction instanceof FrameNode frame) {
+                verifyAllocationLabels(method, frame.local);
+                verifyAllocationLabels(method, frame.stack);
+            }
+        }
+    }
+
+    private static void verifyAllocationLabels(MethodNode method, List<Object> values) {
+        if (values == null)
+            return;
+        for (Object value : values) {
+            if (value instanceof LabelNode allocation) {
+                var instruction = allocation.getNext();
+                while (instruction != null && instruction.getOpcode() < 0)
+                    instruction = instruction.getNext();
+                if (instruction == null || instruction.getOpcode() != Opcodes.NEW)
+                    throw new IllegalStateException(method.name + method.desc + ": метка uninitialized не указывает на NEW");
+            }
         }
     }
 

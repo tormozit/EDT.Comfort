@@ -1,7 +1,9 @@
 param(
     [string]$BundleProfile = 'C:\VC\EDT-plugin-WS\.metadata\.plugins\org.eclipse.pde.core\Eclipse Application\org.eclipse.equinox.simpleconfigurator\bundles.info',
     [string]$Main,
-    [string]$JavaHome = 'C:\Program Files\1C\1CE\components\axiom-jdk-full-17.0.16+12-x86_64'
+    [string]$JavaHome = 'C:\Program Files\1C\1CE\components\axiom-jdk-full-17.0.16+12-x86_64',
+    [string]$TestSource,
+    [string[]]$TestArguments = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -10,7 +12,8 @@ if (!$Main) { $Main = Join-Path $repo 'plugin/bin' }
 $mainArtifact = (Resolve-Path -LiteralPath $Main).Path
 $profile = (Resolve-Path -LiteralPath $BundleProfile).Path
 $java = (Resolve-Path -LiteralPath (Join-Path $JavaHome 'bin/java.exe')).Path
-$test = Join-Path $PSScriptRoot 'tests/BslColumnDiagnosticsTest.java'
+$test = if ($TestSource) { (Resolve-Path -LiteralPath $TestSource).Path }
+    else { Join-Path $PSScriptRoot 'tests/BslColumnDiagnosticsTest.java' }
 $installation = Split-Path (Split-Path (Split-Path $profile -Parent) -Parent) -Parent
 $bundles = foreach ($line in Get-Content -LiteralPath $profile -Encoding UTF8) {
     if ($line -match '^\s*(#|$)') { continue }
@@ -33,7 +36,7 @@ $classPath = (@($mainArtifact, (Join-Path $repo 'plugin/bin')) + $bundles) -join
 $encoding = [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage)
 function JavaArgument([string]$Path) { '"' + $Path.Replace('\', '/') + '"' }
 [IO.File]::WriteAllLines($argsPath, @('-Dfile.encoding=UTF-8', '-classpath', (JavaArgument $classPath),
-    (JavaArgument $test), (JavaArgument $output)), $encoding)
+    (JavaArgument $test), (JavaArgument $output)) + @($TestArguments | ForEach-Object { JavaArgument $_ }), $encoding)
 
 & $java "@$argsPath"
 exit $LASTEXITCODE
