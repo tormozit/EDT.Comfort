@@ -595,7 +595,7 @@ public final class NavigatorRecomputeChecksMenuHook implements IStartup
         {
             try
             {
-                ComfortCheckRecompute.recomputeObjects(entry.getKey(), entry.getValue());
+                ComfortCheckRecompute.recomputeNavigatorObjects(entry.getKey(), entry.getValue(), selection.size() == 1);
             }
             catch (Throwable t)
             {

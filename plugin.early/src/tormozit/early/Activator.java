@@ -21,6 +21,7 @@ import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
@@ -147,6 +148,9 @@ public final class Activator
         ReferenceSearchResultWeaving.install(context);
         context.registerService(WeavingHook.class, new LocalReferenceFinderWeaving(), null);
         DerivedProgressWeaving.install(context);
+        ValidationPanelWeaving.install(context);
+        ModuleCheckOrderWeaving.install(context);
+        NavigatorIdleCancellationWeaving.install(context);
         DerivedCheckCancellation.install(context);
         CheckDurations.install(context);
         context.registerService(WeavingHook.class, new CommonModuleServerCallDiagnostics(), null);
@@ -2270,6 +2274,7 @@ public final class Activator
         private static final String JOB = "com._1c.g5.v8.dt.bsl.ui.editor.BslXtextDocumentProvider$BslValidationJob";
         private static final String WORK = JOB + "$1";
         private static final String DIAGNOSTICIAN = "com._1c.g5.v8.dt.bsl.validation.BslCancelableDiagnostician";
+        private static final String PROCESSOR = "com._1c.g5.v8.dt.bsl.common.ValidatorProcessor";
         private static final String EXECUTOR = "com.e1c.g5.v8.dt.internal.check.CheckExecutor";
         private static final String SYNC_LISTENER =
             "com.e1c.g5.v8.dt.internal.check.CheckScheduler$LanguageChangeResourceListener";
@@ -2284,7 +2289,7 @@ public final class Activator
         private static final String PROVIDER = "com._1c.g5.v8.dt.bsl.ui.editor.BslXtextDocumentProvider";
         private static final String HOLDER = "com/_1c/g5/v8/dt/bsl/validation/IBslValidationContributor$ContextHolderAdapter";
         private static final Set<String> TARGETS =
-            Set.of(RESOURCE, JOB, WORK, DIAGNOSTICIAN, EXECUTOR, VALIDATOR, PROVIDER, DEEP_ANALYSIS,
+            Set.of(RESOURCE, JOB, WORK, DIAGNOSTICIAN, PROCESSOR, EXECUTOR, VALIDATOR, PROVIDER, DEEP_ANALYSIS,
                 DEEP_ANALYSIS_PARTICIPANT, SYNC_LISTENER);
 
         static void install(BundleContext context)
@@ -2305,7 +2310,11 @@ public final class Activator
             properties.put(PREFIX + "commentScope", (BiFunction<Object, Object, Object>) (original, resource) -> original);
             properties.put(PREFIX + "singleThreadValidation", (BiFunction<Object, Object, Object>) (original, module) -> original);
             properties.put(PREFIX + "diagnosticPhase", (java.util.function.BiConsumer<Object, Object>) (module, phase) -> { });
-            properties.put(PREFIX + "issuesBegin", (java.util.function.BiConsumer<Object, Object>) (document, monitor) -> { });
+            properties.put(PREFIX + "progressPlan", (Consumer<Object[]>) plan -> { });
+            properties.put(PREFIX + "progressMethodDone", (BiConsumer<Object, Object>) (validationContext, block) -> { });
+            properties.put(PREFIX + "progressChecks", (BiConsumer<Object, Object>) (module, checks) -> { });
+            properties.put(PREFIX + "progressNextCheck", (Consumer<Object>) module -> { });
+            properties.put(PREFIX + "issuesBegin", (BiConsumer<Object, Object>) (document, job) -> { });
             properties.put(PREFIX + "issuesEnd", (BiFunction<Object, Object, Object>) (issues, mergeContext) -> issues);
             properties.put(PREFIX + "automaticJob", (BiConsumer<Object, Object>) (document, job) -> { });
             properties.put(PREFIX + "savedModule", (Consumer<Object>) input -> { });
@@ -2361,7 +2370,7 @@ public final class Activator
                 }
                 ClassReader reader = new ClassReader(woven.getBytes());
                 ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
-                int[] sites = new int[7];
+                int[] sites = new int[9];
                 reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
                 {
                     @Override public MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions)
@@ -2464,20 +2473,51 @@ public final class Activator
                         boolean work = WORK.equals(target) && "exec".equals(name)
                             && desc.startsWith("(Lorg/eclipse/xtext/resource/XtextResource;Lorg/eclipse/xtext/util/CancelIndicator;)");
                         boolean diagnostic = DIAGNOSTICIAN.equals(target) && "doValidateContents".equals(name);
+                        boolean processor = PROCESSOR.equals(target) && "validate".equals(name) && "()V".equals(desc);
                         boolean issues = JOB.equals(target) && "createIssues".equals(name);
                         boolean executor = EXECUTOR.equals(target) && "runLanguageChecks".equals(name);
                         boolean publication = VALIDATOR.equals(target) && "notifyListeners".equals(name)
                             && "(Lorg/eclipse/emf/ecore/resource/Resource;Ljava/util/List;)V".equals(desc);
-                        if (mv == null || !(update || work || diagnostic || issues || executor || publication
+                        if (mv == null || !(update || work || diagnostic || processor || issues || executor || publication
                             || resolve || prepareDeep))
                             return mv;
                         return new MethodVisitor(Opcodes.ASM9, mv)
                         {
-                            private void issues(String phase)
+                            private void checkPlan(boolean onStack)
                             {
-                                callback(this, phase, "BiConsumer"); super.visitVarInsn(Opcodes.ALOAD, 0);
+                                callback(this, "progressChecks", "BiConsumer");
+                                if (onStack)
+                                    super.visitInsn(Opcodes.SWAP);
+                                else
+                                    super.visitVarInsn(Opcodes.ALOAD, 4);
+                                super.visitVarInsn(Opcodes.ALOAD, 2);
+                                super.visitInsn(Opcodes.SWAP);
+                                super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer",
+                                    "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
+                                sites[7]++;
+                            }
+
+                            @Override public void visitTypeInsn(int opcode, String type)
+                            {
+                                super.visitTypeInsn(opcode, type);
+                                // Элемент внешнего цикла: идентификатор в старых EDT, CheckInfo в новых.
+                                if (executor && opcode == Opcodes.CHECKCAST && type.equals(checkInfoLayout
+                                    ? EXECUTOR.replace('.', '/') + "$CheckInfo" : "java/lang/String"))
+                                {
+                                    callback(this, "progressNextCheck", "Consumer");
+                                    super.visitVarInsn(Opcodes.ALOAD, 2);
+                                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Consumer",
+                                        "accept", "(Ljava/lang/Object;)V", true);
+                                    sites[8]++;
+                                }
+                            }
+
+                            private void issuesBegin()
+                            {
+                                callback(this, "issuesBegin", "BiConsumer");
+                                super.visitVarInsn(Opcodes.ALOAD, 0);
                                 super.visitFieldInsn(Opcodes.GETFIELD, JOB.replace('.', '/'), "xtextDocument", "Lorg/eclipse/xtext/util/concurrent/IReadAccess;");
-                                super.visitVarInsn(Opcodes.ALOAD, 1);
+                                super.visitVarInsn(Opcodes.ALOAD, 0);
                                 super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer", "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
                             }
 
@@ -2504,14 +2544,33 @@ public final class Activator
                                     "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
                             }
 
+                            private void progressPlan()
+                            {
+                                callback(this, "progressPlan", "Consumer");
+                                super.visitInsn(Opcodes.ICONST_3);
+                                super.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
+                                int[] slots = {1, 3, 8};
+                                for (int i = 0; i < slots.length; i++)
+                                {
+                                    super.visitInsn(Opcodes.DUP);
+                                    super.visitLdcInsn(i);
+                                    super.visitVarInsn(Opcodes.ALOAD, slots[i]);
+                                    super.visitInsn(Opcodes.AASTORE);
+                                }
+                                super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Consumer",
+                                    "accept", "(Ljava/lang/Object;)V", true);
+                            }
+
                             @Override public void visitCode()
                             {
                                 super.visitCode();
                                 if (diagnostic)
                                     diagnosticPhase("diagnostic.begin");
-                                if (issues) { issues("issuesBegin"); sites[3]++; }
+                                if (issues) { issuesBegin(); sites[3]++; }
                                 if (executor)
                                 {
+                                    if (!checkInfoLayout)
+                                        checkPlan(false);
                                     callback(this, "moduleTypeModel", "Consumer");
                                     super.visitInsn(Opcodes.ICONST_3);
                                     super.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
@@ -2529,13 +2588,17 @@ public final class Activator
                             private void moduleCheck(boolean enter)
                             {
                                 callback(this, "module", "Consumer");
-                                super.visitInsn(Opcodes.ICONST_3); super.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
+                                super.visitInsn(Opcodes.ICONST_4); super.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
                                 super.visitInsn(Opcodes.DUP); super.visitInsn(Opcodes.ICONST_0); super.visitVarInsn(Opcodes.ALOAD, 2); super.visitInsn(Opcodes.AASTORE);
                                 super.visitInsn(Opcodes.DUP); super.visitInsn(Opcodes.ICONST_1);
                                 super.visitVarInsn(Opcodes.ALOAD, checkInfoLayout ? 14 : 16);
                                 super.visitInsn(Opcodes.AASTORE);
                                 super.visitInsn(Opcodes.DUP); super.visitInsn(Opcodes.ICONST_2);
                                 super.visitFieldInsn(Opcodes.GETSTATIC, "java/lang/Boolean", enter ? "TRUE" : "FALSE", "Ljava/lang/Boolean;");
+                                super.visitInsn(Opcodes.AASTORE);
+                                super.visitInsn(Opcodes.DUP);
+                                super.visitInsn(Opcodes.ICONST_3);
+                                super.visitVarInsn(Opcodes.ALOAD, checkInfoLayout ? 15 : 17);
                                 super.visitInsn(Opcodes.AASTORE);
                                 super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Consumer", "accept", "(Ljava/lang/Object;)V", true);
                             }
@@ -2596,7 +2659,23 @@ public final class Activator
                                     && "validate".equals(method);
                                 if (moduleValidation)
                                     diagnosticPhase("moduleChecks.begin");
+                                if (diagnostic && opcode == Opcodes.INVOKEINTERFACE && "java/util/List".equals(owner)
+                                    && "iterator".equals(method) && "()Ljava/util/Iterator;".equals(descriptor)
+                                    && ++sites[7] == 1)
+                                {
+                                    // Первый обход — ветка ресурсного набора сборки. Во второй ветке список
+                                    // передаётся до выбора между последовательным обходом и ForkJoin.
+                                    progressPlan();
+                                }
                                 super.visitMethodInsn(opcode, owner, method, descriptor, itf);
+                                if (executor && checkInfoLayout && opcode == Opcodes.INVOKEVIRTUAL
+                                    && EXECUTOR.replace('.', '/').equals(owner) && "getApplicableChecks".equals(method)
+                                    && "(Lcom/_1c/g5/v8/dt/core/platform/IDtProject;Ljava/util/Set;Ljava/util/Collection;)Ljava/util/List;"
+                                        .equals(descriptor))
+                                {
+                                    super.visitInsn(Opcodes.DUP);
+                                    checkPlan(true);
+                                }
                                 if (moduleValidation)
                                     diagnosticPhase("moduleChecks.end");
                                 if (methodOnly || reparseMethod)
@@ -2618,6 +2697,8 @@ public final class Activator
                                 if (diagnostic && opcode == Opcodes.INVOKESTATIC && RESOURCE.replace('.', '/').equals(owner)
                                     && "isSingleThreadMode".equals(method) && "()Z".equals(descriptor))
                                 {
+                                    // Слот 8 — готовый список блоков, общий для последовательной и параллельной веток.
+                                    progressPlan();
                                     // Меняем только выбор ветки диагностики. ThreadLocal EDT остаётся у вызывающего.
                                     super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;", false);
                                     callback(this, "singleThreadValidation", "BiFunction");
@@ -2628,6 +2709,19 @@ public final class Activator
                                     super.visitTypeInsn(Opcodes.CHECKCAST, "java/lang/Boolean");
                                     super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Boolean", "booleanValue", "()Z", false);
                                     sites[6]++;
+                                }
+                                if (processor && opcode == Opcodes.INVOKEVIRTUAL
+                                    && PROCESSOR.replace('.', '/').equals(owner) && "doProcessInternal".equals(method)
+                                    && "(Ljava/util/Collection;)V".equals(descriptor))
+                                {
+                                    callback(this, "progressMethodDone", "BiConsumer");
+                                    super.visitVarInsn(Opcodes.ALOAD, 0);
+                                    super.visitFieldInsn(Opcodes.GETFIELD, owner, "context", "Ljava/util/Map;");
+                                    super.visitVarInsn(Opcodes.ALOAD, 0);
+                                    super.visitFieldInsn(Opcodes.GETFIELD, owner, "block", "Lcom/_1c/g5/v8/dt/bsl/model/Block;");
+                                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer",
+                                        "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
+                                    sites[0]++;
                                 }
                                 if ((work || diagnostic) && "com/_1c/g5/v8/dt/bsl/util/BslUtil".equals(owner)
                                     && "getDependMethodsTree".equals(method) && descriptor.endsWith(")Ljava/util/Collection;"))
@@ -2740,9 +2834,11 @@ public final class Activator
                     : deepAnalysisParticipant || syncListener ? sites[0] == 1
                     : deepAnalysis ? sites[4] == 1
                     : VALIDATOR.equals(target) ? sites[0] == 2
-                    : EXECUTOR.equals(target) ? sites[0] == 2
+                    : EXECUTOR.equals(target) ? sites[0] == 2 && sites[7] == 1 && sites[8] == 1
                     : RESOURCE.equals(target) ? sites[0] == 1
+                    : PROCESSOR.equals(target) ? sites[0] == 1
                     : DIAGNOSTICIAN.equals(target) ? sites[1] == 1 && sites[4] == 1 && sites[5] == 4 && sites[6] == 1
+                        && sites[7] == 2
                     : JOB.equals(target) ? sites[0] == 1 && sites[2] == 2 && sites[3] == 1
                     : sites[0] == 1 && sites[1] == 1 && sites[2] == 3 && sites[3] == 1 && sites[4] == 1 && sites[5] == 2;
                 System.getProperties().put(PREFIX + "patch." + target, complete);
@@ -7721,6 +7817,550 @@ public final class Activator
         }
     }
 
+    /** Порядок выдачи задач проверки и их отмены при сокращении пула EDT. */
+    private static final class ModuleCheckOrderWeaving implements WeavingHook
+    {
+        private static final String PREFIX = "tormozit.moduleCheckOrder.";
+        private static final String PIPELINE = "com._1c.g5.v8.internal.derived.pipeline.AsyncProcessingPipeline";
+        private static final String SEGMENT = PIPELINE + "Segment";
+        private static final String WORKER = "com._1c.g5.v8.internal.derived.WorkerManager$TaskProcessor";
+        private static final String POOL = "com._1c.g5.v8.internal.derived.scheduler.DerivedDataExecutorPool";
+        private static final String SCHEDULER = "com/_1c/g5/v8/internal/derived/scheduler/";
+        private static final String REGISTER_TASK =
+            "(L" + SCHEDULER + "ITaskProcessor;L" + SCHEDULER + "IDerivedDataTaskSupplier;)V";
+        private static final Set<String> VERSIONS = Set.of("17.0.200.v202605050943", "18.0.0.v202609041212",
+            "19.0.0.v202610211527", "19.1.0.v202612181030");
+
+        static void install(BundleContext context)
+        {
+            System.getProperties().put(PREFIX + "prepare", (Consumer<Object>) contexts -> { });
+            System.getProperties().put(PREFIX + "iterator",
+                (Function<Object[], Object>) args -> ((Set<?>) args[0]).iterator());
+            System.getProperties().put(PREFIX + "cancel", (Consumer<String>) worker -> { });
+            System.getProperties().put(PREFIX + "submitted",
+                (BiConsumer<Object, Boolean>) CapacityTasks::submitted);
+            System.getProperties().put(PREFIX + "started", (Consumer<Object>) CapacityTasks::started);
+            System.getProperties().put(PREFIX + "cancelling", (Consumer<Object>) CapacityTasks::cancelling);
+            System.getProperties().put(PREFIX + "select",
+                (BiFunction<Collection<?>, Integer, List<Object>>) CapacityTasks::select);
+            System.getProperties().put(PREFIX + "capacityLog", (Consumer<String>) message -> { });
+            context.registerService(WeavingHook.class, new ModuleCheckOrderWeaving(), null);
+        }
+
+        @Override public void weave(WovenClass woven)
+        {
+            String target = woven.getClassName();
+            if (woven.getState() != WovenClass.TRANSFORMING
+                || !PIPELINE.equals(target) && !SEGMENT.equals(target) && !WORKER.equals(target) && !POOL.equals(target))
+                return;
+            try
+            {
+                String version = woven.getBundleWiring().getBundle().getVersion().toString();
+                if (!VERSIONS.contains(version))
+                {
+                    WeavingFailures.record(woven, getClass(), "Неподдерживаемая версия: " + version);
+                    return;
+                }
+                ClassReader reader = new ClassReader(woven.getBytes());
+                ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                int[] sites = new int[3];
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override public MethodVisitor visitMethod(int access, String name, String desc, String signature,
+                        String[] exceptions)
+                    {
+                        MethodVisitor mv = super.visitMethod(access, name, desc, signature, exceptions);
+                        if (POOL.equals(target))
+                            return visitPoolMethod(mv, name, desc, sites);
+                        if (WORKER.equals(target) && "call".equals(name) && "()Ljava/lang/Void;".equals(desc))
+                        {
+                            return new MethodVisitor(Opcodes.ASM9, mv)
+                            {
+                                @Override public void visitCode()
+                                {
+                                    super.visitCode();
+                                    passTask(this, "started", 0);
+                                    sites[1]++;
+                                }
+                            };
+                        }
+                        if (WORKER.equals(target) && "cancel".equals(name) && "()V".equals(desc))
+                        {
+                            return new MethodVisitor(Opcodes.ASM9, mv)
+                            {
+                                @Override public void visitCode()
+                                {
+                                    super.visitCode();
+                                    passTask(this, "cancelling", 0);
+                                    callback(this, "cancel", "Consumer");
+                                    super.visitVarInsn(Opcodes.ALOAD, 0);
+                                    super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, WORKER.replace('.', '/'),
+                                        "getTaskName", "()Ljava/lang/String;", false);
+                                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Consumer",
+                                        "accept", "(Ljava/lang/Object;)V", true);
+                                    sites[0]++;
+                                }
+                            };
+                        }
+                        if (PIPELINE.equals(target) && "schedule".equals(name)
+                            && "(Ljava/util/Collection;Ljava/lang/Object;)V".equals(desc))
+                        {
+                            return new MethodVisitor(Opcodes.ASM9, mv)
+                            {
+                                @Override public void visitCode()
+                                {
+                                    super.visitCode();
+                                    // До взятия pipelineWriteLock.
+                                    callback(this, "prepare", "Consumer");
+                                    super.visitVarInsn(Opcodes.ALOAD, 1);
+                                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Consumer",
+                                        "accept", "(Ljava/lang/Object;)V", true);
+                                    sites[0]++;
+                                }
+                            };
+                        }
+                        if (!SEGMENT.equals(target) || !"getNextAvailableTaskInfo".equals(name)
+                            || !desc.startsWith("(Ljava/util/Map;") || !desc.endsWith(")Lcom/_1c/g5/v8/dt/common/Pair;"))
+                            return mv;
+
+                        return new MethodVisitor(Opcodes.ASM9, mv)
+                        {
+                            private boolean scheduledPaths;
+
+                            @Override public void visitFieldInsn(int opcode, String owner, String field, String descriptor)
+                            {
+                                scheduledPaths = opcode == Opcodes.GETFIELD && SEGMENT.replace('.', '/').equals(owner)
+                                    && "scheduledStringContexts".equals(field) && "Ljava/util/Set;".equals(descriptor);
+                                super.visitFieldInsn(opcode, owner, field, descriptor);
+                            }
+
+                            @Override public void visitMethodInsn(int opcode, String owner, String method, String descriptor,
+                                boolean itf)
+                            {
+                                if (scheduledPaths && opcode == Opcodes.INVOKEINTERFACE && "java/util/Set".equals(owner)
+                                    && "iterator".equals(method) && "()Ljava/util/Iterator;".equals(descriptor))
+                                {
+                                    callback(this, "iterator", "Function");
+                                    super.visitInsn(Opcodes.SWAP);
+                                    super.visitInsn(Opcodes.ICONST_3);
+                                    super.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
+                                    // Передаём набор путей, сегмент и уже исполняемые задачи.
+                                    super.visitInsn(Opcodes.DUP_X1);
+                                    super.visitInsn(Opcodes.SWAP);
+                                    super.visitInsn(Opcodes.ICONST_0);
+                                    super.visitInsn(Opcodes.SWAP);
+                                    super.visitInsn(Opcodes.AASTORE);
+                                    super.visitInsn(Opcodes.DUP);
+                                    super.visitInsn(Opcodes.ICONST_1);
+                                    super.visitVarInsn(Opcodes.ALOAD, 0);
+                                    super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, SEGMENT.replace('.', '/'),
+                                        "getSegmentId", "()Ljava/lang/String;", false);
+                                    super.visitInsn(Opcodes.AASTORE);
+                                    super.visitInsn(Opcodes.DUP);
+                                    super.visitInsn(Opcodes.ICONST_2);
+                                    super.visitVarInsn(Opcodes.ALOAD, 1);
+                                    super.visitInsn(Opcodes.AASTORE);
+                                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Function",
+                                        "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", true);
+                                    super.visitTypeInsn(Opcodes.CHECKCAST, "java/util/Iterator");
+                                    sites[0]++;
+                                }
+                                else
+                                    super.visitMethodInsn(opcode, owner, method, descriptor, itf);
+                                scheduledPaths = false;
+                            }
+                        };
+                    }
+                }, 0);
+                if (sites[0] == 1 && sites[1] == (WORKER.equals(target) || POOL.equals(target) ? 1 : 0)
+                    && sites[2] == (POOL.equals(target) ? 1 : 0))
+                    woven.setBytes(writer.toByteArray());
+                else
+                    WeavingFailures.unmatched(woven, getClass());
+            }
+            catch (Throwable failure)
+            {
+                WeavingFailures.failed(woven, getClass(), failure);
+            }
+        }
+
+        private static MethodVisitor visitPoolMethod(MethodVisitor mv, String name, String desc, int[] sites)
+        {
+            if ("scheduleTaskIfPossible".equals(name)
+                && ("(L" + SCHEDULER + "IDerivedDataTaskSupplier;Ljava/lang/Object;)Z").equals(desc))
+            {
+                return new MethodVisitor(Opcodes.ASM9, mv)
+                {
+                    @Override public void visitMethodInsn(int opcode, String owner, String method, String descriptor,
+                        boolean itf)
+                    {
+                        if (opcode == Opcodes.INVOKEVIRTUAL && POOL.replace('.', '/').equals(owner)
+                            && "registerSuppliedTask".equals(method) && REGISTER_TASK.equals(descriptor))
+                        {
+                            callback(this, "submitted", "BiConsumer");
+                            super.visitVarInsn(Opcodes.ALOAD, 7); // ITaskProcessor
+                            super.visitVarInsn(Opcodes.ILOAD, 5); // Задача занимает слот dataExecutor.
+                            super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Boolean", "valueOf",
+                                "(Z)Ljava/lang/Boolean;", false);
+                            super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer",
+                                "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
+                            sites[0]++;
+                        }
+                        super.visitMethodInsn(opcode, owner, method, descriptor, itf);
+                    }
+                };
+            }
+            if (!"dropTasksBeyondCapacity".equals(name) || !"()V".equals(desc))
+                return mv;
+
+            return new MethodVisitor(Opcodes.ASM9, mv)
+            {
+                @Override public void visitMethodInsn(int opcode, String owner, String method, String descriptor,
+                    boolean itf)
+                {
+                    if (opcode == Opcodes.INVOKEINTERFACE && "java/util/Collection".equals(owner)
+                        && "stream".equals(method) && "()Ljava/util/stream/Stream;".equals(descriptor))
+                    {
+                        callback(this, "select", "BiFunction");
+                        super.visitInsn(Opcodes.SWAP);
+                        super.visitVarInsn(Opcodes.ILOAD, 1); // usedDataCapacity - currentCapacity
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", false);
+                        super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiFunction",
+                            "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", true);
+                        super.visitTypeInsn(Opcodes.CHECKCAST, "java/util/Collection");
+                        sites[1]++;
+                    }
+                    if (opcode == Opcodes.INVOKEINTERFACE && "java/util/stream/Stream".equals(owner)
+                        && "flatMap".equals(method)
+                        && "(Ljava/util/function/Function;)Ljava/util/stream/Stream;".equals(descriptor))
+                    {
+                        // Список уже плоский и содержит ровно выбранные задачи. Цикл cancel остаётся штатным.
+                        super.visitInsn(Opcodes.POP);
+                        sites[2]++;
+                        return;
+                    }
+                    super.visitMethodInsn(opcode, owner, method, descriptor, itf);
+                }
+            };
+        }
+
+        private static void passTask(MethodVisitor mv, String name, int slot)
+        {
+            callback(mv, name, "Consumer");
+            mv.visitVarInsn(Opcodes.ALOAD, slot);
+            mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Consumer",
+                "accept", "(Ljava/lang/Object;)V", true);
+        }
+
+        private static final class CapacityTasks
+        {
+            private static final Map<Object, Run> RUNS = new WeakHashMap<>();
+            private static long sequence;
+
+            private static final class Run
+            {
+                final long submitted = ++sequence;
+                long started;
+                long startedAt;
+                boolean cancelling;
+            }
+
+            private record Candidate(Object task, Run run) {}
+
+            static synchronized void submitted(Object task, boolean dataSlot)
+            {
+                if (dataSlot)
+                    RUNS.put(task, new Run());
+            }
+
+            static synchronized void started(Object task)
+            {
+                Run run = RUNS.get(task);
+                if (run != null)
+                {
+                    run.started = ++sequence;
+                    run.startedAt = System.nanoTime();
+                }
+            }
+
+            static synchronized void cancelling(Object task)
+            {
+                Run run = RUNS.get(task);
+                if (run != null)
+                    run.cancelling = true;
+            }
+
+            static List<Object> select(Collection<?> suppliers, int excess)
+            {
+                List<Object> selected = new ArrayList<>();
+                List<Long> elapsedMs = new ArrayList<>();
+                int alreadyCancelling = 0;
+                synchronized (CapacityTasks.class)
+                {
+                    List<Candidate> candidates = new ArrayList<>();
+                    for (Object supplier : suppliers)
+                        for (Object task : (Collection<?>) supplier)
+                        {
+                            Run run = RUNS.get(task);
+                            if (run != null && run.cancelling)
+                                alreadyCancelling++;
+                            else if (run != null)
+                                candidates.add(new Candidate(task, run));
+                        }
+                    candidates.sort(java.util.Comparator
+                        .comparing((Candidate candidate) -> candidate.run().started != 0)
+                        .thenComparing(java.util.Comparator.comparingLong((Candidate candidate) ->
+                            candidate.run().started == 0 ? candidate.run().submitted : candidate.run().started).reversed()));
+                    int count = Math.min(candidates.size(), Math.max(0, excess - alreadyCancelling));
+                    long now = System.nanoTime();
+                    for (int i = 0; i < count; i++)
+                    {
+                        Candidate candidate = candidates.get(i);
+                        selected.add(candidate.task());
+                        Run run = candidate.run();
+                        run.cancelling = true;
+                        elapsedMs.add(run.started == 0 ? -1L : (now - run.startedAt) / 1_000_000L);
+                    }
+                }
+                @SuppressWarnings("unchecked")
+                Consumer<String> log = (Consumer<String>) System.getProperties().get(PREFIX + "capacityLog");
+                log.accept("excess=" + excess + " alreadyCancelling=" + alreadyCancelling
+                    + " selected=" + selected.size() + " elapsedMs=" + elapsedMs);
+                return selected;
+            }
+        }
+
+        private static void callback(MethodVisitor mv, String name, String type)
+        {
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "getProperties", "()Ljava/util/Properties;", false);
+            mv.visitLdcInsn(PREFIX + name);
+            mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/Properties", "get", "(Ljava/lang/Object;)Ljava/lang/Object;", false);
+            mv.visitTypeInsn(Opcodes.CHECKCAST, "java/util/function/" + type);
+        }
+    }
+
+    /** Исключение из отмены при выходе из простоя для вручную запущенных проверок модулей. */
+    private static final class NavigatorIdleCancellationWeaving implements WeavingHook
+    {
+        private static final String SCHEDULER = "com._1c.g5.v8.internal.derived.scheduler.DerivedDataTaskScheduler";
+        private static final String POOL = "com._1c.g5.v8.internal.derived.scheduler.DerivedDataExecutorPool";
+        private static final String WORKER = "com._1c.g5.v8.internal.derived.WorkerManager$TaskProcessor";
+        private static final String POOL_API = "com/_1c/g5/v8/internal/derived/scheduler/IDerivedDataExecutorPool";
+        private static final String BUCKET = "Lcom/_1c/g5/v8/derived/pipeline/DerivedDataSegmentBucket;";
+        private static final String CANCEL = "cancelNonPriorityTasks";
+        private static final String WRAPPER = "comfortCancelForActivity";
+        private static final String WRAPPER_DESCRIPTOR = "(L" + POOL_API + ";" + BUCKET + "I)V";
+        private static final String BRIDGE = "tormozit/early/Activator";
+        private static final String PROTECTED = "tormozit.navigatorValidation.protectedFromIdleCancel";
+        private static final String WORKER_FINISHED = "tormozit.navigatorValidation.workerFinished";
+        private static final int IDLE_ONLY = 2;
+        private static final ThreadLocal<Boolean> IDLE_CANCELLATION = new ThreadLocal<>();
+
+        static void install(BundleContext context)
+        {
+            System.getProperties().put(PROTECTED, (Predicate<Object>) task -> false);
+            System.getProperties().put(WORKER_FINISHED, (Consumer<Object>) monitor -> { });
+            context.registerService(WeavingHook.class, new NavigatorIdleCancellationWeaving(), null);
+        }
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            String target = woven.getClassName();
+            boolean scheduler = SCHEDULER.equals(target);
+            boolean pool = POOL.equals(target);
+            boolean worker = WORKER.equals(target);
+            if (woven.getState() != WovenClass.TRANSFORMING || !scheduler && !pool && !worker)
+                return;
+            try
+            {
+                String version = woven.getBundleWiring().getBundle().getVersion().toString();
+                if (!ModuleCheckOrderWeaving.VERSIONS.contains(version))
+                {
+                    WeavingFailures.record(woven, getClass(), "Неподдерживаемая версия: " + version);
+                    return;
+                }
+                var reader = new ClassReader(woven.getBytes());
+                var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                int[] sites = new int[2];
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String desc, String signature,
+                        String[] exceptions)
+                    {
+                        MethodVisitor original = super.visitMethod(access, name, desc, signature, exceptions);
+                        if (scheduler && "updateExternalLimitsInformation".equals(name) && "()V".equals(desc))
+                            return schedulerVisitor(original, sites);
+                        if (pool && CANCEL.equals(name) && ("(" + BUCKET + ")V").equals(desc))
+                            return poolVisitor(original, sites);
+                        if (worker && "call".equals(name) && "()Ljava/lang/Void;".equals(desc))
+                            return workerVisitor(original, sites);
+                        return original;
+                    }
+                }, 0);
+                if (sites[0] != 1 || sites[1] != (scheduler ? 2 : 0))
+                {
+                    WeavingFailures.unmatched(woven, getClass());
+                    return;
+                }
+                if (scheduler)
+                    emitCancelWrapper(writer);
+                woven.getDynamicImports().add("tormozit.early");
+                woven.setBytes(writer.toByteArray());
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                WeavingFailures.failed(woven, getClass(), failure);
+            }
+        }
+
+        private static MethodVisitor schedulerVisitor(MethodVisitor original, int[] sites)
+        {
+            return new MethodVisitor(Opcodes.ASM9, original)
+            {
+                private boolean afterIdleStore;
+                private boolean idleBranch;
+
+                @Override
+                public void visitFieldInsn(int opcode, String owner, String name, String desc)
+                {
+                    super.visitFieldInsn(opcode, owner, name, desc);
+                    afterIdleStore = opcode == Opcodes.PUTFIELD && SCHEDULER.replace('.', '/').equals(owner)
+                        && "lastIdleStatus".equals(name) && "Z".equals(desc);
+                }
+
+                @Override
+                public void visitJumpInsn(int opcode, Label label)
+                {
+                    idleBranch = afterIdleStore && opcode == Opcodes.IFNE;
+                    afterIdleStore = false;
+                    super.visitJumpInsn(opcode, label);
+                }
+
+                @Override
+                public void visitInsn(int opcode)
+                {
+                    if (idleBranch && opcode == Opcodes.ICONST_1)
+                    {
+                        // Слот 1 уже равен 1 при принудительном сбросе. Значение 2 обозначает
+                        // только выход из простоя и остаётся истинным для штатных проверок IFEQ.
+                        super.visitInsn(Opcodes.ICONST_2);
+                        super.visitVarInsn(Opcodes.ILOAD, 1);
+                        super.visitInsn(Opcodes.ISUB);
+                        sites[0]++;
+                    }
+                    else
+                        super.visitInsn(opcode);
+                    idleBranch = false;
+                }
+
+                @Override
+                public void visitMethodInsn(int opcode, String owner, String name, String desc, boolean itf)
+                {
+                    if (opcode == Opcodes.INVOKEINTERFACE && POOL_API.equals(owner) && CANCEL.equals(name)
+                        && ("(" + BUCKET + ")V").equals(desc))
+                    {
+                        super.visitVarInsn(Opcodes.ILOAD, 1);
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, SCHEDULER.replace('.', '/'), WRAPPER,
+                            WRAPPER_DESCRIPTOR, false);
+                        sites[1]++;
+                    }
+                    else
+                        super.visitMethodInsn(opcode, owner, name, desc, itf);
+                }
+            };
+        }
+
+        private static MethodVisitor poolVisitor(MethodVisitor original, int[] sites)
+        {
+            return new MethodVisitor(Opcodes.ASM9, original)
+            {
+                @Override
+                public void visitMethodInsn(int opcode, String owner, String name, String desc, boolean itf)
+                {
+                    if (opcode == Opcodes.INVOKEINTERFACE && "java/util/Collection".equals(owner)
+                        && "iterator".equals(name) && "()Ljava/util/Iterator;".equals(desc))
+                    {
+                        // Штатный список уже собран, блокировка пула здесь снята.
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE, "navigatorIdleCancellationCandidates",
+                            "(Ljava/util/Collection;)Ljava/util/Iterator;", false);
+                        sites[0]++;
+                    }
+                    else
+                        super.visitMethodInsn(opcode, owner, name, desc, itf);
+                }
+            };
+        }
+
+        private static MethodVisitor workerVisitor(MethodVisitor original, int[] sites)
+        {
+            return new MethodVisitor(Opcodes.ASM9, original)
+            {
+                @Override
+                public void visitInsn(int opcode)
+                {
+                    if (opcode == Opcodes.ARETURN)
+                    {
+                        EarlyWeaving.emitGetProperty(this, WORKER_FINISHED, "java/util/function/Consumer");
+                        super.visitVarInsn(Opcodes.ALOAD, 0);
+                        super.visitFieldInsn(Opcodes.GETFIELD, WORKER.replace('.', '/'), "progressMonitor",
+                            "Lcom/_1c/g5/v8/internal/derived/WorkerManager$BmTransactionCancellingNullProgressMonitor;");
+                        super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Consumer",
+                            "accept", "(Ljava/lang/Object;)V", true);
+                        sites[0]++;
+                    }
+                    super.visitInsn(opcode);
+                }
+            };
+        }
+
+        private static void emitCancelWrapper(ClassWriter writer)
+        {
+            MethodVisitor mv = writer.visitMethod(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC,
+                WRAPPER, WRAPPER_DESCRIPTOR, null, null);
+            Label start = new Label();
+            Label end = new Label();
+            Label failed = new Label();
+            mv.visitCode();
+            mv.visitTryCatchBlock(start, end, failed, null);
+            mv.visitVarInsn(Opcodes.ILOAD, 2);
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE, "beginNavigatorIdleCancellation", "(I)V", false);
+            mv.visitLabel(start);
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitVarInsn(Opcodes.ALOAD, 1);
+            mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, POOL_API, CANCEL, "(" + BUCKET + ")V", true);
+            mv.visitLabel(end);
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE, "endNavigatorIdleCancellation", "()V", false);
+            mv.visitInsn(Opcodes.RETURN);
+            mv.visitLabel(failed);
+            mv.visitFrame(Opcodes.F_SAME1, 0, null, 1, new Object[] {"java/lang/Throwable"});
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE, "endNavigatorIdleCancellation", "()V", false);
+            mv.visitInsn(Opcodes.ATHROW);
+            mv.visitMaxs(0, 0);
+            mv.visitEnd();
+        }
+    }
+
+    public static void beginNavigatorIdleCancellation(int reason)
+    {
+        NavigatorIdleCancellationWeaving.IDLE_CANCELLATION.set(reason == NavigatorIdleCancellationWeaving.IDLE_ONLY);
+    }
+
+    public static void endNavigatorIdleCancellation()
+    {
+        NavigatorIdleCancellationWeaving.IDLE_CANCELLATION.remove();
+    }
+
+    @SuppressWarnings("unchecked")
+    public static Iterator<?> navigatorIdleCancellationCandidates(Collection<?> tasks)
+    {
+        if (Boolean.TRUE.equals(NavigatorIdleCancellationWeaving.IDLE_CANCELLATION.get())
+            && System.getProperties().get(NavigatorIdleCancellationWeaving.PROTECTED) instanceof Predicate<?> policy)
+            return tasks.stream().filter(((Predicate<Object>)policy).negate()).iterator();
+        return tasks.iterator();
+    }
+
     /**
      * «Стоп» у задания производных данных в панели «Состояние» (derived 17.0.200.v202605050943,
      * check 6.0.100.v202605050943). Штатно {@code DerivedDataProgressReporter$ProgressIndicatingJob} —
@@ -7731,15 +8371,19 @@ public final class Activator
      * предложение «Запустить», что у шлюза {@code MassChanges}. Монитор пропущенного объекта не
      * отменяется: отменённый {@code WorkerManager$TaskProcessor} не помечает рассчитанным, и конвейер
      * ставит объект в очередь снова. Открытые в редакторах объекты считаются, как в шлюзе.
-     * Остановка снимается ручным запуском проекта, полным пересчётом и тишиной {@link #QUIET_END_MS}.
+     * При ручной полной проверке «Стоп» охватывает все сегменты проверок проекта. Окно ручного
+     * запуска не снимает эту остановку. Она действует до затишья очереди или нового запуска.
      */
     private static final class DerivedCheckCancellation implements WeavingHook
     {
         private static final String CALLBACK = "tormozit.derivedCancel"; //$NON-NLS-1$
         private static final String REPORTER = "com._1c.g5.v8.internal.derived.DerivedDataProgressReporter"; //$NON-NLS-1$
         private static final String JOB = REPORTER + "$ProgressIndicatingJob"; //$NON-NLS-1$
+        private static final String LANGUAGE_COMPUTER =
+            "com.e1c.g5.v8.dt.internal.check.derived.LanguageCheckDerivedDataComputer"; //$NON-NLS-1$
+        private static final String NAVIGATOR_PROGRESS = "tormozit.navigatorValidation."; //$NON-NLS-1$
         private static final List<String> COMPUTERS = List.of(
-            "com.e1c.g5.v8.dt.internal.check.derived.LanguageCheckDerivedDataComputer", //$NON-NLS-1$
+            LANGUAGE_COMPUTER,
             "com.e1c.g5.v8.dt.internal.check.derived.ModelCheckDerivedDataComputer"); //$NON-NLS-1$
         private static final String COMPUTE_DESCRIPTOR = "(Lcom/_1c/g5/v8/derived/context/IObjectDerivedDataContext;" //$NON-NLS-1$
             + "Lcom/_1c/g5/v8/bm/integration/IBmModel;Lorg/eclipse/core/runtime/IProgressMonitor;)V"; //$NON-NLS-1$
@@ -7753,6 +8397,8 @@ public final class Activator
          */
         private static final long QUIET_END_MS = 30_000L;
         private static final String STOP_REASON = "проверка остановлена пользователем"; //$NON-NLS-1$
+        private static final java.util.Set<String> PROJECT_CHECK_SEGMENTS = java.util.Set.of(
+            "M_CHECKS_SEGMENT", "CM_CHECKS_SEGMENT", "L_CHECKS_SEGMENT", "CL_CHECKS_SEGMENT");
 
         static volatile DerivedCheckCancellation instance;
 
@@ -7762,6 +8408,7 @@ public final class Activator
             final java.util.Set<String> segments = java.util.concurrent.ConcurrentHashMap.newKeySet();
             /** «сегмент\nобъект» → {идентификатор объекта, EClass, сегмент, класс контекста}. */
             final Map<String, Object[]> skipped = new java.util.LinkedHashMap<>();
+            volatile BooleanSupplier projectIdle;
             volatile long last = System.currentTimeMillis();
 
             Stop(Object project)
@@ -7770,11 +8417,14 @@ public final class Activator
             }
         }
 
+        private record ProjectCheck(Object model, Object project, AtomicBoolean canceled, BooleanSupplier idle) {}
+
         private final BundleContext context;
         /** Индикатор → {менеджер производных данных, сегмент}. */
         private final Map<Object, Object[]> jobs = java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
         /** Модель проекта → остановка. */
         private final Map<Object, Stop> stops = new java.util.concurrent.ConcurrentHashMap<>();
+        private final Map<Object, ProjectCheck> projectChecks = new java.util.concurrent.ConcurrentHashMap<>();
         /** Менеджер производных данных → {модель, IProject} (находится при «Стоп»). */
         private final Map<Object, Object[]> models = java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
         /** Модель → сегмент → мониторы начатых расчётов. Монитор свой у каждой задачи; ссылки слабые. */
@@ -7794,6 +8444,11 @@ public final class Activator
             System.getProperties().put(CALLBACK + ".job", (Consumer<Object[]>) hook::registerJob); //$NON-NLS-1$
             System.getProperties().put(CALLBACK + ".canceling", (Consumer<Object[]>) hook::canceling); //$NON-NLS-1$
             System.getProperties().put(CALLBACK + ".gate", (Function<Object[], Object>) hook::gate); //$NON-NLS-1$
+            System.getProperties().put(CALLBACK + ".project", (BiConsumer<String, Object[]>) hook::projectCheck);
+            System.getProperties().put(CALLBACK + ".projectStopped", (Predicate<Object>) hook::projectStopped);
+            System.getProperties().put(CALLBACK + ".resumeProject", (Consumer<Object>) hook::resumeProject);
+            System.getProperties().put(NAVIGATOR_PROGRESS + "begin", (BiConsumer<Object, Object>) (task, monitor) -> { });
+            System.getProperties().put(NAVIGATOR_PROGRESS + "end", (BiConsumer<Object, Object>) (task, monitor) -> { });
             instance = hook;
             context.registerService(WeavingHook.class, hook, null);
         }
@@ -7802,6 +8457,7 @@ public final class Activator
         private void registerJob(Object[] args)
         {
             jobs.put(args[0], new Object[] {args[1], args[2]});
+            ValidationPanelWeaving.registerDerivedJob(args);
         }
 
         /** {индикатор}: {@code canceling()} индикатора — из панели «Состояние» или из самого отчётчика. */
@@ -7814,30 +8470,84 @@ public final class Activator
                 Object[] info = jobs.get(job);
                 if (internal != null || info == null)
                     return;
+                String segment = (String) info[1];
+                ProjectCheck check = projectChecks.get(info[0]);
+                if (check != null && PROJECT_CHECK_SEGMENTS.contains(segment))
+                {
+                    stopProject(check);
+                    return;
+                }
                 Object[] target = modelOf(info[0]);
                 if (target == null)
                     return;
-                Object model = target[0];
-                String segment = (String) info[1];
-                Stop stop = stops.computeIfAbsent(model, key -> new Stop(target[1]));
-                stop.segments.add(segment);
-                stop.last = System.currentTimeMillis();
-                startTimer();
-                List<Object> monitors = new java.util.ArrayList<>();
-                Map<String, java.util.Set<Object>> bySegment = running.get(model);
-                java.util.Set<Object> started = bySegment != null ? bySegment.get(segment) : null;
-                if (started != null)
-                    synchronized (started)
-                    {
-                        monitors.addAll(started);
-                        started.clear();
-                    }
-                for (Object monitor : monitors)
-                    cancel(monitor);
+                stop(target[0], target[1], java.util.Set.of(segment), null);
             }
-            catch (Throwable failure)
+            catch (Throwable ignored)
             {
             }
+        }
+
+        private void projectCheck(String phase, Object[] args)
+        {
+            Object manager = args[0];
+            AtomicBoolean canceled = (AtomicBoolean) args[3];
+            ProjectCheck check = new ProjectCheck(args[1], args[2], canceled, (BooleanSupplier) args[4]);
+            switch (phase)
+            {
+                case "begin" ->
+                {
+                    Stop previous = stops.remove(check.model());
+                    if (previous != null)
+                        end(previous, "manual");
+                    projectChecks.put(manager, check);
+                    if (canceled.get())
+                        stopProject(check);
+                }
+                case "cancel" ->
+                {
+                    if (check.equals(projectChecks.get(manager)))
+                        stopProject(check);
+                }
+                case "end" -> projectChecks.remove(manager, check);
+                default -> throw new IllegalArgumentException(phase);
+            }
+        }
+
+        private void stopProject(ProjectCheck check)
+        {
+            stop(check.model(), check.project(), PROJECT_CHECK_SEGMENTS, check.idle());
+            check.canceled().set(true);
+        }
+
+        private void stop(Object model, Object project, java.util.Set<String> segments, BooleanSupplier projectIdle)
+        {
+            List<Object> monitors = new java.util.ArrayList<>();
+            synchronized (running)
+            {
+                Stop stop = stops.computeIfAbsent(model, key -> new Stop(project));
+                stop.segments.addAll(segments);
+                if (projectIdle != null)
+                    stop.projectIdle = projectIdle;
+                stop.last = System.currentTimeMillis();
+                Map<String, java.util.Set<Object>> bySegment = running.get(model);
+                if (bySegment != null)
+                    for (String segment : segments)
+                    {
+                        java.util.Set<Object> started = bySegment.remove(segment);
+                        if (started != null)
+                            monitors.addAll(started);
+                    }
+            }
+            startTimer();
+            for (Object monitor : monitors)
+                try
+                {
+                    cancel(monitor);
+                }
+                catch (ReflectiveOperationException | RuntimeException ignored)
+                {
+                    // Остальные рабочие задачи всё равно должны получить отмену.
+                }
         }
 
         /**
@@ -7852,28 +8562,28 @@ public final class Activator
                 Object derivedContext = args[0];
                 Object model = args[1];
                 String segment = (String) call(derivedContext, "getSegmentId"); //$NON-NLS-1$
-                Stop stop = stops.get(model);
-                if (stop != null && stop.segments.contains(segment))
+                synchronized (running)
                 {
-                    Object objectId = call(derivedContext, "getObjectId"); //$NON-NLS-1$
-                    // Открытое в редакторе считается и при остановке — как в шлюзе MassChanges
-                    if (objectId != null && !CheckRecomputeNotifications.MassChanges.test(
-                        CheckRecomputeNotifications.MassChanges.OPEN, objectId))
+                    Stop stop = stops.get(model);
+                    if (stop != null && stop.segments.contains(segment))
                     {
-                        synchronized (stop)
+                        Object objectId = call(derivedContext, "getObjectId"); //$NON-NLS-1$
+                        if (objectId != null && (stop.projectIdle != null || !CheckRecomputeNotifications.MassChanges.test(
+                            CheckRecomputeNotifications.MassChanges.OPEN, objectId)))
                         {
-                            stop.skipped.putIfAbsent(segment + '\n' + objectId, new Object[] {objectId,
-                                call(derivedContext, "getEClass"), segment, derivedContext.getClass()}); //$NON-NLS-1$
+                            synchronized (stop)
+                            {
+                                stop.skipped.putIfAbsent(segment + '\n' + objectId, new Object[] {objectId,
+                                    call(derivedContext, "getEClass"), segment, derivedContext.getClass()}); //$NON-NLS-1$
+                            }
+                            stop.last = System.currentTimeMillis();
+                            return Boolean.TRUE;
                         }
-                        stop.last = System.currentTimeMillis();
-                        return Boolean.TRUE;
                     }
+                    running.computeIfAbsent(model, key -> new java.util.concurrent.ConcurrentHashMap<>())
+                        .computeIfAbsent(segment, key -> java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>()))
+                        .add(args[2]);
                 }
-                running.computeIfAbsent(model, key -> new java.util.concurrent.ConcurrentHashMap<>())
-                    .computeIfAbsent(segment,
-                        key -> java.util.Collections.synchronizedSet(
-                            java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>())))
-                    .add(args[2]);
             }
             catch (Throwable failure)
             {
@@ -7887,15 +8597,28 @@ public final class Activator
             if (stops.isEmpty() || project == null)
                 return;
             for (var entry : stops.entrySet())
-                if (project.equals(entry.getValue().project) && stops.remove(entry.getKey(), entry.getValue()))
+                if (entry.getValue().projectIdle == null && project.equals(entry.getValue().project)
+                    && stops.remove(entry.getKey(), entry.getValue()))
                     end(entry.getValue(), "manual"); //$NON-NLS-1$
+        }
+
+        private boolean projectStopped(Object project)
+        {
+            return stops.values().stream().anyMatch(stop -> stop.projectIdle != null && project.equals(stop.project));
+        }
+
+        private void resumeProject(Object project)
+        {
+            for (var entry : stops.entrySet())
+                if (project.equals(entry.getValue().project) && stops.remove(entry.getKey(), entry.getValue()))
+                    end(entry.getValue(), "manual");
         }
 
         /** Полный пересчёт: остановки больше не действуют. */
         void reset(String reason)
         {
             for (var entry : stops.entrySet())
-                if (stops.remove(entry.getKey(), entry.getValue()))
+                if (entry.getValue().projectIdle == null && stops.remove(entry.getKey(), entry.getValue()))
                     end(entry.getValue(), reason);
         }
 
@@ -7926,7 +8649,9 @@ public final class Activator
                 {
                     Stop stop = entry.getValue();
                     long quiet = now - stop.last;
-                    if (quiet >= QUIET_END_MS)
+                    BooleanSupplier idle = stop.projectIdle;
+                    if (quiet >= QUIET_END_MS && (idle == null || idle.getAsBoolean()
+                        && projectChecks.values().stream().noneMatch(check -> entry.getKey().equals(check.model()))))
                     {
                         if (stops.remove(entry.getKey(), stop))
                             end(stop, "quiet"); //$NON-NLS-1$
@@ -8117,6 +8842,15 @@ public final class Activator
                         if (COMPUTERS.contains(name) && "compute".equals(method) && COMPUTE_DESCRIPTOR.equals(desc)) //$NON-NLS-1$
                             return new MethodVisitor(Opcodes.ASM9, original)
                             {
+                                private void navigatorProgress(String phase)
+                                {
+                                    EarlyWeaving.emitGetProperty(this, NAVIGATOR_PROGRESS + phase, "java/util/function/BiConsumer"); //$NON-NLS-1$
+                                    super.visitVarInsn(Opcodes.ALOAD, 1);
+                                    super.visitVarInsn(Opcodes.ALOAD, 3);
+                                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer",
+                                        "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
+                                }
+
                                 @Override
                                 public void visitCode()
                                 {
@@ -8144,6 +8878,16 @@ public final class Activator
                                     // Локальные — только параметры, как на входе; NOP не даёт кадру совпасть с кадром исходного кода.
                                     super.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
                                     super.visitInsn(Opcodes.NOP);
+                                    if (LANGUAGE_COMPUTER.equals(name))
+                                        navigatorProgress("begin"); //$NON-NLS-1$
+                                }
+
+                                @Override
+                                public void visitInsn(int opcode)
+                                {
+                                    if (opcode == Opcodes.RETURN && LANGUAGE_COMPUTER.equals(name))
+                                        navigatorProgress("end"); //$NON-NLS-1$
+                                    super.visitInsn(opcode);
                                 }
                             };
                         return original;
@@ -8162,6 +8906,82 @@ public final class Activator
         }
     }
 
+
+    /** Подпись активной задачи в штатной панели «Состояние». */
+    private static final class ValidationPanelWeaving implements WeavingHook
+    {
+        private static final String TARGET = "org.eclipse.ui.internal.progress.ProgressInfoItem"; //$NON-NLS-1$
+        private static final String TITLE = "tormozit.validationPanel.title"; //$NON-NLS-1$
+        private static final String DERIVED_JOB = "tormozit.validationPanel.derivedJob"; //$NON-NLS-1$
+        private static final String JOB_INFO = "org/eclipse/ui/internal/progress/JobInfo"; //$NON-NLS-1$
+
+        static void install(BundleContext context)
+        {
+            System.getProperties().put(TITLE, (BiFunction<Object, Object, Object>) (name, job) -> name);
+            System.getProperties().put(DERIVED_JOB, (Consumer<Object[]>) args -> { });
+            context.registerService(WeavingHook.class, new ValidationPanelWeaving(), null);
+        }
+
+        @SuppressWarnings("unchecked")
+        static void registerDerivedJob(Object[] args)
+        {
+            Object callback = System.getProperties().get(DERIVED_JOB);
+            if (callback instanceof Consumer<?> consumer)
+                ((Consumer<Object[]>)consumer).accept(args);
+        }
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            if (woven.getState() != WovenClass.TRANSFORMING || !TARGET.equals(woven.getClassName()))
+                return;
+            try
+            {
+                var reader = new ClassReader(woven.getBytes());
+                var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                int[] returns = {0};
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String desc, String signature,
+                        String[] exceptions)
+                    {
+                        MethodVisitor original = super.visitMethod(access, name, desc, signature, exceptions);
+                        if (!"getJobNameAndStatus".equals(name) || !("(L" + JOB_INFO + ";)Ljava/lang/String;").equals(desc))
+                            return original;
+                        return new MethodVisitor(Opcodes.ASM9, original)
+                        {
+                            @Override
+                            public void visitInsn(int opcode)
+                            {
+                                if (opcode == Opcodes.ARETURN)
+                                {
+                                    EarlyWeaving.emitGetProperty(this, TITLE, "java/util/function/BiFunction"); //$NON-NLS-1$
+                                    super.visitInsn(Opcodes.SWAP);
+                                    super.visitVarInsn(Opcodes.ALOAD, 1);
+                                    super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, JOB_INFO, "getJob", //$NON-NLS-1$
+                                        "()Lorg/eclipse/core/runtime/jobs/Job;", false); //$NON-NLS-1$
+                                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiFunction", //$NON-NLS-1$
+                                        "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", true); //$NON-NLS-1$
+                                    super.visitTypeInsn(Opcodes.CHECKCAST, "java/lang/String"); //$NON-NLS-1$
+                                    returns[0]++;
+                                }
+                                super.visitInsn(opcode);
+                            }
+                        };
+                    }
+                }, 0);
+                if (returns[0] == 7)
+                    woven.setBytes(writer.toByteArray());
+                else
+                    WeavingFailures.unmatched(woven, getClass());
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                WeavingFailures.failed(woven, getClass(), failure);
+            }
+        }
+    }
 
     /**
      * derived 17.0.200.v202605050943: scheduleJob берёт имя сегмента без проекта.
@@ -10439,13 +11259,15 @@ public final class Activator
         }
     }
 
-    /** Общий каталог имён типов перед штатным расчётом проверки и автодополнения. */
+    /** Общие каталоги имён типов и форм перед штатным расчётом. */
     private static final class StringLiteralTypeNamesWeaving implements WeavingHook
     {
         private static final String ROOT = "com._1c.g5.v8.dt.bsl.ui.";
         private static final String BASE = ROOT + "contentassist.stringliteral.AbstractStringLiteralProposalProvider";
         private static final String DESCRIPTION = ROOT + "internal.contentassist.stringliteral.StringLiteralProposalProviderTypeDescription";
+        private static final String FORM = ROOT + "internal.contentassist.stringliteral.StringLiteralProposalProviderGetOrOpenForm";
         private static final String CALLBACK = "tormozit.stringLiteralTypeNames.proposals";
+        private static final String FORM_CALLBACK = "tormozit.stringLiteralFormNames.proposals";
         private static final String CTOR_TARGET = ROOT + "contentassist.BslProposalProvider";
         private static final String CTOR_CALLBACK = "tormozit.constructorTypeNames.descriptions";
         private static final String PREFIX = "(Lorg/eclipse/emf/ecore/EObject;Ljava/lang/String;Lorg/eclipse/xtext/scoping/IScopeProvider;"
@@ -10454,6 +11276,7 @@ public final class Activator
         static void install(BundleContext context)
         {
             System.getProperties().putIfAbsent(CALLBACK, (Function<Object[], Object>)args -> null);
+            System.getProperties().putIfAbsent(FORM_CALLBACK, (Function<Object[], Object>)args -> null);
             System.getProperties().putIfAbsent(CTOR_CALLBACK, (Function<Object[], Object>)args -> null);
             context.registerService(WeavingHook.class, new StringLiteralTypeNamesWeaving(), null);
         }
@@ -10471,7 +11294,9 @@ public final class Activator
         {
             String target = woven.getClassName();
             boolean constructors = CTOR_TARGET.equals(target);
-            if (woven.getState() != WovenClass.TRANSFORMING || !(constructors || BASE.equals(target) || DESCRIPTION.equals(target)))
+            boolean forms = FORM.equals(target);
+            if (woven.getState() != WovenClass.TRANSFORMING
+                || !(constructors || forms || BASE.equals(target) || DESCRIPTION.equals(target)))
                 return;
             try
             {
@@ -10493,7 +11318,8 @@ public final class Activator
                     return;
                 }
                 boolean base = BASE.equals(target);
-                String methodName = base ? "createProposalsBaseType" : "computeProposals";
+                String methodName = base ? "createProposalsBaseType" : forms ? "getAllFormFromMdObject" : "computeProposals";
+                String callback = forms ? FORM_CALLBACK : CALLBACK;
                 String predicate = version.getMajor() >= 24
                     ? "Ljava/util/function/Predicate;" : "Lcom/google/common/base/Predicate;";
                 String methodDescriptor = PREFIX + (base ? predicate : "")
@@ -10517,7 +11343,7 @@ public final class Activator
                             public void visitCode()
                             {
                                 super.visitCode();
-                                EarlyWeaving.emitGetProperty(this, CALLBACK, "java/util/function/Function");
+                                EarlyWeaving.emitGetProperty(this, callback, "java/util/function/Function");
                                 super.visitLdcInsn(6);
                                 super.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
                                 for (int index = 0; index < 6; index++)

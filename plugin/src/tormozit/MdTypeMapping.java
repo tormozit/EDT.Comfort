@@ -448,6 +448,32 @@ public final class MdTypeMapping
         return result.toString();
     }
 
+    /** Русское представление типа конкретного общего модуля с исходным именем модуля. */
+    static String commonModuleTypeName(String typeName, String russianName)
+    {
+        String module = commonModuleTypeName(typeName);
+        return module != null ? module : commonModuleTypeName(russianName);
+    }
+
+    private static String commonModuleTypeName(String typeName)
+    {
+        String prefix = "CommonModule"; //$NON-NLS-1$
+        if (typeName == null)
+            return null;
+        if (typeName.startsWith(prefix + '.'))
+            return ru(prefix) + typeName.substring(prefix.length());
+        return typeName.startsWith("ОбщийМодуль.") ? typeName : null; //$NON-NLS-1$
+    }
+
+    /** Имя типа для русской диагностики. У конкретного общего модуля берём полное имя из модели. */
+    public static String diagnosticTypeDisplayName(TypeItem type)
+    {
+        String name = McoreUtil.getTypeName(type);
+        String russian = McoreUtil.getTypeNameRu(type);
+        String module = commonModuleTypeName(name, russian);
+        return module != null ? module : russian;
+    }
+
     /** Имя первого типа для диагностики, с «Неопределено» в качестве запасного варианта. */
     public static String diagnosticTypeName(Iterable<?> types)
     {
@@ -457,8 +483,9 @@ public final class MdTypeMapping
             if (!(candidate instanceof TypeItem type))
                 continue;
             String english = McoreUtil.getTypeName(type);
-            String russian = McoreUtil.getTypeNameRu(type);
-            String displayName = translateDottedToRu(russian == null || russian.isBlank() ? english : russian);
+            String displayName = diagnosticTypeDisplayName(type);
+            if (commonModuleTypeName(displayName) == null)
+                displayName = translateDottedToRu(displayName == null || displayName.isBlank() ? english : displayName);
             if (displayName == null || displayName.isBlank())
                 continue;
             if (!"Undefined".equals(english)) //$NON-NLS-1$

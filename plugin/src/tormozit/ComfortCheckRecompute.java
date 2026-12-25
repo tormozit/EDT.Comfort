@@ -1,37 +1,64 @@
 package tormozit;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListSet;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import org.eclipse.core.resources.IContainer;
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.IResource;
+import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.IProgressMonitor;
+import org.eclipse.core.runtime.IStatus;
+import org.eclipse.core.runtime.OperationCanceledException;
+import org.eclipse.core.runtime.Path;
+import org.eclipse.core.runtime.Status;
+import org.eclipse.core.runtime.jobs.IJobChangeEvent;
 import org.eclipse.core.runtime.jobs.Job;
+import org.eclipse.core.runtime.jobs.JobChangeAdapter;
 import org.eclipse.emf.common.util.TreeIterator;
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EClass;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.swt.widgets.Display;
+import org.eclipse.xtext.service.OperationCanceledError;
 
+import com._1c.g5.v8.bm.core.BmTransactionCancelledException;
 import com._1c.g5.v8.bm.core.IBmObject;
 import com._1c.g5.v8.bm.core.IBmTransaction;
 import com._1c.g5.v8.bm.integration.AbstractBmTask;
 import com._1c.g5.v8.bm.integration.IBmModel;
 import com._1c.g5.v8.derived.IDerivedDataManager;
 import com._1c.g5.v8.derived.IDerivedDataUpdate;
+import com._1c.g5.v8.derived.computer.DerivedDataComputerMonitorHolder;
 import com._1c.g5.v8.derived.context.IContextCollectingSession;
 import com._1c.g5.v8.derived.context.IObjectDerivedDataContext;
 import com._1c.g5.v8.dt.bsl.model.BslPackage;
+import com._1c.g5.v8.dt.bsl.validation.IBslDeepAnalisysService;
 import com._1c.g5.v8.dt.core.platform.IBmModelManager;
 import com._1c.g5.v8.dt.core.platform.IDerivedDataManagerProvider;
 import com._1c.g5.v8.dt.core.platform.IDtProject;
@@ -55,6 +82,7 @@ import com.e1c.g5.v8.dt.check.ICheck;
 import com.e1c.g5.v8.dt.check.ICheckScheduler;
 import com.e1c.g5.v8.dt.check.settings.CheckUid;
 import com.e1c.g5.v8.dt.check.settings.ICheckRepository;
+import com.e1c.g5.v8.dt.check.settings.ISuppressSettingsManager;
 
 /**
  * Точечный перезапуск проверок конфигурации для конкретных объектов, без пересчёта всего проекта.
@@ -102,6 +130,381 @@ public final class ComfortCheckRecompute
         "com.e1c.g5.v8.dt.internal.check.context.LanguageCheckObjectContext"; //$NON-NLS-1$
 
     private static final String BSL_EXTENSION = "bsl"; //$NON-NLS-1$
+    private static final Set<IProject> ACTIVE_NAVIGATOR_VALIDATIONS = ConcurrentHashMap.newKeySet();
+    private static final Set<IProject> ACTIVE_PROJECT_CHECKS = ConcurrentHashMap.newKeySet();
+
+    private record NavigatorLanguageValidation(IBslDeepAnalisysService analysis, ISuppressSettingsManager suppressions,
+        Constructor<?> contextConstructor, Set<String> checkIds, List<IFile> files, IFile trackedModule)
+    {
+        private static final String CONTEXT_CLASS = "com.e1c.g5.v8.dt.internal.check.bsl.LanguageValidationContext";
+
+        static NavigatorLanguageValidation create(Set<String> checkIds, List<IFile> files, IFile trackedModule)
+        {
+            var analysis = Global.getOsgiService(IBslDeepAnalisysService.class);
+            var suppressions = Global.getOsgiService(ISuppressSettingsManager.class);
+            if (analysis == null || suppressions == null)
+                return null;
+            try
+            {
+                Class<?> contextClass = ICheckRepository.class.getClassLoader().loadClass(CONTEXT_CLASS);
+                return new NavigatorLanguageValidation(analysis, suppressions, contextClass.getConstructor(Set.class),
+                    checkIds, files, trackedModule);
+            }
+            catch (ReflectiveOperationException | LinkageError ignored)
+            {
+                return null;
+            }
+        }
+
+        void run(IProject project, IProgressMonitor monitor)
+        {
+            Job job = Job.getJobManager().currentJob();
+            for (IFile file : files)
+            {
+                if (monitor.isCanceled())
+                    return;
+                if (!file.exists())
+                    continue;
+                URI uri = URI.createPlatformResourceURI(file.getFullPath().toString(), true);
+                boolean tracked = file.equals(trackedModule);
+                if (tracked)
+                    BackgroundJobsStatusLineHook.validationStarted(job, uri);
+                IProgressMonitor previousMonitor = DerivedDataComputerMonitorHolder.getCurrentMonitor();
+                DerivedDataComputerMonitorHolder.setCurrentMonitor(monitor);
+                try
+                {
+                    Object context = contextConstructor.newInstance(checkIds);
+                    var session = suppressions.prepareSuppressionSession();
+                    try
+                    {
+                        analysis.performDeepAnalisys(project, uri, Map.of("LANGUAGE_VALIDATION_CONTEXT", context), monitor);
+                    }
+                    finally
+                    {
+                        suppressions.finishSuppressionSession(session);
+                    }
+                }
+                catch (OperationCanceledException | OperationCanceledError | BmTransactionCancelledException failure)
+                {
+                    monitor.setCanceled(true);
+                }
+                catch (ReflectiveOperationException failure)
+                {
+                    throw new IllegalStateException("Не удалось создать контекст проверки модуля " + file.getFullPath(),
+                        failure);
+                }
+                finally
+                {
+                    if (previousMonitor == null)
+                        DerivedDataComputerMonitorHolder.cleanMonitor();
+                    else
+                        DerivedDataComputerMonitorHolder.setCurrentMonitor(previousMonitor);
+                    if (tracked)
+                        BackgroundJobsStatusLineHook.validationFinished(job);
+                }
+            }
+        }
+    }
+
+    static void installModuleCheckOrder()
+    {
+        var properties = System.getProperties();
+        properties.put("tormozit.moduleCheckOrder.prepare", (Consumer<Object>) ModuleCheckOrder::prepare);
+        properties.put("tormozit.moduleCheckOrder.iterator", (Function<Object[], Object>) ModuleCheckOrder::iterator);
+        properties.put("tormozit.moduleCheckOrder.cancel", (Consumer<String>) ModuleCheckOrder::logCancellation);
+        properties.put("tormozit.moduleCheckOrder.capacityLog",
+            (Consumer<String>) message -> Global.tempLog("bsl-check-capacity-cancel", message));
+        properties.put("tormozit.navigatorValidation.begin",
+            (BiConsumer<Object, Object>) (task, monitor) -> navigatorWorker(task, monitor, true));
+        properties.put("tormozit.navigatorValidation.end",
+            (BiConsumer<Object, Object>) (task, monitor) -> navigatorWorker(task, monitor, false));
+        properties.put("tormozit.navigatorValidation.protectedFromIdleCancel",
+            (Predicate<Object>) NavigatorModuleChecks::protectFromIdleCancel);
+        properties.put("tormozit.navigatorValidation.workerFinished", (Consumer<Object>) monitor ->
+        {
+            if (monitor instanceof IProgressMonitor progressMonitor)
+                NavigatorModuleChecks.workerFinished(progressMonitor);
+        });
+        properties.put("tormozit.validationPanel.derivedJob", (Consumer<Object[]>) args ->
+        {
+            if (args[0] instanceof Job job && args[1] instanceof IDerivedDataManager manager
+                && L_CHECKS_SEGMENT.equals(args[2]))
+                BackgroundJobsStatusLineHook.registerNativeValidationJob(job, manager);
+        });
+    }
+
+    private static void navigatorWorker(Object task, Object monitor, boolean running)
+    {
+        if (task instanceof IObjectDerivedDataContext context && L_CHECKS_SEGMENT.equals(context.getSegmentId())
+            && context.getObjectId() instanceof String path && monitor instanceof IProgressMonitor progressMonitor)
+        {
+            if (running)
+            {
+                NavigatorModuleChecks.workerStarted(path, progressMonitor);
+                BackgroundJobsStatusLineHook.navigatorWorkerStarted(path, progressMonitor);
+            }
+            else
+                BackgroundJobsStatusLineHook.navigatorWorkerFinished(path, progressMonitor);
+        }
+    }
+
+    private static final class NavigatorModuleChecks implements AutoCloseable
+    {
+        private static final Map<String, NavigatorModuleChecks> QUEUED = new HashMap<>();
+        private static final Map<IProgressMonitor, Run> RUNNING = new WeakHashMap<>();
+
+        private record Run(String path, NavigatorModuleChecks request) {}
+
+        private final Set<String> paths = new HashSet<>();
+        private boolean waiting;
+
+        void queued(String path)
+        {
+            synchronized (QUEUED)
+            {
+                paths.add(path);
+                QUEUED.put(path, this);
+            }
+        }
+
+        boolean hasPending()
+        {
+            synchronized (QUEUED)
+            {
+                return !paths.isEmpty();
+            }
+        }
+
+        static void workerStarted(String path, IProgressMonitor monitor)
+        {
+            synchronized (QUEUED)
+            {
+                NavigatorModuleChecks request = QUEUED.get(path);
+                if (request != null)
+                    RUNNING.put(monitor, new Run(path, request));
+            }
+        }
+
+        static void workerFinished(IProgressMonitor monitor)
+        {
+            boolean canceled = monitor.isCanceled();
+            synchronized (QUEUED)
+            {
+                Run run = RUNNING.remove(monitor);
+                if (run != null && !canceled)
+                {
+                    QUEUED.remove(run.path(), run.request());
+                    run.request().paths.remove(run.path());
+                }
+            }
+        }
+
+        static boolean protectFromIdleCancel(Object worker)
+        {
+            synchronized (QUEUED)
+            {
+                if (QUEUED.isEmpty())
+                    return false;
+            }
+            if (worker == null
+                || !"com._1c.g5.v8.internal.derived.WorkerManager$TaskProcessor".equals(worker.getClass().getName()))
+                return false;
+            Object task = Global.getField(worker, "task"); //$NON-NLS-1$
+            if (task == null
+                || !"com._1c.g5.v8.internal.derived.pipeline.AsyncProcessingTask".equals(task.getClass().getName()))
+                return false;
+            Object segment = Global.invoke(task, "getSegmentId"); //$NON-NLS-1$
+            Object objectId = Global.invoke(task, "getObjectId"); //$NON-NLS-1$
+            String path = objectId instanceof String file ? file : null;
+            synchronized (QUEUED)
+            {
+                return L_CHECKS_SEGMENT.equals(segment) && QUEUED.containsKey(path);
+            }
+        }
+
+        void keepUntil(Job waitJob)
+        {
+            synchronized (QUEUED)
+            {
+                waiting = true;
+            }
+            waitJob.addJobChangeListener(new JobChangeAdapter()
+            {
+                @Override
+                public void done(IJobChangeEvent event)
+                {
+                    waitJob.removeJobChangeListener(this);
+                    finish();
+                }
+            });
+        }
+
+        void finish()
+        {
+            synchronized (QUEUED)
+            {
+                waiting = false;
+                unregister();
+            }
+        }
+
+        @Override
+        public void close()
+        {
+            synchronized (QUEUED)
+            {
+                if (!waiting)
+                    unregister();
+            }
+        }
+
+        private void unregister()
+        {
+            for (String path : paths)
+                QUEUED.remove(path, this);
+            paths.clear();
+            RUNNING.values().removeIf(run -> run.request() == this);
+        }
+    }
+
+    private static final class ModuleCheckOrder
+    {
+        private static final int PRIORITY_LINES = 10_000;
+        private static final String LOG = "bsl-module-check-order"; //$NON-NLS-1$
+
+        private record Size(String path, long stamp, int lines)
+        {
+            boolean heavy()
+            {
+                return lines > PRIORITY_LINES;
+            }
+        }
+
+        private static final Map<String, Size> SIZES = new ConcurrentHashMap<>();
+        private static final Set<Size> HEAVY = new ConcurrentSkipListSet<>(
+            Comparator.comparingInt(Size::lines).reversed().thenComparing(Size::path));
+
+        private static boolean languageSegment(Object segment)
+        {
+            return L_CHECKS_SEGMENT.equals(segment) || CL_CHECKS_SEGMENT.equals(segment);
+        }
+
+        private static IFile longestHeavyModule(List<IFile> files)
+        {
+            IFile longest = null;
+            Size largest = null;
+            for (IFile file : files)
+            {
+                String path = file.getFullPath().toPortableString();
+                try
+                {
+                    Size size = SIZES.compute(path, ModuleCheckOrder::readSize);
+                    if (size != null && size.heavy() && (largest == null || size.lines() > largest.lines()
+                        || size.lines() == largest.lines() && size.path().compareTo(largest.path()) < 0))
+                    {
+                        longest = file;
+                        largest = size;
+                    }
+                }
+                catch (RuntimeException error)
+                {
+                    Global.tempLogException(LOG, "navigator.size.error file=" + path, error);
+                }
+            }
+            Global.tempLog(LOG, "navigator.size file=" + (largest == null ? null : largest.path())
+                + " lines=" + (largest == null ? 0 : largest.lines()));
+            return longest;
+        }
+
+        private static void logCancellation(String worker)
+        {
+            String caller = StackWalker.getInstance().walk(frames -> frames.skip(1).limit(12)
+                .map(frame -> frame.getClassName() + "." + frame.getMethodName()).collect(Collectors.joining(" <- ")));
+            Global.tempLog("bsl-check-task-cancel", "worker=" + worker + " requester=" + Thread.currentThread().getName()
+                + " stack=" + caller);
+        }
+
+        private static void prepare(Object value)
+        {
+            if (!(value instanceof Collection<?> contexts))
+                return;
+            long start = System.nanoTime();
+            int modules = 0;
+            var heavy = new LinkedHashSet<String>();
+            for (Object element : contexts)
+            {
+                if (!(element instanceof IObjectDerivedDataContext context) || !languageSegment(context.getSegmentId())
+                    || !(context.getObjectId() instanceof String path))
+                    continue;
+                modules++;
+                try
+                {
+                    Size size = SIZES.compute(path, ModuleCheckOrder::readSize);
+                    if (size != null && size.heavy())
+                        heavy.add(path + "=" + size.lines()); //$NON-NLS-1$
+                }
+                catch (RuntimeException error)
+                {
+                    Global.tempLog(LOG, "size.error file=" + path + " error=" + error); //$NON-NLS-1$ //$NON-NLS-2$
+                }
+            }
+            if (modules != 0)
+                Global.tempLog(LOG, "prepare modules=" + modules + " heavy=" + heavy //$NON-NLS-1$ //$NON-NLS-2$
+                    + " ms=" + (System.nanoTime() - start) / 1_000_000); //$NON-NLS-1$
+        }
+
+        private static Size readSize(String path, Size previous)
+        {
+            IFile file = ResourcesPlugin.getWorkspace().getRoot().getFile(Path.fromPortableString(path));
+            long stamp = file.getModificationStamp();
+            if (previous != null && previous.stamp() == stamp)
+                return previous;
+            if (previous != null && previous.heavy())
+                HEAVY.remove(previous);
+            if (stamp == IResource.NULL_STAMP)
+                return null;
+
+            try
+            {
+                int lines = 0;
+                try (var reader = new BufferedReader(new InputStreamReader(file.getContents(true), file.getCharset())))
+                {
+                    while (reader.readLine() != null)
+                        lines++;
+                }
+                if (stamp != file.getModificationStamp())
+                    return null;
+                Size size = new Size(path, stamp, lines);
+                if (size.heavy())
+                    HEAVY.add(size);
+                return size;
+            }
+            catch (CoreException | IOException error)
+            {
+                Global.tempLog(LOG, "size.error file=" + path + " error=" + error.getMessage()); //$NON-NLS-1$ //$NON-NLS-2$
+                return null;
+            }
+        }
+
+        private static Iterator<?> iterator(Object[] args)
+        {
+            Set<?> scheduled = (Set<?>) args[0];
+            if (languageSegment(args[1]))
+            {
+                Map<?, ?> running = (Map<?, ?>) args[2];
+                for (Size module : HEAVY)
+                {
+                    if (scheduled.contains(module.path()) && !running.containsKey(module.path()))
+                    {
+                        Global.tempLog(LOG, "priority segment=" + args[1] + " file=" + module.path() //$NON-NLS-1$ //$NON-NLS-2$
+                            + " lines=" + module.lines() + " pending=" + scheduled.size()); //$NON-NLS-1$ //$NON-NLS-2$
+                        return List.of(module.path()).iterator();
+                    }
+                }
+            }
+            return scheduled.iterator();
+        }
+    }
 
     private static volatile Class<?> languageContextClass;
 
@@ -164,6 +567,11 @@ public final class ComfortCheckRecompute
             toast("Запустить проверки", "Проект недоступен."); //$NON-NLS-1$ //$NON-NLS-2$
             return;
         }
+        if (ACTIVE_PROJECT_CHECKS.contains(project))
+        {
+            toast("Запустить проверки", "Проверка проекта " + project.getName() + " уже выполняется.");
+            return;
+        }
         ICheckScheduler scheduler = Global.getOsgiService(ICheckScheduler.class);
         IDerivedDataManagerProvider provider = Global.getOsgiService(IDerivedDataManagerProvider.class);
         IDerivedDataManager manager = provider != null ? provider.get(project) : null;
@@ -208,20 +616,23 @@ public final class ComfortCheckRecompute
             .filter(candidate -> candidate.getWorkspaceProject() != null).limit(2).count() > 1;
         String jobTitle = "Комфорт: проверка проекта" //$NON-NLS-1$
             + (severalProjects ? " (" + project.getName() + ")" : ""); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        if (checkIds.isEmpty())
+        {
+            scheduleFullProjectCheck(project, scheduler, manager, jobTitle, startMs, durationsBefore, resultTokens);
+            return;
+        }
+        resumeStoppedProject(project);
         Job job = Job.create(jobTitle, monitor ->
         {
             try
             {
                 Debug.log("проверка проекта: планировщик вызван"); //$NON-NLS-1$
-                scheduler.scheduleValidation(project, checkIds, List.of(), monitor);
-                // Полная проверка проекта покрывает все отложенные объекты: пометки снимаются
-                if (checkIds.isEmpty())
-                    DeferredCheckContexts.clear(project);
+                scheduleProjectValidation(scheduler, project, checkIds, monitor);
                 Debug.log("проверка проекта: планировщик отработал, ждём завершения"); //$NON-NLS-1$
                 // Ход расчёта показывает штатный индикатор EDT; ожидание конца — ради уведомления, в «Состоянии» его не видно
                 Job wait = Job.create(jobTitle + ": ожидание завершения", waitMonitor -> //$NON-NLS-1$
                 {
-                    if (notifyProjectComplete(manager, project, checkIds, startMs, durationsBefore, waitMonitor))
+                    if (notifyProjectComplete(manager, project, checkIds, startMs, durationsBefore, waitMonitor, null))
                         completeDeferredResults(project, resultTokens);
                     return org.eclipse.core.runtime.Status.OK_STATUS;
                 });
@@ -236,6 +647,93 @@ public final class ComfortCheckRecompute
             return org.eclipse.core.runtime.Status.OK_STATUS;
         });
         job.schedule();
+    }
+
+    private static void scheduleFullProjectCheck(IProject project, ICheckScheduler scheduler,
+        IDerivedDataManager derivedDataManager, String title, long startMs, Map<Object, Long> durationsBefore,
+        Map<String, String> resultTokens)
+    {
+        IBmModelManager models = Global.getOsgiService(IBmModelManager.class);
+        IBmModel model = Global.getField(derivedDataManager, "model") instanceof IBmModel managed ? managed
+            : models == null ? null : models.getModel(project);
+        Object callback = System.getProperties().get("tormozit.derivedCancel.project");
+        if (model == null || !(callback instanceof BiConsumer<?, ?>))
+        {
+            toast("Запустить проверки", "Не удалось запустить проверку проекта " + project.getName() + ".");
+            return;
+        }
+        if (!ACTIVE_PROJECT_CHECKS.add(project))
+            return;
+        @SuppressWarnings("unchecked")
+        BiConsumer<String, Object[]> control = (BiConsumer<String, Object[]>) callback;
+        AtomicBoolean canceled = new AtomicBoolean();
+        Object[] request = {derivedDataManager, model, project, canceled, (BooleanSupplier) derivedDataManager::isIdle};
+        Job job = new Job(title)
+        {
+            @Override
+            protected IStatus run(IProgressMonitor monitor)
+            {
+                monitor.beginTask("Проверка проекта " + project.getName(), IProgressMonitor.UNKNOWN);
+                try
+                {
+                    control.accept("begin", request);
+                    if (monitor.isCanceled() || canceled.get())
+                        return Status.CANCEL_STATUS;
+                    scheduleProjectValidation(scheduler, project, Set.of(), monitor);
+                    if (notifyProjectComplete(derivedDataManager, project, Set.of(), startMs, durationsBefore, monitor,
+                        canceled))
+                    {
+                        DeferredCheckContexts.clear(project);
+                        completeDeferredResults(project, resultTokens);
+                    }
+                    return monitor.isCanceled() || canceled.get() ? Status.CANCEL_STATUS : Status.OK_STATUS;
+                }
+                catch (RuntimeException failure)
+                {
+                    if (monitor.isCanceled() || canceled.get())
+                        return Status.CANCEL_STATUS;
+                    return new Status(IStatus.ERROR, Activator.PLUGIN_ID,
+                        "Не удалось запустить проверку проекта " + project.getName(), failure);
+                }
+                finally
+                {
+                    control.accept("end", request);
+                    monitor.done();
+                }
+            }
+
+            @Override
+            protected void canceling()
+            {
+                canceled.set(true);
+                control.accept("cancel", request);
+            }
+        };
+        job.addJobChangeListener(new JobChangeAdapter()
+        {
+            @Override
+            public void done(IJobChangeEvent event)
+            {
+                job.removeJobChangeListener(this);
+                ACTIVE_PROJECT_CHECKS.remove(project);
+            }
+        });
+        try
+        {
+            job.schedule();
+        }
+        catch (RuntimeException | Error failure)
+        {
+            ACTIVE_PROJECT_CHECKS.remove(project);
+            throw failure;
+        }
+    }
+
+    private static void scheduleProjectValidation(ICheckScheduler scheduler, IProject project, Set<String> checkIds,
+        IProgressMonitor monitor)
+    {
+        // Ранний шлюз распознаёт ручной запуск по точному имени этого класса в стеке вызовов.
+        scheduler.scheduleValidation(project, checkIds, List.of(), monitor);
     }
 
     /**
@@ -258,6 +756,11 @@ public final class ComfortCheckRecompute
             settled.accept(Boolean.FALSE);
             return;
         }
+        if (quiet && stoppedProject(project))
+        {
+            settled.accept(Boolean.FALSE);
+            return;
+        }
         Set<String> checkIds = enabledCheckIds(project);
         IDerivedDataManagerProvider provider = Global.getOsgiService(IDerivedDataManagerProvider.class);
         IDerivedDataManager manager = provider != null ? provider.get(project) : null;
@@ -272,7 +775,10 @@ public final class ComfortCheckRecompute
 
         // Шлюз пропускает ручной запуск; окно держит цикл ожидания ниже
         if (!quiet)
+        {
+            resumeStoppedProject(project);
             MassiveChecksExemptionHook.openManualWindow(project);
+        }
         int[] marked = { 0 };
         long unpreparedSince = System.currentTimeMillis();
         boolean scheduled = manager.updateDerivedData(new IDerivedDataUpdate()
@@ -353,6 +859,20 @@ public final class ComfortCheckRecompute
         });
         job.setSystem(quiet);
         job.schedule();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static boolean stoppedProject(IProject project)
+    {
+        Object callback = System.getProperties().get("tormozit.derivedCancel.projectStopped");
+        return callback instanceof Predicate<?> predicate && ((Predicate<Object>) predicate).test(project);
+    }
+
+    @SuppressWarnings("unchecked")
+    static void resumeStoppedProject(IProject project)
+    {
+        if (System.getProperties().get("tormozit.derivedCancel.resumeProject") instanceof Consumer<?> resume)
+            ((Consumer<Object>) resume).accept(project);
     }
 
     /**
@@ -499,7 +1019,7 @@ public final class ComfortCheckRecompute
      */
     private static boolean notifyProjectComplete(IDerivedDataManager manager, IProject project,
         Set<String> checkIds, long startMs, Map<Object, Long> durationsBefore,
-        org.eclipse.core.runtime.IProgressMonitor monitor)
+        IProgressMonitor monitor, AtomicBoolean canceled)
     {
         long deadline = System.currentTimeMillis() + PROJECT_WAIT_TIMEOUT_MS;
         long endMs;
@@ -507,22 +1027,22 @@ public final class ComfortCheckRecompute
         {
             while (true)
             {
-                MassiveChecksExemptionHook.openManualWindow(project);
-                if (monitor != null && monitor.isCanceled())
+                if (monitor.isCanceled() || canceled != null && canceled.get())
                     return false;
+                MassiveChecksExemptionHook.openManualWindow(project);
                 if (System.currentTimeMillis() > deadline)
                 {
                     toast("Запустить проверки", "Проверка проекта " + project.getName() //$NON-NLS-1$
                         + " не завершилась за " + (PROJECT_WAIT_TIMEOUT_MS / 60_000) + " мин."); //$NON-NLS-1$ //$NON-NLS-2$
                     return false;
                 }
-                if (!manager.waitAllComputations(WAIT_COMPLETION_TIMEOUT_MS))
+                if (!manager.waitAllComputations(canceled == null ? WAIT_COMPLETION_TIMEOUT_MS : 1_000L))
                     continue;
                 endMs = System.currentTimeMillis();
                 // Проверка идёт волнами: за паузой приходит следующая пачка объектов, и счёт
                 // сразу после первого затишья выходит заниженным
                 Thread.sleep(SETTLE_PAUSE_MS);
-                if (monitor != null && monitor.isCanceled())
+                if (monitor.isCanceled() || canceled != null && canceled.get())
                     return false;
                 if (manager.isIdle())
                     break;
@@ -534,7 +1054,11 @@ public final class ComfortCheckRecompute
             return false;
         }
 
+        if (monitor.isCanceled() || canceled != null && canceled.get())
+            return false;
         int[] counts = countProjectProblems(project, checkIds);
+        if (monitor.isCanceled() || canceled != null && canceled.get())
+            return false;
         toastWithAction("Запустить проверки", "Завершен пересчет " + checkCount(checkIds) + " проверок проекта " //$NON-NLS-1$ //$NON-NLS-2$
             + project.getName() + " за " + LongOperationNotifyHook.formatDuration(endMs - startMs) //$NON-NLS-1$
             + ". Ошибок: " + counts[0] + ", Предупреждений: " + counts[1] //$NON-NLS-1$ //$NON-NLS-2$
@@ -613,9 +1137,20 @@ public final class ComfortCheckRecompute
      */
     public static void recomputeObjects(IProject project, Collection<? extends EObject> objects)
     {
+        recomputeObjects(project, objects, false, false);
+    }
+
+    static void recomputeNavigatorObjects(IProject project, Collection<? extends EObject> objects, boolean trackSingleModule)
+    {
+        recomputeObjects(project, objects, true, trackSingleModule);
+    }
+
+    private static void recomputeObjects(IProject project, Collection<? extends EObject> objects,
+        boolean fromNavigator, boolean trackSingleModule)
+    {
         try
         {
-            recomputeObjectsBody(project, objects);
+            recomputeObjectsBody(project, objects, fromNavigator, trackSingleModule);
         }
         catch (Throwable t)
         {
@@ -756,7 +1291,8 @@ public final class ComfortCheckRecompute
         return scheduled && marked[0] != 0;
     }
 
-    private static void recomputeObjectsBody(IProject project, Collection<? extends EObject> objects)
+    private static void recomputeObjectsBody(IProject project, Collection<? extends EObject> objects,
+        boolean fromNavigator, boolean trackSingleModule)
     {
         if (project == null || objects == null || objects.isEmpty())
         {
@@ -780,7 +1316,7 @@ public final class ComfortCheckRecompute
             return;
         }
 
-        if (!manager.isIdle())
+        if (ACTIVE_NAVIGATOR_VALIDATIONS.contains(project) || !manager.isIdle())
         {
             toast("Запустить проверки", //$NON-NLS-1$
                 "Предыдущая перепроверка ещё выполняется. Повторите через несколько секунд.");
@@ -804,13 +1340,24 @@ public final class ComfortCheckRecompute
         }
 
         String objectsLabel = describeObjects(sources);
-        toast("Запустить проверки", //$NON-NLS-1$
-            "Запущен пересчет всех проверок " + objectsLabel
-                + " с вложенными. По окончании будет показано уведомление.");
 
         // Языковые проверки ставятся по пути файла одним списком обычных и расширенных проверок.
         List<IFile> moduleFiles = collectModuleFiles(sources);
         Set<String> languageCheckIds = moduleFiles.isEmpty() ? Set.of() : enabledLanguageCheckIds(project);
+        // Отмена Job передаётся непосредственно проверке. Отмена рабочего потока EDT означает повтор контекста.
+        boolean runModulesInJob = fromNavigator && trackSingleModule && sources.size() == 1 && !languageCheckIds.isEmpty();
+        IFile trackedModule = runModulesInJob
+            ? ModuleCheckOrder.longestHeavyModule(moduleFiles) : null;
+        NavigatorLanguageValidation languageValidation = runModulesInJob
+            ? NavigatorLanguageValidation.create(languageCheckIds, moduleFiles, trackedModule) : null;
+        if (runModulesInJob && languageValidation == null)
+        {
+            toast("Запустить проверки", "Проверка модулей недоступна для проекта " + project.getName() + ".");
+            return;
+        }
+        toast("Запустить проверки", //$NON-NLS-1$
+            "Запущен пересчет всех проверок " + objectsLabel
+                + " с вложенными. По окончании будет показано уведомление.");
         boolean traceLanguageChecks = objectsLabel.contains("ВыгрузкаЗагрузкаДанныхXML");
 
         // Режим «Отключить массовые проверки» не должен глушить то, что пользователь запросил сам.
@@ -819,62 +1366,69 @@ public final class ComfortCheckRecompute
         List<IBmObject> targets = new ArrayList<>();
         Set<Long> targetIds = new HashSet<>();
         int[] marked = { 0 };
-        boolean scheduled = manager.updateDerivedData(new IDerivedDataUpdate()
+        List<IFile> modulesToQueue = runModulesInJob ? List.of() : moduleFiles;
+        try (var navigatorChecks = fromNavigator && !runModulesInJob && !languageCheckIds.isEmpty()
+            ? new NavigatorModuleChecks() : null)
         {
-            @Override
-            public void update(IContextCollectingSession session, IBmModel model)
+            boolean scheduled = manager.updateDerivedData(new IDerivedDataUpdate()
             {
-                for (EObject source : sources)
+                @Override
+                public void update(IContextCollectingSession session, IBmModel model)
                 {
-                    for (EObject item : expandToCheckItems(source))
+                    for (EObject source : sources)
                     {
-                        EObject target = toCheckTarget(item);
-                        if (!(target instanceof IBmObject bmObject))
-                            continue;
-                        long id = bmObject.bmGetId();
-                        if (!targetIds.add(id))
-                            continue;
-                        targets.add(bmObject);
-                        boolean okM = markSegmentFullRebuild(session, bmObject, M_CHECKS_SEGMENT, checkIds);
-                        boolean okCm = markSegmentFullRebuild(session, bmObject, CM_CHECKS_SEGMENT, checkIds);
-                        if (okM || okCm)
+                        for (EObject item : expandToCheckItems(source))
+                        {
+                            EObject target = toCheckTarget(item);
+                            if (!(target instanceof IBmObject bmObject))
+                                continue;
+                            long id = bmObject.bmGetId();
+                            if (!targetIds.add(id))
+                                continue;
+                            targets.add(bmObject);
+                            boolean okM = markSegmentFullRebuild(session, bmObject, M_CHECKS_SEGMENT, checkIds);
+                            boolean okCm = markSegmentFullRebuild(session, bmObject, CM_CHECKS_SEGMENT, checkIds);
+                            if (okM || okCm)
+                                marked[0]++;
+                        }
+                    }
+
+                    for (IFile moduleFile : modulesToQueue)
+                    {
+                        // При fullRebuild сегмент подставляет свой список вместо переданного.
+                        boolean queued = !languageCheckIds.isEmpty()
+                            && markLanguageSelectedChecks(session, moduleFile, L_CHECKS_SEGMENT, languageCheckIds,
+                                navigatorChecks);
+                        if (traceLanguageChecks)
+                            Global.tempLog("bsl-warning-count", "queue module=" + moduleFile.getFullPath()
+                                + " segment=" + L_CHECKS_SEGMENT + " checks=" + languageCheckIds + " queued=" + queued);
+                        if (queued)
                             marked[0]++;
                     }
                 }
-
-                for (IFile moduleFile : moduleFiles)
-                {
-                    // При fullRebuild сегмент подставляет свой список вместо переданного.
-                    boolean queued = !languageCheckIds.isEmpty()
-                        && markLanguageSelectedChecks(session, moduleFile, L_CHECKS_SEGMENT, languageCheckIds);
-                    if (traceLanguageChecks)
-                        Global.tempLog("bsl-warning-count", "queue module=" + moduleFile.getFullPath()
-                            + " segment=" + L_CHECKS_SEGMENT + " checks=" + languageCheckIds + " queued=" + queued);
-                    if (queued)
-                        marked[0]++;
-                }
+            }, 0L, "comfort-recompute-checks"); //$NON-NLS-1$
+            if (!scheduled)
+            {
+                toast("Запустить проверки", "Не удалось запланировать перепроверку " + objectsLabel + "."); //$NON-NLS-1$
+                return;
             }
-        }, 0L, "comfort-recompute-checks"); //$NON-NLS-1$
-        if (!scheduled)
-        {
-            toast("Запустить проверки", "Не удалось запланировать перепроверку " + objectsLabel + "."); //$NON-NLS-1$
-            return;
+            if (targets.isEmpty())
+            {
+                toast("Запустить проверки", "Не удалось определить объект проверки для " + objectsLabel + "."); //$NON-NLS-1$
+                return;
+            }
+            if (marked[0] == 0 && !runModulesInJob)
+            {
+                toast("Запустить проверки", //$NON-NLS-1$
+                    "Не удалось пометить проверки для " + objectsLabel + " — перепроверка не запущена.");
+                return;
+            }
+            Map<Object, Long> durationsBefore = CheckDurations.snapshot();
+            long sinceMs = System.currentTimeMillis();
+            manager.applyForcedUpdates();
+            notifyWhenComplete(manager, project, objectsLabel, sources, targets, durationsBefore, sinceMs,
+                navigatorChecks, languageValidation);
         }
-        if (targets.isEmpty())
-        {
-            toast("Запустить проверки", "Не удалось определить объект проверки для " + objectsLabel + "."); //$NON-NLS-1$
-            return;
-        }
-        if (marked[0] == 0)
-        {
-            toast("Запустить проверки", //$NON-NLS-1$
-                "Не удалось пометить проверки для " + objectsLabel + " — перепроверка не запущена.");
-            return;
-        }
-        Map<Object, Long> durationsBefore = CheckDurations.snapshot();
-        long sinceMs = System.currentTimeMillis();
-        manager.applyForcedUpdates();
-        notifyWhenComplete(manager, project, objectsLabel, sources, targets, durationsBefore, sinceMs);
     }
 
     /**
@@ -940,7 +1494,8 @@ public final class ComfortCheckRecompute
      * пользователь не видит, когда можно смотреть на обновлённый результат в панели.
      */
     private static void notifyWhenComplete(IDerivedDataManager manager, IProject project, String objectsLabel,
-        Collection<? extends EObject> objects, List<IBmObject> targets, Map<Object, Long> durationsBefore, long sinceMs)
+        Collection<? extends EObject> objects, List<IBmObject> targets, Map<Object, Long> durationsBefore, long sinceMs,
+        NavigatorModuleChecks navigatorChecks, NavigatorLanguageValidation languageValidation)
     {
         long startMs = System.currentTimeMillis();
         boolean trace = objectsLabel.contains("ВыгрузкаЗагрузкаДанныхXML");
@@ -951,7 +1506,22 @@ public final class ComfortCheckRecompute
             {
                 if (trace)
                     traceWarningCount(sinceMs, "wait.begin object=" + objectsLabel);
-                boolean completed = manager.waitAllComputations(WAIT_COMPLETION_TIMEOUT_MS);
+                if (languageValidation != null)
+                {
+                    languageValidation.run(project, monitor);
+                    if (monitor.isCanceled())
+                        return org.eclipse.core.runtime.Status.CANCEL_STATUS;
+                }
+                boolean tracked = languageValidation != null || navigatorChecks != null && navigatorChecks.hasPending();
+                boolean completed = tracked ? waitForNavigatorValidation(manager, project, monitor)
+                    : manager.waitAllComputations(WAIT_COMPLETION_TIMEOUT_MS);
+                if (tracked)
+                {
+                    Global.tempLog("bsl-validation-progress", "navigator.wait.result completed=" + completed
+                        + " canceled=" + monitor.isCanceled() + " elapsedMs=" + (System.currentTimeMillis() - startMs));
+                    if (monitor.isCanceled())
+                        return org.eclipse.core.runtime.Status.CANCEL_STATUS;
+                }
                 if (trace)
                     traceWarningCount(sinceMs, "wait.end completed=" + completed + " idle=" + manager.isIdle());
                 if (completed)
@@ -986,7 +1556,7 @@ public final class ComfortCheckRecompute
                 {
                     toast("Запустить проверки", "Перепроверка " + objectsLabel //$NON-NLS-1$
                         + " с вложенными не завершилась за " //$NON-NLS-1$
-                        + (WAIT_COMPLETION_TIMEOUT_MS / 1000) + " с.");
+                        + (tracked ? (PROJECT_WAIT_TIMEOUT_MS / 60_000) + " мин." : (WAIT_COMPLETION_TIMEOUT_MS / 1000) + " с."));
                 }
             }
             catch (InterruptedException e)
@@ -999,7 +1569,50 @@ public final class ComfortCheckRecompute
             }
             return org.eclipse.core.runtime.Status.OK_STATUS;
         });
-        waitJob.schedule();
+        if (navigatorChecks != null)
+            navigatorChecks.keepUntil(waitJob);
+        if (languageValidation != null)
+        {
+            ACTIVE_NAVIGATOR_VALIDATIONS.add(project);
+            waitJob.addJobChangeListener(new JobChangeAdapter()
+            {
+                @Override
+                public void done(IJobChangeEvent event)
+                {
+                    waitJob.removeJobChangeListener(this);
+                    ACTIVE_NAVIGATOR_VALIDATIONS.remove(project);
+                }
+            });
+        }
+        try
+        {
+            waitJob.schedule();
+        }
+        catch (RuntimeException | Error failure)
+        {
+            if (navigatorChecks != null)
+                navigatorChecks.finish();
+            if (languageValidation != null)
+                ACTIVE_NAVIGATOR_VALIDATIONS.remove(project);
+            throw failure;
+        }
+    }
+
+    private static boolean waitForNavigatorValidation(IDerivedDataManager manager, IProject project,
+        IProgressMonitor monitor) throws InterruptedException
+    {
+        long deadline = System.currentTimeMillis() + PROJECT_WAIT_TIMEOUT_MS;
+        long remaining;
+        while (!monitor.isCanceled() && (remaining = deadline - System.currentTimeMillis()) > 0)
+        {
+            MassiveChecksExemptionHook.openManualWindow(project);
+            if (!manager.waitAllComputations(Math.min(remaining, 1_000L)))
+                continue;
+            Thread.sleep(SETTLE_PAUSE_MS);
+            if (!monitor.isCanceled() && manager.isIdle())
+                return true;
+        }
+        return false;
     }
 
     /**
@@ -1317,6 +1930,12 @@ public final class ComfortCheckRecompute
     private static boolean markLanguageSelectedChecks(IContextCollectingSession session, IFile moduleFile,
         String segmentId, Set<String> checkIds)
     {
+        return markLanguageSelectedChecks(session, moduleFile, segmentId, checkIds, null);
+    }
+
+    private static boolean markLanguageSelectedChecks(IContextCollectingSession session, IFile moduleFile,
+        String segmentId, Set<String> checkIds, NavigatorModuleChecks navigatorChecks)
+    {
         try
         {
             Class<?> contextClass = languageContextClass();
@@ -1340,6 +1959,8 @@ public final class ComfortCheckRecompute
                 ctx.getClass().getMethod("setFullRebuild", boolean.class).invoke(ctx, Boolean.FALSE); //$NON-NLS-1$
             }
             ctx.getClass().getMethod("addCheckIds", Set.class).invoke(ctx, checkIds); //$NON-NLS-1$
+            if (navigatorChecks != null)
+                navigatorChecks.queued(objectId);
             return true;
         }
         catch (Exception ignored)

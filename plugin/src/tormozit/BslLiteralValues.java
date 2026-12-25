@@ -1,5 +1,14 @@
 package tormozit;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -18,12 +27,15 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.EStructuralFeature;
@@ -63,6 +75,7 @@ import com._1c.g5.v8.dt.bsl.model.BslDerivedPropertySource;
 import com._1c.g5.v8.dt.bsl.model.BinaryExpression;
 import com._1c.g5.v8.dt.bsl.model.BinaryOperation;
 import com._1c.g5.v8.dt.bsl.model.BreakStatement;
+import com._1c.g5.v8.dt.bsl.model.BslContextDefMethod;
 import com._1c.g5.v8.dt.bsl.model.BslFactory;
 import com._1c.g5.v8.dt.bsl.model.BslPackage;
 import com._1c.g5.v8.dt.bsl.model.Conditional;
@@ -102,6 +115,7 @@ import com._1c.g5.v8.dt.bsl.typesystem.util.TypeSystemUtil;
 import com._1c.g5.v8.dt.bsl.ui.contentassist.stringliteral.AbstractStringLiteralProposalProvider;
 import com._1c.g5.v8.dt.bsl.ui.BslSharedImages;
 import com._1c.g5.v8.dt.bsl.ui.contentassist.stringliteral.IStringLiteralProposalProvider.IBslStringLiteralProposalImageProvider;
+import com._1c.g5.v8.dt.bsl.ui.contentassist.stringliteral.IStringLiteralProposalProviderExtension;
 import com._1c.g5.v8.dt.core.platform.IConfigurationAware;
 import com._1c.g5.v8.dt.core.platform.IV8Project;
 import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
@@ -196,6 +210,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         "найтиследующий", "выбратьверсии", "получить", "findrows", "unload", "copy", "findnext", "get"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$ //$NON-NLS-5$ //$NON-NLS-6$ //$NON-NLS-7$ //$NON-NLS-8$
     private static final Set<String> FORM_OPEN_METHODS = Set.of("открытьформу", "получитьформу", //$NON-NLS-1$ //$NON-NLS-2$
         "открытьформумодально", "openform", "getform", "openformmodal"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+    private static final String STOCK_FORM_PROVIDER =
+        "com._1c.g5.v8.dt.bsl.ui.internal.contentassist.stringliteral.StringLiteralProposalProviderGetOrOpenForm"; //$NON-NLS-1$
     private static final Set<String> HANDLER_PARAMETERS = Set.of("имяметода", "имяпроцедуры", "имяфункции", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         "имяобработчика", "действие"); //$NON-NLS-1$ //$NON-NLS-2$
     /**
@@ -221,6 +237,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
     private static final ThreadLocal<Request> REQUEST = new ThreadLocal<>();
     private static final ThreadLocal<Set<URI>> MISSING_COMPLETION_MODULES = new ThreadLocal<>();
     private static final ThreadLocal<ValidationTimings> VALIDATION_TIMINGS = new ThreadLocal<>();
+    private static final ThreadLocal<ValidationTimings> TYPE_CACHE_MISS_TIMINGS = new ThreadLocal<>();
     private static final Object ROW_COLUMN_RECHECKS = new Object();
 
     static <T> T collectMissingCompletionModules(Set<URI> missing, java.util.function.Supplier<T> compute)
@@ -255,6 +272,745 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             && holder.getContext().containsKey("LANGUAGE_VALIDATION_CONTEXT"); //$NON-NLS-1$
     }
 
+    private static volatile ExportLiteralFlags exportLiteralFlags = new ExportLiteralFlags();
+
+    static void invalidateExportLiteralFlags()
+    {
+        exportLiteralFlags = new ExportLiteralFlags();
+    }
+
+    static void invalidateExportLiteralFlags(Set<URI> modules, Set<String> projects, String reason)
+    {
+        if (!modules.isEmpty() || !projects.isEmpty())
+            exportLiteralFlags.invalidate(modules, projects, reason);
+    }
+
+    static void flushExportLiteralFileIndex()
+    {
+        exportLiteralFlags.flushFile();
+    }
+
+    static BslMethodParameterTypes.IndexedSignature indexedMethodTypes(URI uri, String name)
+    {
+        return exportLiteralFlags.signature(uri, name);
+    }
+
+    /** Заполняет тот же файловый индекс по окончании проверки готового модуля. */
+    public static void indexExportedMethodTypes(Module module, BooleanSupplier canceled)
+    {
+        exportLiteralFlags.publishSignatures(module, canceled);
+    }
+
+    /** Публикует сигнатуры методов, уже разрешённых при проверке вызовов. */
+    public static void indexReadExportedMethods(URI caller, Map<URI, Method> methods,
+        BslMethodParameterTypes.CheckComments comments, BooleanSupplier canceled)
+    {
+        exportLiteralFlags.publishReadSignatures(caller, methods, comments, canceled);
+    }
+
+    public static void loadExportedMethodIndex()
+    {
+        exportLiteralFlags.loadFile();
+    }
+
+    static String confirmedSignatureVersion(XtextResource resource)
+    {
+        URI uri = resource.getURI();
+        String saved = BslModuleVersion.savedFile(uri);
+        String failure = saved == null ? "unavailable-file-version"
+            : resource.getParseResult() == null ? "missing-parse-result"
+            : BslSyntaxErrors.hasErrors(resource.getParseResult()) ? "syntax-errors"
+            : !saved.equals(BslModuleVersion.ofModel(resource)) ? "model-version-mismatch" : null;
+        if (failure != null)
+            Global.tempLog("bsl-export-method-types", "origin=resolved-call module=" + uri + " status=" + failure);
+        return failure == null ? saved : null;
+    }
+
+    private record LiteralCapability(byte flag, Map<URI, String> moduleVersions) {}
+
+    private static final class ExportLiteralFlags
+    {
+        private static final byte UNKNOWN = 0;
+        private static final byte OFF = 1;
+        private static final byte ON = 2;
+        private record MethodKey(URI uri, String name) {}
+        private record SavedMethod(byte[] flags, Map<URI, String> versions) {}
+        private record SavedSignature(Map<URI, String> versions, BslMethodParameterTypes.IndexedSignature types)
+        {
+            static SavedSignature from(URI owner, String version, BslMethodParameterTypes.IndexedDeclaration declaration)
+            {
+                Map<URI, String> versions = new HashMap<>(declaration.dependencies());
+                return retainVersion(versions, owner, version)
+                    ? new SavedSignature(Map.copyOf(versions), declaration.types()) : null;
+            }
+        }
+        private record FileContents(Map<MethodKey, SavedMethod> methods, Map<MethodKey, SavedSignature> signatures,
+            int moduleStamps, boolean legacy) {}
+        private final Map<MethodKey, SavedSignature> signatures = new ConcurrentHashMap<>();
+        private final Map<URI, String> signatureModules = new ConcurrentHashMap<>();
+        private final Map<MethodKey, byte[]> records = new ConcurrentHashMap<>();
+        private final Map<MethodKey, SavedMethod> savedMethods = new ConcurrentHashMap<>();
+        private final Object entriesLock = new Object();
+        private volatile long revision;
+        private volatile Path file;
+        private boolean fileInitialized;
+        private final AtomicBoolean dirty = new AtomicBoolean();
+        private final AtomicBoolean writeScheduled = new AtomicBoolean();
+
+        private static MethodKey key(URI uri, String name)
+        {
+            return ForeignModuleModel.isBslResource(uri) && uri.hasFragment() && name != null
+                ? new MethodKey(uri, lower(name)) : null;
+        }
+
+        byte read(URI uri, String name, int index)
+        {
+            MethodKey key = key(uri, name);
+            synchronized (entriesLock)
+            {
+                byte[] flags = key != null ? records.get(key) : null;
+                return this == exportLiteralFlags && flags != null && index >= 0 && index < flags.length
+                    ? flags[index] : UNKNOWN;
+            }
+        }
+
+        BslMethodParameterTypes.IndexedSignature signature(URI uri, String name)
+        {
+            MethodKey key = key(uri, name);
+            SavedSignature saved = key != null && this == exportLiteralFlags ? signatures.get(key) : null;
+            return saved != null ? saved.types() : null;
+        }
+
+        void publishReadSignatures(URI caller, Map<URI, Method> methods,
+            BslMethodParameterTypes.CheckComments comments, BooleanSupplier canceled)
+        {
+            long started = System.nanoTime();
+            long atStart = revision;
+            Map<XtextResource, Optional<String>> versions = new IdentityHashMap<>();
+            Map<MethodKey, SavedSignature> fresh = new HashMap<>();
+            int reused = 0;
+            int noFileVersion = 0;
+            int unsupported = 0;
+            int written = 0;
+            int withResult = 0;
+            String status = "complete";
+            try
+            {
+                for (var entry : methods.entrySet())
+                {
+                    if (canceled.getAsBoolean())
+                        break;
+                    URI source = entry.getKey();
+                    URI owner = source.trimFragment();
+                    Method method = entry.getValue();
+                    if (method == null || !method.isExport() || method.eIsProxy()
+                        || !(method.eResource() instanceof XtextResource resource)
+                        || !ForeignModuleModel.isBslResource(owner) || !ForeignModuleModel.isBslResource(caller)
+                        || caller.equals(owner) || !caller.segment(1).equals(owner.segment(1))
+                        || !owner.equals(resource.getURI()) || !source.equals(EcoreUtil.getURI(method)))
+                        continue;
+                    MethodKey key = key(source, method.getName());
+                    if (key == null)
+                        continue;
+                    SavedSignature previous = signatures.get(key);
+                    if (previous != null && previous.types().inputs().size() == previous.types().maximum())
+                    {
+                        reused++;
+                        continue;
+                    }
+                    try
+                    {
+                        Optional<String> version = versions.computeIfAbsent(resource, model ->
+                            Optional.ofNullable(confirmedSignatureVersion(model)));
+                        if (version.isEmpty())
+                        {
+                            noFileVersion++;
+                            continue;
+                        }
+                        var declaration = comments.indexedSignature(method, resource);
+                        var types = declaration.types();
+                        SavedSignature prepared = SavedSignature.from(owner, version.get(), declaration);
+                        if (prepared != null && (!types.inputs().isEmpty() || !types.result().isEmpty()))
+                            fresh.put(key, prepared);
+                        else
+                            unsupported++;
+                    }
+                    catch (RuntimeException failure)
+                    {
+                        unsupported++;
+                        Global.tempLogException("bsl-export-method-types", "index " + source, failure);
+                    }
+                }
+                synchronized (entriesLock)
+                {
+                    if (this != exportLiteralFlags || revision != atStart || canceled.getAsBoolean())
+                    {
+                        status = "discarded";
+                        return;
+                    }
+                    for (var entry : fresh.entrySet())
+                    {
+                        SavedSignature existing = signatures.get(entry.getKey());
+                        SavedSignature candidate = entry.getValue();
+                        if (existing != null && candidate.types().inputs().size() <= existing.types().inputs().size()
+                            && (candidate.types().result().isEmpty() || !existing.types().result().isEmpty()))
+                            continue;
+                        signatures.put(entry.getKey(), candidate);
+                        written++;
+                        if (!candidate.types().result().isEmpty())
+                            withResult++;
+                    }
+                    if (written > 0)
+                        dirty.set(true);
+                }
+                if (written > 0)
+                    scheduleWrite();
+            }
+            finally
+            {
+                Global.tempLog("bsl-export-method-types", "origin=resolved-call caller=" + caller
+                    + " status=" + status + " sourceMethods=" + methods.size() + " methods=" + written
+                    + " withResult=" + withResult + " reused=" + reused + " unconfirmedVersion=" + noFileVersion + " unsupported=" + unsupported
+                    + " us=" + (System.nanoTime() - started) / 1_000);
+            }
+        }
+
+        void publishSignatures(Module module, BooleanSupplier canceled)
+        {
+            long started = System.nanoTime();
+            int written = 0;
+            String status = "unavailable-model";
+            try
+            {
+                long atStart = revision;
+                if (!(module.eResource() instanceof XtextResource resource)
+                    || !ForeignModuleModel.isBslResource(resource.getURI()) || resource.getParseResult() == null
+                    || canceled.getAsBoolean())
+                    return;
+                URI uri = resource.getURI();
+                String saved = BslModuleVersion.savedFile(uri);
+                if (saved == null)
+                {
+                    status = "unavailable-file-version";
+                    return;
+                }
+                if (saved.equals(signatureModules.get(uri)))
+                {
+                    status = "hit";
+                    return;
+                }
+                if (BslSyntaxErrors.hasErrors(resource.getParseResult()))
+                {
+                    status = "syntax-errors";
+                    return;
+                }
+                if (!saved.equals(BslModuleVersion.ofModel(resource)))
+                {
+                    status = "model-version-mismatch";
+                    return;
+                }
+                var methods = BslMethodParameterTypes.indexSignatures(module, resource, canceled);
+                var fresh = new HashMap<MethodKey, SavedSignature>();
+                for (var entry : methods.entrySet())
+                {
+                    Method method = entry.getKey();
+                    MethodKey key = key(EcoreUtil.getURI(method), method.getName());
+                    if (key != null && uri.equals(key.uri().trimFragment()))
+                    {
+                        SavedSignature prepared = SavedSignature.from(uri, saved, entry.getValue());
+                        if (prepared != null)
+                            fresh.put(key, prepared);
+                    }
+                }
+                synchronized (entriesLock)
+                {
+                    if (this != exportLiteralFlags || revision != atStart || canceled.getAsBoolean())
+                        return;
+                    signatures.putAll(fresh);
+                    signatureModules.put(uri, saved);
+                    if (!fresh.isEmpty())
+                        dirty.set(true);
+                }
+                written = fresh.size();
+                status = "indexed";
+                if (dirty.get())
+                    scheduleWrite();
+            }
+            catch (RuntimeException failure)
+            {
+                Global.tempLogException("bsl-export-method-types", "index " + module.eResource(), failure);
+            }
+            finally
+            {
+                Global.tempLog("bsl-export-method-types", "origin=module module=" + (module.eResource() != null
+                    ? module.eResource().getURI() : null) + " status=" + status + " methods=" + written
+                    + " us=" + (System.nanoTime() - started) / 1_000);
+            }
+        }
+
+        void invalidate(Set<URI> modules, Set<String> projects, String reason)
+        {
+            synchronized (entriesLock)
+            {
+                if (this != exportLiteralFlags)
+                    return;
+                revision++;
+                int indexedBefore = savedMethods.size();
+                int signaturesBefore = signatures.size();
+                signatures.entrySet().removeIf(entry ->
+                {
+                    if (entry.getValue().versions().keySet().stream().noneMatch(uri -> changedSource(uri, modules, projects)))
+                        return false;
+                    signatureModules.remove(entry.getKey().uri().trimFragment());
+                    return true;
+                });
+                signatureModules.keySet().removeIf(uri -> changedSource(uri, modules, projects));
+                savedMethods.entrySet().removeIf(entry -> changedSource(entry.getKey().uri(), modules, projects)
+                    || entry.getValue().versions().keySet().stream().anyMatch(uri -> changedSource(uri, modules, projects)));
+                records.replaceAll((key, flags) ->
+                {
+                    SavedMethod proof = savedMethods.get(key);
+                    // Сохраняются только флаги, для которых остался полный набор версий.
+                    if (proof == null || proof.flags().length != flags.length)
+                        return flags;
+                    if (Arrays.equals(proof.flags(), flags))
+                        return flags;
+                    byte[] retained = flags.clone();
+                    for (int index = 0; index < retained.length; index++)
+                        if (retained[index] != proof.flags()[index])
+                            retained[index] = UNKNOWN;
+                    return retained;
+                });
+                records.entrySet().removeIf(entry ->
+                {
+                    if (!savedMethods.containsKey(entry.getKey()))
+                        return true;
+                    for (byte flag : entry.getValue())
+                        if (flag != UNKNOWN)
+                            return false;
+                    return true;
+                });
+                if ((indexedBefore != savedMethods.size() || signaturesBefore != signatures.size()) && file != null)
+                    dirty.set(true);
+            }
+            if (dirty.get())
+                scheduleWrite();
+        }
+
+        private static boolean changedSource(URI uri, Set<URI> modules, Set<String> projects)
+        {
+            return modules.contains(uri.trimFragment())
+                || !projects.isEmpty() && uri.isPlatformResource() && projects.contains(URI.decode(uri.segment(1)));
+        }
+
+        private boolean retainProof(URI uri, String name, int index, Map<URI, String> versions)
+        {
+            MethodKey key = key(uri, name);
+            SavedMethod saved = key != null ? savedMethods.get(key) : null;
+            if (saved == null || index >= saved.flags().length || saved.flags()[index] != OFF)
+                return false;
+            for (var entry : saved.versions().entrySet())
+                if (!retainVersion(versions, entry.getKey(), entry.getValue()))
+                    return false;
+            return true;
+        }
+
+        void publish(XtextResource resource, Map<FormalParam, LiteralCapability> capabilities, BooleanSupplier canceled,
+            long atStart)
+        {
+            if (this != exportLiteralFlags || revision != atStart || !ForeignModuleModel.isBslResource(resource.getURI())
+                || resource.getParseResult() == null || BslSyntaxErrors.hasErrors(resource.getParseResult()))
+                return;
+            Map<Method, byte[]> updated = new IdentityHashMap<>();
+            Map<Method, SavedMethod> persistable = new IdentityHashMap<>();
+            for (var entry : capabilities.entrySet())
+            {
+                if (canceled.getAsBoolean())
+                    return;
+                FormalParam parameter = entry.getKey();
+                if (parameter.eContainer() instanceof Method method && method.isExport() && !method.eIsProxy())
+                {
+                    LiteralCapability capability = entry.getValue();
+                    if (capability.flag() == UNKNOWN)
+                        continue;
+                    var parameters = method.getFormalParams();
+                    int index = parameters.indexOf(parameter);
+                    if (index >= 0)
+                    {
+                        updated.computeIfAbsent(method, unused -> new byte[parameters.size()])[index] = capability.flag();
+                        if (!capability.moduleVersions().isEmpty())
+                        {
+                            var versions = capability.moduleVersions();
+                            var next = new byte[parameters.size()];
+                            next[index] = capability.flag();
+                            persistable.merge(method, new SavedMethod(next, versions), ExportLiteralFlags::mergeSaved);
+                        }
+                    }
+                }
+            }
+            synchronized (entriesLock)
+            {
+                if (this != exportLiteralFlags || revision != atStart)
+                    return;
+                for (var entry : updated.entrySet())
+                {
+                    Method method = entry.getKey();
+                    MethodKey key = key(EcoreUtil.getURI(method), method.getName());
+                    byte[] flags = entry.getValue();
+                    if (key == null)
+                        continue;
+                    records.merge(key, flags, ExportLiteralFlags::mergeFlags);
+                    SavedMethod saved = persistable.get(method);
+                    if (saved != null)
+                        savedMethods.compute(key, (unused, previous) ->
+                        {
+                            SavedMethod next = previous == null ? saved : mergeSaved(previous, saved);
+                            if (next.versions().isEmpty())
+                            {
+                                if (previous != null)
+                                    dirty.set(true);
+                                return null;
+                            }
+                            if (previous != null && previous.versions().equals(next.versions())
+                                && Arrays.equals(previous.flags(), next.flags()))
+                                return previous;
+                            dirty.set(true);
+                            return next;
+                        });
+                }
+            }
+            if (dirty.get())
+                scheduleWrite();
+        }
+
+        private static byte[] mergeFlags(byte[] previous, byte[] current)
+        {
+            if (previous.length == current.length)
+                for (int index = 0; index < current.length; index++)
+                    current[index] = (byte)Math.max(previous[index], current[index]);
+            return current;
+        }
+
+        private static SavedMethod mergeSaved(SavedMethod previous, SavedMethod current)
+        {
+            if (previous.versions().isEmpty() || current.versions().isEmpty())
+                return new SavedMethod(current.flags(), Map.of());
+            var versions = new HashMap<>(previous.versions());
+            for (var entry : current.versions().entrySet())
+                if (!retainVersion(versions, entry.getKey(), entry.getValue()))
+                    return new SavedMethod(current.flags(), Map.of());
+            return new SavedMethod(mergeFlags(previous.flags(), current.flags()), Map.copyOf(versions));
+        }
+
+        synchronized void loadFile()
+        {
+            if (fileInitialized || this != exportLiteralFlags || Activator.getDefault() == null)
+                return;
+            long atStart = revision;
+            Path location = Activator.getDefault().getStateLocation().append("module-export.bin").toFile().toPath();
+            try
+            {
+                Path source = readLocation(location);
+                boolean renamed = !source.equals(location);
+                var accepted = readFile(source, BslModuleVersion::savedFile);
+                synchronized (entriesLock)
+                {
+                    if (this == exportLiteralFlags && revision == atStart)
+                    {
+                        accepted.methods().forEach((key, saved) ->
+                        {
+                            savedMethods.merge(key, saved, ExportLiteralFlags::mergeSaved);
+                            records.merge(key, saved.flags().clone(), ExportLiteralFlags::mergeFlags);
+                        });
+                        accepted.signatures().forEach(signatures::putIfAbsent);
+                        file = location;
+                        fileInitialized = true;
+                        if ((renamed || accepted.legacy())
+                            && (!accepted.methods().isEmpty() || !accepted.signatures().isEmpty()))
+                            dirty.set(true);
+                    }
+                }
+            }
+            catch (IOException | RuntimeException failure)
+            {
+                file = location;
+                fileInitialized = true;
+            }
+            if (dirty.get())
+                scheduleWrite();
+        }
+
+        private void scheduleWrite()
+        {
+            if (file == null || this != exportLiteralFlags || !writeScheduled.compareAndSet(false, true))
+                return;
+            Job job = Job.create("Комфорт: сохранение индекса ограничений литералов", monitor ->
+            {
+                try
+                {
+                    flushFile();
+                }
+                finally
+                {
+                    writeScheduled.set(false);
+                    if (dirty.get() && !monitor.isCanceled())
+                        scheduleWrite();
+                }
+            });
+            job.setSystem(true);
+            job.schedule(5_000);
+        }
+
+        synchronized void flushFile()
+        {
+            Path location = file;
+            if (location == null || this != exportLiteralFlags || !dirty.getAndSet(false))
+                return;
+            try
+            {
+                Map<MethodKey, SavedMethod> snapshot;
+                Map<MethodKey, SavedSignature> typeSnapshot;
+                long atStart;
+                synchronized (entriesLock)
+                {
+                    snapshot = Map.copyOf(savedMethods);
+                    typeSnapshot = Map.copyOf(signatures);
+                    atStart = revision;
+                }
+                writeFile(location, snapshot, typeSnapshot, BslModuleVersion::savedFile,
+                    () -> this == exportLiteralFlags && revision == atStart);
+                if (revision != atStart)
+                    dirty.set(true);
+            }
+            catch (IOException | RuntimeException failure)
+            {
+                // Файловый индекс необязателен. Продолжаем использовать данные в памяти.
+            }
+        }
+
+        private static final int FILE_FORMAT = 5;
+
+        private static String formatVersion(int format)
+        {
+            var bsl = org.osgi.framework.FrameworkUtil.getBundle(Module.class);
+            var checks = org.eclipse.core.runtime.Platform.getBundle("tormozit.comfort.checks");
+            return format + ":" + (bsl == null ? "" : bsl.getVersion()) + ":"
+                + (checks == null ? "" : checks.getVersion());
+        }
+
+        private static Path readLocation(Path location)
+        {
+            Path previous = location.resolveSibling("literal-export-index.bin");
+            return !Files.exists(location) && Files.isRegularFile(previous) ? previous : location;
+        }
+
+        private static FileContents readFile(Path location, java.util.function.Function<URI, String> stamp)
+            throws IOException
+        {
+            if (!Files.isRegularFile(location))
+                return new FileContents(Map.of(), Map.of(), 0, false);
+            try (var in = new DataInputStream(new BufferedInputStream(Files.newInputStream(location))))
+            {
+                String format = in.readUTF();
+                boolean oldStamp = formatVersion(2).equals(format);
+                boolean hasSignatureDependencies = formatVersion(FILE_FORMAT).equals(format);
+                boolean hasSignatures = hasSignatureDependencies || formatVersion(4).equals(format);
+                if (!oldStamp && !formatVersion(3).equals(format) && !hasSignatures)
+                    return new FileContents(Map.of(), Map.of(), 0, false);
+                var sourceVersions = new ArrayList<Map.Entry<URI, String>>();
+                var matches = new ArrayList<Boolean>();
+                int sources = in.readInt();
+                for (int index = 0; index < sources; index++)
+                {
+                    URI module = URI.createURI(in.readUTF());
+                    String saved = in.readUTF();
+                    if (oldStamp)
+                        saved = "f" + in.readUTF();
+                    sourceVersions.add(Map.entry(module, saved));
+                    matches.add(saved.equals(stamp.apply(module)));
+                }
+                Map<MethodKey, SavedMethod> accepted = new HashMap<>();
+                int methods = in.readInt();
+                for (int number = 0; number < methods; number++)
+                {
+                    MethodKey key = key(URI.createURI(in.readUTF()), in.readUTF());
+                    int count = in.readUnsignedShort();
+                    byte[] flags = new byte[count];
+                    in.readFully(flags);
+                    Map<URI, String> versions = new HashMap<>();
+                    int dependencies = in.readUnsignedShort();
+                    boolean current = dependencies > 0;
+                    for (int dependency = 0; dependency < dependencies; dependency++)
+                    {
+                        int index = in.readInt();
+                        var sourceVersion = sourceVersions.get(index);
+                        versions.put(sourceVersion.getKey(), sourceVersion.getValue());
+                        current &= matches.get(index);
+                    }
+                    if (current && key != null && versions.containsKey(key.uri().trimFragment()))
+                        accepted.put(key, new SavedMethod(flags, Map.copyOf(versions)));
+                }
+                Map<MethodKey, SavedSignature> signatures = new HashMap<>();
+                if (hasSignatures)
+                {
+                    int count = in.readInt();
+                    for (int i = 0; i < count; i++)
+                    {
+                        MethodKey key = key(URI.createURI(in.readUTF()), in.readUTF());
+                        int dependencies = hasSignatureDependencies ? in.readUnsignedShort() : 1;
+                        Map<URI, String> versions = new HashMap<>();
+                        boolean current = dependencies > 0;
+                        for (int dependency = 0; dependency < dependencies; dependency++)
+                        {
+                            int source = in.readInt();
+                            var version = sourceVersions.get(source);
+                            versions.put(version.getKey(), version.getValue());
+                            current &= matches.get(source);
+                        }
+                        var signature = readSignature(in);
+                        if (current && key != null && versions.containsKey(key.uri().trimFragment()))
+                            signatures.put(key, new SavedSignature(Map.copyOf(versions), signature));
+                    }
+                }
+                return new FileContents(accepted, signatures, sources, !hasSignatureDependencies);
+            }
+        }
+
+        private static BslMethodParameterTypes.IndexedSignature readSignature(DataInputStream in) throws IOException
+        {
+            int minimum = in.readUnsignedShort();
+            int maximum = in.readUnsignedShort();
+            boolean oldFormat = in.readBoolean();
+            String platform = in.readUTF();
+            int parameters = in.readUnsignedShort();
+            Map<Integer, List<String>> inputs = new HashMap<>();
+            for (int i = 0; i < parameters; i++)
+                inputs.put(in.readUnsignedShort(), readTypeNames(in));
+            return new BslMethodParameterTypes.IndexedSignature(minimum, maximum, oldFormat, platform,
+                Map.copyOf(inputs), readTypeNames(in));
+        }
+
+        private static List<String> readTypeNames(DataInputStream in) throws IOException
+        {
+            int count = in.readUnsignedShort();
+            List<String> names = new ArrayList<>(count);
+            for (int i = 0; i < count; i++)
+                names.add(in.readUTF());
+            return List.copyOf(names);
+        }
+
+        private static void writeTypeNames(DataOutputStream out, List<String> names) throws IOException
+        {
+            out.writeShort(names.size());
+            for (String name : names)
+                out.writeUTF(name);
+        }
+
+        private static int writeFile(Path location, Map<MethodKey, SavedMethod> methods,
+            Map<MethodKey, SavedSignature> signatures,
+            java.util.function.Function<URI, String> version, BooleanSupplier current)
+            throws IOException
+        {
+            Map<URI, Optional<String>> revisions = new HashMap<>();
+            Map<MethodKey, SavedMethod> verified = new LinkedHashMap<>();
+            Map<Map.Entry<URI, String>, Integer> sources = new LinkedHashMap<>();
+            for (var entry : methods.entrySet())
+            {
+                if (!current.getAsBoolean())
+                    return 0;
+                var dependencies = entry.getValue().versions().entrySet();
+                if (!dependencies.isEmpty() && dependencies.stream().allMatch(dep ->
+                    revisions.computeIfAbsent(dep.getKey(), uri -> Optional.ofNullable(version.apply(uri)))
+                        .map(dep.getValue()::equals).orElse(false)))
+                {
+                    verified.put(entry.getKey(), entry.getValue());
+                    for (var dependency : dependencies)
+                        sources.computeIfAbsent(dependency, unused -> sources.size());
+                }
+            }
+            Map<MethodKey, SavedSignature> verifiedSignatures = new LinkedHashMap<>();
+            for (var entry : signatures.entrySet())
+            {
+                var dependencies = entry.getValue().versions().entrySet();
+                if (!dependencies.isEmpty() && dependencies.stream().allMatch(dep ->
+                    revisions.computeIfAbsent(dep.getKey(), uri -> Optional.ofNullable(version.apply(uri)))
+                        .map(dep.getValue()::equals).orElse(false)))
+                {
+                    verifiedSignatures.put(entry.getKey(), entry.getValue());
+                    for (var dependency : dependencies)
+                        sources.computeIfAbsent(dependency, unused -> sources.size());
+                }
+            }
+            Path temporary = Files.createDirectories(location.getParent().resolve(".tmp"));
+            Path staged = Files.createTempFile(temporary, "module-export-", ".bin");
+            try
+            {
+                try (var out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(staged))))
+                {
+                    out.writeUTF(formatVersion(FILE_FORMAT));
+                    out.writeInt(sources.size());
+                    for (var stamp : sources.keySet())
+                    {
+                        out.writeUTF(stamp.getKey().toString());
+                        out.writeUTF(stamp.getValue());
+                    }
+                    out.writeInt(verified.size());
+                    for (var entry : verified.entrySet())
+                    {
+                        out.writeUTF(entry.getKey().uri().toString());
+                        out.writeUTF(entry.getKey().name());
+                        SavedMethod method = entry.getValue();
+                        out.writeShort(method.flags().length);
+                        out.write(method.flags());
+                        out.writeShort(method.versions().size());
+                        for (var stamp : method.versions().entrySet())
+                            out.writeInt(sources.get(stamp));
+                    }
+                    out.writeInt(verifiedSignatures.size());
+                    for (var entry : verifiedSignatures.entrySet())
+                    {
+                        MethodKey key = entry.getKey();
+                        SavedSignature saved = entry.getValue();
+                        out.writeUTF(key.uri().toString());
+                        out.writeUTF(key.name());
+                        out.writeShort(saved.versions().size());
+                        for (var dependency : saved.versions().entrySet())
+                            out.writeInt(sources.get(dependency));
+                        var signature = saved.types();
+                        out.writeShort(signature.minimum());
+                        out.writeShort(signature.maximum());
+                        out.writeBoolean(signature.oldFormat());
+                        out.writeUTF(signature.platformVersion());
+                        out.writeShort(signature.inputs().size());
+                        for (var parameter : signature.inputs().entrySet())
+                        {
+                            out.writeShort(parameter.getKey());
+                            writeTypeNames(out, parameter.getValue());
+                        }
+                        writeTypeNames(out, signature.result());
+                    }
+                }
+                if (current.getAsBoolean())
+                {
+                    Files.move(staged, location, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                    return verified.size();
+                }
+                return 0;
+            }
+            finally
+            {
+                Files.deleteIfExists(staged);
+            }
+        }
+
+    }
+
+    private static boolean retainVersion(Map<URI, String> versions, URI module, String version)
+    {
+        String previous = versions.putIfAbsent(module, version);
+        return previous == null || previous.equals(version);
+    }
+
     public static final class ValidationPass implements AutoCloseable
     {
         private final Module module;
@@ -262,9 +1018,12 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         private final Pass pass;
         private final BslStructureInsertCommentTypes.InteractiveTypesScope types;
         private final boolean queryScopeOwner;
+        private final FormLookupMode formLookupMode = FormLookupMode.current();
         private final long started = System.nanoTime();
-        private final ValidationTimings timings = new ValidationTimings(started);
+        private final ValidationTimings timings = new ValidationTimings(started, formLookupMode);
         private final ValidationTimings previousTimings;
+        private final ExportLiteralFlags exportFlags = exportLiteralFlags;
+        private final long exportRevision = exportFlags.revision;
         private boolean complete;
 
         private ValidationPass(Module module, BooleanSupplier canceled, boolean projectValidation)
@@ -272,6 +1031,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             this.module = module;
             this.canceled = canceled;
             pass = new Pass(projectValidation, BslXtextDocumentHook.isPartialEditorValidation(module));
+            if (projectValidation || !pass.partialEditorValidation && org.eclipse.swt.widgets.Display.getCurrent() == null)
+                exportFlags.loadFile();
             queryScopeOwner = BslQueryResultTypes.beginOpenModuleCalculation(module);
             types = new BslStructureInsertCommentTypes.InteractiveTypesSession(module, canceled, object -> {}).open();
             pass.timings = timings;
@@ -305,29 +1066,47 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 BslQueryResultTypes.endOpenModuleCalculation(queryScopeOwner);
                 var resource = module.eResource();
                 boolean wasCanceled = Thread.currentThread().isInterrupted() || canceled.getAsBoolean();
-                long ended = System.nanoTime();
-                String phases = "module=" + (resource != null ? resource.getURI() : null)
-                    + " projectValidation=" + pass.projectValidation + " partial=" + pass.partialEditorValidation
-                    + " complete=" + complete + " canceled=" + wasCanceled + " totalUs=" + (ended - started) / 1_000
-                    + " structureCopyMode=optimized" + timings.summary(ended);
-                Global.tempLog("bsl-literal-validation-phases", phases);
-                Global.tempLog("bsl-literal-forwarding", "module=" + (resource != null ? resource.getURI() : null)
-                    + " projectValidation=" + pass.projectValidation + " partial=" + pass.partialEditorValidation
-                    + " complete=" + complete + " canceled=" + wasCanceled + timings.forwardingSummary());
-                if (complete && !wasCanceled && !pass.partialEditorValidation)
+                if (complete && !wasCanceled && resource instanceof XtextResource xtext)
+                    exportFlags.publish(xtext, pass.literalParameterCapabilities, canceled, exportRevision);
+                if (complete && !wasCanceled && !pass.partialEditorValidation
+                    && BslXtextDocumentHook.structureCopyTimingEnabled())
+                {
+                    long ended = System.nanoTime();
+                    String phases = "module=" + (resource != null ? resource.getURI() : null)
+                        + " projectValidation=" + pass.projectValidation + " partial=false"
+                        + " complete=true canceled=false totalUs=" + (ended - started) / 1_000
+                        + " structureCopyMode=optimized formLookupMode=" + formLookupMode
+                        + " formValidationRun=" + started + timings.summary(ended);
                     BslXtextDocumentHook.recordStructureCopyTiming(module, phases);
-                Global.tempLog("bsl-literal-use-cache", "module=" + (resource != null ? resource.getURI() : null)
-                    + " projectValidation=" + pass.projectValidation + " partial=" + pass.partialEditorValidation
-                    + " complete=" + complete + " canceled=" + wasCanceled
-                    + " totalUs=" + (ended - started) / 1_000
-                    + " searchUs=" + pass.literalUseSearchNanos / 1_000 + " hits=" + pass.literalUseHits
-                    + " misses=" + pass.literalUseMisses + " emptyHits=" + pass.literalUseEmptyHits
-                    + " scannedOnMiss=" + pass.literalUseScanned + " sourceNodesOnHit=" + pass.literalUseSourceOnHit
-                    + " matchedNodesOnHit=" + pass.literalUseMatchedOnHit + pass.literalUseSearchSummary());
+                }
                 if (complete && !wasCanceled
                     && pass.unknownLiteralNeedsModules && resource != null)
                     ForeignModuleModel.prepareForEditorLiteralCheck(resource.getURI(),
                         pass.missingValidationModules);
+            }
+        }
+    }
+
+    /** Временный режим сравнительного замера, читается один раз перед проверкой модуля. */
+    private enum FormLookupMode
+    {
+        LEGACY, EXACT, CACHED;
+
+        static FormLookupMode current()
+        {
+            var directory = Global.tempLogParent();
+            if (directory == null)
+                return CACHED;
+            var file = directory.resolve("bsl-form-literal-measure-mode.txt"); //$NON-NLS-1$
+            if (!Files.isRegularFile(file))
+                return CACHED;
+            try
+            {
+                return valueOf(Files.readString(file).strip().toUpperCase(Locale.ROOT));
+            }
+            catch (java.io.IOException | IllegalArgumentException failure)
+            {
+                return CACHED;
             }
         }
     }
@@ -344,6 +1123,10 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         REFINED_METHOD_PLAN("refinedMethodPlan", REFINED_TYPES),
         REFINED_CALL("refinedCall", REFINED_TYPES),
         REFINED_QUERY_CALL("refinedQueryCall", REFINED_TYPES),
+        REFINED_CALL_OUTPUT("refinedCallOutput", REFINED_TYPES),
+        REFINED_FUNCTION_CALL("refinedFunctionCall", REFINED_TYPES),
+        REFINED_RECEIVER("refinedReceiver", REFINED_TYPES),
+        REFINED_COMPOSITION("refinedComposition", REFINED_TYPES),
         REFINED_ARGUMENTS("refinedArguments", REFINED_TYPES),
         REFINED_RETURNS("refinedReturns", REFINED_TYPES),
         REFINED_EXPORTED_CALL("refinedExportedCall", REFINED_TYPES),
@@ -383,14 +1166,24 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         FORMAL_KEY_COMPOSITION("formalKeyComposition", EXPRESSION_FORMAL_KEYS),
         FORMAL_KEY_PLATFORM_NAMES("formalKeyPlatformNames", EXPRESSION_FORMAL_KEYS),
         FORMAL_KEY_PROPERTIES("formalKeyProperties", EXPRESSION_FORMAL_KEYS),
+        FORMAL_KEY_CACHE_LOOKUP("formalKeyCacheLookup", FORMAL_KEY_PROPERTIES),
+        FORMAL_KEY_CACHE_HIT("formalKeyCacheHit", FORMAL_KEY_PROPERTIES),
+        FORMAL_KEY_CACHE_MISS("formalKeyCacheMiss", FORMAL_KEY_PROPERTIES),
         FORMAL_KEY_PROPERTY_LIST("formalKeyPropertyList", FORMAL_KEY_PROPERTIES),
         FORMAL_KEY_PLATFORM_FILTER("formalKeyPlatformFilter", FORMAL_KEY_PROPERTIES),
+        FORMAL_KEY_ADD_UNIQUE("formalKeyAddUnique", FORMAL_KEY_PROPERTIES),
+        FORMAL_KEY_REMEMBER_PROPERTY("formalKeyRememberProperty", FORMAL_KEY_PROPERTIES),
+        FORMAL_KEY_PROPERTY_TYPES("formalKeyPropertyTypes", FORMAL_KEY_REMEMBER_PROPERTY),
         EXPRESSION_ARRAY("expressionArray", EXPRESSION_USES),
         EXPRESSION_FORWARD("expressionForward", EXPRESSION_USES),
+        LITERAL_PARAMETER_REUSE("literalParameterReuse", CALL_USES),
         STRUCTURE_KEY_USES("structureKeyUses", COMPLETENESS),
+        STRUCTURE_INSERT_OWNER("structureInsertOwner", SOURCE),
         PARAMETER_COVERAGE("parameterCoverage", COMPLETENESS),
         STOCK_APPROPRIATE("stockAppropriate", STOCK), STOCK_COMPUTE("stockCompute", STOCK),
         STOCK_CORRECT("stockCorrect", STOCK),
+        STOCK_FORM_EXACT("stockFormExact", STOCK),
+        STOCK_FORM_CATALOG_BUILD("stockFormCatalogBuild", STOCK_FORM_EXACT),
         COLUMN_APPLICABILITY("columnApplicability", STOCK_APPROPRIATE),
         COLUMN_APPLICABILITY_TYPES("columnApplicabilityTypes", COLUMN_APPLICABILITY),
         COLUMN_PROPOSAL_TABLES("columnProposalTables", STOCK_COMPUTE),
@@ -427,6 +1220,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         private final long[] nanos = new long[PHASES.length];
         private final int[] entries = new int[PHASES.length];
         private final long[] inclusiveNanos = new long[PHASES.length];
+        private final FormLookupMode formLookupMode;
         private long incomingUnionCandidates;
         private long incomingUnionUnique;
         private int incomingUnionMax;
@@ -438,6 +1232,11 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         private long slowestLiteralNanos;
         private int slowestLiteralOffset = -1;
         private long targetHits;
+        private long structureInsertReceiverSkips;
+        private long stockFormExactAccepted;
+        private long stockFormCacheHits;
+        private long stockFormCacheMisses;
+        private long stockFormCatalogBuilds;
         private long parameters;
         private long foreignParameters;
         private long repeatedParameters;
@@ -450,9 +1249,36 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         private long filterOriginCandidates;
         private long formalKeyTypes;
         private long formalKeyStructureTypes;
+        private final Set<Type> formalKeyVisitedTypes = Collections.newSetFromMap(new IdentityHashMap<>());
+        private final Set<ContextDef> formalKeyVisitedContexts = Collections.newSetFromMap(new IdentityHashMap<>());
+        private long formalKeyContextVisits;
         private long formalKeyProperties;
         private long formalKeyTemplates;
         private long formalKeyPlatformProperties;
+        private long formalKeyCacheUnstored;
+        private long formalKeyCacheReusedProperties;
+        private long formalKeyPropertyTypeMerges;
+        private long formalKeyPropertyTypeReuses;
+        private long formalKeyDirectTypeItems;
+        private long formalKeyProxyCacheHits;
+        private long formalKeyProxyCacheMisses;
+        private long formalKeyUnresolvedProxies;
+        private long formalKeyTypeAdds;
+        private long formalKeyTypeDuplicates;
+        private long literalParameterScans;
+        private long literalParameterRestrictions;
+        private long literalParameterFlagHits;
+        private long exportedLiteralFlagOn;
+        private long exportedLiteralFlagOff;
+        private long exportedLiteralFlagUnknown;
+        private long exportedLiteralLookupNanos;
+        private long exportedLiteralParameterSkips;
+        private long exportedLiteralSourceSkips;
+        private long literalCapabilityChecks;
+        private long literalCapabilityNanos;
+        private long literalParameterInconclusive;
+        private long literalParameterUnrestricted;
+        private long literalParameterReuses;
         private int maxAliasSteps;
         private long callLimitStops;
         private int parameterDepth;
@@ -462,6 +1288,12 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
 
         ValidationTimings(long started)
         {
+            this(started, FormLookupMode.CACHED);
+        }
+
+        ValidationTimings(long started, FormLookupMode formLookupMode)
+        {
+            this.formLookupMode = formLookupMode;
             since = started;
         }
 
@@ -523,9 +1355,40 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 .append(" filterOriginCandidates=").append(filterOriginCandidates)
                 .append(" formalKeyTypes=").append(formalKeyTypes)
                 .append(" formalKeyStructureTypes=").append(formalKeyStructureTypes)
+                .append(" formalKeyContextVisits=").append(formalKeyContextVisits)
+                .append(" formalKeyUniqueTypes=").append(formalKeyVisitedTypes.size())
+                .append(" formalKeyUniqueContexts=").append(formalKeyVisitedContexts.size())
+                .append(" formalKeyRepeatedTypeVisits=").append(formalKeyContextVisits - formalKeyVisitedTypes.size())
+                .append(" formalKeyRepeatedContextVisits=").append(formalKeyContextVisits - formalKeyVisitedContexts.size())
                 .append(" formalKeyProperties=").append(formalKeyProperties)
                 .append(" formalKeyTemplates=").append(formalKeyTemplates)
                 .append(" formalKeyPlatformProperties=").append(formalKeyPlatformProperties)
+                .append(" formalKeyCacheHits=").append(entries[ValidationPhase.FORMAL_KEY_CACHE_HIT.ordinal()])
+                .append(" formalKeyCacheMisses=").append(entries[ValidationPhase.FORMAL_KEY_CACHE_MISS.ordinal()])
+                .append(" formalKeyCacheUnstored=").append(formalKeyCacheUnstored)
+                .append(" formalKeyCacheReusedProperties=").append(formalKeyCacheReusedProperties)
+                .append(" formalKeyPropertyTypeMerges=").append(formalKeyPropertyTypeMerges)
+                .append(" formalKeyPropertyTypeReuses=").append(formalKeyPropertyTypeReuses)
+                .append(" formalKeyDirectTypeItems=").append(formalKeyDirectTypeItems)
+                .append(" formalKeyProxyCacheHits=").append(formalKeyProxyCacheHits)
+                .append(" formalKeyProxyCacheMisses=").append(formalKeyProxyCacheMisses)
+                .append(" formalKeyUnresolvedProxies=").append(formalKeyUnresolvedProxies)
+                .append(" formalKeyTypeAdds=").append(formalKeyTypeAdds)
+                .append(" formalKeyTypeDuplicates=").append(formalKeyTypeDuplicates)
+                .append(" literalParameterScans=").append(literalParameterScans)
+                .append(" literalParameterRestrictions=").append(literalParameterRestrictions)
+                .append(" literalParameterFlagHits=").append(literalParameterFlagHits)
+                .append(" exportedLiteralFlagOn=").append(exportedLiteralFlagOn)
+                .append(" exportedLiteralFlagOff=").append(exportedLiteralFlagOff)
+                .append(" exportedLiteralFlagUnknown=").append(exportedLiteralFlagUnknown)
+                .append(" exportedLiteralLookupUs=").append(exportedLiteralLookupNanos / 1_000)
+                .append(" exportedLiteralParameterSkips=").append(exportedLiteralParameterSkips)
+                .append(" exportedLiteralSourceSkips=").append(exportedLiteralSourceSkips)
+                .append(" literalCapabilityChecks=").append(literalCapabilityChecks)
+                .append(" literalCapabilityUs=").append(literalCapabilityNanos / 1_000)
+                .append(" literalParameterInconclusive=").append(literalParameterInconclusive)
+                .append(" literalParameterUnrestricted=").append(literalParameterUnrestricted)
+                .append(" literalParameterReuses=").append(literalParameterReuses)
                 .append(" forwardingCallLimitStops=").append(callLimitStops);
             providers.forEach((name, timing) -> result.append(' ').append(name).append("={checks=")
                 .append(timing.checks).append(",appropriate=").append(timing.appropriate)
@@ -560,18 +1423,30 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 if (phase != ValidationPhase.OTHER)
                     result.append(' ').append(phase.label).append("Calls=").append(calls);
             }
-            result.append(" refinedOtherUs=").append(nanos[ValidationPhase.REFINED_TYPES.ordinal()] / 1_000)
+            var legacyFormProvider = providers.get(STOCK_FORM_PROVIDER);
+            result.append(" stockFormLegacyUs=").append(legacyFormProvider == null ? 0 : legacyFormProvider.nanos / 1_000)
+                .append(" stockFormLegacyAppropriate=").append(legacyFormProvider == null ? 0 : legacyFormProvider.appropriate)
+                .append(" refinedOtherUs=").append(nanos[ValidationPhase.REFINED_TYPES.ordinal()] / 1_000)
                 .append(" structureWriteOtherUs=").append(nanos[ValidationPhase.REFINED_STRUCTURE_WRITES.ordinal()] / 1_000)
                 .append(" expressionUsesOtherUs=").append(nanos[ValidationPhase.EXPRESSION_USES.ordinal()] / 1_000)
                 .append(" expressionFormalKeysWallUs=")
                 .append(inclusiveNanos[ValidationPhase.EXPRESSION_FORMAL_KEYS.ordinal()] / 1_000)
                 .append(" formalKeyParameterTypesWallUs=")
                 .append(inclusiveNanos[ValidationPhase.FORMAL_KEY_PARAMETER_TYPES.ordinal()] / 1_000)
+                .append(" formalKeyCacheHitWallUs=").append(inclusiveNanos[ValidationPhase.FORMAL_KEY_CACHE_HIT.ordinal()] / 1_000)
+                .append(" formalKeyCacheMissWallUs=").append(inclusiveNanos[ValidationPhase.FORMAL_KEY_CACHE_MISS.ordinal()] / 1_000)
+                .append(" formalKeyPropertyTypesWallUs=")
+                .append(inclusiveNanos[ValidationPhase.FORMAL_KEY_PROPERTY_TYPES.ordinal()] / 1_000)
                 .append(" incomingUnionCandidates=").append(incomingUnionCandidates)
                 .append(" incomingUnionUnique=").append(incomingUnionUnique)
                 .append(" incomingUnionMax=").append(incomingUnionMax)
                 .append(" propertySourceHits=").append(propertySourceHits)
-                .append(" propertySourceMisses=").append(propertySourceMisses);
+                .append(" propertySourceMisses=").append(propertySourceMisses)
+                .append(" structureInsertReceiverSkips=").append(structureInsertReceiverSkips)
+                .append(" stockFormExactAccepted=").append(stockFormExactAccepted)
+                .append(" stockFormCacheHits=").append(stockFormCacheHits)
+                .append(" stockFormCacheMisses=").append(stockFormCacheMisses)
+                .append(" stockFormCatalogBuilds=").append(stockFormCatalogBuilds);
             return result.toString();
         }
     }
@@ -583,17 +1458,98 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             waiting ? ValidationPhase.FOREIGN_WAIT : ValidationPhase.FOREIGN_LOAD, action);
     }
 
+    static boolean formProviderCacheEnabled()
+    {
+        ValidationTimings timings = VALIDATION_TIMINGS.get();
+        return timings == null || timings.formLookupMode == FormLookupMode.CACHED;
+    }
+
     static List<TypeItem> measureLiteralValidationEdtTypes(Supplier<List<TypeItem>> action)
     {
         ValidationTimings timings = VALIDATION_TIMINGS.get();
+        ValidationTimings miss = TYPE_CACHE_MISS_TIMINGS.get();
+        if (miss != null)
+            return miss.measure(ValidationPhase.EDT_TYPES,
+                () -> timings == null ? action.get() : timings.measure(ValidationPhase.EDT_TYPES, action));
         return timings == null ? action.get() : timings.measure(ValidationPhase.EDT_TYPES, action);
     }
 
     static <T> T measureRefinedTypes(ValidationPhase phase, Supplier<T> action)
     {
         ValidationTimings timings = VALIDATION_TIMINGS.get();
+        ValidationTimings miss = TYPE_CACHE_MISS_TIMINGS.get();
+        if (miss != null)
+            return miss.measure(phase, () -> timings != null && timings.current.within(ValidationPhase.REFINED_TYPES)
+                ? timings.measure(phase, action) : action.get());
         return timings != null && timings.current.within(ValidationPhase.REFINED_TYPES)
             ? timings.measure(phase, action) : action.get();
+    }
+
+    static final class TypeCacheMissProfile
+    {
+        private final ValidationTimings totals = new ValidationTimings(0);
+        private long elapsedNanos;
+        private int misses;
+        private int incomplete;
+
+        <T> T measure(long run, String name, EObject expression, Environments environments, Supplier<T> action)
+        {
+            var previous = TYPE_CACHE_MISS_TIMINGS.get();
+            long started = System.nanoTime();
+            ValidationTimings timings = name == null ? totals : new ValidationTimings(started);
+            timings.since = started;
+            TYPE_CACHE_MISS_TIMINGS.set(timings);
+            boolean complete = false;
+            try
+            {
+                T value = timings.measure(ValidationPhase.REFINED_TYPES, action);
+                complete = true;
+                return value;
+            }
+            finally
+            {
+                long elapsed = System.nanoTime() - started;
+                if (previous == null)
+                    TYPE_CACHE_MISS_TIMINGS.remove();
+                else
+                    TYPE_CACHE_MISS_TIMINGS.set(previous);
+                elapsedNanos += elapsed;
+                misses++;
+                if (!complete)
+                    incomplete++;
+                if (name != null)
+                {
+                    for (int i = 0; i < timings.entries.length; i++)
+                    {
+                        totals.entries[i] += timings.entries[i];
+                        totals.nanos[i] += timings.nanos[i];
+                    }
+                    var node = NodeModelUtils.findActualNodeFor(expression);
+                    Global.tempLog("bsl-value-type-cache-branches", "module=" + expression.eResource().getURI()
+                        + " run=" + run + " name=" + name + " line=" + (node != null ? node.getStartLine() : -1)
+                        + " offset=" + (node != null ? node.getOffset() : -1) + " environments=" + environments
+                        + " complete=" + complete + " totalUs=" + elapsed / 1_000 + " selfUsAndCalls=" + phases(timings));
+                }
+            }
+        }
+
+        void log(String scope)
+        {
+            Global.tempLog("bsl-value-type-cache-branches-summary", scope + " misses=" + misses
+                + " incompleteMisses=" + incomplete + " totalUs=" + elapsedNanos / 1_000
+                + " selfUsAndCalls=" + phases(totals));
+        }
+
+        private static String phases(ValidationTimings timings)
+        {
+            return Arrays.stream(ValidationTimings.PHASES)
+                .filter(phase -> timings.entries[phase.ordinal()] != 0)
+                .sorted(java.util.Comparator.comparingLong((ValidationPhase phase) -> timings.nanos[phase.ordinal()])
+                    .reversed())
+                .map(phase -> phase.label + "=" + timings.nanos[phase.ordinal()] / 1_000
+                    + "/" + timings.entries[phase.ordinal()])
+                .collect(java.util.stream.Collectors.joining(", ", "[", "]"));
+        }
     }
 
     static <T> T measureStockColumnProposals(ValidationPhase phase, Supplier<T> action)
@@ -1138,13 +2094,22 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         // Пустые части не проверяются: без непустой части список допустимых значений не нужен.
         if (value.replace(',', ' ').isBlank())
             return List.of();
+        int literalOffset = lines.get(0).getOffset();
+        return checkedLiteralParts(literal, canceled, pass, corrections, resource, provider, value, literalOffset);
+    }
+
+    private static List<UnknownLiteralPart> checkedLiteralParts(StringLiteral literal, BooleanSupplier canceled,
+        Pass pass, Map<UnknownLiteralPart, List<String>> corrections, XtextResource resource,
+        DefaultStringLiteralTextProvider provider, String value, int literalOffset)
+    {
         Analysis analysis = analyzeLiteral(resource, literal, "", canceled, pass); //$NON-NLS-1$
+        if (analysis.confirmedFormName)
+            return List.of();
         if (!analysis.hasCompleteValues())
         {
             pass.unknownLiteralNeedsModules |= !pass.missingValidationModules.isEmpty();
             return List.of();
         }
-        int literalOffset = lines.get(0).getOffset();
         return pass.timings == null ? compareLiteralParts(literal, provider, value, literalOffset, analysis, corrections)
             : pass.timings.measure(ValidationPhase.LITERAL_MATCH,
                 () -> compareLiteralParts(literal, provider, value, literalOffset, analysis, corrections));
@@ -1264,21 +2229,10 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
     {
         private final Map<EObject, List<EObject>> contents = new IdentityHashMap<>();
         private final Map<Module, NamedInvocations> namedInvocations = new IdentityHashMap<>();
-        private long callerNameQueries;
-        private long callerNameCandidates;
-        private long callerNameCallsInModules;
         /** Подмножества узлов по видам: повторные поиски не перебирают нерелевантные узлы AST. */
         private final Map<EObject, Map<List<Class<?>>, List<EObject>>> selectedContents = new IdentityHashMap<>();
         /** Синтаксические вхождения. Позиция и достижимость проверяются отдельно для каждого литерала. */
         private final Map<EObject, Map<LiteralUseKind, Map<String, LiteralUses>>> literalUses = new IdentityHashMap<>();
-        private final Map<LiteralUseKind, LiteralUseSearch> literalUseSearches = new EnumMap<>(LiteralUseKind.class);
-        private long literalUseSearchNanos;
-        private long literalUseHits;
-        private long literalUseMisses;
-        private long literalUseEmptyHits;
-        private long literalUseScanned;
-        private long literalUseSourceOnHit;
-        private long literalUseMatchedOnHit;
         private final Map<EObject, Analysis.LiteralAssignments> literalAssignments = new IdentityHashMap<>();
         private final Map<EObject, Map<EObject, List<Analysis.LiteralBlock>>> literalBlocksByScope = new IdentityHashMap<>();
         /** Исходный метод по набору ресурсов, в котором разрешался, и полному URI. */
@@ -1310,6 +2264,17 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         private final Map<XtextResource, StockServices> stockServices = new IdentityHashMap<>();
         /** Готовые свойства колонок; язык и оформление применяет конкретный Analysis. */
         private final Map<Type, List<Property>> columnProperties = new IdentityHashMap<>();
+        /** Свойства контекста в исходном порядке. Платформенный фильтр зависит от имени типа и ресурса анализа. */
+        private final Map<XtextResource, Map<ContextDef, Map<String, List<Property>>>> formalKeyProperties =
+            new IdentityHashMap<>();
+        /** Только успешно разрешённые ссылки на типы. Контекст разрешения — ресурс анализа. */
+        private final Map<XtextResource, Map<TypeItem, Type>> formalKeyResolvedProxies = new IdentityHashMap<>();
+        private final Set<FormalParam> observedLiteralRestrictions = Collections.newSetFromMap(new IdentityHashMap<>());
+        /** БезОграниченийЛитерала: возможность задавать ограничения независимо от конкретного вызова. */
+        private final Map<FormalParam, LiteralCapability> literalParameterCapabilities = new IdentityHashMap<>();
+        private final Map<Resource, Optional<String>> literalModuleVersions = new IdentityHashMap<>();
+        private final Map<Analysis.LiteralParameterUse, Analysis.LiteralParameterResult> literalParameterUses =
+            new HashMap<>();
         private Analysis.TreeColumns treeColumns;
         private final Map<EObject, Map<String, Boolean>> unknownMemberAdds = new IdentityHashMap<>();
         private final BslQueryResultTypes.ParameterCheckPass queryParameters = new BslQueryResultTypes.ParameterCheckPass();
@@ -1420,9 +2385,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 namedInvocations.put(module, index);
             }
             List<EObject> matches = index.byName().getOrDefault(name, List.of());
-            callerNameQueries++;
-            callerNameCandidates += matches.size();
-            callerNameCallsInModules += index.callCount();
             return matches;
         }
 
@@ -1438,85 +2400,32 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 if (access != null && access.getName() != null)
                     byName.computeIfAbsent(access.getName(), ignored -> new ArrayList<>()).add(invocation);
             }
-            return new NamedInvocations(byName, calls.size());
+            return new NamedInvocations(byName);
         }
 
-        private record NamedInvocations(Map<String, List<EObject>> byName, int callCount) {}
+        private record NamedInvocations(Map<String, List<EObject>> byName) {}
 
         List<EObject> literalUses(EObject scope, LiteralUseKind kind, String name, Runnable checkCanceled)
         {
-            long started = System.nanoTime();
-            LiteralUseSearch search = literalUseSearches.computeIfAbsent(kind, key -> new LiteralUseSearch());
-            boolean hit = false;
-            try
+            Map<String, LiteralUses> byName = literalUses.computeIfAbsent(scope, key -> new EnumMap<>(LiteralUseKind.class))
+                .computeIfAbsent(kind, key -> new TreeMap<>(String.CASE_INSENSITIVE_ORDER));
+            LiteralUses known = byName.get(name);
+            if (known != null)
+                return known.matches();
+            List<EObject> found = new ArrayList<>();
+            for (EObject object : contents(scope, checkCanceled, kind.nodeTypes))
             {
-                Map<String, LiteralUses> byName = literalUses.computeIfAbsent(scope, key -> new EnumMap<>(LiteralUseKind.class))
-                    .computeIfAbsent(kind, key -> new TreeMap<>(String.CASE_INSENSITIVE_ORDER));
-                LiteralUses known = byName.get(name);
-                if (known != null)
-                {
-                    hit = true;
-                    search.hits++;
-                    literalUseHits++;
-                    if (known.matches().isEmpty())
-                        literalUseEmptyHits++;
-                    literalUseSourceOnHit += known.sourceSize();
-                    literalUseMatchedOnHit += known.matches().size();
-                    return known.matches();
-                }
-                literalUseMisses++;
-                search.misses++;
-                List<EObject> source = contents(scope, checkCanceled, kind.nodeTypes);
-                List<EObject> found = new ArrayList<>();
-                for (EObject object : source)
-                {
-                    checkCanceled.run();
-                    literalUseScanned++;
-                    search.scanned++;
-                    if (kind.matchesName(object, name))
-                        found.add(object);
-                }
-                List<EObject> matches = List.copyOf(found);
-                search.matched += matches.size();
-                byName.put(name, new LiteralUses(matches, source.size()));
-                return matches;
+                checkCanceled.run();
+                if (kind.matchesName(object, name))
+                    found.add(object);
             }
-            finally
-            {
-                long elapsed = System.nanoTime() - started;
-                literalUseSearchNanos += elapsed;
-                if (hit)
-                    search.hitNanos += elapsed;
-                else
-                    search.missNanos += elapsed;
-            }
-        }
-
-        String literalUseSearchSummary()
-        {
-            StringBuilder result = new StringBuilder()
-                .append(" callerNameQueries=").append(callerNameQueries)
-                .append(" callerNameCandidates=").append(callerNameCandidates)
-                .append(" callerNameCallsInModules=").append(callerNameCallsInModules);
-            literalUseSearches.forEach((kind, search) -> result.append(' ').append(kind).append("={hits=")
-                .append(search.hits).append(",misses=").append(search.misses)
-                .append(",hitUs=").append(search.hitNanos / 1_000).append(",missUs=").append(search.missNanos / 1_000)
-                .append(",scanned=").append(search.scanned).append(",matched=").append(search.matched).append('}'));
-            return result.toString();
+            List<EObject> matches = List.copyOf(found);
+            byName.put(name, new LiteralUses(matches));
+            return matches;
         }
     }
 
-    private static final class LiteralUseSearch
-    {
-        private long hits;
-        private long misses;
-        private long hitNanos;
-        private long missNanos;
-        private long scanned;
-        private long matched;
-    }
-
-    private record LiteralUses(List<EObject> matches, int sourceSize) {}
+    private record LiteralUses(List<EObject> matches) {}
 
     private enum LiteralUseKind
     {
@@ -2581,7 +3490,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
 
     /** Место параметра вызова: метод, имя параметра ({@code ИмяПараметраВызоваМетода}) и тип контекста. */
     private record Call(EObject target, List<Expression> args, int index, String method, String parameter,
-        String context, Expression source, List<TypeItem> sourceTypes, Method moduleMethod, boolean constructor)
+        String context, Expression source, List<TypeItem> sourceTypes, Method moduleMethod, boolean constructor,
+        boolean structureInsert)
     {
         @Override
         public String toString()
@@ -2595,8 +3505,13 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
      * Часть разбора вызова, не зависящая от типов фактических параметров: метод модуля, метод платформы
      * с вариантами параметров и типом-владельцем или тип конструктора с вариантами конструкторов.
      */
-    private record CallTarget(EObject feature, String name, List<List<Parameter>> variants, String ownerName)
+    private record CallTarget(EObject feature, String name, List<List<Parameter>> variants, String ownerName,
+        BslContextDefMethod exported)
     {
+        private CallTarget(EObject feature, String name, List<List<Parameter>> variants, String ownerName)
+        {
+            this(feature, name, variants, ownerName, null);
+        }
     }
 
     /**
@@ -2664,6 +3579,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
     private record ColumnComposition(List<String> names, boolean complete, boolean documentedRow, Expression sourceTree) {}
 
     private static final CallTarget NO_CALL_TARGET = new CallTarget(null, null, List.of(), null);
+    private static final CallTarget UNRESTRICTED_LITERAL_PARAMETER = new CallTarget(null, null, List.of(), null);
 
     private static final class Analysis
     {
@@ -2678,6 +3594,9 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         /** Типы значений по имени в нижнем регистре; запоминаются и для имён, ещё не попавших в список. */
         final Map<String, List<TypeItem>> valueTypes = new HashMap<>();
         final Map<String, Property> valueProperties = new HashMap<>();
+        /** Свойство уже пополнило этот список типов в текущем анализе литерала. */
+        private Map<Property, List<TypeItem>> mergedFormalKeyTypes;
+        private Map<TypeItem, Type> formalKeyResolvedProxies;
         /** Заполняются только при переходе из литерала к параметру формы. */
         String formParameterKey;
         Map<String, EObject> formParameterTargets;
@@ -2790,6 +3709,13 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         final Map<String, Integer> calls = new HashMap<>();
         private ArgumentBindings argumentBindings;
         private int pendingExpressionTypes;
+        private LiteralParameterPath literalParameterPath;
+        private LiteralParameterScan literalParameterScan;
+        private ArrayDeque<CapabilityUse> capabilityWork;
+        private Map<EObject, CallTarget> capabilityTargets;
+        private Map<URI, String> capabilityModuleVersions;
+        private boolean capabilityVersionsIncomplete;
+        private boolean capabilityUnresolved;
 
         private record ArgumentBindings(ArgumentBindings caller, Map<FormalParam, ArgumentBinding> arguments) {}
 
@@ -2860,11 +3786,100 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         /** Значение — само свойство типа (колонка, ключ структуры, свойство объекта). */
         void rememberProperty(Property property)
         {
-            String name = dualName(property);
+            rememberProperty(property, dualName(property), null);
+        }
+
+        private void rememberProperty(Property property, String name, ValidationTimings timings)
+        {
             if (name.isBlank())
                 return;
-            valueProperties.putIfAbsent(lower(name), property);
-            rememberTypes(name, property.getTypes());
+            String propertyKey = lower(name);
+            valueProperties.putIfAbsent(propertyKey, property);
+            if (timings == null)
+                rememberTypes(name, property.getTypes());
+            else
+            {
+                String trimmed = name.trim();
+                rememberFormalKeyTypes(property, trimmed.length() == name.length() ? propertyKey : lower(trimmed), timings);
+            }
+        }
+
+        private void rememberFormalKeyTypes(Property property, String name, ValidationTimings timings)
+        {
+            List<TypeItem> known = valueTypes.get(name);
+            if (known != null && mergedFormalKeyTypes != null && mergedFormalKeyTypes.get(property) == known)
+            {
+                timings.formalKeyPropertyTypeReuses++;
+                return;
+            }
+            var types = property.getTypes();
+            if (types == null || types.isEmpty())
+                return;
+            List<TypeItem> target = known != null ? known : new ArrayList<>();
+            if (known == null)
+                valueTypes.put(name, target);
+            timings.measureWithNestedTime(ValidationPhase.FORMAL_KEY_PROPERTY_TYPES, () ->
+            {
+                mergeFormalKeyTypes(property, types, target, timings);
+                return null;
+            });
+        }
+
+        private void mergeFormalKeyTypes(Property property, Collection<? extends TypeItem> types, List<TypeItem> known,
+            ValidationTimings timings)
+        {
+            timings.formalKeyPropertyTypeMerges++;
+            boolean reusable = true;
+            for (TypeItem item : types)
+            {
+                if (item == null)
+                    continue;
+                TypeItem candidate = item;
+                if (item.eIsProxy())
+                {
+                    Type resolved = resolveFormalKeyProxy(item, timings);
+                    if (resolved != null)
+                        candidate = resolved;
+                    else
+                        // При следующем обращении разрешение может стать доступно.
+                        reusable = false;
+                }
+                else
+                    timings.formalKeyDirectTypeItems++;
+                if (known.contains(candidate))
+                    timings.formalKeyTypeDuplicates++;
+                else
+                {
+                    known.add(candidate);
+                    timings.formalKeyTypeAdds++;
+                }
+            }
+            if (reusable)
+            {
+                if (mergedFormalKeyTypes == null)
+                    mergedFormalKeyTypes = new IdentityHashMap<>();
+                mergedFormalKeyTypes.put(property, known);
+            }
+        }
+
+        private Type resolveFormalKeyProxy(TypeItem item, ValidationTimings timings)
+        {
+            if (formalKeyResolvedProxies == null)
+                formalKeyResolvedProxies = pass.formalKeyResolvedProxies.computeIfAbsent(resource,
+                    key -> new IdentityHashMap<>());
+            Type resolved = formalKeyResolvedProxies.get(item);
+            if (resolved != null)
+            {
+                timings.formalKeyProxyCacheHits++;
+                return resolved;
+            }
+            timings.formalKeyProxyCacheMisses++;
+            resolved = resolve(item);
+            if (resolved != null)
+                formalKeyResolvedProxies.put(item, resolved);
+            else
+                timings.formalKeyUnresolvedProxies++;
+            return resolved;
         }
 
         /** Свойство, запомненное для значения литерала. */
@@ -2945,6 +3960,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         private String completionPrefix;
         private boolean validationForwardPath = true;
         private boolean stockAcceptsLiteral;
+        private boolean confirmedFormName;
         private final Map<String, Triple<String, String, IBslStringLiteralProposalImageProvider>> forwardedStock =
             new LinkedHashMap<>();
 
@@ -2983,14 +3999,28 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                         continue;
                     if (timing != null)
                         timing.appropriate++;
-                    var provided = timings == null ? provider.computeProposals(context, prefix, stock.scopes, stock.slices, russian)
-                        : timings.measure(ValidationPhase.STOCK_COMPUTE,
-                            () -> provider.computeProposals(context, prefix, stock.scopes, stock.slices, russian));
+                    if (validation && parent.isEmpty() && context.getThird() == 0
+                        && STOCK_FORM_PROVIDER.equals(providerName))
+                    {
+                        String value = literalText(context.getSecond().get(0));
+                        if (BslTypeCatalog.contextualFormPath(value))
+                        {
+                            confirmedFormName = true;
+                            return List.of();
+                        }
+                    }
+                    var provided = stockProviderProposals(provider, context, prefix, stock, russian);
                     if (completeOnly && provided.isEmpty())
                         return List.of();
                     proposals.addAll(provided);
                     if (completeOnly && parent.isEmpty())
                     {
+                        var formCatalog = stockFormCatalog(provider, stock, russian);
+                        if (formCatalog != null)
+                        {
+                            stockAcceptsLiteral |= formCatalog.contains(literalText(sourceLiteral));
+                            continue;
+                        }
                         try
                         {
                             stockAcceptsLiteral |= timings == null
@@ -3003,10 +4033,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                             if (failure instanceof org.eclipse.core.runtime.OperationCanceledException)
                                 throw failure;
                             // Платформа принимает и русские, и английские имена первого сегмента.
-                            proposals.addAll(timings == null
-                                ? provider.computeProposals(context, prefix, stock.scopes, stock.slices, !russian)
-                                : timings.measure(ValidationPhase.STOCK_COMPUTE,
-                                    () -> provider.computeProposals(context, prefix, stock.scopes, stock.slices, !russian)));
+                            proposals.addAll(stockProviderProposals(provider, context, prefix, stock, !russian));
                         }
                     }
                 }
@@ -3024,15 +4051,50 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             return proposals;
         }
 
+        private List<Triple<String, String, IBslStringLiteralProposalImageProvider>> stockProviderProposals(
+            IStringLiteralProposalProviderExtension provider, Triple<EObject, List<Expression>, Integer> context,
+            String prefix, StockServices stock, boolean russian)
+        {
+            if (STOCK_FORM_PROVIDER.equals(provider.getClass().getName())
+                && BslTypeCatalog.contextualFormName(literalText(sourceLiteral)))
+            {
+                return measureValidation(ValidationPhase.STOCK_COMPUTE,
+                    () -> BslTypeCatalog.withoutFormCatalog(
+                        () -> provider.computeProposals(context, prefix, stock.scopes, stock.slices, russian)));
+            }
+            var forms = stockFormCatalog(provider, stock, russian);
+            if (forms != null)
+                return forms.forPrefix(prefix);
+            return measureValidation(ValidationPhase.STOCK_COMPUTE,
+                () -> provider.computeProposals(context, prefix, stock.scopes, stock.slices, russian));
+        }
+
+        private BslTypeCatalog.FormCatalog stockFormCatalog(IStringLiteralProposalProviderExtension provider,
+            StockServices stock, boolean russian)
+        {
+            if (!validation || !STOCK_FORM_PROVIDER.equals(provider.getClass().getName())
+                || formLookupMode() != FormLookupMode.CACHED)
+                return null;
+            String value = literalText(sourceLiteral);
+            if (BslTypeCatalog.contextualFormName(value))
+                return null;
+            ScriptVariant language = formCatalogLanguage(value);
+            if (language == null)
+                language = russian ? ScriptVariant.RUSSIAN : ScriptVariant.ENGLISH;
+            return cachedFormCatalog(provider, stock, language);
+        }
+
         private static boolean completeStockProvider(String name)
         {
             String prefix = "com._1c.g5.v8.dt.bsl.ui.internal.contentassist.stringliteral.StringLiteralProposalProvider"; //$NON-NLS-1$
-            return name.equals(prefix + "GetOrOpenForm") || name.equals(prefix + "PredefinedValue") //$NON-NLS-1$ //$NON-NLS-2$
+            return name.equals(STOCK_FORM_PROVIDER) || name.equals(prefix + "PredefinedValue") //$NON-NLS-1$
                 || name.equals(prefix + "Rights"); //$NON-NLS-1$
         }
 
         private boolean forwardStockProposals(EObject target, List<Expression> args, int index)
         {
+            // Даже пустой ответ провайдера может зависеть от текста исходного литерала.
+            noteLiteralRestriction();
             // Сохраняем вид вызова и остальные аргументы, которые проверяет поставщик EDT.
             List<Expression> forwardedArgs = new ArrayList<>(args);
             forwardedArgs.set(index, sourceLiteral);
@@ -3065,10 +4127,19 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             }
             try
             {
+                if (!forwarded && validation && parent.isEmpty() && sourceLiteral == stockArgs.get(stockIndex)
+                    && sourceLiteral.eContainer() == context.getFirst() && confirmStockFormName(context))
+                {
+                    confirmedFormName = true;
+                    return true;
+                }
                 Map<String, String> found = new LinkedHashMap<>();
                 // parent — путь без последней точки; провайдеры ждут набранный текст до курсора.
                 String typed = parent.isEmpty() ? "" : parent + "."; //$NON-NLS-1$ //$NON-NLS-2$
-                for (var proposal : stockProposals(context, typed, forwarded))
+                var proposals = stockProposals(context, typed, forwarded);
+                if (confirmedFormName)
+                    return true;
+                for (var proposal : proposals)
                 {
                     String text = proposal.getFirst() != null ? proposal.getFirst() : ""; //$NON-NLS-1$
                     if (text.startsWith("\"")) //$NON-NLS-1$
@@ -3100,6 +4171,91 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     full = false;
                 }
                 return false;
+            }
+        }
+
+        private boolean confirmStockFormName(Triple<EObject, List<Expression>, Integer> context)
+        {
+            FormLookupMode mode = formLookupMode();
+            if (mode == FormLookupMode.LEGACY || context.getThird() != 0
+                || !formNameArgument(context.getFirst(), sourceLiteral))
+                return false;
+            String value = literalText(sourceLiteral);
+            if (BslTypeCatalog.contextualFormName(value))
+                return false;
+            ScriptVariant language = mode == FormLookupMode.CACHED ? formCatalogLanguage(value)
+                : qualifiedFormNameLanguage(value);
+            if (language == null)
+                return false;
+            return measureValidation(ValidationPhase.STOCK_FORM_EXACT, () ->
+            {
+                StockServices stock = pass.stockServices(resource);
+                if (stock == null)
+                    return false;
+                for (var provider : stock.providers)
+                {
+                    if (!STOCK_FORM_PROVIDER.equals(provider.getClass().getName()) || !provider.isAppropriate(context))
+                        continue;
+                    boolean found;
+                    try
+                    {
+                        if (mode == FormLookupMode.CACHED)
+                        {
+                            var catalog = cachedFormCatalog(provider, stock, language);
+                            found = catalog != null && catalog.contains(value);
+                            if (pass.timings != null)
+                            {
+                                if (found)
+                                    pass.timings.stockFormCacheHits++;
+                                else
+                                    pass.timings.stockFormCacheMisses++;
+                            }
+                        }
+                        else
+                            found = provider.isCorrectValue(value, context, stock.scopes, stock.slices);
+                    }
+                    catch (RuntimeException | LinkageError failure)
+                    {
+                        if (failure instanceof org.eclipse.core.runtime.OperationCanceledException)
+                            throw failure;
+                        found = false;
+                    }
+                    if (found && pass.timings != null)
+                        pass.timings.stockFormExactAccepted++;
+                    return found;
+                }
+                return false;
+            });
+        }
+
+        private FormLookupMode formLookupMode()
+        {
+            return pass.timings == null ? FormLookupMode.CACHED : pass.timings.formLookupMode;
+        }
+
+        private BslTypeCatalog.FormCatalog cachedFormCatalog(IStringLiteralProposalProviderExtension provider,
+            StockServices stock, ScriptVariant language)
+        {
+            try
+            {
+                var result = BslTypeCatalog.formCatalog(resource, language,
+                    () -> measureValidation(ValidationPhase.STOCK_FORM_CATALOG_BUILD,
+                        () ->
+                        {
+                            checkCanceled();
+                            return BslTypeCatalog.projectFormProposals(resource, provider, stock.scopes, stock.slices, language);
+                        }));
+                if (result == null)
+                    return null;
+                if (result.built() && pass.timings != null)
+                    pass.timings.stockFormCatalogBuilds++;
+                return result.catalog();
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                if (failure instanceof org.eclipse.core.runtime.OperationCanceledException)
+                    throw failure;
+                return null;
             }
         }
 
@@ -3161,6 +4317,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     () -> canceled != null && canceled.getAsBoolean());
                 if (names != null)
                 {
+                    noteLiteralRestriction();
                     names.forEach(this::add);
                     completeQueryParameters = true;
                     full = true;
@@ -3185,13 +4342,17 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 stockContext = Tuples.create(target, args, index);
             if (structureType.isEmpty() && isTypeNameArgument(target, index))
             {
+                noteLiteralRestriction();
                 typeNameLiteral((Invocation)target);
                 return;
             }
             if (target instanceof IndexAccess access)
             {
                 if (structureType.isEmpty())
+                {
+                    noteLiteralRestriction();
                     indexAccess(access);
+                }
                 return;
             }
             Expression table = structureType.isEmpty() && target instanceof Invocation invocation
@@ -3202,6 +4363,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 boolean valueTable = hasType(tableTypes, "ValueTable"); //$NON-NLS-1$
                 if (valueTable)
                 {
+                    noteLiteralRestriction();
                     // Сигнатуры обоих методов платформы называют этот параметр «Колонки».
                     stockContext = null;
                     full = true;
@@ -3210,9 +4372,17 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     return;
                 }
             }
-            Call call = describe(target, args, index, false);
+            CallTarget resolved = literalCallTarget(target, index, true);
+            if (resolved == UNRESTRICTED_LITERAL_PARAMETER)
+            {
+                full = false;
+                return;
+            }
+            Call call = describe(target, args, index, false, resolved);
             if (call == null)
             {
+                if (literalParameterScan != null)
+                    literalParameterScan.inconclusive = true;
                 if (validation && structureType.isEmpty() && index == 0 && target instanceof Invocation invocation
                     && invocation.getMethodAccess() instanceof DynamicFeatureAccess access
                     && in(access.getName(), "Сортировать", "Sort")) //$NON-NLS-1$ //$NON-NLS-2$
@@ -3225,7 +4395,10 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if (call.moduleMethod != null)
                 moduleMethodCall(call, structureType);
             else if (structureType.isEmpty())
+            {
+                noteLiteralRestriction();
                 platformCall(call);
+            }
         }
 
         /** ИР: ЗаполнитьТаблицуСлов, ветка Тип("…") с полным набором имён из внешнего вызова. */
@@ -3285,28 +4458,42 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             full = collectIndexOwnerProperties(owner, types);
         }
 
-        Call describe(EObject target, List<Expression> args, int index, boolean includeModuleReceiverTypes)
+        private CallTarget literalCallTarget(EObject target, int index, boolean allowSkip)
         {
             checkCanceled();
             if (index < 0)
-                return null;
+                return NO_CALL_TARGET;
             Map<EObject, CallTarget> known = pass.callTargets.computeIfAbsent(resource, key -> new IdentityHashMap<>());
             CallTarget resolved = known.get(target);
             if (resolved == null)
             {
-                resolved = pass.timings == null ? callTarget(target)
-                    : pass.timings.measure(ValidationPhase.CALL_TARGET, () -> callTarget(target));
-                known.put(target, resolved);
+                resolved = pass.timings == null ? callTarget(target, index, allowSkip)
+                    : pass.timings.measure(ValidationPhase.CALL_TARGET, () -> callTarget(target, index, allowSkip));
+                // Пропуск относится к позиции аргумента, а цель вызова общая для всех аргументов.
+                if (resolved != UNRESTRICTED_LITERAL_PARAMETER)
+                    known.put(target, resolved);
             }
-            else if (pass.timings != null)
-                pass.timings.targetHits++;
+            else
+            {
+                if (pass.timings != null)
+                    pass.timings.targetHits++;
+                if (allowSkip && resolved.exported() != null
+                    && skipExportedLiteralParameter(resolved.exported(), index, false))
+                    return UNRESTRICTED_LITERAL_PARAMETER;
+            }
+            return resolved;
+        }
+
+        private Call describe(EObject target, List<Expression> args, int index, boolean includeModuleReceiverTypes,
+            CallTarget resolved)
+        {
             if (resolved == NO_CALL_TARGET)
                 return null;
             if (target instanceof OperatorStyleCreator)
             {
                 Parameter parameter = chooseParameter(resolved.variants(), args, index);
                 return new Call(target, args, index, resolved.name(), parameter != null ? dualName(parameter) : "", //$NON-NLS-1$
-                    resolved.name(), null, List.of(), null, true);
+                    resolved.name(), null, List.of(), null, true, false);
             }
             FeatureAccess access = ((Invocation)target).getMethodAccess();
             String method = access.getName() != null ? access.getName() : ""; //$NON-NLS-1$
@@ -3318,18 +4505,27 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 // Прямой вызов метода модуля анализирует его параметры и фактические аргументы.
                 List<TypeItem> sourceTypes = includeModuleReceiverTypes && source != null ? typesOf(source) : List.of();
                 return new Call(target, args, index, nullToEmpty(moduleMethod.getName()), parameter, "", source, //$NON-NLS-1$
-                    sourceTypes, moduleMethod, false);
+                    sourceTypes, moduleMethod, false, false);
             }
-            List<TypeItem> sourceTypes = source != null ? typesOf(source) : List.of();
+            Type structureOwner = null;
+            if (validation && access instanceof DynamicFeatureAccess dynamic
+                && in(method, "Вставить", "Insert")) //$NON-NLS-1$ //$NON-NLS-2$
+            {
+                structureOwner = measureValidation(ValidationPhase.STRUCTURE_INSERT_OWNER, () -> structureInsertOwner(dynamic));
+                if (structureOwner != null && pass.timings != null)
+                    pass.timings.structureInsertReceiverSkips++;
+            }
+            List<TypeItem> sourceTypes = structureOwner != null ? List.of(structureOwner)
+                : source != null ? typesOf(source) : List.of();
             Parameter parameter = chooseParameter(resolved.variants(), args, index);
             String context = resolved.ownerName() != null ? resolved.ownerName()
                 : source == null ? GLOBAL_CONTEXT : firstTypeName(sourceTypes);
             return new Call(target, args, index, method, parameter != null ? dualName(parameter) : "", //$NON-NLS-1$
-                context, source, sourceTypes, null, false);
+                context, source, sourceTypes, null, false, structureOwner != null);
         }
 
         /** Вызываемый метод или тип конструктора; {@code NO_CALL_TARGET} — не разрешился. */
-        private CallTarget callTarget(EObject target)
+        private CallTarget callTarget(EObject target, int index, boolean allowSkip)
         {
             if (target instanceof OperatorStyleCreator creator)
             {
@@ -3363,25 +4559,32 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 EObject feature = entry != null ? entry.getFeature() : null;
                 if (feature != null && feature.eIsProxy())
                     feature = EcoreUtil.resolve(feature, resource);
+                BslContextDefMethod uniqueExport = null;
                 // Экспортный метод общего модуля приходит методом его контекста — нужен исходный метод модуля
                 // (как ParamHintHtmlModifier.sourceMethod).
-                if (feature instanceof com._1c.g5.v8.dt.bsl.model.BslContextDefMethod exported
+                if (feature instanceof BslContextDefMethod exported
                     && exported.getSourceUri() != null)
                 {
+                    if (entries.size() == 1 || entries.stream().allMatch(candidate ->
+                        candidate != null && candidate.eGet(BslPackage.Literals.FEATURE_ENTRY__FEATURE, false) == exported))
+                        uniqueExport = exported;
+                    if (allowSkip && uniqueExport != null && skipExportedLiteralParameter(uniqueExport, index, true))
+                        return UNRESTRICTED_LITERAL_PARAMETER;
                     EObject sourceMethod = sourceMethod(exported);
                     if (sourceMethod instanceof Method && !sourceMethod.eIsProxy())
                         feature = sourceMethod;
                 }
                 if (feature instanceof Method moduleMethod && !feature.eIsProxy()
                     && (!resolveInLocalScope || moduleMethod.eResource() != null))
-                    return new CallTarget(moduleMethod, null, List.of(), null);
+                    return new CallTarget(moduleMethod, null, List.of(), null, uniqueExport);
                 if (feature instanceof com._1c.g5.v8.dt.mcore.Method platformMethod && !feature.eIsProxy())
                 {
                     List<List<Parameter>> variants = new ArrayList<>();
                     for (ParamSet set : platformMethod.getParamSet())
                         variants.add(set.getParams());
                     Type owner = EcoreUtil2.getContainerOfType(platformMethod, Type.class);
-                    return new CallTarget(platformMethod, null, variants, owner != null ? typeName(owner) : null);
+                    return new CallTarget(platformMethod, null, variants, owner != null ? typeName(owner) : null,
+                        uniqueExport);
                 }
             }
             if (resolveInLocalScope)
@@ -3391,6 +4594,41 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     return new CallTarget(local, null, List.of(), null);
             }
             return NO_CALL_TARGET;
+        }
+
+        private boolean skipExportedLiteralParameter(BslContextDefMethod exported, int index, boolean beforeSource)
+        {
+            if (!validation || pass.timings == null || index < 0)
+                return false;
+            long started = System.nanoTime();
+            URI source = exported.getSourceUri();
+            if (source.isRelative())
+            {
+                EObject context = exported instanceof com._1c.g5.v8.dt.bsl.model.BslContextDefMockMethod mock
+                    && mock.getContext() != null ? mock.getContext() : exported;
+                Resource contextResource = context.eResource();
+                if (contextResource != null && contextResource.getURI() != null)
+                    source = source.resolve(contextResource.getURI());
+            }
+            ExportLiteralFlags flags = exportLiteralFlags;
+            byte flag = flags.read(source, exported.getName(), index);
+            pass.timings.exportedLiteralLookupNanos += System.nanoTime() - started;
+            switch (flag)
+            {
+                case ExportLiteralFlags.ON -> pass.timings.exportedLiteralFlagOn++;
+                case ExportLiteralFlags.OFF ->
+                {
+                    if (capabilityWork != null && !flags.retainProof(source, exported.getName(), index, capabilityModuleVersions))
+                        capabilityVersionsIncomplete = true;
+                    pass.timings.exportedLiteralFlagOff++;
+                    pass.timings.exportedLiteralParameterSkips++;
+                    if (beforeSource)
+                        pass.timings.exportedLiteralSourceSkips++;
+                    return true;
+                }
+                default -> pass.timings.exportedLiteralFlagUnknown++;
+            }
+            return false;
         }
 
         /** Повторный поиск статического вызова в штатном scope для текущей модели редактора. */
@@ -3794,8 +5032,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 return false;
             CallTarget target = resolvedCallTarget(invocation);
             boolean platform = target.feature() instanceof com._1c.g5.v8.dt.mcore.Method method && !method.eIsProxy();
-            Global.tempLog("bsl-event-log-column-composition", "module=" + invocation.eResource().getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                + " offset=" + offsetOf(invocation) + " platform=" + platform); //$NON-NLS-1$ //$NON-NLS-2$
             return platform;
         }
 
@@ -4057,9 +5293,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 {
                     boolean unknown = indexedTypes.isEmpty() || hasType(indexedTypes, "Arbitrary") //$NON-NLS-1$
                         || isTableType(indexedTypes);
-                    Global.tempLog("bsl-indexed-column-composition", "module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
-                        + " offset=" + offsetOf(index) + " types=" //$NON-NLS-1$ //$NON-NLS-2$
-                        + indexedTypes.stream().map(McoreUtil::getTypeName).toList() + " unknown=" + unknown); //$NON-NLS-1$
                     if (unknown)
                         return true;
                 }
@@ -4128,7 +5361,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             CallTarget target = known.get(invocation);
             if (target == null)
             {
-                target = callTarget(invocation);
+                target = callTarget(invocation, -1, false);
                 known.put(invocation, target);
             }
             return target;
@@ -4165,21 +5398,27 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         {
             String parameter = call.parameter;
             String method = call.method;
+            if (call.structureInsert)
+            {
+                // Допустимые ключи задаёт место передачи, например Таблица.НайтиСтроки(Контекст).
+                // Текущие свойства Контекст включают сами вставки и не ограничивают допустимые имена.
+                stockContext = null;
+                full = false;
+                if (call.index == 0 && isSimpleName(call.source))
+                    textValuesOfExpression(methodOf(call.target), text(call.source), STRUCTURE, false, endOf(call.target));
+                return;
+            }
             Expression query = validation && call.index == 0 && call.target instanceof Invocation invocation
                 ? BslQueryResultTypes.queryParameterReceiver(invocation) : null;
             if (query != null && hasType(query == call.source ? call.sourceTypes : typesOf(query), "Query")) //$NON-NLS-1$
             {
+                platformRestrictionAnalyzer();
                 full = false;
                 stockContext = null;
                 return;
             }
             // Методы поиска принимают данные элемента, а список из метаданных описывает его поля.
-            if (call.index == 0
-                && (in(method, "НайтиПоКоду", "FindByCode") && in(parameter, "Код", "Code") //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
-                    || in(method, "НайтиПоНаименованию", "FindByDescription") //$NON-NLS-1$ //$NON-NLS-2$
-                        && in(parameter, "Наименование", "Description")) //$NON-NLS-1$ //$NON-NLS-2$
-                || call.index == 1 && in(method, "НайтиПоРеквизиту", "FindByAttribute") //$NON-NLS-1$ //$NON-NLS-2$
-                    && in(parameter, "ЗначениеРеквизита", "AttributeValue", "Значение", "Value")) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+            if (freeLookupArgument(method, parameter, call.index))
             {
                 full = false;
                 stockContext = null;
@@ -4202,6 +5441,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             {
                 // Контекст коллекции содержит те же имена, что доступны после Элементы./Команды.,
                 // включая служебные элементы, которых нет в Form.getItems().
+                platformRestrictionAnalyzer();
                 dynamicFormCollection = true;
                 full = false;
                 addAll(properties(objectTypes));
@@ -4210,6 +5450,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if (call.index == 0 && in(method, "УстановитьЗначение", "SetValue") //$NON-NLS-1$ //$NON-NLS-2$
                 && hasType(objectTypes, "DataLockItem")) //$NON-NLS-1$
             {
+                platformRestrictionAnalyzer();
                 dataLockFields(objectTypes);
                 return;
             }
@@ -4243,10 +5484,12 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                         handlerModule = module;
                     else
                     {
-                        Call outer = describe(enclosing, enclosingArgs, enclosingIndex, true);
+                        var resolved = literalCallTarget(enclosing, enclosingIndex, "Ключи".equalsIgnoreCase(parameter));
+                        Call outer = resolved == UNRESTRICTED_LITERAL_PARAMETER ? null
+                            : describe(enclosing, enclosingArgs, enclosingIndex, true, resolved);
                         if (outer != null && outer.moduleMethod != null && "Ключи".equalsIgnoreCase(parameter)) //$NON-NLS-1$
                         {
-                            textValuesOfParameter(outer.moduleMethod, enclosingIndex, enclosingArgs, method);
+                            textValuesOfParameter(enclosing, outer.moduleMethod, enclosingIndex, enclosingArgs, method);
                         }
                         else if (outer != null && in(method, "Структура", "ФиксированнаяСтруктура")) //$NON-NLS-1$ //$NON-NLS-2$
                         {
@@ -4271,6 +5514,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if ("ПолеКомпоновкиДанных".equalsIgnoreCase(context) && moduleForm() != null //$NON-NLS-1$
                 && hasFormType(objectTypes))
             {
+                platformRestrictionAnalyzer();
                 if (endsWithIgnoreCase(leftOfAssignment, ".Поле")) //$NON-NLS-1$
                 {
                     addFormItems(moduleForm());
@@ -4282,11 +5526,13 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             else if ("РеквизитФормы".equalsIgnoreCase(context) && "Путь".equalsIgnoreCase(parameter) //$NON-NLS-1$ //$NON-NLS-2$
                 && moduleForm() != null)
             {
+                platformRestrictionAnalyzer();
                 addFormAttributes(moduleForm());
             }
             else if ("ФормаКлиентскогоПриложения".equalsIgnoreCase(context) && "ПолучитьРеквизиты".equalsIgnoreCase(method) //$NON-NLS-1$ //$NON-NLS-2$
                 && "Путь".equalsIgnoreCase(parameter) && moduleForm() != null) //$NON-NLS-1$
             {
+                platformRestrictionAnalyzer();
                 addFormAttributes(moduleForm());
             }
             if (values.isEmpty())
@@ -4294,8 +5540,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 String structureType = in(context, STRUCTURE, "ФиксированнаяСтруктура", "Массив") ? context //$NON-NLS-1$ //$NON-NLS-2$
                     : call.constructor && in(method, STRUCTURE, "ФиксированнаяСтруктура") ? method : ""; //$NON-NLS-1$ //$NON-NLS-2$
                 if (!structureVariable.isEmpty())
-                    textValuesOfExpression(methodOf(call.target), structureVariable, structureType, false,
-                        endOf(call.target));
+                    textValuesOfExpression(methodOf(call.target), structureVariable, structureType, false, endOf(call.target));
                 else if (!structureType.isEmpty() && call.constructor && call.index == 0)
                     structureKeys(scopeOf(call.target), null, (Expression)call.target, "", structureType, //$NON-NLS-1$
                         Integer.MAX_VALUE);
@@ -4320,8 +5565,11 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if (in(parameter, "Колонки", "Columns") //$NON-NLS-1$ //$NON-NLS-2$
                 && (call.index == 1 && in(method, "Выгрузить", "Unload") //$NON-NLS-1$ //$NON-NLS-2$
                     || call.index == 0 && in(method, "ВыгрузитьКолонки", "UnloadColumns")) //$NON-NLS-1$ //$NON-NLS-2$
-                && unloadColumnsArgument(call))
+                && (capabilityWork != null ? isTableType(objectTypes) : unloadColumnsArgument(call)))
+            {
+                platformRestrictionAnalyzer();
                 return;
+            }
             // Таблица.Индексы.Добавить("Колонки"): колонки берём у самой таблицы.
             if (call.index == 0 && in(method, "Добавить", "Add") //$NON-NLS-1$ //$NON-NLS-2$
                 && call.source instanceof DynamicFeatureAccess indexes
@@ -4354,12 +5602,14 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if (treeSort || containsAny(parameterLower, "ключ", "индекс", "колонк", "сортировк", "группировк") //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$ //$NON-NLS-5$
                 && isTableType(columnTypes))
             {
+                platformRestrictionAnalyzer();
                 addCallColumns(columnTypes, columnReceiver, hasColumnAddWithUnknownName(call));
             }
             else if (containsAny(parameterLower, "ключ", "индекс", "колонк", "сортировк") //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
                 && (hasType(objectTypes, "Structure", "FixedStructure") && !context.contains("Соответствие") //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                     || hasTabularSection(objectTypes) && (context.contains("ТабличнаяЧасть") || STRUCTURE.equalsIgnoreCase(context)))) //$NON-NLS-1$
             {
+                platformRestrictionAnalyzer();
                 List<String> keys = hasTabularSection(objectTypes) ? elementProperties(objectTypes)
                     : structureKeyNames(objectTypes);
                 addAll(keys);
@@ -4372,26 +5622,31 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             else if ("URIПространстваИмен".equalsIgnoreCase(parameter)) //$NON-NLS-1$
             {
                 full = in(context, "ТипДанныхXML", "ФабрикаXDTO", "СериализаторXDTO"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                if (configuration() != null)
+                if (full)
+                    platformRestrictionAnalyzer();
+                if (capabilityWork == null && configuration() != null)
                     for (var xdto : configuration().getXDTOPackages())
                         add(xdto.getNamespace());
             }
             else if (call.constructor && "УникальныйИдентификатор".equalsIgnoreCase(method)) //$NON-NLS-1$
             {
                 full = false;
-                add("00000000-0000-0000-0000-000000000000"); //$NON-NLS-1$
+                if (capabilityWork == null)
+                    add("00000000-0000-0000-0000-000000000000"); //$NON-NLS-1$
             }
             else if ("НаименованиеТаблицы".equalsIgnoreCase(parameter) //$NON-NLS-1$
                 && (hasType(objectTypes, "QueryTempTable", "QueryTempTables", "TempTablesManager") //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                     || context.contains("ВременнаяТаблицаЗапроса") || context.contains("ВременныеТаблицыЗапроса"))) //$NON-NLS-1$ //$NON-NLS-2$
             {
                 // Таблицы того же менеджера (ИР: пакеты МенеджерВременныхТаблиц, issue 889), иначе — все ПОМЕСТИТЬ модуля
+                platformRestrictionAnalyzer();
                 List<String> names = tempTableLiteralNames(call);
                 addAll(names != null ? names : tempTableNames());
             }
             else if ("НаименованиеКолонки".equalsIgnoreCase(parameter) //$NON-NLS-1$
                 && hasType(objectTypes, "QueryTempTableColumns")) //$NON-NLS-1$
             {
+                platformRestrictionAnalyzer();
                 List<String> names = tempTableLiteralNames(call);
                 full = names != null;
                 if (names != null)
@@ -4400,6 +5655,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             else if ("ИмяРеквизита".equalsIgnoreCase(parameter) && "НайтиПоРеквизиту".equalsIgnoreCase(method)) //$NON-NLS-1$ //$NON-NLS-2$
             {
                 MdObject md = mdOfTypes(objectTypes);
+                platformRestrictionAnalyzer();
                 if (md != null)
                     addAll(mdChildren(md, "attributes")); //$NON-NLS-1$
             }
@@ -4416,7 +5672,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             }
             else if ("ИмяОбласти".equalsIgnoreCase(parameter) && hasType(objectTypes, "SpreadsheetDocument")) //$NON-NLS-1$ //$NON-NLS-2$
             {
-                addTemplateAreas(call.source);
+                if (capabilityWork == null)
+                    addTemplateAreas(call.source);
                 full = false;
             }
             else if ("ПолучитьФорму".equalsIgnoreCase(method) && "ИмяФормы".equalsIgnoreCase(parameter)) //$NON-NLS-1$ //$NON-NLS-2$
@@ -4428,12 +5685,21 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             {
                 MdObject md = mdOfTypes(objectTypes);
                 if ("Макет".equalsIgnoreCase(parameter)) //$NON-NLS-1$
+                {
+                    platformRestrictionAnalyzer();
                     addAll(mdChildren(md, "templates")); //$NON-NLS-1$
+                }
                 else if ("Форма".equalsIgnoreCase(parameter)) //$NON-NLS-1$
+                {
+                    platformRestrictionAnalyzer();
                     addAll(mdChildren(md, "forms")); //$NON-NLS-1$
+                }
                 else if (!parameter.isEmpty() && !hasType(objectTypes, "ConstantManager") //$NON-NLS-1$
                     && !isObjectType(objectTypes))
+                {
+                    platformRestrictionAnalyzer();
                     addAll(mdFields(md));
+                }
             }
             else if ("ИмяПользователяИБ".equalsIgnoreCase(parameter)) //$NON-NLS-1$
             {
@@ -4441,45 +5707,56 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             }
             else if ("Роль".equalsIgnoreCase(parameter)) //$NON-NLS-1$
             {
+                platformRestrictionAnalyzer();
                 if (configuration() != null)
                     addAll(names(configuration().getRoles()));
             }
             else if ("ОбщийМакет".equalsIgnoreCase(parameter)) //$NON-NLS-1$
             {
+                platformRestrictionAnalyzer();
                 if (configuration() != null)
                     addAll(names(configuration().getCommonTemplates()));
             }
             else if ("ПолучитьОбщуюФорму".equalsIgnoreCase(method) && "Форма".equalsIgnoreCase(parameter)) //$NON-NLS-1$ //$NON-NLS-2$
             {
+                platformRestrictionAnalyzer();
                 if (configuration() != null)
                     addAll(names(configuration().getCommonForms()));
             }
             else if ("НайтиПредопределенное".equalsIgnoreCase(method) //$NON-NLS-1$
                 && "МенеджерРегламентныхЗаданий".equalsIgnoreCase(context) && "Метаданные".equalsIgnoreCase(parameter)) //$NON-NLS-1$ //$NON-NLS-2$
             {
+                platformRestrictionAnalyzer();
                 if (configuration() != null)
                     addAll(names(configuration().getScheduledJobs()));
             }
             else if (FILL_PROPERTY_VALUES.equalsIgnoreCase(method)
                 && in(parameter, "СписокСвойств", "ИсключаяСвойства") && !call.args.isEmpty()) //$NON-NLS-1$ //$NON-NLS-2$
             {
+                platformRestrictionAnalyzer();
                 fillPropertyValuesNames(call.args);
             }
             else if ("ОформлениеКомпоновкиДанных".equalsIgnoreCase(context) //$NON-NLS-1$
                 && "УстановитьЗначениеПараметра".equalsIgnoreCase(method) && "Параметр".equalsIgnoreCase(parameter)) //$NON-NLS-1$ //$NON-NLS-2$
             {
+                platformRestrictionAnalyzer();
                 addAll(APPEARANCE_PARAMETERS);
             }
             else if (in(method, "ПолучитьФункциональнуюОпцию", "ПолучитьФункциональнуюОпциюИнтерфейса", //$NON-NLS-1$ //$NON-NLS-2$
                 "ПолучитьФункциональнуюОпциюФормы") && "Имя".equalsIgnoreCase(parameter)) //$NON-NLS-1$ //$NON-NLS-2$
             {
+                platformRestrictionAnalyzer();
                 if (configuration() != null)
                     addAll(names(configuration().getFunctionalOptions()));
             }
             else if (HANDLER_PARAMETERS.contains(parameterLower))
+            {
+                platformRestrictionAnalyzer();
                 handlerNames(call, handlerModule);
+            }
             else if ("ИмяСобытия".equalsIgnoreCase(parameter) && !GLOBAL_CONTEXT.equals(context)) //$NON-NLS-1$
             {
+                platformRestrictionAnalyzer();
                 for (Event event : eventsOf(objectTypes))
                 {
                     addDescribedValue(dualName(event), event);
@@ -4490,10 +5767,26 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             }
             else if ("Найти".equalsIgnoreCase(method) && hasType(objectTypes, "MetadataObjectCollection")) //$NON-NLS-1$ //$NON-NLS-2$
             {
+                platformRestrictionAnalyzer();
                 addAll(metadataCollection(text(call.source)));
             }
             else
                 full = false;
+        }
+
+        private void platformRestrictionAnalyzer()
+        {
+            if (capabilityWork != null)
+                noteLiteralRestriction();
+        }
+
+        private static boolean freeLookupArgument(String method, String parameter, int index)
+        {
+            return index == 0
+                && (in(method, "НайтиПоКоду", "FindByCode") && in(parameter, "Код", "Code")
+                    || in(method, "НайтиПоНаименованию", "FindByDescription") && in(parameter, "Наименование", "Description"))
+                || index == 1 && in(method, "НайтиПоРеквизиту", "FindByAttribute")
+                    && in(parameter, "ЗначениеРеквизита", "AttributeValue", "Значение", "Value");
         }
 
         /** Имена методов для параметра-обработчика ({@code ИмяПроцедуры}, {@code ИмяМетода}, …). */
@@ -4630,6 +5923,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 && !call.args.isEmpty())
             {
                 // БСП ЗначениеРеквизитаОбъекта: поля таблицы ссылки, в том числе через точку.
+                noteModuleParameterRestriction(call);
                 List<TypeItem> types = typesOf(call.args.get(0));
                 if (hasType(types, "Array")) //$NON-NLS-1$
                     types = elementTypes(types);
@@ -4639,6 +5933,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             else if (structureType.isEmpty() && "Поле".equalsIgnoreCase(parameter) //$NON-NLS-1$
                 && "СообщитьПользователю".equalsIgnoreCase(name)) //$NON-NLS-1$
             {
+                noteModuleParameterRestriction(call);
                 Form form = null;
                 Expression key = call.args.size() > 1 ? call.args.get(1) : null;
                 if (isEmptyArgument(key))
@@ -4651,17 +5946,36 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             else if (structureType.isEmpty() && "ПутьКСвойству".equalsIgnoreCase(parameter) //$NON-NLS-1$
                 && in(name, "ВыгрузитьСвойствоЛкс", "ОтобратьКоллекциюЛкс") && !call.args.isEmpty()) //$NON-NLS-1$ //$NON-NLS-2$
             {
+                noteModuleParameterRestriction(call);
                 addAll(properties(elementTypes(typesOf(call.args.get(0)))));
             }
             else if (structureType.isEmpty() && ("ПолноеИмяМД".equalsIgnoreCase(parameter) //$NON-NLS-1$
                 || "ОтобратьКоллекциюЛкс".equalsIgnoreCase(name) && "Условие".equalsIgnoreCase(parameter))) //$NON-NLS-1$ //$NON-NLS-2$
             {
                 // В ИР здесь TODO.
+                noteModuleParameterRestriction(call);
             }
             else
             {
                 full = false;
-                textValuesOfParameter(callee, call.index, call.args, structureType);
+                textValuesOfParameter(call.target, callee, call.index, call.args, structureType);
+            }
+        }
+
+        private void noteModuleParameterRestriction(Call call)
+        {
+            noteLiteralRestriction();
+            if (validation && pass.timings != null && call.index < call.moduleMethod.getFormalParams().size())
+            {
+                FormalParam parameter = call.moduleMethod.getFormalParams().get(call.index);
+                LiteralCapability previous = pass.literalParameterCapabilities.get(parameter);
+                if (previous == null || previous.flag() != ExportLiteralFlags.ON)
+                {
+                    Map<URI, String> versions = new HashMap<>();
+                    boolean complete = captureLiteralModuleVersion(call.moduleMethod, versions);
+                    pass.literalParameterCapabilities.put(parameter, new LiteralCapability(ExportLiteralFlags.ON,
+                        complete ? Map.copyOf(versions) : Map.of()));
+                }
             }
         }
 
@@ -5082,7 +6396,236 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
 
         // ---- ВозможныеТекстовыеЗначенияПараметраИзДругогоМетода ----
 
-        void textValuesOfParameter(Method callee, int index, List<Expression> actualArgs, String structureType)
+        /** Путь задаёт привязки остальных аргументов на каждом уровне вложенности. */
+        private record LiteralParameterPath(FormalParam parameter, EObject invocation, String structureType,
+            LiteralParameterPath caller) {}
+
+        private record LiteralParameterUse(LiteralParameterPath path, String parent, boolean forward, boolean full,
+            Set<String> calls, Set<String> visitedParameters) {}
+
+        private record LiteralParameterResult(List<String> names,
+            Map<String, Property> properties, Map<String, List<TypeItem>> types, boolean incompleteProperties,
+            Set<String> calls, Set<String> visitedParameters, boolean stockContextChanged,
+            Triple<EObject, List<Expression>, Integer> stockContext)
+        {}
+
+        private static final class LiteralParameterScan
+        {
+            private boolean hasLiteralRestrictions;
+            private boolean inconclusive;
+
+            void include(LiteralParameterScan nested)
+            {
+                hasLiteralRestrictions |= nested.hasLiteralRestrictions;
+                inconclusive |= nested.inconclusive;
+            }
+        }
+
+        private record CapabilityUse(Method method, String name, String structureType, int from) {}
+
+        private static final class CapabilityFound extends RuntimeException
+        {
+            private static final long serialVersionUID = 1L;
+            private static final CapabilityFound INSTANCE = new CapabilityFound();
+
+            private CapabilityFound()
+            {
+                super(null, null, false, false);
+            }
+        }
+
+        private void noteLiteralRestriction()
+        {
+            if (capabilityWork != null)
+                throw CapabilityFound.INSTANCE;
+            if (literalParameterScan != null)
+                literalParameterScan.hasLiteralRestrictions = true;
+        }
+
+        private boolean captureLiteralModuleVersion(Method method, Map<URI, String> versions)
+        {
+            if (!(method.eResource() instanceof XtextResource source) || !ForeignModuleModel.isBslResource(source.getURI()))
+                return false;
+            Optional<String> revision = pass.literalModuleVersions.computeIfAbsent(source, resource ->
+            {
+                var parse = source.getParseResult();
+                return parse != null && parse.getRootNode() != null && !BslSyntaxErrors.hasErrors(parse)
+                    ? Optional.of(BslModuleVersion.ofModel(source)) : Optional.empty();
+            });
+            return revision.isPresent() && retainVersion(versions, source.getURI().trimFragment(), revision.get());
+        }
+
+        private LiteralCapability literalParameterCapability(Method method, int index)
+        {
+            var probe = new Analysis(resource, false, russian, "", 0, pass);
+            probe.validation = true;
+            probe.canceled = canceled;
+            probe.capabilityWork = new ArrayDeque<>();
+            probe.capabilityTargets = new IdentityHashMap<>();
+            probe.capabilityModuleVersions = new HashMap<>();
+            List<Expression> args = Collections.nCopies(method.getFormalParams().size(), null);
+            Set<CapabilityUse> visited = new HashSet<>();
+            try
+            {
+                for (String type : List.of("", STRUCTURE, "Массив"))
+                    probe.probeModuleMethod(null, method, index, args, type);
+                while (!probe.capabilityWork.isEmpty())
+                {
+                    probe.checkCanceled();
+                    var use = probe.capabilityWork.removeFirst();
+                    if (!visited.add(use))
+                        continue;
+                    probe.collectTextValuesOfExpression(use.method(), use.name(), use.structureType(),
+                        false, use.from());
+                }
+                return probe.capabilityUnresolved ? new LiteralCapability(ExportLiteralFlags.UNKNOWN, Map.of())
+                    : probe.capabilityResult(ExportLiteralFlags.OFF);
+            }
+            catch (CapabilityFound found)
+            {
+                return probe.capabilityResult(ExportLiteralFlags.ON);
+            }
+            catch (RuntimeException failure)
+            {
+                if (failure instanceof org.eclipse.core.runtime.OperationCanceledException)
+                    throw failure;
+                return new LiteralCapability(ExportLiteralFlags.UNKNOWN, Map.of());
+            }
+        }
+
+        private LiteralCapability capabilityResult(byte flag)
+        {
+            return new LiteralCapability(flag, capabilityVersionsIncomplete ? Map.of() : Map.copyOf(capabilityModuleVersions));
+        }
+
+        private void unresolvedCapability()
+        {
+            capabilityUnresolved = true;
+        }
+
+        private void probeModuleMethod(EObject target, Method method, int index, List<Expression> args, String type)
+        {
+            capabilityVersionsIncomplete |= !captureLiteralModuleVersion(method, capabilityModuleVersions);
+            String parameter = index < method.getFormalParams().size()
+                ? nullToEmpty(method.getFormalParams().get(index).getName()) : "";
+            moduleMethodCall(new Call(target, args, index, nullToEmpty(method.getName()), parameter, "",
+                null, List.of(), method, false, false), type);
+        }
+
+        private void analyzeLiteralParameter(Method callee, int index, List<Expression> args, String structureType)
+        {
+            FormalParam parameter = literalParameterPath.parameter();
+            if (pass.observedLiteralRestrictions.contains(parameter))
+            {
+                pass.timings.literalParameterFlagHits++;
+                noteLiteralRestriction();
+                measureLiteralParameter(callee, index, args, structureType);
+                return;
+            }
+            boolean replayable = values.isEmpty() && valueTypes.isEmpty() && valueProperties.isEmpty()
+                && !incompleteProperties;
+            boolean wasFull = full;
+            var use = replayable ? new LiteralParameterUse(literalParameterPath, parent, validationForwardPath, wasFull,
+                Set.copyOf(calls.keySet()), Set.copyOf(visitedParameters)) : null;
+            var known = use != null ? pass.literalParameterUses.get(use) : null;
+            if (known != null)
+            {
+                pass.timings.measure(ValidationPhase.LITERAL_PARAMETER_REUSE, () ->
+                {
+                    pass.timings.literalParameterReuses++;
+                    addAll(known.names());
+                    valueProperties.putAll(known.properties());
+                    known.types().forEach((name, types) -> valueTypes.put(name, new ArrayList<>(types)));
+                    incompleteProperties |= known.incompleteProperties();
+                    known.calls().forEach(name -> calls.put(name, 1));
+                    visitedParameters.addAll(known.visitedParameters());
+                    if (known.stockContextChanged())
+                        stockContext = known.stockContext();
+                    return null;
+                });
+                return;
+            }
+            pass.timings.literalParameterScans++;
+            var scan = new LiteralParameterScan();
+            int pending = pendingExpressionTypes;
+            var previousStockContext = stockContext;
+            LiteralParameterScan callerScan = literalParameterScan;
+            literalParameterScan = scan;
+            try
+            {
+                measureLiteralParameter(callee, index, args, structureType);
+            }
+            finally
+            {
+                literalParameterScan = callerScan;
+            }
+            checkCanceled();
+            scan.hasLiteralRestrictions |= full && !wasFull;
+            scan.inconclusive |= pendingExpressionTypes != pending || !valueDescriptions.isEmpty()
+                || !metadataTargets.isEmpty() || formParameterKey != null
+                || valueTypes.values().stream().flatMap(Collection::stream).anyMatch(EObject::eIsProxy);
+            if (callerScan != null)
+                callerScan.include(scan);
+            if (scan.hasLiteralRestrictions)
+            {
+                if (pass.observedLiteralRestrictions.add(parameter))
+                    pass.timings.literalParameterRestrictions++;
+                return;
+            }
+            if (scan.inconclusive)
+            {
+                pass.timings.literalParameterInconclusive++;
+                return;
+            }
+            if (use == null)
+                return;
+            // Список из типа параметра даёт подсказки даже без ограничения состава.
+            var types = new HashMap<String, List<TypeItem>>();
+            valueTypes.forEach((name, items) -> types.put(name, List.copyOf(items)));
+            boolean stockContextChanged = stockContext != previousStockContext;
+            var result = new LiteralParameterResult(List.copyOf(values.values()), Map.copyOf(valueProperties),
+                types, incompleteProperties, Set.copyOf(calls.keySet()), Set.copyOf(visitedParameters), stockContextChanged,
+                stockContextChanged ? stockContext : null);
+            pass.literalParameterUses.put(use, result);
+            pass.timings.literalParameterUnrestricted++;
+        }
+
+        private void textValuesOfParameter(EObject invocation, Method callee, int index, List<Expression> actualArgs,
+            String structureType)
+        {
+            if (capabilityWork != null)
+            {
+                capabilityWork.addLast(new CapabilityUse(callee, callee.getFormalParams().get(index).getName(),
+                    structureType, offsetOf(callee)));
+                return;
+            }
+            if (!validation || pass.timings == null || callee == null || index < 0 || index >= callee.getFormalParams().size())
+            {
+                measureLiteralParameter(callee, index, actualArgs, structureType);
+                return;
+            }
+            LiteralParameterPath caller = literalParameterPath;
+            literalParameterPath = new LiteralParameterPath(callee.getFormalParams().get(index), invocation,
+                structureType, caller);
+            try
+            {
+                analyzeLiteralParameter(callee, index, actualArgs, structureType);
+                FormalParam parameter = literalParameterPath.parameter();
+                if (!pass.literalParameterCapabilities.containsKey(parameter))
+                {
+                    long started = System.nanoTime();
+                    pass.literalParameterCapabilities.put(parameter, literalParameterCapability(callee, index));
+                    pass.timings.literalCapabilityChecks++;
+                    pass.timings.literalCapabilityNanos += System.nanoTime() - started;
+                }
+            }
+            finally
+            {
+                literalParameterPath = caller;
+            }
+        }
+
+        private void measureLiteralParameter(Method callee, int index, List<Expression> actualArgs, String structureType)
         {
             if (pass.timings == null)
                 collectTextValuesOfParameter(callee, index, actualArgs, structureType);
@@ -5199,7 +6742,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 String fromForm = filterOwner == null ? ".Параметры" : ""; //$NON-NLS-1$ //$NON-NLS-2$
                 if (structureKeys(scope, name, null, fromForm, structureType, from, to, formVariable)
                     || measureValidation(ValidationPhase.EXPRESSION_STRUCTURE_FILL, () -> addStructureFillKeys(scope, name))
-                    || method != null && addFormalParameterKeys(method, name))
+                    || capabilityWork == null && method != null && addFormalParameterKeys(method, name))
                     return;
             }
             else if ("Массив".equalsIgnoreCase(structureType) && measureValidation(ValidationPhase.EXPRESSION_ARRAY, //$NON-NLS-1$
@@ -5250,6 +6793,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 Expression source = matches(first, name) ? second : matches(second, name) ? first : null;
                 if (source == null)
                     continue;
+                noteLiteralRestriction();
                 List<String> names = properties(typesOf(source));
                 if (names.size() > 1)
                 {
@@ -5301,11 +6845,13 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             {
                 if (moduleForm() != null)
                 {
+                    noteLiteralRestriction();
                     addFormAttributes(moduleForm());
                     return true;
                 }
                 if (mdOfModule() != null)
                 {
+                    noteLiteralRestriction();
                     addAll(mdFields(mdOfModule()));
                     return true;
                 }
@@ -5325,12 +6871,19 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
 
         private void collectForwardedUses(EObject scope, Method method, String name, String structureType, int from, int to)
         {
+            if (capabilityWork != null)
+            {
+                probeForwardedUses(method, name, structureType, from, to);
+                return;
+            }
             // Значение передаётся параметром в другие вызовы: значения для того параметра.
             calls.put(lower(method != null ? method.getName() : ""), 1); //$NON-NLS-1$
             if (name.isEmpty() || calls.size() > MAX_CALLS)
             {
                 if (pass.timings != null && calls.size() > MAX_CALLS)
                     pass.timings.callLimitStops++;
+                if (literalParameterScan != null && calls.size() > MAX_CALLS)
+                    literalParameterScan.inconclusive = true;
                 return;
             }
             LiteralUseKind useKind = canForwardStock(structureType) ? LiteralUseKind.FORWARDED_CALL_OR_COPY
@@ -5365,6 +6918,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 {
                     if (pass.timings != null && calls.size() > MAX_CALLS)
                         pass.timings.callLimitStops++;
+                    if (literalParameterScan != null && calls.size() > MAX_CALLS)
+                        literalParameterScan.inconclusive = true;
                     break;
                 }
                 if (pass.timings != null)
@@ -5375,6 +6930,110 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 current = substitute;
                 start = substituteAt;
             }
+        }
+
+        private void probeForwardedUses(Method method, String name, String type, int from, int to)
+        {
+            boolean text = type.isEmpty();
+            var kind = text ? LiteralUseKind.FORWARDED_CALL_OR_COPY : LiteralUseKind.CALL_OR_COPY;
+            for (EObject use : literalUses(method, kind, name))
+            {
+                int at = offsetOf(use);
+                if (at < from || at > to)
+                    continue;
+                if (use instanceof SimpleStatement copy)
+                {
+                    String alias = text(copy.getLeft());
+                    if (at > from && !RETURN_VARIABLE.equalsIgnoreCase(alias))
+                        capabilityWork.addLast(new CapabilityUse(method, alias, type, endOf(copy)));
+                    continue;
+                }
+                List<Expression> args = argumentsOfUse(use, text);
+                if (use instanceof Invocation invocation && invocation.getMethodAccess() != null
+                    && SKIPPED_CALLS.contains(lower(invocation.getMethodAccess().getName())))
+                {
+                    if (text)
+                        for (int index = 0; index < args.size(); index++)
+                            if (matches(args.get(index), name))
+                                probeStockArgument(use, args, index);
+                    continue;
+                }
+                if (use instanceof Invocation invocation && invocation.getMethodAccess() != null
+                    && featureEntries(invocation.getMethodAccess()).size() > 1)
+                    unresolvedCapability();
+                if (text && (use instanceof IndexAccess || use instanceof FunctionStyleCreator))
+                    noteLiteralRestriction();
+                for (int index = 0; index < args.size(); index++)
+                {
+                    if (!matches(args.get(index), name))
+                        continue;
+                    if (text && isTypeNameArgument(use, index))
+                        noteLiteralRestriction();
+                    CallTarget target = capabilityTargets.get(use);
+                    if (target == null)
+                    {
+                        target = callTarget(use, index, true);
+                        if (target == UNRESTRICTED_LITERAL_PARAMETER)
+                            continue;
+                        capabilityTargets.put(use, target);
+                    }
+                    else if (target.exported() != null && skipExportedLiteralParameter(target.exported(), index, false))
+                        continue;
+                    if (target.feature() instanceof Method callee)
+                    {
+                        if (index < callee.getFormalParams().size())
+                            probeModuleMethod(use, callee, index, args, type);
+                    }
+                    else if (target == NO_CALL_TARGET || target.feature() instanceof BslContextDefMethod)
+                        unresolvedCapability();
+                    else if (text)
+                        probePlatformArgument(use, target, args, index);
+                }
+            }
+        }
+
+        private void probePlatformArgument(EObject use, CallTarget target, List<Expression> args, int index)
+        {
+            boolean constructor = use instanceof OperatorStyleCreator;
+            FeatureAccess access = use instanceof Invocation invocation ? invocation.getMethodAccess() : null;
+            if (!constructor && access == null)
+                return;
+            var dynamic = access instanceof DynamicFeatureAccess receiver ? receiver : null;
+            Expression source = dynamic != null ? dynamic.getSource() : null;
+            Type owner = EcoreUtil2.getContainerOfType(target.feature(), Type.class);
+            List<TypeItem> sourceTypes = owner != null ? List.of(owner) : typesOf(source);
+            String name = constructor ? target.name() : nullToEmpty(access.getName());
+            String context = constructor ? name : target.ownerName() != null ? target.ownerName()
+                : source == null ? GLOBAL_CONTEXT : firstTypeName(sourceTypes);
+            boolean structureInsert = dynamic != null && in(name, "Вставить", "Insert")
+                && hasType(sourceTypes, "Structure");
+            if (use instanceof Invocation invocation)
+            {
+                Expression table = valueTableColumnArgumentOwner(invocation, index);
+                if (table != null && hasType(table == source ? sourceTypes : typesOf(table), "ValueTable"))
+                    noteLiteralRestriction();
+            }
+            for (List<Parameter> variant : target.variants())
+                if (index < variant.size())
+                    platformCall(new Call(use, args, index, name, dualName(variant.get(index)), context, source,
+                        sourceTypes, null, constructor, structureInsert));
+            full = false;
+            probeStockArgument(use, args, index);
+        }
+
+        private void probeStockArgument(EObject use, List<Expression> args, int index)
+        {
+            StockServices stock = pass.stockServices(resource);
+            if (stock == null)
+                return;
+            var literal = BslFactory.eINSTANCE.createStringLiteral();
+            literal.getLines().add("\"\"");
+            List<Expression> probeArgs = new ArrayList<>(args);
+            probeArgs.set(index, literal);
+            var context = Tuples.create(use, probeArgs, index);
+            for (var provider : stock.providers())
+                if (completeStockProvider(provider.getClass().getName()) && provider.isAppropriate(context))
+                    noteLiteralRestriction();
         }
 
         private void expressionRoles(EObject scope, String name, Predicate<EObject> role)
@@ -5579,6 +7238,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     owner = access.getSource();
                 if (owner == null || !role.test(object))
                     continue;
+                noteLiteralRestriction();
                 List<TypeItem> ownerTypes = typesOf(owner);
                 // Проверка существования допускает отсутствующий ключ, в том числе через обёртку.
                 // Для автодополнения сохраняем известные свойства; индексное обращение проверяем.
@@ -5712,6 +7372,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     || invocation.getParams().size() < 3 || !matches(invocation.getParams().get(2), name)
                     || !role.test(object))
                     continue;
+                noteLiteralRestriction();
                 fillPropertyValuesNames(invocation.getParams());
                 if (full)
                     full = isFullParameterRole(scope, object);
@@ -5762,6 +7423,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 Matcher matcher = DYNAMIC_CALL_PREFIX.matcher(literalText(prefix));
                 if (!matcher.matches() || !role.test(object))
                     continue;
+                noteLiteralRestriction();
                 Module target = commonModule(matcher.group(1));
                 full = isFullParameterRole(scope, object);
                 if (target == null)
@@ -5844,6 +7506,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 Expression passed = invocation.getParams().get(1);
                 if (creator != null ? passed != creator : !matches(passed, formVariable))
                     continue;
+                noteLiteralRestriction();
                 String formName = literalText(invocation.getParams().get(0));
                 Form form = formByName(formName);
                 if (!formParameters)
@@ -5881,6 +7544,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     owner = left.getSource();
                 if (owner == null || offsetOf(object) > to || creator == null && offsetOf(object) < from)
                     continue;
+                noteLiteralRestriction();
                 int before = values.size();
                 List<TypeItem> ownerTypes = typesOf(owner);
                 Map<String, List<TypeItem>> queryColumns = hasColumnProjection(ownerTypes) ? null
@@ -5965,27 +7629,72 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                         observePropertyComposition(type);
                         return null;
                     });
-                if (type == null || type.getContextDef() == null)
+                ContextDef context = type == null ? null : type.getContextDef();
+                if (context == null)
                     continue;
-                Set<String> platform = timings == null ? platformPropertyNames(type)
-                    : timings.measure(ValidationPhase.FORMAL_KEY_PLATFORM_NAMES, () -> platformPropertyNames(type));
                 if (timings == null)
-                    collectStructureKeyProperties(type, platform, names, null);
+                {
+                    Set<String> platform = platformPropertyNames(type);
+                    forEachStructureKeyProperty(type.getContextDef(), platform, null,
+                        property -> addStructureKeyProperty(names, property, null));
+                }
                 else
                     timings.measure(ValidationPhase.FORMAL_KEY_PROPERTIES, () ->
                     {
-                        collectStructureKeyProperties(type, platform, names, timings);
+                        collectCachedStructureKeyProperties(type, context, names, timings);
                         return null;
                     });
             }
             return names;
         }
 
-        private void collectStructureKeyProperties(Type type, Set<String> platform, List<String> names,
+        private void collectCachedStructureKeyProperties(Type type, ContextDef context, List<String> names,
             ValidationTimings timings)
         {
-            var properties = timings == null ? type.getContextDef().allProperties()
-                : timings.measure(ValidationPhase.FORMAL_KEY_PROPERTY_LIST, () -> type.getContextDef().allProperties());
+            String typeName = type.getName();
+            timings.formalKeyContextVisits++;
+            timings.formalKeyVisitedTypes.add(type);
+            timings.formalKeyVisitedContexts.add(context);
+            var byTypeName = pass.formalKeyProperties.computeIfAbsent(resource, key -> new IdentityHashMap<>())
+                .computeIfAbsent(context, key -> new HashMap<>());
+            List<Property> cached = timings.measure(ValidationPhase.FORMAL_KEY_CACHE_LOOKUP, () -> byTypeName.get(typeName));
+            if (cached != null)
+            {
+                timings.formalKeyCacheReusedProperties += cached.size();
+                timings.measureWithNestedTime(ValidationPhase.FORMAL_KEY_CACHE_HIT, () ->
+                {
+                    for (Property property : cached)
+                        addStructureKeyProperty(names, property, timings);
+                    return null;
+                });
+                return;
+            }
+            timings.measureWithNestedTime(ValidationPhase.FORMAL_KEY_CACHE_MISS, () ->
+            {
+                Set<String> platform = new HashSet<>();
+                boolean platformResolved = timings.measure(ValidationPhase.FORMAL_KEY_PLATFORM_NAMES,
+                    () -> collectPlatformPropertyNames(typeName, platform));
+                ContextDef current = type.getContextDef();
+                List<Property> properties = new ArrayList<>();
+                forEachStructureKeyProperty(current, platform, timings, property ->
+                {
+                    properties.add(property);
+                    addStructureKeyProperty(names, property, timings);
+                });
+                checkCanceled();
+                if (platformResolved && current == context)
+                    byTypeName.put(typeName, List.copyOf(properties));
+                else
+                    timings.formalKeyCacheUnstored++;
+                return null;
+            });
+        }
+
+        private void forEachStructureKeyProperty(ContextDef context, Set<String> platform, ValidationTimings timings,
+            Consumer<Property> action)
+        {
+            var properties = timings == null ? context.allProperties()
+                : timings.measure(ValidationPhase.FORMAL_KEY_PROPERTY_LIST, context::allProperties);
             for (Property property : properties)
             {
                 if (timings != null)
@@ -6004,8 +7713,30 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                         timings.formalKeyPlatformProperties++;
                     continue;
                 }
-                addUnique(names, dualName(property));
+                action.accept(property);
+            }
+        }
+
+        private void addStructureKeyProperty(List<String> names, Property property, ValidationTimings timings)
+        {
+            String name = dualName(property);
+            if (timings == null)
+            {
+                addUnique(names, name);
                 rememberProperty(property);
+            }
+            else
+            {
+                timings.measure(ValidationPhase.FORMAL_KEY_ADD_UNIQUE, () ->
+                {
+                    addUnique(names, name);
+                    return null;
+                });
+                timings.measure(ValidationPhase.FORMAL_KEY_REMEMBER_PROPERTY, () ->
+                {
+                    rememberProperty(property, name, timings);
+                    return null;
+                });
             }
         }
 
@@ -6013,6 +7744,9 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
 
         List<TypeItem> typesOf(Expression expression)
         {
+            if (capabilityWork != null)
+                return expression == null ? List.of()
+                    : expression.getTypes().stream().filter(type -> type != null && !type.eIsProxy()).toList();
             return pass.timings == null ? computeExpressionTypes(expression)
                 : pass.timings.measure(ValidationPhase.EXPRESSION_TYPES, () -> computeExpressionTypes(expression));
         }
@@ -6852,27 +8586,36 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         Set<String> platformPropertyNames(Type type)
         {
             Set<String> names = new HashSet<>();
-            if (type == null || type.getName() == null)
-                return names;
+            if (type != null)
+                collectPlatformPropertyNames(type.getName(), names);
+            return names;
+        }
+
+        private boolean collectPlatformPropertyNames(String typeName, Set<String> names)
+        {
+            if (typeName == null)
+                return false;
             try
             {
                 var provider = com._1c.g5.v8.dt.platform.IEObjectProvider.Registry.INSTANCE.get(
                     McorePackage.Literals.TYPE_ITEM, com._1c.g5.v8.dt.platform.version.Version.LATEST);
-                EObject proxy = provider != null ? provider.getProxy(type.getName()) : null;
+                EObject proxy = provider != null ? provider.getProxy(typeName) : null;
                 EObject resolved = proxy != null && proxy.eIsProxy() ? EcoreUtil.resolve(proxy, resource) : proxy;
                 // Тот же объект — это сам платформенный тип: добавленных свойств (колонок, ключей) у него
                 // нет, все его свойства платформенные (у «Структура» — шаблонное «ИмяКлюча»).
-                if (resolved instanceof Type platform && !platform.eIsProxy() && platform.getContextDef() != null)
-                    for (Property property : platform.getContextDef().allProperties())
-                    {
-                        names.add(lower(property.getName()));
-                        names.add(lower(property.getNameRu()));
-                    }
+                if (!(resolved instanceof Type platform) || platform.eIsProxy() || platform.getContextDef() == null)
+                    return false;
+                for (Property property : platform.getContextDef().allProperties())
+                {
+                    names.add(lower(property.getName()));
+                    names.add(lower(property.getNameRu()));
+                }
+                return true;
             }
             catch (RuntimeException e)
             {
+                return false;
             }
-            return names;
         }
 
         private static boolean platformName(Set<String> platform, Property property)
@@ -7659,6 +9402,64 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         return List.of();
     }
 
+    /** Берёт имя типа из готовой сигнатуры, не вычисляя выражение приёмника. */
+    private static Type structureInsertOwner(DynamicFeatureAccess access)
+    {
+        Type result = null;
+        for (FeatureEntry entry : access.getFeatureEntries())
+        {
+            EObject feature = entry == null ? null : entry.getFeature();
+            if (feature != null && feature.eIsProxy())
+                feature = EcoreUtil.resolve(feature, access);
+            Type owner = structureMethodOwner(feature, "Insert"); //$NON-NLS-1$
+            if (owner == null)
+                return null;
+            result = owner;
+        }
+        return result;
+    }
+
+    private static Type structureMethodOwner(EObject feature, String name)
+    {
+        if (!(feature instanceof com._1c.g5.v8.dt.mcore.Method method)
+            || method.eIsProxy() || !name.equalsIgnoreCase(method.getName()))
+            return null;
+        Type owner = EcoreUtil2.getContainerOfType(method, Type.class);
+        return owner != null && !owner.eIsProxy() && "Structure".equals(owner.getName()) ? owner : null; //$NON-NLS-1$
+    }
+
+    /** Тип результата берём из уже связанного метода, если он подтверждён во всех проверяемых средах. */
+    static List<TypeItem> structurePropertyReturnTypes(DynamicFeatureAccess access, Environments environments)
+    {
+        if (environments == null || environments.isEmpty())
+            return List.of();
+        Environments covered = Environments.EMPTY;
+        List<TypeItem> result = new ArrayList<>();
+        for (FeatureEntry entry : access.getFeatureEntries())
+        {
+            if (entry == null || entry.getEnvironments() == null)
+                return List.of();
+            EObject feature = entry.getFeature();
+            if (feature == null)
+                return List.of();
+            Environments available = entry.getEnvironments();
+            if (!environments.containsAny(available))
+                continue;
+            if (feature.eIsProxy())
+                feature = EcoreUtil.resolve(feature, access);
+            if (!(feature instanceof com._1c.g5.v8.dt.mcore.Method method)
+                || structureMethodOwner(method, "Property") == null || method.getRetValType().size() != 1) //$NON-NLS-1$
+                return List.of();
+            if (!(EcoreUtil.resolve(method.getRetValType().get(0), access) instanceof Type type)
+                || type.eIsProxy() || !"Boolean".equals(type.getName())) //$NON-NLS-1$
+                return List.of();
+            if (!result.contains(type))
+                result.add(type);
+            covered = covered.add(available);
+        }
+        return covered.containsAll(environments) ? result : List.of();
+    }
+
     /**
      * Выражение — {@code Новый ТаблицаЗначений}/{@code Новый ДеревоЗначений} или переменная,
      * которой присваивается только такой конструктор. Пустой состав тогда действительно пуст.
@@ -7818,6 +9619,47 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
     {
         String source = text(literal);
         return source.length() >= 2 && source.charAt(0) == '"' && source.charAt(source.length() - 1) == '"';
+    }
+
+    private static ScriptVariant formCatalogLanguage(String value)
+    {
+        String[] parts = value.split("\\.", -1); //$NON-NLS-1$
+        for (String part : parts)
+            if (!IDENTIFIER.matcher(part).matches())
+                return null;
+        return parts[0].codePoints().anyMatch(code -> Character.UnicodeScript.of(code) == Character.UnicodeScript.CYRILLIC)
+            ? ScriptVariant.RUSSIAN : ScriptVariant.ENGLISH;
+    }
+
+    private static ScriptVariant qualifiedFormNameLanguage(String value)
+    {
+        String[] parts = value.split("\\.", -1); //$NON-NLS-1$
+        ScriptVariant language = null;
+        if (parts.length == 2 && "ОбщаяФорма".equalsIgnoreCase(parts[0]) //$NON-NLS-1$
+            || parts.length == 4 && "Форма".equalsIgnoreCase(parts[2])) //$NON-NLS-1$
+            language = ScriptVariant.RUSSIAN;
+        else if (parts.length == 2 && "CommonForm".equalsIgnoreCase(parts[0]) //$NON-NLS-1$
+            || parts.length == 4 && "Form".equalsIgnoreCase(parts[2])) //$NON-NLS-1$
+            language = ScriptVariant.ENGLISH;
+        if (language == null)
+            return null;
+        for (String part : parts)
+            if (!IDENTIFIER.matcher(part).matches())
+                return null;
+        return language;
+    }
+
+    private static boolean formNameArgument(EObject context, StringLiteral literal)
+    {
+        return context instanceof Invocation call && call.getMethodAccess() != null
+            && !call.getParams().isEmpty() && call.getParams().get(0) == literal
+            && FORM_OPEN_METHODS.contains(lower(call.getMethodAccess().getName()));
+    }
+
+    static boolean contextualFormArgument(EObject context)
+    {
+        return context instanceof Invocation call && !call.getParams().isEmpty()
+            && BslTypeCatalog.contextualFormPath(literalText(call.getParams().get(0)));
     }
 
     private static int offsetOf(EObject object)

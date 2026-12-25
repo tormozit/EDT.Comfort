@@ -38,7 +38,6 @@ public final class FindBrokenMdReferencesFix extends SingleVariantBasicFix<Basic
     @Override
     public void onRegistration(FixDescriptor descriptor)
     {
-        descriptor.setContextFactory(new ModelFixContextFactory());
         descriptor.setChangeProcessor(this);
     }
 

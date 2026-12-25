@@ -7438,8 +7438,8 @@ public final class ParamHintHtmlModifier
                 continue;
             for (Object typeRef : typeList)
             {
-                String collectionHtml = BslStructureInsertCommentTypes.collectionReferenceHtml(typeRef);
-                String name = collectionHtml != null ? stripHtml(collectionHtml)
+                String customHtml = typeReferencePresentation(typeRef);
+                String name = customHtml != null ? stripHtml(customHtml)
                     : asString(Global.invoke(typeRef, "toShortString")); //$NON-NLS-1$
                 if (name == null || name.isEmpty())
                     name = asString(Global.invoke(typeRef, "toFullString")); //$NON-NLS-1$
@@ -7486,8 +7486,8 @@ public final class ParamHintHtmlModifier
                 continue;
             for (Object typeRef : typeList)
             {
-                String collectionHtml = BslStructureInsertCommentTypes.collectionReferenceHtml(typeRef);
-                String name = collectionHtml != null ? collectionHtml
+                String customHtml = typeReferencePresentation(typeRef);
+                String name = customHtml != null ? customHtml
                     : asString(Global.invoke(typeRef, "toShortString")); //$NON-NLS-1$
                 if (name == null || name.isEmpty())
                     name = asString(Global.invoke(typeRef, "toFullString")); //$NON-NLS-1$
@@ -7499,10 +7499,10 @@ public final class ParamHintHtmlModifier
                     break outer;
                 }
                 if (sb.length() > 0)
-                    sb.append(','); //$NON-NLS-1$
-                if (collectionHtml != null)
+                    sb.append(", "); //$NON-NLS-1$
+                if (customHtml != null)
                 {
-                    sb.append(collectionHtml);
+                    sb.append(customHtml);
                     count++;
                     continue;
                 }
@@ -7526,6 +7526,12 @@ public final class ParamHintHtmlModifier
         if (truncated)
             sb.append("..."); //$NON-NLS-1$
         return sb.toString();
+    }
+
+    private static String typeReferencePresentation(Object reference)
+    {
+        String module = BslFormDataTypes.commonModuleReferenceHtml(reference);
+        return module != null ? module : BslStructureInsertCommentTypes.collectionReferenceHtml(reference);
     }
 
     private static String escapeHtmlAttr(String text)

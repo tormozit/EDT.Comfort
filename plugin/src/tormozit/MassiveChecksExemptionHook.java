@@ -345,6 +345,7 @@ public class MassiveChecksExemptionHook
             {
                 if (project.isAccessible())
                 {
+                    ComfortCheckRecompute.resumeStoppedProject(project);
                     openManualWindow(project);
                     projects.add(project);
                 }

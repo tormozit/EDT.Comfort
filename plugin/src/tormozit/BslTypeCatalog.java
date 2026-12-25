@@ -2,12 +2,16 @@ package tormozit;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.function.Supplier;
 
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.IResourceChangeEvent;
@@ -30,14 +34,19 @@ import com._1c.g5.v8.bm.integration.event.IBmSyncEventListener;
 import com._1c.g5.v8.dt.core.platform.IBmModelManager;
 import com._1c.g5.modeling.xtext.scoping.ISlicedScope;
 import com._1c.g5.modeling.xtext.scoping.IIndexSlicePredicateService;
+import com._1c.g5.v8.dt.bsl.model.BslFactory;
+import com._1c.g5.v8.dt.bsl.model.Expression;
 import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.Module;
 import com._1c.g5.v8.dt.bsl.ui.contentassist.stringliteral.IStringLiteralProposalProvider.IBslStringLiteralProposalImageProvider;
+import com._1c.g5.v8.dt.bsl.ui.contentassist.stringliteral.IStringLiteralProposalProviderExtension;
 import com._1c.g5.v8.dt.core.platform.IV8Project;
 import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
 import com._1c.g5.v8.dt.mcore.McorePackage;
 import com._1c.g5.v8.dt.mcore.Type;
 import com._1c.g5.v8.dt.mcore.util.Environments;
+import com._1c.g5.v8.dt.metadata.mdclass.ExternalDataProcessor;
+import com._1c.g5.v8.dt.metadata.mdclass.ExternalReport;
 import com._1c.g5.v8.dt.metadata.mdclass.ScriptVariant;
 
 /** Общий каталог проверки и штатного автодополнения. */
@@ -47,8 +56,12 @@ final class BslTypeCatalog
     // Подключение к списку после «Новый» сохранено, но временно отключено.
     private static final boolean CONSTRUCTOR_CACHE_ENABLED = false;
     private static final String CALLBACK = "tormozit.stringLiteralTypeNames.proposals";
+    private static final String FORM_CALLBACK = "tormozit.stringLiteralFormNames.proposals";
     private static final String CONSTRUCTOR_CALLBACK = "tormozit.constructorTypeNames.descriptions";
     private static final String PROVIDERS = "com._1c.g5.v8.dt.bsl.ui.internal.contentassist.stringliteral.";
+    private static final Set<String> CONTEXTUAL_FORM_ROOTS =
+        Set.of("внешняяобработка", "внешнийотчет", "externaldataprocessor", "externalreport");
+    private static final ThreadLocal<Boolean> NATIVE_FORM_PROVIDER = new ThreadLocal<>();
     private static final Map<IProject, ProjectCatalog> PROJECTS = Collections.synchronizedMap(new WeakHashMap<>());
     private static final IResourceChangeListener WORKSPACE_LISTENER = BslTypeCatalog::workspaceChanged;
     private static final Map<IXtextDocument, org.eclipse.core.runtime.jobs.Job> WARMUPS = new WeakHashMap<>();
@@ -184,6 +197,7 @@ final class BslTypeCatalog
     {
         running = ENABLED;
         System.getProperties().put(CALLBACK, (java.util.function.Function<Object[], Object>)BslTypeCatalog::proposals);
+        System.getProperties().put(FORM_CALLBACK, (java.util.function.Function<Object[], Object>)BslTypeCatalog::formProposals);
         System.getProperties().put(CONSTRUCTOR_CALLBACK,
             (java.util.function.Function<Object[], Object>)BslTypeCatalog::constructorDescriptions);
         ResourcesPlugin.getWorkspace().addResourceChangeListener(WORKSPACE_LISTENER,
@@ -200,6 +214,7 @@ final class BslTypeCatalog
             PENDING_MODELS.clear();
         }
         System.getProperties().put(CALLBACK, (java.util.function.Function<Object[], Object>)args -> null);
+        System.getProperties().put(FORM_CALLBACK, (java.util.function.Function<Object[], Object>)args -> null);
         System.getProperties().put(CONSTRUCTOR_CALLBACK, (java.util.function.Function<Object[], Object>)args -> null);
         ResourcesPlugin.getWorkspace().removeResourceChangeListener(WORKSPACE_LISTENER);
         List<ProjectCatalog> catalogs;
@@ -269,7 +284,26 @@ final class BslTypeCatalog
         boolean russian, boolean constructor, java.util.function.Supplier<IScope> scope,
         IIndexSlicePredicateService slices)
     {
-        IV8Project v8 = v8Project(resource);
+        ProjectCatalog projectCatalog = projectCatalog(v8Project(resource));
+        if (projectCatalog == null)
+            return null;
+        CatalogState state = projectCatalog.state;
+        TypeNameKey key = new TypeNameKey(environments, constructor);
+        LanguageCatalog catalog = state.catalogs.computeIfAbsent(key, unused -> new LanguageCatalog());
+        int language = russian ? 0 : 1;
+        NameIndex index = catalog.languages.get(language);
+        if (index == null)
+        {
+            index = build(scope.get(), slices, russian, constructor);
+            // Публикуется только готовый каталог. Строим без замка: другой расчёт может держать AST.
+            catalog.languages.compareAndSet(language, null, index);
+            index = catalog.languages.get(language);
+        }
+        return index;
+    }
+
+    private static ProjectCatalog projectCatalog(IV8Project v8)
+    {
         IProject project = v8 != null ? v8.getProject() : null;
         IBmModelManager models = Global.getOsgiService(IBmModelManager.class);
         IBmModel model = project != null && models != null ? models.getModel(project) : null;
@@ -297,22 +331,172 @@ final class BslTypeCatalog
             projectCatalog = PROJECTS.computeIfAbsent(project, key -> new ProjectCatalog(key.getName()));
         }
         projectCatalog.watch(model);
-        CatalogState state = projectCatalog.state;
-        TypeNameKey key = new TypeNameKey(environments, constructor);
-        LanguageCatalog catalog = state.catalogs.computeIfAbsent(key, unused -> new LanguageCatalog());
-        int language = russian ? 0 : 1;
-        NameIndex index = catalog.languages.get(language);
-        boolean hit = index != null;
-        if (!hit)
+        return projectCatalog;
+    }
+
+    private static Object formProposals(Object[] args)
+    {
+        if (!running || NATIVE_FORM_PROVIDER.get() != null || !BslLiteralValues.formProviderCacheEnabled())
+            return null;
+        if (!(args[0] instanceof IStringLiteralProposalProviderExtension provider) || !(args[1] instanceof EObject context)
+            || !(context.eResource() instanceof XtextResource resource) || !(args[2] instanceof String prefix))
+            return null;
+        boolean root = prefix.indexOf('.') < 0;
+        boolean contextual = contextualFormPath(prefix) || BslLiteralValues.contextualFormArgument(context)
+            || prefix.isBlank() && externalFormModule(resource);
+        if (contextual && !root)
+            return null;
+        boolean russian = (Boolean)args[5];
+        ScriptVariant language = russian ? ScriptVariant.RUSSIAN : ScriptVariant.ENGLISH;
+        IScopeProvider scopes = (IScopeProvider)args[3];
+        IIndexSlicePredicateService slices = (IIndexSlicePredicateService)args[4];
+        try
         {
-            index = build(scope.get(),
-                slices,
-                russian, constructor);
-            // Публикуется только готовый каталог. Строим без замка: другой расчёт может держать AST.
-            catalog.languages.compareAndSet(language, null, index);
-            index = catalog.languages.get(language);
+            var result = contextual ? null : formCatalog(resource, language,
+                () -> projectFormProposals(resource, provider, scopes, slices, language));
+            if (!root)
+                return result == null ? null : result.catalog().forPrefix(prefix);
+            var proposals = result == null ? withoutFormCatalog(() -> provider.computeProposals(
+                Tuples.<EObject, List<Expression>, Integer>create(context, List.of(), 0), prefix, scopes, slices, russian))
+                : result.catalog().proposals();
+            return withExternalFormPrefixes(proposals, russian);
         }
-        return index;
+        catch (RuntimeException | LinkageError failure)
+        {
+            if (failure instanceof org.eclipse.core.runtime.OperationCanceledException)
+                throw failure;
+            return null;
+        }
+    }
+
+    static <T> T withoutFormCatalog(Supplier<T> action)
+    {
+        if (NATIVE_FORM_PROVIDER.get() != null)
+            return action.get();
+        NATIVE_FORM_PROVIDER.set(Boolean.TRUE);
+        try
+        {
+            return action.get();
+        }
+        finally
+        {
+            NATIVE_FORM_PROVIDER.remove();
+        }
+    }
+
+    static boolean contextualFormName(String name)
+    {
+        return CONTEXTUAL_FORM_ROOTS.contains(formRoot(name));
+    }
+
+    static boolean contextualFormPath(String value)
+    {
+        return value.indexOf('.') >= 0 && contextualFormName(value);
+    }
+
+    private static List<Triple<String, String, IBslStringLiteralProposalImageProvider>> withExternalFormPrefixes(
+        List<Triple<String, String, IBslStringLiteralProposalImageProvider>> proposals, boolean russian)
+    {
+        var result = new ArrayList<>(proposals);
+        for (String root : russian ? List.of("ВнешняяОбработка", "ВнешнийОтчет")
+            : List.of("ExternalDataProcessor", "ExternalReport"))
+            result.add(Tuples.create("\"" + root + ".", root,
+                IBslStringLiteralProposalImageProvider.NULL_IMAGE_PROVIDER));
+        return result;
+    }
+
+    private static String formRoot(String value)
+    {
+        String name = value.stripLeading();
+        if (name.startsWith("\""))
+            name = name.substring(1);
+        int dot = name.indexOf('.');
+        return lower(dot < 0 ? name : name.substring(0, dot));
+    }
+
+    private static boolean externalFormModule(XtextResource resource)
+    {
+        if (BslNodeLookup.rootAst(resource) instanceof Module module)
+            for (EObject owner = module.getOwner(); owner != null; owner = owner.eContainer())
+                if (owner instanceof ExternalDataProcessor || owner instanceof ExternalReport)
+                    return true;
+        return false;
+    }
+
+    static List<Triple<String, String, IBslStringLiteralProposalImageProvider>> projectFormProposals(XtextResource resource,
+        IStringLiteralProposalProviderExtension provider, IScopeProvider scopes, IIndexSlicePredicateService slices,
+        ScriptVariant language)
+    {
+        if (!(BslNodeLookup.rootAst(resource) instanceof Module module))
+            return null;
+        // У синтетического вызова нет ресурса: вплетение пропустит его в штатный провайдер.
+        var call = BslFactory.eINSTANCE.createInvocation();
+        var method = BslFactory.eINSTANCE.createStaticFeatureAccess();
+        boolean russian = language == ScriptVariant.RUSSIAN;
+        method.setName(russian ? "ПолучитьФорму" : "GetForm");
+        call.setMethodAccess(method);
+        var argument = BslFactory.eINSTANCE.createStringLiteral();
+        argument.getLines().add("\"\"");
+        call.getParams().add(argument);
+        var context = Tuples.<EObject, List<Expression>, Integer>create(call, call.getParams(), 0);
+        return provider.computeProposals(context, "", (ignored, reference) -> scopes.getScope(module, reference), slices, russian);
+    }
+
+    static FormCatalogAccess formCatalog(XtextResource resource, ScriptVariant language,
+        Supplier<List<Triple<String, String, IBslStringLiteralProposalImageProvider>>> proposals)
+    {
+        ProjectCatalog project = projectCatalog(v8Project(resource));
+        if (project == null)
+            return null;
+        CatalogState state = project.state;
+        FormCatalogAccess result = state.formCatalog(proposals, language);
+        return project.state == state ? result : null;
+    }
+
+    record FormCatalogAccess(FormCatalog catalog, boolean built) {}
+
+    record FormCatalog(List<Triple<String, String, IBslStringLiteralProposalImageProvider>> proposals,
+        Set<String> names, List<List<Triple<String, String, IBslStringLiteralProposalImageProvider>>> byDepth)
+    {
+        boolean contains(String name)
+        {
+            return names.contains(lower(name));
+        }
+
+        List<Triple<String, String, IBslStringLiteralProposalImageProvider>> forPrefix(String prefix)
+        {
+            int dots = (int)prefix.chars().filter(character -> character == '.').count();
+            if (dots == 0)
+                return proposals;
+            return dots <= byDepth.size() ? byDepth.get(dots - 1) : List.of();
+        }
+    }
+
+    private static FormCatalog buildFormCatalog(List<Triple<String, String, IBslStringLiteralProposalImageProvider>> proposals)
+    {
+        Set<String> names = new HashSet<>();
+        List<Triple<String, String, IBslStringLiteralProposalImageProvider>> projectProposals = new ArrayList<>();
+        List<List<Triple<String, String, IBslStringLiteralProposalImageProvider>>> byDepth = new ArrayList<>();
+        for (var entry : proposals)
+        {
+            String proposal = entry.getFirst();
+            if (proposal != null && contextualFormName(proposal))
+                continue;
+            projectProposals.add(entry);
+            if (proposal == null)
+                continue;
+            String name = proposal.startsWith("\"") ? proposal.substring(1).trim() : proposal.trim();
+            if (!name.isEmpty())
+                names.add(lower(name));
+            int dots = (int)name.chars().filter(character -> character == '.').count();
+            for (int i = 0; i < dots; i++)
+            {
+                if (byDepth.size() == i)
+                    byDepth.add(new ArrayList<>());
+                byDepth.get(i).add(entry);
+            }
+        }
+        return new FormCatalog(List.copyOf(projectProposals), Set.copyOf(names), byDepth.stream().map(List::copyOf).toList());
     }
 
     private static Environments environments(EObject context)
@@ -495,10 +679,36 @@ final class BslTypeCatalog
     {
         final long generation;
         final Map<TypeNameKey, LanguageCatalog> catalogs = new ConcurrentHashMap<>();
+        private final AtomicReferenceArray<FormCatalog> forms = new AtomicReferenceArray<>(ScriptVariant.values().length);
 
         CatalogState(long generation)
         {
             this.generation = generation;
+        }
+
+        FormCatalogAccess formCatalog(Supplier<List<Triple<String, String, IBslStringLiteralProposalImageProvider>>> proposals,
+            ScriptVariant language)
+        {
+            int index = language.ordinal();
+            FormCatalog catalog = forms.get(index);
+            boolean built = false;
+            if (catalog == null)
+            {
+                synchronized (this)
+                {
+                    catalog = forms.get(index);
+                    if (catalog == null)
+                    {
+                        var supplied = proposals.get();
+                        if (supplied == null)
+                            return null;
+                        catalog = buildFormCatalog(supplied);
+                        forms.set(index, catalog);
+                        built = true;
+                    }
+                }
+            }
+            return new FormCatalogAccess(catalog, built);
         }
     }
 

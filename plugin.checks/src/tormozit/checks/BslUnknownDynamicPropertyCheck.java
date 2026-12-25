@@ -17,6 +17,7 @@ import com._1c.g5.v8.dt.bsl.validation.IMessages;
 import com._1c.g5.v8.dt.mcore.DerivedProperty;
 import com._1c.g5.v8.dt.mcore.Environmental;
 import com._1c.g5.v8.dt.mcore.Property;
+import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.util.Environment;
 import com._1c.g5.v8.dt.mcore.util.Environments;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
@@ -30,6 +31,7 @@ import tormozit.BslStructureInsertCommentTypes;
 import tormozit.BslXtextDocumentHook;
 import tormozit.ComfortCheckIds;
 import tormozit.DynamicFeatureAccessComputerHook;
+import tormozit.Global;
 
 public final class BslUnknownDynamicPropertyCheck extends BasicCheck<Object>
 {
@@ -60,44 +62,125 @@ public final class BslUnknownDynamicPropertyCheck extends BasicCheck<Object>
     {
         if (!(object instanceof Module module) || !(module.eResource() instanceof XtextResource resource))
             return;
+        long started = System.nanoTime();
+        var timings = new Timings();
+        boolean complete = false;
+        try
+        {
+            complete = BslStructureInsertCommentTypes.withStructureSyntaxCheckPass(resource,
+                () -> checkModule(module, resource, acceptor, monitor, timings));
+        }
+        finally
+        {
+            Global.tempLog("bsl-unknown-dynamic-property-performance", "module=" + resource.getURI()
+                + " complete=" + (complete && !monitor.isCanceled()) + " totalUs=" + (System.nanoTime() - started) / 1_000
+                + " accesses=" + timings.accesses + " known=" + timings.known
+                + " environmentUs=" + timings.environmentNanos / 1_000 + " environmentCalls=" + timings.environmentCalls
+                + " receiverUs=" + timings.receiverNanos / 1_000 + " receiverCalls=" + timings.receiverCalls
+                + " diagnosticUs=" + timings.diagnosticNanos / 1_000 + " candidates=" + timings.candidates
+                + " lastObjectUs=" + timings.lastObjectNanos / 1_000 + " issues=" + timings.issues);
+        }
+    }
+
+    private static boolean checkModule(Module module, XtextResource resource, ResultAcceptor acceptor,
+        IProgressMonitor monitor, Timings timings)
+    {
         var services = resource.getResourceServiceProvider();
         if (services == null)
-            return;
+            return false;
         IBslPreferences preferences = services.get(IBslPreferences.class);
         DynamicFeatureAccessComputer members = services.get(DynamicFeatureAccessComputer.class);
         if (preferences == null || members == null)
-            return;
+            return false;
 
         var contents = BslXtextDocumentHook.validationContents(module);
         while (contents.hasNext() && !monitor.isCanceled())
         {
             if (!(contents.next() instanceof DynamicFeatureAccess access) || access.getSource() == null
                 || access.getName() == null || access.getName().isBlank()
-                || access.eContainer() instanceof Invocation call && call.getMethodAccess() == access
-                || hasResolvedProperty(access, access.getFeatureEntries()))
+                || access.eContainer() instanceof Invocation call && call.getMethodAccess() == access)
                 continue;
-            Environmental scope = EcoreUtil2.getContainerOfType(access, Environmental.class);
-            if (scope == null)
-                continue;
-            Environments environments = preferences.getLoadEnvs(access).intersect(scope.environments());
-            if (environments.isEmpty())
-                continue;
-            var receivers = BslStructureInsertCommentTypes.expressionTypes(access.getSource(), environments, monitor::isCanceled);
-            String message = DynamicFeatureAccessComputerHook.unknownDynamicPropertyDiagnostic(access,
-                IMessages.INSTANCE.unknown_feature_for_left_part_of_expression(), environments,
-                receivers == null ? List.of() : receivers);
-            if (message != null && !hasResolvedProperty(access, members.getLastObject(access, environments, true)))
+            timings.accesses++;
+            if (hasResolvedProperty(access, access.getFeatureEntries()))
             {
-                var suffix = new StringBuilder(" ["); //$NON-NLS-1$
-                for (Environment environment : environments.toArray())
-                {
-                    if (suffix.length() > 2)
-                        suffix.append(", "); //$NON-NLS-1$
-                    suffix.append(McoreUtil.getEnvironmentText(environment));
-                }
-                acceptor.addIssue(message + suffix.append(']'), access, BslPackage.Literals.FEATURE_ACCESS__NAME);
+                timings.known++;
+                continue;
             }
+            long phaseStarted = System.nanoTime();
+            timings.environmentCalls++;
+            Environments environments;
+            try
+            {
+                Environmental scope = EcoreUtil2.getContainerOfType(access, Environmental.class);
+                environments = scope == null ? null : preferences.getLoadEnvs(access).intersect(scope.environments());
+            }
+            finally
+            {
+                timings.environmentNanos += System.nanoTime() - phaseStarted;
+            }
+            if (environments == null || environments.isEmpty())
+                continue;
+            phaseStarted = System.nanoTime();
+            timings.receiverCalls++;
+            List<TypeItem> receivers;
+            try
+            {
+                receivers = BslStructureInsertCommentTypes.expressionTypes(access.getSource(), environments, monitor::isCanceled);
+            }
+            finally
+            {
+                timings.receiverNanos += System.nanoTime() - phaseStarted;
+            }
+            phaseStarted = System.nanoTime();
+            String message;
+            try
+            {
+                message = DynamicFeatureAccessComputerHook.unknownDynamicPropertyDiagnostic(access,
+                    IMessages.INSTANCE.unknown_feature_for_left_part_of_expression(), environments,
+                    receivers == null ? List.of() : receivers);
+            }
+            finally
+            {
+                timings.diagnosticNanos += System.nanoTime() - phaseStarted;
+            }
+            if (message == null)
+                continue;
+            timings.candidates++;
+            phaseStarted = System.nanoTime();
+            try
+            {
+                if (hasResolvedProperty(access, members.getLastObject(access, environments, true)))
+                    continue;
+            }
+            finally
+            {
+                timings.lastObjectNanos += System.nanoTime() - phaseStarted;
+            }
+            var suffix = new StringBuilder(" ["); //$NON-NLS-1$
+            for (Environment environment : environments.toArray())
+            {
+                if (suffix.length() > 2)
+                    suffix.append(", "); //$NON-NLS-1$
+                suffix.append(McoreUtil.getEnvironmentText(environment));
+            }
+            acceptor.addIssue(message + suffix.append(']'), access, BslPackage.Literals.FEATURE_ACCESS__NAME);
+            timings.issues++;
         }
+        return true;
+    }
+
+    private static final class Timings
+    {
+        private int accesses;
+        private int known;
+        private int environmentCalls;
+        private long environmentNanos;
+        private int receiverCalls;
+        private long receiverNanos;
+        private long diagnosticNanos;
+        private int candidates;
+        private long lastObjectNanos;
+        private int issues;
     }
 
     private static boolean hasResolvedProperty(DynamicFeatureAccess access, List<FeatureEntry> entries)

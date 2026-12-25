@@ -187,6 +187,7 @@ public class Activator extends AbstractUIPlugin
         UiWaitCheckDeferral.start();
         QueryNullCastFix.start();
         CheckRecomputeNotifications.install();
+        ComfortCheckRecompute.installModuleCheckOrder();
         CheckThreadPriority.start();
         FunctionReturnTypes.installLocalContextInvalidation();
         TypeDescriptionPresentationHook.install(context);
@@ -2359,17 +2360,7 @@ public class Activator extends AbstractUIPlugin
 
         private static boolean sameSource(Resource current, Resource prepared)
         {
-            if (current == null || current == prepared)
-                return true;
-            if (!(current instanceof XtextResource first) || !(prepared instanceof XtextResource second))
-                return false;
-            var firstParse = first.getParseResult();
-            var secondParse = second.getParseResult();
-            // Файловый штамп не меняется от несохранённой правки открытого документа.
-            // Модель с диска допустима только для точно того же текста.
-            return firstParse != null && secondParse != null && firstParse.getRootNode() != null
-                && secondParse.getRootNode() != null
-                && firstParse.getRootNode().getText().equals(secondParse.getRootNode().getText());
+            return BslModuleVersion.sameSource(current, prepared);
         }
 
         private static com._1c.g5.v8.dt.bsl.model.Method methodFromModel(Resource resource, String name)
@@ -2452,6 +2443,7 @@ public class Activator extends AbstractUIPlugin
             if (projectModel == null)
                 return null;
             long stamp = file.getModificationStamp();
+            String savedVersion = BslModuleVersion.synchronizedFile(file);
             long revision = modelsRevision();
             long started = System.nanoTime();
             var services = IResourceServiceProvider.Registry.INSTANCE.getResourceServiceProvider(resourceUri);
@@ -2467,6 +2459,7 @@ public class Activator extends AbstractUIPlugin
                 XtextResource resource = BslOccurrenceContextResolver.loadLinkedResource(resourceUri, set);
                 if (!ready(resource) || stamp != file.getModificationStamp() || activeProjectModel(file) != projectModel)
                     return null;
+                BslModuleVersion.rememberDiskLoad(resource, file, savedVersion);
                 long publishStarted = System.nanoTime();
                 publishReturnTypes(resource);
                 Model model = new Model(stamp, revision, projectModel, resource, true);

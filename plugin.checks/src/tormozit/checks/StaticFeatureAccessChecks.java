@@ -56,6 +56,7 @@ import com.e1c.g5.v8.dt.check.settings.IssueType;
 import tormozit.ComfortCheckIds;
 import tormozit.DynamicFeatureAccessComputerHook;
 import tormozit.Global;
+import tormozit.MdTypeMapping;
 
 /**
  * Копия веток {@code BslJavaValidator.checkStaticFeatureAccess} из бандла {@code com._1c.g5.v8.dt.bsl 28.0.1}
@@ -401,9 +402,11 @@ public abstract class StaticFeatureAccessChecks extends BasicCheck<Object>
             ParamSet set = method.actualParamSet(actual);
             TypeItem type = method.eContainer() != null && method.eContainer().eContainer() instanceof TypeItem item
                 ? item : null;
-            String typeLine = type == null ? null : com._1c.g5.v8.dt.bsl.util.BslUtil.createTypesLineStr(
-                List.of(type), projectManager != null
-                    && com._1c.g5.v8.dt.bsl.util.BslUtil.isRussian(invocation, projectManager));
+            boolean russian = type != null && projectManager != null
+                && com._1c.g5.v8.dt.bsl.util.BslUtil.isRussian(invocation, projectManager);
+            String typeLine = type == null ? null
+                : java.util.Objects.toString(russian ? MdTypeMapping.diagnosticTypeDisplayName(type)
+                    : com._1c.g5.v8.dt.mcore.util.McoreUtil.getTypeName(type), ""); //$NON-NLS-1$
             if (actual > set.getMaxParams() && set.getMaxParams() != -1)
                 issue(typeLine == null ? MESSAGES.too_many_actual_parameters()
                     : MESSAGES.too_many_actual_parameters_for_types(typeLine), invocation.getMethodAccess(),

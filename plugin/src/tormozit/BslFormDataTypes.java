@@ -1,6 +1,7 @@
 package tormozit;
 
 import java.lang.instrument.ClassFileTransformer;
+import java.lang.ref.WeakReference;
 import java.security.ProtectionDomain;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -57,11 +58,14 @@ public final class BslFormDataTypes
     private static final Map<TypeItem, List<Origin>> ORIGINS = Collections.synchronizedMap(new WeakHashMap<>());
     private static final Map<Object, List<Origin>> REFERENCES = Collections.synchronizedMap(new WeakHashMap<>());
     private static final Map<Object, String> FORM_REFERENCES = Collections.synchronizedMap(new WeakHashMap<>());
-    private static final Map<Object, CommonModule> COMMON_MODULE_REFERENCES = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<Object, CommonModuleReference> COMMON_MODULE_REFERENCES =
+        Collections.synchronizedMap(new WeakHashMap<>());
     private static final Map<Property, Property> PROPERTY_DOCUMENTATION = Collections.synchronizedMap(new WeakHashMap<>());
     private static final Map<TypeItem, List<TypeItem>> CONTENT_TYPES = Collections.synchronizedMap(new WeakHashMap<>());
 
     private record Origin(String typeName, String label) {}
+
+    private record CommonModuleReference(String label, WeakReference<CommonModule> module) {}
 
     private BslFormDataTypes() {}
 
@@ -547,10 +551,15 @@ public final class BslFormDataTypes
                 // EDT здесь подменяет тип DerivedProperty общей платформенной ссылкой CommonModule.
                 // Сохраняем source до потери конкретного модуля; путь подтверждён в EDT BslDocumentationProvider.
                 EObject container = resolved.eContainer();
-                if (container != null && container.eContainer() instanceof DerivedProperty property
-                    && property.getSource() instanceof CommonModule module)
+                CommonModule module = container != null && container.eContainer() instanceof DerivedProperty property
+                    && property.getSource() instanceof CommonModule source ? source : null;
+                String typeName = McoreUtil.getTypeName(resolved);
+                String russianName = McoreUtil.getTypeNameRu(resolved);
+                String label = module != null ? "ОбщийМодуль." + module.getName() //$NON-NLS-1$
+                    : MdTypeMapping.commonModuleTypeName(typeName, russianName);
+                if (label != null)
                 {
-                    COMMON_MODULE_REFERENCES.put(reference, module);
+                    COMMON_MODULE_REFERENCES.put(reference, new CommonModuleReference(label, new WeakReference<>(module)));
                     return reference;
                 }
                 String form = BslFormTypePresentation.html(resolved);
@@ -641,9 +650,9 @@ public final class BslFormDataTypes
     /** После штатного anchor, чтобы имя метаданного получило отдельную ссылку. */
     public static String afterReferenceHtml(String html, Object reference)
     {
-        CommonModule module = COMMON_MODULE_REFERENCES.get(reference);
-        if (html != null && module != null)
-            return MetadataTypeMenu.commonModuleReference(module);
+        String commonModule = html != null ? commonModuleReferenceHtml(reference) : null;
+        if (commonModule != null)
+            return commonModule;
         String form = FORM_REFERENCES.get(reference);
         if (html != null && form != null)
             return form;
@@ -661,6 +670,17 @@ public final class BslFormDataTypes
                 .append(HTMLPrinter.convertToHTMLContent(origin.label())).append("</a>"); //$NON-NLS-1$
         }
         return result.toString();
+    }
+
+    /** Подсказка параметров читает те же сведения, когда сама формирует HTML из ссылки EDT. */
+    static String commonModuleReferenceHtml(Object reference)
+    {
+        CommonModuleReference presentation = COMMON_MODULE_REFERENCES.get(reference);
+        if (presentation == null)
+            return null;
+        CommonModule module = presentation.module().get();
+        return module != null ? MetadataTypeMenu.commonModuleReference(module)
+            : HTMLPrinter.convertToHTMLContent(presentation.label());
     }
 
     /** Имя исходного типа для штатного перехода к метаданному в MetadataTypeMenu. */

@@ -1013,7 +1013,31 @@ final class FunctionReturnTypes
 
     static void stopLocalContextInvalidation()
     {
+        BslLiteralValues.flushExportLiteralFileIndex();
         LocalContextInvalidation.stop();
+    }
+
+    static boolean hasUnsavedExportLiteralSource(URI module, IFile file,
+        java.util.function.Predicate<org.eclipse.jface.text.IDocument> matchesFile)
+    {
+        var buffer = org.eclipse.core.filebuffers.FileBuffers.getTextFileBufferManager()
+            .getTextFileBuffer(file.getFullPath(), org.eclipse.core.filebuffers.LocationKind.IFILE);
+        if (buffer != null && buffer.isDirty())
+        {
+            Global.tempLog("bsl-module-version", "module=" + module + " status=dirty-file-buffer");
+            return true;
+        }
+        var editors = new java.util.ArrayList<org.eclipse.jface.text.IDocument>();
+        synchronized (LocalContextInvalidation.documents)
+        {
+            for (var entry : LocalContextInvalidation.modules.entrySet())
+            {
+                var document = entry.getKey();
+                if (document != null && module.equals(entry.getValue()) && (buffer == null || buffer.getDocument() != document))
+                    editors.add(document);
+            }
+        }
+        return editors.stream().anyMatch(document -> !matchesFile.test(document));
     }
 
     /** EDT использует и документы, не зарегистрированные в FileBuffers. */
@@ -1076,13 +1100,17 @@ final class FunctionReturnTypes
             for (var buffer : manager.getFileBuffers())
                 INSTANCE.bufferCreated(buffer);
             org.eclipse.core.resources.ResourcesPlugin.getWorkspace().addResourceChangeListener(INSTANCE,
-                org.eclipse.core.resources.IResourceChangeEvent.POST_CHANGE);
+                org.eclipse.core.resources.IResourceChangeEvent.POST_CHANGE
+                    | org.eclipse.core.resources.IResourceChangeEvent.PRE_BUILD
+                    | org.eclipse.core.resources.IResourceChangeEvent.PRE_CLOSE
+                    | org.eclipse.core.resources.IResourceChangeEvent.PRE_DELETE);
         }
 
         static void stop()
         {
             org.eclipse.core.filebuffers.FileBuffers.getTextFileBufferManager().removeFileBufferListener(INSTANCE);
             org.eclipse.core.resources.ResourcesPlugin.getWorkspace().removeResourceChangeListener(INSTANCE);
+            BslLiteralValues.invalidateExportLiteralFlags();
             synchronized (documents)
             {
                 documents.forEach((document, listener) -> document.removeDocumentListener(listener));
@@ -1113,11 +1141,15 @@ final class FunctionReturnTypes
                 org.eclipse.jface.text.IDocumentListener listener = new org.eclipse.jface.text.IDocumentListener()
                 {
                     @Override
-                    public void documentAboutToBeChanged(org.eclipse.jface.text.DocumentEvent event) {}
+                    public void documentAboutToBeChanged(org.eclipse.jface.text.DocumentEvent event)
+                    {
+                        BslLiteralValues.invalidateExportLiteralFlags(Set.of(module), Set.of(), "before-document-change");
+                    }
 
                     @Override
                     public void documentChanged(org.eclipse.jface.text.DocumentEvent event)
                     {
+                        BslLiteralValues.invalidateExportLiteralFlags(Set.of(module), Set.of(), "document-changed");
                         otherModuleChanged(module);
                     }
                 };
@@ -1146,26 +1178,49 @@ final class FunctionReturnTypes
         @Override
         public void resourceChanged(org.eclipse.core.resources.IResourceChangeEvent event)
         {
+            int eventType = event.getType();
+            if (eventType == org.eclipse.core.resources.IResourceChangeEvent.PRE_CLOSE
+                || eventType == org.eclipse.core.resources.IResourceChangeEvent.PRE_DELETE)
+            {
+                if (event.getResource() instanceof org.eclipse.core.resources.IProject project)
+                    BslLiteralValues.invalidateExportLiteralFlags(Set.of(), Set.of(project.getName()), "project-closed-or-deleted");
+                return;
+            }
             if (event.getDelta() == null)
                 return;
+            Set<URI> changedModules = new java.util.LinkedHashSet<>();
+            Set<String> changedProjects = new java.util.LinkedHashSet<>();
             try
             {
                 event.getDelta().accept(delta ->
                 {
                     if (!(delta.getResource() instanceof IFile file))
                         return true;
-                    if ("bsl".equalsIgnoreCase(file.getFileExtension()) //$NON-NLS-1$
-                        && (delta.getKind() != org.eclipse.core.resources.IResourceDelta.CHANGED
-                            || (delta.getFlags() & org.eclipse.core.resources.IResourceDelta.CONTENT) != 0))
+                    boolean changed = delta.getKind() != org.eclipse.core.resources.IResourceDelta.CHANGED
+                        || (delta.getFlags() & org.eclipse.core.resources.IResourceDelta.CONTENT) != 0;
+                    if (!changed)
+                        return false;
+                    if ("bsl".equalsIgnoreCase(file.getFileExtension())) //$NON-NLS-1$
                     {
-                        otherModuleChanged(URI.createPlatformResourceURI(file.getFullPath().toString(), true));
+                        URI module = URI.createPlatformResourceURI(file.getFullPath().toString(), true);
+                        changedModules.add(module);
+                    }
+                    else
+                    {
+                        String root = file.getProjectRelativePath().segment(0);
+                        if ("src".equals(root) || ".settings".equals(root) || ".project".equals(root))
+                            changedProjects.add(file.getProject().getName());
                     }
                     return false;
                 });
+                BslLiteralValues.invalidateExportLiteralFlags(changedModules, changedProjects,
+                    eventType == org.eclipse.core.resources.IResourceChangeEvent.PRE_BUILD ? "pre-build" : "post-change");
+                if (eventType == org.eclipse.core.resources.IResourceChangeEvent.POST_CHANGE)
+                    changedModules.forEach(FunctionReturnTypes::otherModuleChanged);
             }
             catch (org.eclipse.core.runtime.CoreException error)
             {
-                // Ресурс недоступен — инвалидировать нечего.
+                BslLiteralValues.invalidateExportLiteralFlags();
             }
         }
 

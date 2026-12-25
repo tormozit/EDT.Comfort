@@ -1254,7 +1254,10 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         if (composition != null)
         {
             String name = access.getName();
-            if (!composition.complete() || composition.names().stream().anyMatch(name::equalsIgnoreCase))
+            boolean missing = composition.complete() && composition.names().stream().noneMatch(name::equalsIgnoreCase);
+            Global.tempLog("bsl-structure-members", "check module=" + access.eResource().getURI() //$NON-NLS-1$ //$NON-NLS-2$
+                + " member=" + name + " complete=" + composition.complete() + " missing=" + missing); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            if (!missing)
                 return null;
             // Подсказка проблемы и Ctrl+1 читают готовый вариант из модели редактора.
             String replacement = BslModuleSpellCheckHook.similarNameCorrection(composition.names(), name);
@@ -1486,6 +1489,14 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             return null;
         PropertyComposition specialized = specializedPropertyComposition(expression, proposedRowsOwner, candidates, resource,
             environments);
+        if (specialized == null && expression != null
+            && candidates.stream().anyMatch(BslStructureInsertCommentTypes::hasStructureKeys))
+        {
+            // Проверка неизвестного поля тоже передаёт все альтернативы типа получателя.
+            specialized = structurePropertyComposition(expression, input, resource, environments);
+            if (specialized != null && specialized.complete())
+                return specialized;
+        }
         PropertyComposition composition = specialized;
         if (specialized == null || !specialized.complete())
         {
@@ -1524,8 +1535,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             return BslLiteralValues.describeDynamicColumns(expression, types, resource, false);
         if (types.stream().allMatch(type -> "ValueTreeRowCollection".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
             return BslLiteralValues.describeValueTreeRows(expression, proposedRowsOwner, types, resource);
-        if (expression != null && types.stream().anyMatch(BslStructureInsertCommentTypes::hasStructureKeys))
-            return structurePropertyComposition(expression, types, resource, environments);
         if (expression != null && types.stream().allMatch(type -> "QueryResultSelection".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
         {
             var fields = BslQueryResultTypes.selectionColumnsOf(expression);

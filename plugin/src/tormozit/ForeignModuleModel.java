@@ -25,7 +25,6 @@ import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.emf.ecore.util.EcoreUtil;
-import org.eclipse.jface.text.IDocumentExtension4;
 import org.eclipse.ui.IEditorPart;
 import org.eclipse.ui.IEditorReference;
 import org.eclipse.ui.IWorkbenchPage;
@@ -511,9 +510,7 @@ final class ForeignModuleModel
      */
     static String stamp(IFile file, IXtextDocument document)
     {
-        return document instanceof IDocumentExtension4 extension
-            ? "d" + extension.getModificationStamp() //$NON-NLS-1$
-            : "f" + file.getModificationStamp(); //$NON-NLS-1$
+        return BslModuleVersion.editorOrFile(file, document);
     }
 
     /**

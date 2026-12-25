@@ -40,7 +40,6 @@ public final class UnreachableMdObjectFix extends SingleVariantBasicFix<BasicMod
     @Override
     public void onRegistration(FixDescriptor descriptor)
     {
-        descriptor.setContextFactory(new ModelFixContextFactory());
         descriptor.setChangeProcessor(this);
     }
 

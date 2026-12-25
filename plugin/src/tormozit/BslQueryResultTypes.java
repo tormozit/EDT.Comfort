@@ -2435,6 +2435,9 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             String name = lower(access.getName());
             if (name.equals("sort") || name.equals("сортировать")) //$NON-NLS-1$ //$NON-NLS-2$
                 return List.of();
+            // У вставки строки таблицы и коллекции строк дерева единственный параметр Index.
+            if (name.equals("insert") || name.equals("вставить")) //$NON-NLS-1$ //$NON-NLS-2$
+                return List.of();
             var rsp = org.eclipse.xtext.resource.IResourceServiceProvider.Registry.INSTANCE
                 .getResourceServiceProvider(invocation.eResource().getURI());
             Method method = EcoreUtil2.getContainerOfType(invocation, Method.class);

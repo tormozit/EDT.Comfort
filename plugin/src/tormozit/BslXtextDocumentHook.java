@@ -214,7 +214,8 @@ public final class BslXtextDocumentHook implements IStartup
     {
         var contents = module.eAllContents();
         var methods = IncrementalEditorValidation.methods(module);
-        return methods == null ? contents : new IncrementalEditorValidation.ScopedContents(contents, methods);
+        var scoped = methods == null ? contents : new IncrementalEditorValidation.ScopedContents(contents, methods);
+        return BackgroundJobsStatusLineHook.trackValidationContents(module, scoped);
     }
 
     static boolean isPartialEditorValidation(Module module)
@@ -247,6 +248,11 @@ public final class BslXtextDocumentHook implements IStartup
             for (URI consumer : consumers)
                 state.pendingTypeRefresh.put(consumer, revision);
         }
+    }
+
+    static boolean structureCopyTimingEnabled()
+    {
+        return StructureCopyComparison.DIRECTORY != null;
     }
 
     static void recordStructureCopyTiming(Module module, String phases)
@@ -770,9 +776,33 @@ public final class BslXtextDocumentHook implements IStartup
                 if (target instanceof Module module && module.eResource() != null)
                 {
                     String name = String.valueOf(phase);
-                    logValidationJob(name, module.eResource().getURI(), Job.getJobManager().currentJob());
+                    Job job = Job.getJobManager().currentJob();
+                    logValidationJob(name, module.eResource().getURI(), job);
+                    if ("moduleChecks.begin".equals(name))
+                        BackgroundJobsStatusLineHook.validationModuleChecksStarted(job, module);
                     BslStructureInsertCommentTypes.validationTypeRepeatsPhase(module, name);
                 }
+            });
+            properties.put(PREFIX + "progressPlan", (java.util.function.Consumer<Object[]>) plan ->
+            {
+                if (plan[0] instanceof Module module && plan[1] instanceof Map<?, ?> validationContext
+                    && plan[2] instanceof List<?> blocks)
+                    BackgroundJobsStatusLineHook.validationPlan(module, validationContext, blocks);
+            });
+            properties.put(PREFIX + "progressMethodDone", (BiConsumer<Object, Object>) (context, block) ->
+            {
+                if (context instanceof Map<?, ?> validationContext && block instanceof Method method)
+                    BackgroundJobsStatusLineHook.validationMethodDone(validationContext, method);
+            });
+            properties.put(PREFIX + "progressChecks", (BiConsumer<Object, Object>) (target, checks) ->
+            {
+                if (target instanceof Module module && checks instanceof Collection<?> planned)
+                    BackgroundJobsStatusLineHook.validationChecksPlanned(module, planned.size());
+            });
+            properties.put(PREFIX + "progressNextCheck", (java.util.function.Consumer<Object>) target ->
+            {
+                if (target instanceof Module module)
+                    BackgroundJobsStatusLineHook.validationNextCheck(module);
             });
             properties.put(PREFIX + "mark", (java.util.function.BiConsumer<Object, Object>) IncrementalEditorValidation::mark);
             properties.put(PREFIX + "filter", (java.util.function.BiFunction<Object, Object, Object>) IncrementalEditorValidation::filter);
@@ -793,7 +823,15 @@ public final class BslXtextDocumentHook implements IStartup
             {
                 boolean entering = Boolean.TRUE.equals(event[2]);
                 if (event[0] instanceof Module module)
+                {
+                    if (event[1] instanceof com.e1c.g5.v8.dt.check.ICheck<?> check)
+                    {
+                        var settings = event.length > 3 && event[3] instanceof com.e1c.g5.v8.dt.check.settings.ICheckSettings value
+                            ? value : null;
+                        BackgroundJobsStatusLineHook.validationCheckChanged(module, check, settings, entering);
+                    }
                     BslStructureInsertCommentTypes.validationTypeRepeatsCheck(module, event[1], entering);
+                }
                 Session scope = entering && event[0] instanceof Module ? validationSession(event[0]) : null;
                 if (scope == null)
                     CHECK_SCOPE.remove();
@@ -1688,8 +1726,29 @@ public final class BslXtextDocumentHook implements IStartup
             return reference == null ? null : reference.get();
         }
 
-        private static void issuesBegin(Object source, Object monitor)
+        private static void issuesBegin(Object source, Object owner)
         {
+            if (source instanceof IXtextDocument document && owner instanceof Job job)
+            {
+                URI module = document.getResourceURI();
+                Job running = Job.getJobManager().currentJob();
+                logValidationJob("issues.begin currentJob=" + Integer.toHexString(System.identityHashCode(running)), module, job);
+                // Сюда входят и автоматическая задача редактора, и отдельная задача команды «Проверить».
+                if (running == job && module != null)
+                {
+                    job.addJobChangeListener(new JobChangeAdapter()
+                    {
+                        @Override
+                        public void done(IJobChangeEvent event)
+                        {
+                            Job finishedJob = event.getJob();
+                            finishedJob.removeJobChangeListener(this);
+                            BackgroundJobsStatusLineHook.validationFinished(finishedJob);
+                        }
+                    });
+                    BackgroundJobsStatusLineHook.validationStarted(job, module);
+                }
+            }
             State state = documentState(source);
             if (state == null) return;
             synchronized (state)
