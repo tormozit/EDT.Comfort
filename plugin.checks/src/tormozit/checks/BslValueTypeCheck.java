@@ -327,11 +327,16 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
 
         private List<TypeItem> expressionTypes(EObject expression, Environments environments)
         {
+            return expressionTypes(expression, environments, false);
+        }
+
+        private List<TypeItem> expressionTypes(EObject expression, Environments environments, boolean withoutNested)
+        {
             long started = System.nanoTime();
             expressionTypeCalls++;
             try
             {
-                return BslStructureInsertCommentTypes.expressionTypes(expression, environments, cancellation::isCanceled);
+                return BslStructureInsertCommentTypes.expressionTypes(expression, environments, cancellation::isCanceled, withoutNested);
             }
             finally
             {
@@ -1028,10 +1033,24 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 skippedActualTypes++;
                 return;
             }
+            boolean withoutNested = !traceManagerAssignment && resolvedExpected != null
+                && resolvedExpected.stream().noneMatch(item -> isValueCollection(McoreUtil.getTypeName(item)));
+            compareValue(value, resolvedExpected, envs, conversions, withoutNested);
+        }
+
+        private void compareValue(Expression value, List<TypeItem> resolvedExpected, Environments envs,
+            ImplicitConversions conversions, boolean withoutNested)
+        {
             List<TypeItem> actual = invocationProfile.active
                 ? invocationProfile.measure(InvocationPhase.ACTUAL_TYPES,
-                    () -> formObjectTypes(value, resolve(expressionTypes(value, envs), value)))
-                : formObjectTypes(value, resolve(expressionTypes(value, envs), value));
+                    () -> formObjectTypes(value, resolve(expressionTypes(value, envs, withoutNested), value)))
+                : formObjectTypes(value, resolve(expressionTypes(value, envs, withoutNested), value));
+            if (withoutNested && (actual == null || actual.isEmpty()
+                || hasType(actual, "Arbitrary") || hasType(actual, "Undefined")))
+            {
+                compareValue(value, resolvedExpected, envs, conversions, false);
+                return;
+            }
             if (traceManagerAssignment && isManagerAssignment(value.eContainer()))
                 traceManager("comparison env=" + envs + " expected=" + traceTypeNames(resolvedExpected)
                     + " actual=" + traceTypeNames(actual));
@@ -1067,6 +1086,11 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             }
             if (hasType(actual, "Arbitrary")) //$NON-NLS-1$
                 return;
+            if (withoutNested)
+            {
+                compareValue(value, resolvedExpected, envs, conversions, false);
+                return;
+            }
             String message = mismatchMessage(typesLine(withKnownExtensions(resolvedExpected), value),
                 typesLine(withKnownExtensions(actual), value), envs);
             issue(message, value, null, WRONG_TYPE, envs, false);

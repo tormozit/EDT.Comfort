@@ -14,6 +14,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.BiConsumer;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.WeakHashMap;
@@ -3489,28 +3491,72 @@ public final class BslModuleSpellCheckHook implements IStartup
     private static final class FormCollectionSuppression implements ICompletionProposal
     {
         private final Image icon;
+        private final URI sourceModule;
+        private final URI formModule;
 
-        private FormCollectionSuppression(Image icon)
+        private FormCollectionSuppression(Image icon, URI sourceModule, URI formModule)
         {
             this.icon = icon;
+            this.sourceModule = sourceModule;
+            this.formModule = formModule;
         }
 
         static FormCollectionSuppression from(XtextAnnotation annotation, Image icon)
         {
-            var issue = annotation.getIssue();
-            return issue != null && ComfortCheckIds.FormMemberCollection.matchesProblem(issue.getMessage())
-                ? new FormCollectionSuppression(icon) : null;
+            return fromIssue(annotation.getIssue(), icon);
+        }
+
+        private static FormCollectionSuppression fromIssue(Issue issue, Image icon)
+        {
+            if (issue == null || !ComfortCheckIds.FormMemberCollection.matchesProblem(issue.getMessage()))
+                return null;
+            String[] data = issue.getData();
+            if (data == null || data.length != 2 || !ComfortCheckIds.FORM_SUPPRESSION_MODULE_DATA.equals(data[0])
+                || data[1] == null)
+                return null;
+            try
+            {
+                URI formModule = URI.createURI(data[1]).trimFragment();
+                if (!ForeignModuleModel.isBslResource(formModule))
+                    return null;
+                URI source = issue.getUriToProblem();
+                return new FormCollectionSuppression(icon, source == null ? null : source.trimFragment(), formModule);
+            }
+            catch (IllegalArgumentException invalidUri)
+            {
+                return null;
+            }
         }
 
         @Override
         public void apply(IDocument document)
         {
-            if (document.get().lines().anyMatch(ComfortCheckIds::isFormMemberSuppression))
+            applyTo(document, uri ->
+            {
+                var editor = GoToDefinition.openBslModuleGranularEditor(ForeignModuleModel.fileOf(uri));
+                if (editor == null || !editor.isEditable() || editor.getDocument() == null)
+                {
+                    ToastNotification.show("Комфорт", "Не удалось открыть модуль формы для редактирования", 4_000); //$NON-NLS-1$ //$NON-NLS-2$
+                    return null;
+                }
+                editor.selectAndReveal(0, 0);
+                return editor.getDocument();
+            }, BslFormDynamicNames::refreshSuppressionAfterSave);
+        }
+
+        private void applyTo(IDocument document, Function<URI, IDocument> openModule,
+            BiConsumer<URI, URI> refreshAfterSave)
+        {
+            boolean local = formModule.equals(sourceModule);
+            IDocument target = local ? document : openModule.apply(formModule);
+            if (target == null || target.get().lines().anyMatch(ComfortCheckIds::isFormMemberSuppression))
                 return;
-            String delimiter = org.eclipse.jface.text.TextUtilities.getDefaultLineDelimiter(document);
+            String delimiter = org.eclipse.jface.text.TextUtilities.getDefaultLineDelimiter(target);
             try
             {
-                document.replace(0, 0, "//@skip-check " + ComfortCheckIds.BSL_UNKNOWN_FORM_MEMBER + delimiter); //$NON-NLS-1$
+                target.replace(0, 0, "//@skip-check " + ComfortCheckIds.BSL_UNKNOWN_FORM_MEMBER + delimiter); //$NON-NLS-1$
+                if (!local && sourceModule != null)
+                    refreshAfterSave.accept(formModule, sourceModule);
             }
             catch (org.eclipse.jface.text.BadLocationException e)
             {

@@ -63,6 +63,7 @@ import org.osgi.framework.FrameworkUtil;
 import org.osgi.framework.hooks.weaving.WeavingHook;
 import org.osgi.framework.hooks.weaving.WovenClass;
 
+import com._1c.g5.v8.bm.common.check.BmAssertionException;
 import com._1c.g5.v8.dt.bsl.model.BslContextDef;
 import com._1c.g5.v8.dt.bsl.model.BslFactory;
 import com._1c.g5.v8.dt.bsl.model.BslIndexPackage;
@@ -1043,7 +1044,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
      */
     private static java.util.List<TypeItem> preferSynthesized(java.util.List<TypeItem> types)
     {
-        types = BslTemplateTypes.preferCompleteSpreadsheetParameters(types);
+        types = BslTemplateTypes.preferCompleteSpreadsheetCollections(types);
         if (types.size() < 2)
             return types;
         class TypeProperties
@@ -1111,7 +1112,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             TypeProperties info = properties.get(item);
             // null сравнивается с пустым именем только со стороны проверяемого типа.
             NamedTypes group = groups.get(java.util.Objects.toString(info.name, "")); //$NON-NLS-1$
-            if (BslTemplateTypes.hasCompleteSpreadsheetParameters(item) || group == null || group.retains(info))
+            if (BslTemplateTypes.hasCompleteSpreadsheetCollection(item) || group == null || group.retains(info))
                 out.add(item);
         }
         // ValueTree-альтернатива для Колонки/строки не нужна, когда есть ValueTable-версия
@@ -1249,12 +1250,20 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             return null;
         if (types.stream().anyMatch(BslLiteralValues::isColumnRow))
             return unknownRowColumnDiagnostic(access, message, types, environments);
+        if (access.eResource() instanceof XtextResource resource
+            && types.stream().anyMatch(BslTemplateTypes::isSpreadsheetCollection))
+        {
+            PropertyComposition composition = describeDynamicProperties(access, access.getSource(), null,
+                types, resource, environments);
+            boolean missing = composition != null && composition.missing(access.getName());
+            return missing ? formatUnknownMemberMessage(access, message, types) : null;
+        }
         PropertyComposition composition = access.eResource() instanceof XtextResource resource
             ? structurePropertyComposition(access.getSource(), types, resource, environments) : null;
         if (composition != null)
         {
             String name = access.getName();
-            boolean missing = composition.complete() && composition.names().stream().noneMatch(name::equalsIgnoreCase);
+            boolean missing = composition.missing(name);
             Global.tempLog("bsl-structure-members", "check module=" + access.eResource().getURI() //$NON-NLS-1$ //$NON-NLS-2$
                 + " member=" + name + " complete=" + composition.complete() + " missing=" + missing); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             if (!missing)
@@ -1270,8 +1279,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
 
         boolean columnCollection = types.stream().allMatch(type -> isColumnCollectionName(McoreUtil.getTypeName(type)));
         boolean missing = columnCollection && BslLiteralValues.columnCollectionMemberMissing(access, types)
-            || BslQueryResultTypes.isUnknownQueryParameterMember(access, types)
-            || BslTemplateTypes.isUnknownSpreadsheetParameter(access, types);
+            || BslQueryResultTypes.isUnknownQueryParameterMember(access, types);
         return missing ? formatUnknownMemberMessage(access, message, types) : null;
     }
 
@@ -1426,6 +1434,11 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         {
             this(names, complete, false);
         }
+
+        boolean missing(String name)
+        {
+            return complete && names.stream().noneMatch(name::equalsIgnoreCase);
+        }
     }
 
     private static boolean isMetadataPropertyOwnerName(String name)
@@ -1454,7 +1467,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
     static boolean isRuntimePropertyModelComplete(Type type, EObject context)
     {
         if (BslDocCommentTypeMerge.isDocumentedCollectionElement(type) || BslQueryResultTypes.hasCompleteQueryParameters(type)
-            || BslTemplateTypes.hasCompleteSpreadsheetParameters(type))
+            || BslTemplateTypes.hasCompleteSpreadsheetCollection(type))
             return true;
         String name = McoreUtil.getTypeName(type);
         return !hasOpenMembers(name) && !isExtensibleFormData(name) && !BslLiteralValues.isColumnRow(type)
@@ -1482,7 +1495,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             }
             types.add(resolved);
         }
-        types = BslTemplateTypes.preferCompleteSpreadsheetParameters(types);
+        types = BslTemplateTypes.preferCompleteSpreadsheetCollections(types);
         List<TypeItem> candidates = types.stream()
             .filter(item -> BslLiteralValues.canDescribeDynamicProperties(item, object, resource)).toList();
         if (candidates.isEmpty())
@@ -2672,9 +2685,9 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 return result;
             try
             {
-                boolean completeSpreadsheetParameters = triples.stream().anyMatch(raw ->
-                    raw instanceof Triple<?, ?, ?> triple && triple.getThird() instanceof Type owner
-                        && BslTemplateTypes.hasCompleteSpreadsheetParameters(owner));
+                Set<String> completeSpreadsheetCollections = BslTemplateTypes.completeSpreadsheetCollectionNames(
+                    triples.stream().filter(raw -> raw instanceof Triple<?, ?, ?> triple && triple.getThird() instanceof Type)
+                        .map(raw -> (TypeItem)((Triple<?, ?, ?>)raw).getThird()));
                 java.util.List<Object> output = new java.util.ArrayList<>();
                 boolean changed = false;
                 for (Object raw : triples)
@@ -2686,7 +2699,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                     }
                     if (!ABSTRACT_TYPE.equals(owner.getName()))
                     {
-                        if (completeSpreadsheetParameters && BslTemplateTypes.isPlatformSpreadsheetParameters(owner))
+                        if (BslTemplateTypes.isPlatformSpreadsheetCollectionFallback(owner, completeSpreadsheetCollections))
                         {
                             changed = true;
                             continue;
@@ -3077,11 +3090,24 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 return result;
             java.util.Set<String> concreteCollections = new java.util.HashSet<>();
             for (Object raw : triples)
-                if (raw instanceof org.eclipse.xtext.util.Triple<?, ?, ?> triple
-                    && triple.getThird() instanceof Type owner && isFormItemCollection(owner.getName())
-                    && org.eclipse.xtext.EcoreUtil2.getContainerOfType(owner,
-                        com._1c.g5.v8.dt.form.model.Form.class) != null)
-                    concreteCollections.add(owner.getName());
+            {
+                if (!(raw instanceof Triple<?, ?, ?> triple) || !(triple.getThird() instanceof Type owner))
+                    continue;
+                String name = owner.getName();
+                if (!isFormItemCollection(name))
+                    continue;
+                try
+                {
+                    if (EcoreUtil2.getContainerOfType(owner, com._1c.g5.v8.dt.form.model.Form.class) != null)
+                        concreteCollections.add(name);
+                }
+                catch (BmAssertionException missingContainer)
+                {
+                    // При записи формы BM может снять контейнер типа, пока список ещё содержит этот тип.
+                }
+            }
+            if (concreteCollections.isEmpty())
+                return result;
             java.util.List<Object> output = new java.util.ArrayList<>();
             boolean changed = false;
             for (Object raw : triples)

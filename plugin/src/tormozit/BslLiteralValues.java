@@ -232,6 +232,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
     private static final Pattern TEMP_TABLE = Pattern.compile(
         "(?iu)(?:^|[^\\p{L}\\p{N}_])(?:ПОМЕСТИТЬ|INTO)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)"); //$NON-NLS-1$
     private static final Pattern IDENTIFIER = Pattern.compile("[\\p{L}_][\\p{L}\\p{N}_]*"); //$NON-NLS-1$
+    private static final Pattern SPREADSHEET_COORDINATE =
+        Pattern.compile("(?iu)(?:[RР][0-9]+(?:[CС][0-9]+)?|[CС][0-9]+)"); //$NON-NLS-1$
     private static final Pattern DYNAMIC_CALL_PREFIX = Pattern.compile("([\\p{L}_][\\p{L}\\p{N}_]*)\\."); //$NON-NLS-1$
 
     private static final ThreadLocal<Request> REQUEST = new ThreadLocal<>();
@@ -813,7 +815,13 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             {
                 String format = in.readUTF();
                 boolean oldStamp = formatVersion(2).equals(format);
-                boolean hasSignatureDependencies = formatVersion(FILE_FORMAT).equals(format);
+                String currentFormat = formatVersion(FILE_FORMAT);
+                boolean currentVersion = currentFormat.equals(format);
+                // Изменения расчёта выражений в 1.1.79 и 1.1.80 не меняют экспортные сигнатуры и флаги.
+                String compatiblePrefix = currentFormat.substring(0, currentFormat.lastIndexOf(':') + 1);
+                boolean previousChecksVersion = currentFormat.endsWith(":1.1.80")
+                    && (format.equals(compatiblePrefix + "1.1.79") || format.equals(compatiblePrefix + "1.1.78"));
+                boolean hasSignatureDependencies = currentVersion || previousChecksVersion;
                 boolean hasSignatures = hasSignatureDependencies || formatVersion(4).equals(format);
                 if (!oldStamp && !formatVersion(3).equals(format) && !hasSignatures)
                     return new FileContents(Map.of(), Map.of(), 0, false);
@@ -872,7 +880,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                             signatures.put(key, new SavedSignature(Map.copyOf(versions), signature));
                     }
                 }
-                return new FileContents(accepted, signatures, sources, !hasSignatureDependencies);
+                return new FileContents(accepted, signatures, sources, !currentVersion);
             }
         }
 
@@ -1126,6 +1134,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         REFINED_CALL_OUTPUT("refinedCallOutput", REFINED_TYPES),
         REFINED_FUNCTION_CALL("refinedFunctionCall", REFINED_TYPES),
         REFINED_RECEIVER("refinedReceiver", REFINED_TYPES),
+        FULL_RECEIVER_IN_LIGHT_TYPE("fullReceiverInLightType", REFINED_TYPES),
         REFINED_COMPOSITION("refinedComposition", REFINED_TYPES),
         REFINED_ARGUMENTS("refinedArguments", REFINED_TYPES),
         REFINED_RETURNS("refinedReturns", REFINED_TYPES),
@@ -1890,7 +1899,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         {
             if (isScalarPropertyType(resolved) || DynamicFeatureAccessComputerHook.isFixedMetadataPropertyType(resolved))
                 return false;
-            if (DynamicFeatureAccessComputerHook.hasKnownDynamicProperties(resolved))
+            if (BslTemplateTypes.hasCompleteSpreadsheetCollection(resolved)
+                || DynamicFeatureAccessComputerHook.hasKnownDynamicProperties(resolved))
                 return true;
             if (resolved.eIsProxy())
                 return false;
@@ -2488,6 +2498,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         final Set<String> fullValues = new HashSet<>();
         /** Штатные значения литерала заменены колонками, найденными у владельца. */
         boolean columnReplacement;
+        boolean completeValues;
         boolean treeSort;
         boolean typeNameLiteral;
         /** Тексты вставки ключей JSON, для которых регистр и пробелы значимы. */
@@ -2510,7 +2521,9 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         void rememberFull(Analysis analysis, String prefix)
         {
             treeSort |= analysis.treeSort;
-            if (analysis.replaceStock || analysis.full && !analysis.values.isEmpty())
+            boolean complete = analysis.hasCompleteValues();
+            completeValues |= complete;
+            if (analysis.replaceStock || complete)
             {
                 for (String name : analysis.values.values())
                     fullValues.add(lower((prefix + name).trim()));
@@ -2529,6 +2542,13 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
      */
     private static final Map<ICompletionProposal, Boolean> RAISED = Collections.synchronizedMap(new WeakHashMap<>());
     private static final Map<ICompletionProposal, String> TYPE_LITERAL_NAMES = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Set<ICompletionProposal> COMPLETE_VALUE_PROPOSALS =
+        Collections.newSetFromMap(Collections.synchronizedMap(new WeakHashMap<>()));
+
+    static boolean hasCompleteValues(ICompletionProposal proposal)
+    {
+        return COMPLETE_VALUE_PROPOSALS.contains(SmartContentAssistProcessor.unwrapProposal(proposal));
+    }
 
     static String typeLiteralProposalName(ICompletionProposal proposal)
     {
@@ -2546,7 +2566,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
     static boolean isPartialValue(ICompletionProposal proposal)
     {
         Request request = REQUEST.get();
-        if (request == null || !request.fullValues.isEmpty())
+        if (request == null || request.completeValues || !request.fullValues.isEmpty())
             return false;
         return SmartContentAssistProcessor.unwrapProposal(proposal) instanceof ConfigurableCompletionProposal configurable
             && request.produced.contains(configurable.getReplacementString())
@@ -2795,7 +2815,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if (!request.produced.add(replacement))
                 continue;
             String value = replacement.startsWith("\"") ? replacement.substring(1) : replacement; //$NON-NLS-1$
-            if (analysis.full)
+            if (analysis.hasCompleteValues())
                 request.fullValues.add(lower(value.trim()));
             proposals.add(proposal);
         }
@@ -3159,7 +3179,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         if (quote < 0)
             return result.toArray(ICompletionProposal[]::new);
         int beforeFilter = result.size();
-        boolean restrictValues = request.columnReplacement || !request.fullValues.isEmpty();
+        boolean restrictValues = request.columnReplacement || request.completeValues || !request.fullValues.isEmpty();
         if (restrictValues)
             result.removeIf(proposal -> !(request.treeSort && SmartContentAssistProcessor.isTemplateProposal(proposal))
                 && !request.fullValues.contains(dedupeKey(proposal, doc, quote)));
@@ -3182,6 +3202,14 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 if (request.raisedValues.contains(dedupeKey(proposal, doc, quote)))
                     RAISED.put(SmartContentAssistProcessor.unwrapProposal(proposal), Boolean.TRUE);
         addAllProperties(result, doc, quote, offset);
+        for (ICompletionProposal proposal : result)
+        {
+            ICompletionProposal unwrapped = SmartContentAssistProcessor.unwrapProposal(proposal);
+            if (request.completeValues)
+                COMPLETE_VALUE_PROPOSALS.add(unwrapped);
+            else
+                COMPLETE_VALUE_PROPOSALS.remove(unwrapped);
+        }
         return result.toArray(ICompletionProposal[]::new);
     }
 
@@ -3683,6 +3711,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         /** Полный список обработчиков может быть пустым после отбора по контекстам компиляции. */
         private boolean completeHandlerNames;
         private boolean completeSpreadsheetParameters;
+        private boolean completeTemplateAreas;
         private boolean completeQueryParameters;
         /** Категория имени, если список описывает члены текущей формы. */
         private FormMemberCollection formMemberCollection;
@@ -4262,7 +4291,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         void finish()
         {
             if (validation && values.isEmpty() && stockContext != null && !dynamicFormCollection
-                && !completeHandlerNames && !completeSpreadsheetParameters && !completeQueryParameters)
+                && !completeHandlerNames && !completeSpreadsheetParameters && !completeQueryParameters
+                && !completeTemplateAreas)
                 addStockValues(stockContext, false);
             if (dynamicFormAttributes || dynamicFormCollection || incompleteColumns || incompleteProperties)
                 full = false;
@@ -4290,7 +4320,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         boolean hasCompleteValues()
         {
             return full && (!values.isEmpty() || completeHandlerNames || completeSpreadsheetParameters
-                || completeQueryParameters);
+                || completeQueryParameters || completeTemplateAreas);
         }
 
         // ---- ЗаполнитьТаблицуВозможныхЗначенийЛитерала: литерал-параметр вызова ----
@@ -5670,10 +5700,33 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 // Путь через точку («Объект.Реквизит», колонки таблицы) — как у РеквизитФормы.Путь.
                 addFormAttributes(moduleForm());
             }
+            else if (call.index == 0 && call.args.size() == 1
+                && in(method, "ПолучитьОбласть", "GetArea") && in(context, "SpreadsheetDocument", "ТабличныйДокумент")) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+            {
+                stockContext = null;
+                full = false;
+                if (call.source instanceof Invocation origin && isTemplateCall(origin))
+                {
+                    String name = literalText(call.args.get(0));
+                    // Адреса ячеек и пересечения областей принимаются отдельно от простых имён.
+                    boolean simpleName = IDENTIFIER.matcher(name).matches() && !SPREADSHEET_COORDINATE.matcher(name).matches();
+                    boolean namedArea = call.args.get(0) instanceof StringLiteral && (simpleName || name.isEmpty());
+                    List<String> names = namedArea ? BslTemplateTypes.templateAreaNames(objectTypes) : null;
+                    if (names != null)
+                    {
+                        addAll(names);
+                        completeTemplateAreas = true;
+                        full = true;
+                    }
+                }
+                if (!full && !validation && "ИмяОбласти".equalsIgnoreCase(parameter) //$NON-NLS-1$
+                    && hasType(objectTypes, "SpreadsheetDocument")) //$NON-NLS-1$
+                    addTemplateAreas(call.source, true);
+            }
             else if ("ИмяОбласти".equalsIgnoreCase(parameter) && hasType(objectTypes, "SpreadsheetDocument")) //$NON-NLS-1$ //$NON-NLS-2$
             {
                 if (capabilityWork == null)
-                    addTemplateAreas(call.source);
+                    addTemplateAreas(call.source, in(method, "ПолучитьОбласть", "GetArea")); //$NON-NLS-1$ //$NON-NLS-2$
                 full = false;
             }
             else if ("ПолучитьФорму".equalsIgnoreCase(method) && "ИмяФормы".equalsIgnoreCase(parameter)) //$NON-NLS-1$ //$NON-NLS-2$
@@ -7283,7 +7336,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     addAll(known);
                 return columns != null && !arbitraryOwner;
             }
-            types = FormItemTypes.expand(BslTemplateTypes.preferCompleteSpreadsheetParameters(types));
+            types = FormItemTypes.expand(BslTemplateTypes.preferCompleteSpreadsheetCollections(types));
             noteIndexedOwners(types);
             if (owner == null || !(owner.eResource() instanceof XtextResource ownerResource)
                 || ownerResource.getResourceServiceProvider() == null)
@@ -8181,9 +8234,9 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 return new DynamicFeatureAccessComputerHook.PropertyComposition(List.copyOf(names), complete);
             }
             boolean explicitSchema = BslQueryResultTypes.hasCompleteQueryParameters(type)
-                || BslTemplateTypes.hasCompleteSpreadsheetParameters(type);
+                || BslTemplateTypes.hasCompleteSpreadsheetCollection(type);
             boolean runtimeOwner = DynamicFeatureAccessComputerHook.isRuntimePropertyModelOwner(type, context);
-            boolean open = runtimeOwner
+            boolean open = explicitSchema || runtimeOwner
                 || definition != null && definition.allProperties().stream().anyMatch(BslLiteralValues::isPropertyNameTemplate);
             List<String> names = new ArrayList<>();
             Set<String> platform = open ? platformPropertyNames(type) : Set.of();
@@ -9182,7 +9235,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         }
 
         /** Области макета табличного документа, полученного {@code ПолучитьМакет("…")}. */
-        void addTemplateAreas(Expression receiver)
+        void addTemplateAreas(Expression receiver, boolean cellAreasOnly)
         {
             Invocation origin = templateOrigin(receiver);
             if (origin == null || origin.getParams().isEmpty())
@@ -9211,7 +9264,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if (content != null && content.eIsProxy())
                 content = EcoreUtil.resolve(content, resource);
             if (content instanceof SpreadsheetDocument document)
-                addAll(document.getNamedItems().keySet());
+                addAll(cellAreasOnly ? BslTemplateTypes.namedCellAreas(document) : document.getNamedItems().keySet());
         }
 
         Invocation templateOrigin(Expression receiver)

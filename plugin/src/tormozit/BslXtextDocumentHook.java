@@ -1468,7 +1468,10 @@ public final class BslXtextDocumentHook implements IStartup
                     logValidationJob("scope reason=" + reason + " partial=" + partial + " edits=" + state.edits
                         + " sameModel=" + sameModel + " methods="
                         + (partial ? methods.size() : parsedModule == null ? 0 : parsedModule.allMethods().size())
-                        + " primary=" + (method == null ? null : methodKey(method)), resource.getURI(),
+                        + " primary=" + (method == null ? null : methodKey(method))
+                        + " parse=" + Integer.toHexString(System.identityHashCode(parse))
+                        + " returnTextKey=" + BslDocCommentComputedTypes.returnTextKey(method)
+                        + " pendingTypeRefresh=" + typeRefresh.size(), resource.getURI(),
                         Job.getJobManager().currentJob());
                 }
                 catch (RuntimeException ignored)

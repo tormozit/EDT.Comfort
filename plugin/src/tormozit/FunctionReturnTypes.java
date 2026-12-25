@@ -1054,11 +1054,13 @@ final class FunctionReturnTypes
     private static void otherModuleChanged(URI changedModule)
     {
         int[] invalidated = { 0 };
+        Map<URI, Long> newRevisions = new java.util.LinkedHashMap<>();
         for (URI module : CONTEXT_REVISIONS.keySet())
         {
             if (module.equals(changedModule))
                 continue;
             long revision = CONTEXT_REVISIONS.merge(module, 1L, Long::sum);
+            newRevisions.put(module, revision);
             String prefix = module + "#"; //$NON-NLS-1$
             String suffix = "!dependency-" + revision; //$NON-NLS-1$
             Set<String> lineKeys = LINE_CONTEXT_KEYS.getOrDefault(module, java.util.Collections.emptySet());
@@ -1079,6 +1081,12 @@ final class FunctionReturnTypes
                 INDEX_STAMPS.remove(key);
                 return new Computed(suffix, value.type());
             });
+        }
+        if (!newRevisions.isEmpty())
+        {
+            String initiator = StackWalker.getInstance().walk(frames -> frames.skip(1).limit(12).toList().toString());
+            Global.tempLog("bsl-type-cache-lifecycle", "event=advance-context-revision changedModule=" + changedModule
+                + " revisions=" + newRevisions + " thread=" + Thread.currentThread().getName() + " initiator=" + initiator);
         }
         if (invalidated[0] > 0)
             publish();

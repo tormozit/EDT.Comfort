@@ -709,6 +709,7 @@ public final class ComfortCheckRecompute
                 control.accept("cancel", request);
             }
         };
+        job.setSystem(true);
         job.addJobChangeListener(new JobChangeAdapter()
         {
             @Override

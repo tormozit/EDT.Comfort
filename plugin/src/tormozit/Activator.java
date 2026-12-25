@@ -1627,6 +1627,8 @@ public class Activator extends AbstractUIPlugin
     {
         private static final String CALLBACK = "tormozit.docCommentLink.resolve"; //$NON-NLS-1$
         private static final String PROPOSALS = "tormozit.docCommentLink.proposals"; //$NON-NLS-1$
+        private static final String PROPOSAL_TRACE = "tormozit.docCommentLink.proposalTrace"; //$NON-NLS-1$
+        private static final String PROPOSAL_LOG = "bsl-doc-link-proposals"; //$NON-NLS-1$
         private static final String DOCUMENTATION_NODE = "tormozit.docCommentLink.documentationNode"; //$NON-NLS-1$
         /** Готовых моделей целей: одна модель крупного модуля — единицы мегабайт. */
         private static final int MODELS_MAX = 64;
@@ -1856,6 +1858,8 @@ public class Activator extends AbstractUIPlugin
             System.getProperties().put(CALLBACK,
                 (java.util.function.Function<Object[], Object>)DocCommentLinks::resolve);
             System.getProperties().put(PROPOSALS, (Consumer<Object[]>)DocCommentLinks::complete);
+            System.getProperties().put(PROPOSAL_TRACE, (Consumer<Object[]>)DocCommentLinks::traceProposal);
+            Global.tempLog(PROPOSAL_LOG, "trace-start proposals=" + System.getProperty(PROPOSALS + ".status")); //$NON-NLS-1$ //$NON-NLS-2$
             System.getProperties().put(DOCUMENTATION_NODE,
                 (java.util.function.Function<Object[], Object>)DocCommentLinks::isDocumentationComment);
         }
@@ -1864,8 +1868,76 @@ public class Activator extends AbstractUIPlugin
         {
             System.getProperties().put(CALLBACK, (java.util.function.Function<Object[], Object>)args -> args[0]);
             System.getProperties().put(PROPOSALS, (Consumer<Object[]>)args -> {});
+            System.getProperties().put(PROPOSAL_TRACE, (Consumer<Object[]>)args -> {});
             System.getProperties().put(DOCUMENTATION_NODE, (java.util.function.Function<Object[], Object>)args -> args[0]);
             invalidateModels();
+        }
+
+        private static void traceProposal(Object[] args)
+        {
+            String phase = (String)args[0];
+            try
+            {
+                Object description = args[1];
+                int position = (Integer)args[2];
+                ContentAssistContext assist = (ContentAssistContext)args[3];
+                StringBuilder message = new StringBuilder(phase)
+                    .append(" thread=").append(Thread.currentThread().getName()) //$NON-NLS-1$
+                    .append(" context=").append(Integer.toHexString(System.identityHashCode(assist))) //$NON-NLS-1$
+                    .append(" documentOffset=").append(assist.getOffset()) //$NON-NLS-1$
+                    .append(" prefix=\"").append(assist.getPrefix()).append('"') //$NON-NLS-1$
+                    .append(" description=").append(description == null ? "null" : description.getClass().getSimpleName()); //$NON-NLS-1$ //$NON-NLS-2$
+                if ("provider-dispatch".equals(phase)) //$NON-NLS-1$
+                {
+                    var document = assist.getDocument();
+                    var line = document.getLineInformationOfOffset(assist.getOffset());
+                    message.append(" line=\"").append(document.get(line.getOffset(), line.getLength())).append('"'); //$NON-NLS-1$
+                    INode node = assist.getCurrentNode();
+                    if (node != null)
+                    {
+                        message.append(" node=").append(node.getClass().getSimpleName()) //$NON-NLS-1$
+                            .append(" nodeRange=").append(node.getTotalOffset()).append("..").append(node.getTotalEndOffset()); //$NON-NLS-1$ //$NON-NLS-2$
+                        if (node.getGrammarElement() instanceof org.eclipse.xtext.AbstractRule rule)
+                            message.append(" rule=").append(rule.getName()); //$NON-NLS-1$
+                    }
+                }
+                if ("form-enter".equals(phase) || "form-exit".equals(phase) //$NON-NLS-1$ //$NON-NLS-2$
+                    || "form-resolved".equals(phase) || "form-accept".equals(phase)) //$NON-NLS-1$ //$NON-NLS-2$
+                    message.append(" partCount=").append(position); //$NON-NLS-1$
+                else if (position >= 0)
+                    message.append(" commentOffset=").append(position); //$NON-NLS-1$
+                if ("type-result".equals(phase)) //$NON-NLS-1$
+                    message.append(" handled=").append(args[4]); //$NON-NLS-1$
+                if ("provider-is-comment".equals(phase)) //$NON-NLS-1$
+                    message.append(" commentNode=").append(args[4]); //$NON-NLS-1$
+                if (description instanceof LinkPart link)
+                {
+                    message.append(" link=\"").append(link.getLinkText()).append('"') //$NON-NLS-1$
+                        .append(" linkOffset=").append(link.getLinkTextOffset()) //$NON-NLS-1$
+                        .append(" parts=").append(link.getPartsWithOffset()); //$NON-NLS-1$
+                }
+                if ("form-resolved".equals(phase)) //$NON-NLS-1$
+                {
+                    message.append(" resolved="); //$NON-NLS-1$
+                    if (args[4] instanceof EObject object)
+                        message.append(object.eClass().getName()).append(" proxy=").append(object.eIsProxy()); //$NON-NLS-1$
+                    else
+                        message.append("null"); //$NON-NLS-1$
+                }
+                if ("form-accept".equals(phase)) //$NON-NLS-1$
+                {
+                    message.append(" proposal="); //$NON-NLS-1$
+                    if (args[4] instanceof ICompletionProposal proposal)
+                        message.append('"').append(proposal.getDisplayString()).append('"');
+                    else
+                        message.append("null"); //$NON-NLS-1$
+                }
+                Global.tempLog(PROPOSAL_LOG, message.toString());
+            }
+            catch (org.eclipse.jface.text.BadLocationException | RuntimeException | LinkageError failure)
+            {
+                Global.tempLogException(PROPOSAL_LOG, phase, failure);
+            }
         }
 
         private static boolean isDocumentationComment(Object[] args)

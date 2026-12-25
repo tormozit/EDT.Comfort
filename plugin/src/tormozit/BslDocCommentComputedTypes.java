@@ -348,6 +348,11 @@ public final class BslDocCommentComputedTypes
         return label + "#" + text.length() + ":" + Integer.toHexString(text.hashCode()); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
+    static String returnTextKey(Method method)
+    {
+        return method == null ? null : versionKey("", method); //$NON-NLS-1$
+    }
+
     /** Последний готовый список в этой модели метода. Обращения под блокировкой общего индекса. */
     private static final class MethodReturnTypes extends AdapterImpl
     {
@@ -2772,7 +2777,10 @@ public final class BslDocCommentComputedTypes
     static java.util.Set<String> rememberModuleReturnTypes(com._1c.g5.v8.dt.bsl.model.Module module)
     {
         if (module == null || module.eIsProxy() || !isExtendedTypesEnabled(resolveProject(module)))
+        {
+            logReturnRefreshPass(module, "remember-skipped reason=no-module-or-disabled");
             return java.util.Set.of();
+        }
         boolean build = isBuildThread() || isCheckThread();
         java.util.Set<String> changed = new java.util.HashSet<>();
         java.util.Map<URI, List<?>> changedSources = new java.util.HashMap<>();
@@ -2785,7 +2793,14 @@ public final class BslDocCommentComputedTypes
             Object computer = rsp == null ? null
                 : rsp.get(Class.forName(TYPES_COMPUTER, true, bslClassLoader()));
             if (computer == null)
+            {
+                logReturnRefreshPass(module, "remember-skipped reason=no-computer");
                 return java.util.Set.of();
+            }
+            Method reparsed = resource instanceof BslResource bsl && bsl.isOnlyMethodReparse()
+                ? bsl.getReparseMethod() : null;
+            logReturnRefreshPass(module, "remember-start build=" + build
+                + " reparsed=" + (reparsed == null ? null : reparsed.getName()));
             EditorReturnSignatures editor = build ? null : EditorReturnSignatures.of(resource);
             java.util.Map<String, Long> lastTypes = editor == null ? java.util.Map.of() : editor.types;
             java.util.Map<String, Long> nextTypes = new java.util.HashMap<>();
@@ -2818,6 +2833,10 @@ public final class BslDocCommentComputedTypes
                 // запись привязана к тексту функции, так что для другого текста она и так не найдётся.
                 if (types == null || types.isEmpty())
                 {
+                    if (method == reparsed)
+                        logReturnRefreshPass(module, "compare method=" + method.getName()
+                            + " textKey=" + returnTextKey(method) + " outcome=no-types lastHash=" + lastHash
+                            + " cachedHash=" + (previous == null ? null : previous.hash(build)));
                     if (lastHash != null)
                         nextTypes.put(methodId, lastHash);
                     continue;
@@ -2827,12 +2846,15 @@ public final class BslDocCommentComputedTypes
                     nextTypes.put(methodId, hash);
                 boolean switchedType = lastHash != null && lastHash.longValue() != hash;
                 boolean versionChanged = previous == null || previous.hash(build) != hash;
-                // Изменение — новая версия текста или смена самого типа при том же тексте: тип
-                // зависит и от вызываемых функций (правка ключа в «Яйцо» меняет тип «Новый123…»).
-                // Ложная смена теперь стоит только ленивого пересчёта одного метода при
-                // автодополнении, а не второго прохода по всем ссылающимся (было 29 с, 18.10 02:13).
-                // Сравнение — только со своей стороной (сборка или редактор), см. CachedReturn.
-                if ((versionChanged || switchedType) && method.getName() != null)
+                // Запись под новым текстовым ключом обновляем всегда. Для зависимых методов
+                // редактора важна смена типа относительно предыдущего расчёта этой функции.
+                boolean notifyDependents = lastHash != null ? switchedType : versionChanged;
+                if (method == reparsed || versionChanged && !notifyDependents)
+                    logReturnRefreshPass(module, "compare method=" + method.getName()
+                        + " textKey=" + returnTextKey(method) + " cachedHash=" + (previous == null ? null : previous.hash(build))
+                        + " lastHash=" + lastHash + " hash=" + hash + " versionChanged=" + versionChanged
+                        + " switchedType=" + switchedType + " notifyDependents=" + notifyDependents);
+                if (notifyDependents && method.getName() != null)
                 {
                     changed.add(method.getName().toLowerCase(java.util.Locale.ROOT));
                     URI methodUri = org.eclipse.emf.ecore.util.EcoreUtil.getURI(method);
@@ -2854,13 +2876,22 @@ public final class BslDocCommentComputedTypes
                 DocReturnDependencies.changed(resource, changedSources);
             }
         }
-        catch (Throwable ignored)
+        catch (Throwable failure)
         {
             // Запомнить не удалось — слияние для этого расчёта останется без новых типов.
+            Global.tempLogException(DocReturnDependencies.LOG, "remember-failed module="
+                + (module.eResource() == null ? null : module.eResource().getURI()), failure);
         }
         return selfReferenced ? changed : java.util.Set.of();
     }
 
+    static void logReturnRefreshPass(Module module, String detail)
+    {
+        Resource resource = module == null ? null : module.eResource();
+        Object parse = resource instanceof XtextResource xtext ? xtext.getParseResult() : null;
+        Global.tempLog(DocReturnDependencies.LOG, detail + " module=" + (resource == null ? null : resource.getURI())
+            + " parse=" + Integer.toHexString(System.identityHashCode(parse)) + " thread=" + Thread.currentThread().getName());
+    }
 
     /**
      * Ссылается ли метод «см.» на одну из {@code names}: текст узла метода вместе с прилегающими

@@ -49,6 +49,7 @@ public final class ComfortCheckIds
     public static final String BSL_QUERY_RESULT_FIELD = "comfort-bsl-query-result-field"; //$NON-NLS-1$
 
     public static final String BSL_UNKNOWN_FORM_MEMBER = "comfort-bsl-unknown-form-member"; //$NON-NLS-1$
+    public static final String FORM_SUPPRESSION_MODULE_DATA = "comfort-form-suppression-module"; //$NON-NLS-1$
 
     /** Директива подавляет проверки имён элементов, команд и реквизитов в модуле формы. */
     private static final Pattern FORM_MEMBER_SUPPRESSION_PATTERN =

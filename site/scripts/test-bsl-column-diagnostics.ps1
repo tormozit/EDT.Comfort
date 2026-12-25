@@ -31,7 +31,7 @@ $bundles = foreach ($line in Get-Content -LiteralPath $profile -Encoding UTF8) {
 $output = Join-Path $repo ('.tmp/bsl-column-diagnostics/' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $output -Force | Out-Null
 $argsPath = Join-Path $output 'java.args'
-$classPath = (@($mainArtifact, (Join-Path $repo 'plugin/bin')) + $bundles) -join [IO.Path]::PathSeparator
+$classPath = (@($mainArtifact, (Join-Path $repo 'plugin/bin'), (Join-Path $repo 'plugin.early/bin')) + $bundles) -join [IO.Path]::PathSeparator
 # Java 17 читает аргументы @file в системной кодировке Windows.
 $encoding = [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage)
 function JavaArgument([string]$Path) { '"' + $Path.Replace('\', '/') + '"' }

@@ -611,9 +611,39 @@ public class SmartContentAssistProcessor implements IContentAssistProcessor
                     QueryTypesPreparation preparation = QueryTypesPreparation.CURRENT.get();
                     if (preparation != null)
                         preparation.prepare(resource);
-                    return factory.create(viewer, offset, resource);
+                    var contexts = factory.create(viewer, offset, resource);
+                    traceDocLinkContexts(offset, resource, contexts);
+                    return contexts;
                 }));
         }
+    }
+
+    private static void traceDocLinkContexts(int offset, org.eclipse.xtext.resource.XtextResource resource,
+        org.eclipse.xtext.ui.editor.contentassist.ContentAssistContext[] contexts)
+    {
+        StringBuilder message = new StringBuilder("context-factory") //$NON-NLS-1$
+            .append(" thread=").append(Thread.currentThread().getName()) //$NON-NLS-1$
+            .append(" offset=").append(offset) //$NON-NLS-1$
+            .append(" resource=").append(resource == null ? null : resource.getURI()) //$NON-NLS-1$
+            .append(" count=").append(contexts == null ? "null" : Integer.toString(contexts.length)); //$NON-NLS-1$ //$NON-NLS-2$
+        if (contexts != null)
+        {
+            for (var context : contexts)
+            {
+                message.append(" context=").append(Integer.toHexString(System.identityHashCode(context))); //$NON-NLS-1$
+                if (context == null)
+                    continue;
+                var node = context.getCurrentNode();
+                if (node != null)
+                {
+                    message.append(" node=").append(node.getClass().getSimpleName()) //$NON-NLS-1$
+                        .append(" nodeRange=").append(node.getTotalOffset()).append("..").append(node.getTotalEndOffset()); //$NON-NLS-1$ //$NON-NLS-2$
+                    if (node.getGrammarElement() instanceof org.eclipse.xtext.AbstractRule rule)
+                        message.append(" rule=").append(rule.getName()); //$NON-NLS-1$
+                }
+            }
+        }
+        Global.tempLog("bsl-doc-link-proposals", message.toString()); //$NON-NLS-1$
     }
 
     public IContentAssistProcessor getDelegate()

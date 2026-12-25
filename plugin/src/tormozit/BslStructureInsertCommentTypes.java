@@ -4727,6 +4727,10 @@ public final class BslStructureInsertCommentTypes
         private long legacyCheckTypesNanos;
         private final TypeCacheTiming legacyTypeCache = new TypeCacheTiming(run, "checkTypes");
         private final TypeCacheTiming directTypeCache = new TypeCacheTiming(run, "direct");
+        private final TypeCacheTiming legacyWithoutNested = new TypeCacheTiming(run, "checkTypesWithoutNested");
+        private final TypeCacheTiming directWithoutNested = new TypeCacheTiming(run, "directWithoutNested");
+        private final TypeCacheTiming forEachTypeCache = new TypeCacheTiming(run, "forEach");
+        private final TypeCacheTiming forEachWithoutNested = new TypeCacheTiming(run, "forEachWithoutNested");
         private long legacyNativeNanos;
         private long nativeChildrenNanos;
         private int legacyCheckTypesCalls;
@@ -4878,8 +4882,14 @@ public final class BslStructureInsertCommentTypes
                     + " otherFrameAfterAnotherCheck=" + totals.otherFrameAfterAnotherCheck
                     + " otherFrameAfterAnotherCheckUs=" + totals.otherFrameNanos / 1_000);
             }
+            boolean sameParse = parse.get() == resource.getParseResult();
             if (legacyCheckTypesCalls != 0)
-                logLegacyTypes(scope, complete, parse.get() == resource.getParseResult());
+                logLegacyTypes(scope, complete, sameParse);
+            if (forEachWithoutNested.lookupCalls != 0)
+            {
+                forEachWithoutNested.log(scope, complete, sameParse);
+                forEachTypeCache.log(scope, complete, sameParse);
+            }
         }
 
         private void logLegacyTypes(String scope, boolean complete, boolean sameParse)
@@ -4903,7 +4913,8 @@ public final class BslStructureInsertCommentTypes
             String topic = "bsl-value-type-legacy";
             Global.tempLog(topic, scope + " complete=" + complete + " sameParse=" + sameParse
                 + " checkTypesUs=" + legacyCheckTypesNanos / 1_000 + " checkTypesCalls=" + legacyCheckTypesCalls
-                + " typeLookupUs=" + legacyTypeCache.lookupNanos / 1_000 + " typeLookupCalls=" + legacyTypeCache.lookupCalls
+                + " typeLookupUs=" + (legacyTypeCache.lookupNanos + legacyWithoutNested.lookupNanos) / 1_000
+                + " typeLookupCalls=" + (legacyTypeCache.lookupCalls + legacyWithoutNested.lookupCalls)
                 + " nativeSelfUs=" + legacyNativeNanos / 1_000 + " nativeCalls=" + legacyNativeCalls
                 + " newlyComputedExpressionSelfUs="
                 + (expressionSelfNanos - sameCheckRepeatNanos - crossCheckRepeatNanos) / 1_000
@@ -4919,6 +4930,8 @@ public final class BslStructureInsertCommentTypes
             Global.tempLog(topic + "-hot", details.toString());
             legacyTypeCache.log(scope, complete, sameParse);
             directTypeCache.log(scope, complete, sameParse);
+            legacyWithoutNested.log(scope, complete, sameParse);
+            directWithoutNested.log(scope, complete, sameParse);
         }
 
         private static void appendLegacyHotExpressions(StringBuilder details, String ranking,
@@ -5940,6 +5953,12 @@ public final class BslStructureInsertCommentTypes
     private static List<TypeItem> localVariableTypes(List<TypeItem> types, Variable variable, int offset,
         Environments environments)
     {
+        return localVariableTypes(types, variable, offset, environments, false);
+    }
+
+    private static List<TypeItem> localVariableTypes(List<TypeItem> types, Variable variable, int offset,
+        Environments environments, boolean withoutNested)
+    {
         try
         {
             if (types == null || variable == null || offset < 0)
@@ -5948,6 +5967,8 @@ public final class BslStructureInsertCommentTypes
             if (!comment.isEmpty())
                 return filterTypesByCommentMask(types, comment);
             types = moduleVariableAssignmentTypes(types, variable, offset, environments);
+            if (withoutNested)
+                return FormItemKinds.infer(types, variable, offset, environments);
             if (types.stream().anyMatch(type -> "Array".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
                 types = ArrayElementTypes.infer(types, variable, offset, environments);
             types = CollectionValueTypes.infer(types, variable, offset, environments);
@@ -7414,7 +7435,7 @@ public final class BslStructureInsertCommentTypes
     private static final ThreadLocal<InteractiveTypes> INTERACTIVE_TYPES = new ThreadLocal<>();
     private static final ThreadLocal<ExportedMemberTypesPreparation> EXPORTED_MEMBER_TYPES = new ThreadLocal<>();
     private static final ThreadLocal<ValidationTypes> VALIDATION_TYPES = new ThreadLocal<>();
-    private static final BslSourceModelCache EXPRESSION_TYPES = new BslSourceModelCache();
+    private static final BslSourceModelCache EXPRESSION_TYPES = new BslSourceModelCache(false, true);
 
     private record ValidationTypes(Resource resource, java.util.function.BooleanSupplier canceled,
         ValidationTypeRepeats timing) {}
@@ -7457,29 +7478,19 @@ public final class BslStructureInsertCommentTypes
         if (validation != null && (object instanceof Expression || object instanceof Function)
             && object.eResource() == validation.resource() && InteractiveTypes.ready(object))
         {
-            if (object instanceof Invocation call && call.eContainer() instanceof Conditional conditional
-                && conditional.getPredicate() == call && conditional.eContainer() instanceof IfStatement
-                && !call.getParams().isEmpty() && call.getParams().size() <= 2
-                && call.getMethodAccess() instanceof DynamicFeatureAccess access
-                && ("Свойство".equalsIgnoreCase(access.getName()) || "Property".equalsIgnoreCase(access.getName()))) //$NON-NLS-1$ //$NON-NLS-2$
-            {
-                if (validation.canceled().getAsBoolean())
-                    throw new org.eclipse.core.runtime.OperationCanceledException();
-                long started = System.nanoTime();
-                List<TypeItem> types = BslLiteralValues.structurePropertyReturnTypes(access, environments);
-                long elapsed = System.nanoTime() - started;
-                var node = NodeModelUtils.getNode(call);
-                Global.tempLog("bsl-value-type-structure-property", "module=" + validation.resource().getURI()
-                    + " offset=" + (node != null ? node.getOffset() : -1) + " environments=" + environments
-                    + " signatureUs=" + elapsed / 1_000 + " bindings=" + access.getFeatureEntries().size()
-                    + " result=" + (types.isEmpty() ? "fallback" : "signature"));
-                if (!types.isEmpty())
-                    return types;
-            }
             ValidationTypeRepeats timing = validation.timing();
-            result = timing != null
-                ? timing.legacyTypeCache.lookup(object, environments, validation.canceled())
-                : expressionTypes(object, environments, validation.canceled());
+            if (canReadWithoutNested(object))
+            {
+                result = timing != null
+                    ? timing.legacyWithoutNested.lookup(object, environments, validation.canceled(), true)
+                    : expressionTypes(object, environments, validation.canceled(), true);
+                if (result.isEmpty() || result.stream().anyMatch(BslStructureInsertCommentTypes::needsFullComparisonType))
+                    result = null;
+            }
+            if (result == null)
+                result = timing != null
+                    ? timing.legacyTypeCache.lookup(object, environments, validation.canceled())
+                    : expressionTypes(object, environments, validation.canceled());
         }
         else if (active != null && active.receiverOnly && object instanceof Expression expression
             && active.acceptsExpression(expression))
@@ -7488,15 +7499,60 @@ public final class BslStructureInsertCommentTypes
         return result == null ? null : new ArrayList<>(result);
     }
 
+    private static List<TypeItem> structurePropertyTypes(Invocation call, Environments environments)
+    {
+        if (call.getParams().isEmpty() || call.getParams().size() > 2
+            || !(call.getMethodAccess() instanceof DynamicFeatureAccess access)
+            || !("Свойство".equalsIgnoreCase(access.getName()) || "Property".equalsIgnoreCase(access.getName())))
+            return List.of();
+        long started = System.nanoTime();
+        List<TypeItem> types = BslLiteralValues.structurePropertyReturnTypes(access, environments);
+        var node = NodeModelUtils.getNode(call);
+        Global.tempLog("bsl-value-type-structure-property", "module=" + call.eResource().getURI()
+            + " offset=" + (node != null ? node.getOffset() : -1) + " environments=" + environments
+            + " signatureUs=" + (System.nanoTime() - started) / 1_000 + " bindings=" + access.getFeatureEntries().size()
+            + " result=" + (types.isEmpty() ? "fallback" : "signature"));
+        return types;
+    }
+
+    private static boolean canReadWithoutNested(EObject object)
+    {
+        if (!(object instanceof Expression || object instanceof Function))
+            return false;
+        EObject parent = object.eContainer();
+        return !(parent instanceof DynamicFeatureAccess member && member.getSource() == object)
+            && !(parent instanceof IndexAccess index && index.getSource() == object)
+            && !(parent instanceof Invocation call && call.getMethodAccess() == object)
+            && !(parent instanceof SimpleStatement assignment && assignment.getLeft() == object);
+    }
+
+    private static boolean needsFullComparisonType(TypeItem item)
+    {
+        String name = McoreUtil.getTypeName(item);
+        return name == null || "Arbitrary".equals(name) || "Array".equals(name) || "ValueList".equals(name);
+    }
+
     public static List<TypeItem> expressionTypes(EObject expression, Environments environments,
         java.util.function.BooleanSupplier canceled)
     {
+        return expressionTypes(expression, environments, canceled, false);
+    }
+
+    public static List<TypeItem> expressionTypes(EObject expression, Environments environments,
+        java.util.function.BooleanSupplier canceled, boolean withoutNested)
+    {
         ValidationTypeRepeats repeats = ValidationTypeRepeats.CURRENT.get();
-        if (repeats != null && ComfortCheckIds.BSL_VALUE_TYPE.equals(repeats.check)
-            && expression != null && expression.eResource() == repeats.resource.get()
+        if (repeats != null && expression != null && expression.eResource() == repeats.resource.get()
             && VALIDATION_TYPES.get() == null && INTERACTIVE_TYPES.get() == null)
-            return repeats.directTypeCache.lookup(expression, environments, canceled);
-        return sharedExpressionTypes(expression, environments, canceled, true);
+        {
+            if (ComfortCheckIds.BSL_VALUE_TYPE.equals(repeats.check))
+                return (withoutNested ? repeats.directWithoutNested : repeats.directTypeCache)
+                    .lookup(expression, environments, canceled, withoutNested);
+            if (ComfortCheckIds.BSL_FOR_EACH_COLLECTION.equals(repeats.check))
+                return (withoutNested ? repeats.forEachWithoutNested : repeats.forEachTypeCache)
+                    .lookup(expression, environments, canceled, withoutNested);
+        }
+        return sharedExpressionTypes(expression, environments, canceled, true, null, withoutNested);
     }
 
     static List<TypeItem> editorExpressionTypes(Expression expression)
@@ -7674,18 +7730,19 @@ public final class BslStructureInsertCommentTypes
     private static List<TypeItem> sharedExpressionTypes(EObject expression, Environments environments,
         java.util.function.BooleanSupplier canceled, boolean wait)
     {
-        return sharedExpressionTypes(expression, environments, canceled, wait, null);
+        InteractiveTypes active = INTERACTIVE_TYPES.get();
+        return sharedExpressionTypes(expression, environments, canceled, wait, null, active != null && active.withoutNested);
     }
 
     private static List<TypeItem> sharedExpressionTypes(EObject expression, Environments environments,
-        java.util.function.BooleanSupplier canceled, boolean wait, TypeCacheTiming timing)
+        java.util.function.BooleanSupplier canceled, boolean wait, TypeCacheTiming timing, boolean withoutNested)
     {
         if (expression == null || !(expression.eResource() instanceof XtextResource resource))
             return List.of();
         InteractiveTypes active = INTERACTIVE_TYPES.get();
         if (active != null && active.sharedExpressionTypes)
-            return active.expression(expression, environments, null);
-        TypeQuery query = new TypeQuery(expression, environments);
+            return active.expression(expression, environments, null, withoutNested);
+        TypeQuery query = new TypeQuery(expression, environments, -1, withoutNested);
         long started = timing != null ? System.nanoTime() : 0;
         var snapshot = EXPRESSION_TYPES.getOrCreate(SharedExpressionTypes.class, resource,
             () -> new SharedExpressionTypes(resource.getURI()));
@@ -7694,11 +7751,16 @@ public final class BslStructureInsertCommentTypes
         return snapshot.resolve(query, expression, canceled, wait, timing).types();
     }
 
-    private record TypeQuery(EObject expression, Environments environments, int offset)
+    private record TypeQuery(EObject expression, Environments environments, int offset, boolean withoutNested)
     {
+        TypeQuery(EObject expression, Environments environments, int offset)
+        {
+            this(expression, environments, offset, false);
+        }
+
         TypeQuery(EObject expression, Environments environments)
         {
-            this(expression, environments, -1);
+            this(expression, environments, -1, false);
         }
 
         TypeQuery
@@ -7749,10 +7811,16 @@ public final class BslStructureInsertCommentTypes
         List<TypeItem> lookup(EObject expression, Environments environments,
             java.util.function.BooleanSupplier canceled)
         {
+            return lookup(expression, environments, canceled, false);
+        }
+
+        List<TypeItem> lookup(EObject expression, Environments environments,
+            java.util.function.BooleanSupplier canceled, boolean withoutNested)
+        {
             long started = System.nanoTime();
             try
             {
-                return sharedExpressionTypes(expression, environments, canceled, true, this);
+                return sharedExpressionTypes(expression, environments, canceled, true, this, withoutNested);
             }
             finally
             {
@@ -7763,7 +7831,7 @@ public final class BslStructureInsertCommentTypes
 
         private String branchProfileName(TypeQuery query, URI moduleUri)
         {
-            if (!"checkTypes".equals(stage)
+            if (!stage.startsWith("checkTypes")
                 || !moduleUri.toString().endsWith("/CommonModules/УправлениеДоступомСлужебный/Module.bsl"))
                 return null;
             EObject expression = query.expression();
@@ -7924,8 +7992,12 @@ public final class BslStructureInsertCommentTypes
                 long revision = FunctionReturnTypes.knownContextRevision(moduleUri);
                 if (results.revision() != revision)
                 {
+                    Results previousResults = results;
                     results = new Results(revision);
                     engine = null;
+                    logLifecycle(context.eResource(), "reset-type-results", "reason=context-revision"
+                        + " oldResults=" + ContextParameterTrace.id(previousResults)
+                        + " oldRevision=" + previousResults.revision() + " cachedTypes=" + previousResults.values().size());
                 }
                 if (engine == null)
                 {
@@ -7935,6 +8007,7 @@ public final class BslStructureInsertCommentTypes
                     engine.sharedResource = context.eResource();
                     if (BslNodeLookup.rootAst((XtextResource)context.eResource()) instanceof Module module)
                         engine.propertyCommentPass = new PropertyCommentPass(module);
+                    logLifecycle(context.eResource(), "create-type-engine", "engine=" + ContextParameterTrace.id(engine));
                 }
                 if (timing != null)
                 {
@@ -7995,6 +8068,8 @@ public final class BslStructureInsertCommentTypes
             }
             catch (RuntimeException | LinkageError failure)
             {
+                logLifecycle(context.eResource(), "reset-type-engine", "reason=calculation-failed"
+                    + " exception=" + failure.getClass().getName() + " oldEngine=" + ContextParameterTrace.id(engine));
                 engine = null;
                 throw failure;
             }
@@ -8011,13 +8086,24 @@ public final class BslStructureInsertCommentTypes
             }
         }
 
+        private void logLifecycle(Resource resource, String event, String details)
+        {
+            var repeats = ValidationTypeRepeats.CURRENT.get();
+            Global.tempLog("bsl-type-cache-lifecycle", "event=" + event + " module=" + moduleUri
+                + " resource=" + ContextParameterTrace.id(resource)
+                + " ast=" + ContextParameterTrace.id(resource instanceof XtextResource xtext ? xtext.getParseResult() : null)
+                + " snapshot=" + ContextParameterTrace.id(this) + " results=" + ContextParameterTrace.id(results)
+                + " revision=" + results.revision() + " check=" + (repeats != null ? repeats.check : null)
+                + " thread=" + Thread.currentThread().getName() + " " + details);
+        }
+
         private List<TypeItem> calculateQuery(TypeQuery query, EObject context)
         {
             if (query.expression() instanceof Variable variable)
                 return engine.variable(variable, query.offset(), query.environments(), null);
             if (query.expression() instanceof Property property)
                 return engine.propertyTypes(property, context, query.environments());
-            return engine.expression(query.expression(), query.environments(), null);
+            return engine.expression(query.expression(), query.environments(), null, query.withoutNested());
         }
     }
 
@@ -8179,12 +8265,21 @@ public final class BslStructureInsertCommentTypes
         if (requested != null)
             environments = environments.intersect(requested);
         List<TypeItem> types = environments.isEmpty() ? null : readyExpressionTypes(receiver, environments);
+        // Запись формы может заменить её производный контекст без изменения AST общего модуля.
+        // Без контекста снимок коллекции не годится для подмены расчёта EDT.
+        boolean staleFormItems = types != null && types.stream().anyMatch(item ->
+        {
+            if (!(item instanceof Type type) || type.eIsProxy())
+                return false;
+            String name = type.getName();
+            return ("FormAllItems".equals(name) || "FormItems".equals(name)) && type.getContextDef() == null;
+        });
         if (receiver.eResource() instanceof XtextResource resource)
             Global.tempLog("bsl-assist-ready-receiver", source + " resource=" + resource.getURI()
                 + " ast=" + System.identityHashCode(resource.getParseResult()) + " offset=" + current.receiverStart
                 + " requested=" + requested + " key=" + environments + " types="
                 + (types == null ? "pending" : types.stream().map(McoreUtil::getTypeName).toList()));
-        return types;
+        return staleFormItems ? null : types;
     }
 
     /** Последовательные проверки одной модели используют один вычислитель, без сохранения монитора проверки. */
@@ -9747,7 +9842,7 @@ public final class BslStructureInsertCommentTypes
                     return null;
                 InteractiveTypes current = INTERACTIVE_TYPES.get();
                 InteractiveTypes.ExpressionKey key = current == null ? null : new InteractiveTypes.ExpressionKey(
-                    new InteractiveTypes.Identity(variable), current.frame, environments);
+                    new InteractiveTypes.Identity(variable), current.frame, environments, current.withoutNested);
                 if (current != null)
                 {
                     var cached = current.mapValues.putIfAbsent(key, java.util.Optional.empty());
@@ -10179,9 +10274,10 @@ public final class BslStructureInsertCommentTypes
             @Override public int hashCode() { return System.identityHashCode(object); }
             @Override public boolean equals(Object other) { return other instanceof Identity key && object == key.object; }
         }
-        private record ExpressionKey(Identity expression, Frame frame, Environments environments) {}
-        private record VariableKey(Identity variable, int offset, Frame frame, Environments environments) {}
-        private record CallKey(Identity method, List<List<Identity>> arguments, Environments environments) {}
+        private record ExpressionKey(Identity expression, Frame frame, Environments environments, boolean withoutNested) {}
+        private record VariableKey(Identity variable, int offset, Frame frame, Environments environments, boolean withoutNested) {}
+        private record CallKey(Identity method, List<List<Identity>> arguments, Environments environments,
+            Identity lightCall, Frame lightCaller) {}
         private record FunctionResult(List<TypeItem> types, StructureKeyComposition composition, boolean compositionComputed)
         {
             private static final FunctionResult EMPTY = new FunctionResult(List.of(), null, false);
@@ -10206,6 +10302,9 @@ public final class BslStructureInsertCommentTypes
         private static final class Frame
         {
             final java.util.Map<Variable, List<TypeItem>> parameters = new java.util.IdentityHashMap<>();
+            Map<Variable, Expression> argumentExpressions;
+            Frame caller;
+            Environments callerEnvironments;
         }
 
         private final java.util.function.BooleanSupplier canceled;
@@ -10230,6 +10329,7 @@ public final class BslStructureInsertCommentTypes
         private final Set<String> activeCallingModules = new HashSet<>();
         private boolean computingCallingModules;
         private boolean withReturnComposition;
+        private boolean withoutNested;
         private boolean sharedExpressionTypes;
         private Resource sharedResource;
         private Map<TypeQuery, ExpressionResolution> completedSharedTypes;
@@ -10294,6 +10394,20 @@ public final class BslStructureInsertCommentTypes
             }
         }
 
+        List<TypeItem> expression(EObject object, Environments environments, List<TypeItem> provided, boolean shallow)
+        {
+            boolean previous = withoutNested;
+            withoutNested = shallow;
+            try
+            {
+                return expression(object, environments, provided);
+            }
+            finally
+            {
+                withoutNested = previous;
+            }
+        }
+
         List<TypeItem> expression(EObject object, Environments environments, List<TypeItem> provided)
         {
             check();
@@ -10306,7 +10420,7 @@ public final class BslStructureInsertCommentTypes
             }
             if (!ready(object))
                 return nativeTypes(object, environments, provided);
-            ExpressionKey key = new ExpressionKey(new Identity(object), frame, environments);
+            ExpressionKey key = new ExpressionKey(new Identity(object), frame, environments, withoutNested);
             ValidationTypeRepeats repeats = ValidationTypeRepeats.current(object);
             ExpressionResult cached = expressions.get(key);
             if (cached != null && cached.types() != null)
@@ -10388,11 +10502,12 @@ public final class BslStructureInsertCommentTypes
                 {
                     // Готовый тип внутри ветки уже сужен, а объединение с типом присваивания его теряет.
                     result = TypeOfBranchNarrowing.narrow(result, access);
-                    result = ColumnRenames.withPropertyTableColumns(result, sourceVariable(access), access, environments);
+                    if (!withoutNested)
+                        result = ColumnRenames.withPropertyTableColumns(result, sourceVariable(access), access, environments);
                     if (receiverOnly && receiver == null)
                         result = structureKeysForCompletion(result, access, sourceVariable(access), environments);
                 }
-                if ((withReturnComposition || object == receiver) && object instanceof Expression source
+                if (!withoutNested && (withReturnComposition || object == receiver) && object instanceof Expression source
                     && (source instanceof IndexAccess || source instanceof StaticFeatureAccess || source instanceof DynamicFeatureAccess)
                     && result.stream().anyMatch(type -> "Arbitrary".equals(moduleTypeName(type))) //$NON-NLS-1$
                     && result.stream().allMatch(BslStructureInsertCommentTypes::possiblyStructureValue)
@@ -10436,7 +10551,15 @@ public final class BslStructureInsertCommentTypes
         private List<TypeItem> receiverTypes(DynamicFeatureAccess access, Environments environments)
         {
             return BslLiteralValues.measureRefinedTypes(BslLiteralValues.ValidationPhase.REFINED_RECEIVER,
-                () -> expression(access.getSource(), environments, null));
+                () -> fullReceiverTypes(access.getSource(), environments));
+        }
+
+        private List<TypeItem> fullReceiverTypes(Expression source, Environments environments)
+        {
+            if (!withoutNested)
+                return expression(source, environments, null);
+            return BslLiteralValues.measureRefinedTypes(BslLiteralValues.ValidationPhase.FULL_RECEIVER_IN_LIGHT_TYPE,
+                () -> expression(source, environments, null, false));
         }
 
         private void rememberTypes(ExpressionKey key, List<TypeItem> types, StructureKeyComposition composition)
@@ -10459,14 +10582,14 @@ public final class BslStructureInsertCommentTypes
         {
             EObject expression = key.expression().object();
             if (completedSharedTypes != null && key.frame() == rootFrame && expression.eResource() == sharedResource)
-                completedSharedTypes.put(new TypeQuery(expression, key.environments()),
+                completedSharedTypes.put(new TypeQuery(expression, key.environments(), -1, key.withoutNested()),
                     new ExpressionResolution(List.copyOf(types), properties));
         }
 
         private StructureKeyComposition composition(Expression source, Environments environments, int depth)
         {
             Environments effective = environments == null ? Environments.ALL : environments;
-            ExpressionKey key = new ExpressionKey(new Identity(source), frame, effective);
+            ExpressionKey key = new ExpressionKey(new Identity(source), frame, effective, withoutNested);
             ExpressionResult saved = expressions.get(key);
             if (saved != null && saved.compositionComputed())
                 return saved.composition();
@@ -10532,7 +10655,7 @@ public final class BslStructureInsertCommentTypes
             {
                 environments = Environments.ALL;
             }
-            VariableKey key = new VariableKey(new Identity(variable), offset, frame, environments);
+            VariableKey key = new VariableKey(new Identity(variable), offset, frame, environments, withoutNested);
             List<TypeItem> cached = variables.get(key);
             boolean traceContext = ContextParameterTrace.parameter(variable);
             if (traceContext)
@@ -10583,7 +10706,8 @@ public final class BslStructureInsertCommentTypes
                         basis = annotatedProperties(basis, variable, offset, from,
                             environments, plan);
                         List<TypeItem> result = List.copyOf(completionVariableStructureKeys(
-                            localVariableTypes(basis, variable, offset, environments), variable, offset, environments));
+                            localVariableTypes(basis, variable, offset, environments, withoutNested),
+                            variable, offset, environments));
                         variables.put(key, result);
                         return result;
                     }
@@ -10598,6 +10722,8 @@ public final class BslStructureInsertCommentTypes
                     // несёт вложения из других методов, без отбора по директиве.
                     if (assignment == null)
                     {
+                        if (withoutNested)
+                            return nativeBasis;
                         if (nativeBasis.stream().anyMatch(type -> "Array".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
                             nativeBasis = ArrayElementTypes.infer(nativeBasis, variable, offset, environments);
                         nativeBasis = CollectionValueTypes.infer(nativeBasis, variable, offset, environments);
@@ -10609,8 +10735,9 @@ public final class BslStructureInsertCommentTypes
                         return nativeBasis;
                     List<TypeItem> assigned = expression(assignment.value, environments, null).stream()
                         .filter(CollectionValueTypes::supports).toList();
-                    List<TypeItem> result = assigned.isEmpty() ? nativeBasis
-                        : CollectionValueTypes.infer(merge(nativeBasis, assigned), variable, offset, environments);
+                    List<TypeItem> result = assigned.isEmpty() ? nativeBasis : merge(nativeBasis, assigned);
+                    if (!withoutNested && !assigned.isEmpty())
+                        result = CollectionValueTypes.infer(result, variable, offset, environments);
                     result = List.copyOf(result);
                     variables.put(key, result);
                     return result;
@@ -10620,7 +10747,7 @@ public final class BslStructureInsertCommentTypes
                 if (assignment != null)
                     inferred = expression(assignment.value, environments, null);
                 else if (frame.parameters.containsKey(variable))
-                    inferred = frame.parameters.get(variable);
+                    inferred = parameterTypes(variable);
                 else
                 {
                     Loop activeLoop = null;
@@ -10634,7 +10761,7 @@ public final class BslStructureInsertCommentTypes
                     }
                     if (activeLoop != null)
                     {
-                        List<TypeItem> collection = expression(activeLoop.collection, environments, null);
+                        List<TypeItem> collection = expression(activeLoop.collection, environments, null, false);
                         inferred = elements(collection, activeLoop.collection, environments);
                         documentedLoopElements = !inferred.isEmpty()
                             && inferred.stream().noneMatch(BslDocCommentComputedTypes::arbitraryReturnType)
@@ -10699,7 +10826,7 @@ public final class BslStructureInsertCommentTypes
                     }
                     basis = structureProperties(basis, variable, method, offset, from, environments, plan);
                     basis = annotatedProperties(basis, variable, offset, from, environments, plan);
-                    result = localVariableTypes(basis, variable, offset, environments);
+                    result = localVariableTypes(basis, variable, offset, environments, withoutNested);
                 }
                 // Штатное состояние цикла ещё хранит тип элемента массива до раскрытия ссылки.
                 if (documentedLoopElements)
@@ -10768,7 +10895,8 @@ public final class BslStructureInsertCommentTypes
             int offset, int from, Environments environments, Plan plan)
         {
             List<StructureWrite> writes = plan.structureWrites.get(variable);
-            if (writes == null || types == null || types.stream().noneMatch(InteractiveTypes::mutableStructure))
+            if (withoutNested || writes == null || types == null
+                || types.stream().noneMatch(InteractiveTypes::mutableStructure))
                 return types;
             return BslLiteralValues.measureRefinedTypes(BslLiteralValues.ValidationPhase.REFINED_STRUCTURE_WRITES,
                 () -> applyStructureWrites(types, variable, method, offset, from, environments, plan, writes));
@@ -11053,6 +11181,8 @@ public final class BslStructureInsertCommentTypes
         private List<TypeItem> annotatedProperties(List<TypeItem> types, Variable variable, int offset, int from,
             Environments environments, Plan plan)
         {
+            if (withoutNested)
+                return types;
             return BslLiteralValues.measureRefinedTypes(BslLiteralValues.ValidationPhase.REFINED_PROPERTY_ANNOTATIONS,
                 () -> computeAnnotatedProperties(types, variable, offset, from, environments, plan));
         }
@@ -11070,7 +11200,7 @@ public final class BslStructureInsertCommentTypes
                 String key = insertedKey(call);
                 if (key == null)
                     continue;
-                ExpressionKey cacheKey = new ExpressionKey(new Identity(call), frame, environments);
+                ExpressionKey cacheKey = new ExpressionKey(new Identity(call), frame, environments, withoutNested);
                 List<TypeItem> values = annotationTypes.get(cacheKey);
                 if (values == null)
                 {
@@ -11194,6 +11324,12 @@ public final class BslStructureInsertCommentTypes
 
         private InvocationResult computeInvocation(Invocation call, Environments environments, List<TypeItem> provided)
         {
+            if (withoutNested)
+            {
+                List<TypeItem> propertyTypes = structurePropertyTypes(call, environments);
+                if (!propertyTypes.isEmpty())
+                    return new InvocationResult(propertyTypes);
+            }
             // Иначе сигнатура Выгрузить (таблица и дерево) сливается с типом из плана,
             // и список после точки показывает оба родителя.
             List<TypeItem> planned = BslLiteralValues.measureRefinedTypes(
@@ -11202,7 +11338,7 @@ public final class BslStructureInsertCommentTypes
                 return new InvocationResult(planned);
             List<TypeItem> compositionOutput = BslLiteralValues.measureRefinedTypes(
                 BslLiteralValues.ValidationPhase.REFINED_CALL_OUTPUT, () ->
-                    BslInvocationTypeRules.compositionOutputTypes(call, argument -> expression(argument, environments, null)));
+                    BslInvocationTypeRules.compositionOutputTypes(call, argument -> expression(argument, environments, null, false)));
             if (!compositionOutput.isEmpty())
                 return new InvocationResult(compositionOutput);
             List<FeatureEntry> entries = List.of();
@@ -11222,14 +11358,15 @@ public final class BslStructureInsertCommentTypes
                     }).toList());
             List<TypeItem> inferred = new ArrayList<>();
             StructureKeyComposition composition = null;
-            Environments remaining = withReturnComposition ? new Environments(environments.toArray()) : null;
+            boolean collectComposition = withReturnComposition && !withoutNested;
+            Environments remaining = collectComposition ? new Environments(environments.toArray()) : null;
             for (FeatureEntry entry : entries)
             {
                 EObject feature = entry.getFeature();
                 FunctionResult result = FunctionResult.EMPTY;
                 if (feature instanceof Function function && ready(function))
                     result = BslLiteralValues.measureRefinedTypes(BslLiteralValues.ValidationPhase.REFINED_FUNCTION_CALL,
-                        () -> functionResult(call, function, environments, withReturnComposition, 0));
+                        () -> functionResult(call, function, environments, collectComposition, 0));
                 else if (feature instanceof BslContextDefMethod exported && exported.isRetVal())
                     result = exportedCall(call, exported, environments);
                 add(inferred, result.types());
@@ -11276,7 +11413,8 @@ public final class BslStructureInsertCommentTypes
             List<TypeItem> result = merge(nativeResult, inferred);
             if (call.getMethodAccess() instanceof DynamicFeatureAccess access)
             {
-                result = tableRowResults(call, access, owners, result);
+                if (!withoutNested)
+                    result = tableRowResults(call, access, owners, result);
                 return new InvocationResult(metadataFindTypes(result, access, owners), composition);
             }
             return new InvocationResult(result, composition);
@@ -11392,15 +11530,25 @@ public final class BslStructureInsertCommentTypes
             if (activeMethods.contains(function))
                 return FunctionResult.EMPTY;
             Frame arguments = new Frame();
+            if (withoutNested)
+            {
+                arguments.argumentExpressions = new IdentityHashMap<>();
+                arguments.caller = frame;
+                arguments.callerEnvironments = environments;
+            }
             List<List<Identity>> identities = new ArrayList<>();
             for (int index = 0; index < function.getFormalParams().size(); index++)
             {
-                List<TypeItem> types = index < call.getParams().size()
-                    ? expression(call.getParams().get(index), environments, null) : List.of();
-                arguments.parameters.put(function.getFormalParams().get(index), types);
+                Expression argument = index < call.getParams().size() ? call.getParams().get(index) : null;
+                var parameter = function.getFormalParams().get(index);
+                List<TypeItem> types = argument != null ? expression(argument, environments, null) : List.of();
+                arguments.parameters.put(parameter, types);
+                if (withoutNested && argument != null)
+                    arguments.argumentExpressions.put(parameter, argument);
                 identities.add(types.stream().map(Identity::new).toList());
             }
-            CallKey key = new CallKey(new Identity(function), identities, environments);
+            CallKey key = new CallKey(new Identity(function), identities, environments,
+                withoutNested ? new Identity(call) : null, withoutNested ? frame : null);
             FunctionResult cached = returns.get(key);
             if (cached != null && (!withComposition || cached.compositionComputed()))
                 return cached;
@@ -11415,6 +11563,24 @@ public final class BslStructureInsertCommentTypes
             finally
             {
                 frame = previous;
+            }
+        }
+
+        private List<TypeItem> parameterTypes(Variable variable)
+        {
+            Expression argument = withoutNested || frame.argumentExpressions == null
+                ? null : frame.argumentExpressions.get(variable);
+            if (argument == null)
+                return frame.parameters.get(variable);
+            Frame arguments = frame;
+            frame = arguments.caller;
+            try
+            {
+                return expression(argument, arguments.callerEnvironments, null);
+            }
+            finally
+            {
+                frame = arguments;
             }
         }
 
@@ -11440,7 +11606,7 @@ public final class BslStructureInsertCommentTypes
                 ? methodNamed(caller, exported.getName()) : null;
             if (declared instanceof Function function && ready(function))
             {
-                return functionResult(call, function, environments, withReturnComposition, 0);
+                return functionResult(call, function, environments, withReturnComposition && !withoutNested, 0);
             }
             // Фоновый расчёт членов может прийти к вызову через индекс или тип переменной цикла.
             if (!receiverOnly || !activeMethods.isEmpty() || org.eclipse.swt.widgets.Display.getCurrent() != null)
@@ -11499,7 +11665,7 @@ public final class BslStructureInsertCommentTypes
                         && resource.getContents().get(0) instanceof Module found ? found : null;
                     Method method = module == null ? null : methodNamed(module, exported.getName());
                     return method instanceof Function function && ready(function)
-                        ? functionResult(call, function, environments, withReturnComposition, 0) : FunctionResult.EMPTY;
+                        ? functionResult(call, function, environments, withReturnComposition && !withoutNested, 0) : FunctionResult.EMPTY;
                 });
                 return read.value() == null ? FunctionResult.EMPTY : read.value();
             }
@@ -11528,7 +11694,7 @@ public final class BslStructureInsertCommentTypes
                 Method method = ExportedMemberTypesPreparation.sharedReady(module, shared, uri)
                     ? methodNamed(module, exported.getName()) : null;
                 return method instanceof Function function
-                    ? functionResult(call, function, environments, withReturnComposition, 0) : FunctionResult.EMPTY;
+                    ? functionResult(call, function, environments, withReturnComposition && !withoutNested, 0) : FunctionResult.EMPTY;
             }
         }
 
@@ -11562,7 +11728,7 @@ public final class BslStructureInsertCommentTypes
                 List<TypeItem> nativeResult = cached == null ? nativeTypes(function, environments, null) : cached.types();
                 boolean keepTypes = cached != null
                     || BslDocCommentComputedTypes.returnCommentReplaces(function) && !nativeResult.isEmpty();
-                ClosedStructureKeys.ReturnComposition composition = withComposition
+                ClosedStructureKeys.ReturnComposition composition = withComposition && !withoutNested
                     && depth <= ClosedStructureKeys.MAX_COMPOSITION_DEPTH
                     && function.eResource() instanceof BslResource resource && ClosedStructureKeys.hasCompleteSyntax(function, resource)
                     ? new ClosedStructureKeys.ReturnComposition(environments, depth) : null;
@@ -11804,7 +11970,7 @@ public final class BslStructureInsertCommentTypes
             Expression index = access.getIndex();
             if (index == null)
                 return List.of();
-            List<TypeItem> owners = expression(access.getSource(), environments, null);
+            List<TypeItem> owners = fullReceiverTypes(access.getSource(), environments);
             List<TypeItem> maps = new ArrayList<>();
             for (TypeItem owner : owners)
             {
@@ -11944,7 +12110,7 @@ public final class BslStructureInsertCommentTypes
         private List<TypeItem> computePropertyTypes(Property property, EObject context, Environments environments)
         {
             check();
-            ExpressionKey key = new ExpressionKey(new Identity(property), frame, environments);
+            ExpressionKey key = new ExpressionKey(new Identity(property), frame, environments, withoutNested);
             List<TypeItem> cached = properties.get(key);
             if (cached != null)
                 return cached;
@@ -11962,6 +12128,8 @@ public final class BslStructureInsertCommentTypes
                 for (PropertySeeLink link : propertySeeLinks(property, context, propertyCommentPass))
                 {
                     check();
+                    if (withoutNested && link.arrayElement())
+                        continue;
                     EObject target = ParamHintHtmlModifier.ParameterSeeLinks.resolveTarget(link.link(), link.method());
                     List<TypeItem> linkedTypes = target != null && !target.eIsProxy() && ready(target)
                         ? expression(target, environments, null) : List.of();
@@ -13244,6 +13412,7 @@ public final class BslStructureInsertCommentTypes
 
         private void installTypeSystemInScope(Module module, CancelIndicator cancelIndicator)
         {
+            BslDocCommentComputedTypes.logReturnRefreshPass(module, "type-system-start");
             Runnable restoreFull = null;
             if (module.eResource() != null && INCOMPLETE_RESOURCES.contains(module.eResource()))
             {
@@ -13300,7 +13469,10 @@ public final class BslStructureInsertCommentTypes
             // Закрытие workbench само по себе не отменяет AutoBuildJob. Дополнительный
             // проход при закрытии не нужен, а сохранение workspace ждёт его окончания.
             if (stopSecondPass(cancelIndicator))
+            {
+                BslDocCommentComputedTypes.logReturnRefreshPass(module, "remember-skipped reason=canceled-or-closing");
                 return;
+            }
             // Единственный источник рассчитанных типов возврата для ссылок «см.»: сами мы
             // модули не считаем — только запоминаем то, что EDT посчитал. Ссылки модуля на
             // собственные функции EDT разрешил в этом же расчёте, до записи, — без слияния;
@@ -13310,7 +13482,10 @@ public final class BslStructureInsertCommentTypes
             // расчёт УправлениеДоступомСлужебный, remembered=160→67→0, второй проход 17 с, закрытие
             // EDT ждёт сборку).
             if (isCanceled(cancelIndicator))
+            {
+                BslDocCommentComputedTypes.logReturnRefreshPass(module, "remember-skipped reason=canceled");
                 return;
+            }
             java.util.Set<String> changed = BslDocCommentComputedTypes.rememberModuleReturnTypes(module);
             if (stopSecondPass(cancelIndicator))
                 return;
@@ -13518,23 +13693,10 @@ public final class BslStructureInsertCommentTypes
                 Class<?> partialClass = Class.forName(
                     "com._1c.g5.v8.dt.bsl.parser.antlr.PartialParseResult", true, //$NON-NLS-1$
                     BslStructureInsertCommentTypes.class.getClassLoader());
-                Object temporary = partialClass
+                var temporary = (org.eclipse.xtext.parser.IParseResult)partialClass
                     .getConstructor(org.eclipse.xtext.parser.IParseResult.class, Method.class)
                     .newInstance(current, method);
-                Field field = org.eclipse.xtext.resource.XtextResource.class.getDeclaredField("parseResult"); //$NON-NLS-1$
-                field.setAccessible(true);
-                field.set(xtext, temporary);
-                return () ->
-                {
-                    try
-                    {
-                        field.set(xtext, current);
-                    }
-                    catch (ReflectiveOperationException ignored)
-                    {
-                        // Поле только что записывалось тем же способом — сюда не попадаем.
-                    }
-                };
+                return BslSourceModelCache.installTemporaryParse(xtext, current, temporary, method.getName());
             }
             catch (ReflectiveOperationException | RuntimeException | LinkageError ignored)
             {

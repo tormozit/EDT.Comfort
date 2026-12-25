@@ -416,6 +416,12 @@ public final class ContentAssistPopupUi
             String ctx = BslQueryLiteralSupport.parentTypeTextAt(viewer.getDocument(), caret);
             if (ctx == null)
                 ctx = reloader != null ? reloader.getIrAssistContextTypeLabel() : null;
+            var proposals = ContentAssistPopupSync.visibleProposals(assistant);
+            if (proposals == null || proposals.isEmpty())
+                proposals = ContentAssistPopupSync.computedProposals(assistant);
+            boolean complete = proposals != null && proposals.stream().anyMatch(BslLiteralValues::hasCompleteValues);
+            if (complete)
+                return ctx != null && !ctx.isEmpty() ? "Родитель: (строго) " + ctx : "Родитель: (строго)"; //$NON-NLS-1$ //$NON-NLS-2$
             return ctx != null && !ctx.isEmpty()
                 ? "Родитель: " + ctx : PARENT_PLACEHOLDER;
         }

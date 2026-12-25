@@ -88,6 +88,7 @@ public final class BslTemplateTypes
 {
     private static final String SPREADSHEET_PARAMETERS =
         "SpreadsheetDocumentTemplateParameters"; //$NON-NLS-1$
+    private static final String SPREADSHEET_DRAWINGS = "SpreadsheetDocumentDrawingCollection"; //$NON-NLS-1$
     private static final String TARGET =
         "com._1c.g5.v8.dt.bsl.typesystem.GetTemplateInvocationTypesComputer"; //$NON-NLS-1$
     private static final String CALLBACK = "tormozit.template.contentTypes"; //$NON-NLS-1$
@@ -729,8 +730,9 @@ public final class BslTemplateTypes
                     replaceTypes(field, element != null ? List.of(element) : base.getCollectionElementTypes().allTypes());
                     collection.getContextDef().getProperties().add(field);
                 }
-                if (spreadsheetParameters && isSpreadsheetParameters(collection))
-                    collection.eAdapters().add(new CompleteSpreadsheetParameters());
+                if (spreadsheetParameters && isSpreadsheetParameters(collection)
+                    || "Drawings".equals(propertyName) && isSpreadsheetDrawings(collection)) //$NON-NLS-1$
+                    collection.eAdapters().add(new CompleteSpreadsheetCollection());
                 types.add(collection);
             }
             else
@@ -743,40 +745,83 @@ public final class BslTemplateTypes
         return SPREADSHEET_PARAMETERS.equals(McoreUtil.getTypeName(type));
     }
 
-    static boolean isPlatformSpreadsheetParameters(TypeItem type)
+    static boolean isSpreadsheetDrawings(TypeItem type)
     {
-        return isSpreadsheetParameters(type) && EcoreUtil.getURI(type).isPlatformPlugin();
+        return SPREADSHEET_DRAWINGS.equals(McoreUtil.getTypeName(type));
+    }
+
+    static boolean hasCompleteSpreadsheetCollection(TypeItem type)
+    {
+        return type instanceof Type owner
+            && owner.eAdapters().stream().anyMatch(CompleteSpreadsheetCollection.class::isInstance);
     }
 
     static boolean hasCompleteSpreadsheetParameters(TypeItem type)
     {
-        return type instanceof Type owner && SPREADSHEET_PARAMETERS.equals(owner.getName())
-            && owner.eAdapters().stream().anyMatch(CompleteSpreadsheetParameters.class::isInstance);
+        return isSpreadsheetParameters(type) && hasCompleteSpreadsheetCollection(type);
     }
 
-    /** При наличии параметров из модели декларация платформы дублирует тип коллекции. */
-    static List<TypeItem> preferCompleteSpreadsheetParameters(List<TypeItem> types)
+    /** При наличии коллекции из модели убираем только дубликат её декларации платформы. */
+    static List<TypeItem> preferCompleteSpreadsheetCollections(List<TypeItem> types)
     {
-        if (types.size() < 2 || types.stream().noneMatch(BslTemplateTypes::hasCompleteSpreadsheetParameters))
+        if (types.size() < 2)
             return types;
-        return types.stream().filter(type -> !isPlatformSpreadsheetParameters(type)).toList();
+        Set<String> complete = completeSpreadsheetCollectionNames(types.stream());
+        if (complete.isEmpty())
+            return types;
+        return types.stream().filter(type -> !isPlatformSpreadsheetCollectionFallback(type, complete)).toList();
     }
 
-    /** Имена свойств коллекции из макета образуют закрытый список. */
-    public static boolean isUnknownSpreadsheetParameter(DynamicFeatureAccess access, List<TypeItem> input)
+    static Set<String> completeSpreadsheetCollectionNames(java.util.stream.Stream<TypeItem> types)
     {
-        List<TypeItem> types = preferCompleteSpreadsheetParameters(input);
-        boolean complete = !types.isEmpty() && types.stream().allMatch(BslTemplateTypes::hasCompleteSpreadsheetParameters);
-        if (!complete || input.stream().noneMatch(BslTemplateTypes::isSpreadsheetParameters))
-            return false;
-        String name = access.getName();
-        return types.stream().map(Type.class::cast)
-            .flatMap(type -> type.getContextDef().allProperties().stream())
-            .noneMatch(property -> name.equalsIgnoreCase(property.getName())
-                || name.equalsIgnoreCase(property.getNameRu()));
+        return types.filter(BslTemplateTypes::hasCompleteSpreadsheetCollection)
+            .map(McoreUtil::getTypeName).collect(java.util.stream.Collectors.toSet());
     }
 
-    private static final class CompleteSpreadsheetParameters extends AdapterImpl {}
+    static boolean isPlatformSpreadsheetCollectionFallback(TypeItem type, Set<String> complete)
+    {
+        return !complete.isEmpty() && complete.contains(McoreUtil.getTypeName(type))
+            && EcoreUtil.getURI(type).isPlatformPlugin();
+    }
+
+    static boolean isSpreadsheetCollection(TypeItem type)
+    {
+        return isSpreadsheetParameters(type) || isSpreadsheetDrawings(type);
+    }
+
+    /** Полный список имён из исходного макета; null, если хотя бы один вариант не связан с макетом. */
+    static List<String> templateAreaNames(List<TypeItem> types)
+    {
+        if (types.isEmpty())
+            return null;
+        Set<String> names = new java.util.TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        for (TypeItem item : types)
+            for (TypeItem alternative : BslDocCommentTypeMerge.alternatives(item))
+            {
+                SpreadsheetModel model = null;
+                for (var adapter : alternative.eAdapters())
+                    if (adapter instanceof SpreadsheetModel spreadsheet && spreadsheet.selections.isEmpty())
+                    {
+                        model = spreadsheet;
+                        break;
+                    }
+                if (model == null)
+                    return null;
+                names.addAll(namedCellAreas(model.document));
+            }
+        return List.copyOf(names);
+    }
+
+    static List<String> namedCellAreas(SpreadsheetDocument document)
+    {
+        List<String> names = new ArrayList<>();
+        for (var entry : document.getNamedItems())
+            if (entry.getValue() instanceof NamedItemCells cells && cells.getArea() != null)
+                names.add(entry.getKey());
+        return names;
+    }
+
+    private static final class CompleteSpreadsheetCollection extends AdapterImpl {}
 
     private static boolean isSpreadsheetSource(EObject source)
     {
@@ -827,7 +872,8 @@ public final class BslTemplateTypes
         SpreadsheetModel area(String name)
         {
             for (var entry : document.getNamedItems())
-                if (name.equalsIgnoreCase(entry.getKey()) && entry.getValue() instanceof NamedItemCells cells)
+                if (name.equalsIgnoreCase(entry.getKey()) && entry.getValue() instanceof NamedItemCells cells
+                    && cells.getArea() != null)
                 {
                     Selection selection = sheet.getSelectionForArea(cells.getArea());
                     if (selection == null)

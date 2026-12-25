@@ -29,10 +29,12 @@ import java.util.regex.Pattern;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.IResourceChangeEvent;
 import org.eclipse.core.resources.IResourceChangeListener;
+import org.eclipse.core.resources.IResourceDelta;
 import org.eclipse.core.resources.IWorkspace;
 import org.eclipse.core.resources.IncrementalProjectBuilder;
 import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.CoreException;
+import org.eclipse.core.runtime.IPath;
 import org.eclipse.core.runtime.Status;
 import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.emf.common.notify.impl.AdapterImpl;
@@ -50,6 +52,7 @@ import org.eclipse.xtext.resource.XtextResource;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import org.eclipse.xtext.ui.editor.model.XtextDocument;
 
+import com._1c.g5.v8.bm.common.check.BmAssertionException;
 import com._1c.g5.v8.dt.bsl.model.BslPackage;
 import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.Expression;
@@ -66,8 +69,11 @@ import com._1c.g5.v8.dt.form.model.Form;
 import com._1c.g5.v8.dt.form.model.FormAttribute;
 import com._1c.g5.v8.dt.form.model.FormItemContainer;
 import com._1c.g5.v8.dt.metadata.mdclass.ObjectBelonging;
+import com._1c.g5.v8.dt.mcore.ContextDef;
 import com._1c.g5.v8.dt.mcore.DerivedProperty;
 import com._1c.g5.v8.dt.mcore.Property;
+import com._1c.g5.v8.dt.mcore.Type;
+import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
 
 import tormozit.ComfortCheckIds.FormMemberCollection;
@@ -83,17 +89,25 @@ public final class BslFormDynamicNames
     private static final Map<Expression, MemberCorrection> CORRECTIONS =
         Collections.synchronizedMap(new WeakHashMap<>());
     private static final IResourceChangeListener BUILD_LISTENER = BslFormDynamicNames::beforeBuild;
+    private static final IResourceChangeListener SUPPRESSION_SAVE_LISTENER = BslFormDynamicNames::afterSuppressionSave;
+    private static final Map<IPath, Set<URI>> PENDING_SUPPRESSION_REFRESH = new HashMap<>();
 
     private BslFormDynamicNames() {}
 
     static void start()
     {
         ResourcesPlugin.getWorkspace().addResourceChangeListener(BUILD_LISTENER, IResourceChangeEvent.PRE_BUILD);
+        ResourcesPlugin.getWorkspace().addResourceChangeListener(SUPPRESSION_SAVE_LISTENER, IResourceChangeEvent.POST_CHANGE);
     }
 
     static void stop()
     {
         ResourcesPlugin.getWorkspace().removeResourceChangeListener(BUILD_LISTENER);
+        ResourcesPlugin.getWorkspace().removeResourceChangeListener(SUPPRESSION_SAVE_LISTENER);
+        synchronized (PENDING_SUPPRESSION_REFRESH)
+        {
+            PENDING_SUPPRESSION_REFRESH.clear();
+        }
         PROJECTS.clear();
         CORRECTIONS.clear();
         synchronized (HINT_MODULES)
@@ -211,13 +225,64 @@ public final class BslFormDynamicNames
             && matches(name, property.getNameRu(), property.getName()));
     }
 
+    /** Форма должна быть однозначно задана контекстами типов получателя. */
+    public static Form concreteForm(List<TypeItem> types)
+    {
+        if (types == null)
+            return null;
+        Form result = null;
+        try
+        {
+            for (TypeItem item : types)
+            {
+                String name = McoreUtil.getTypeName(item);
+                if (name != null && (name.startsWith("ClientApplicationFormExtensionFor") //$NON-NLS-1$
+                    || name.startsWith("ManagedFormExtensionFor"))) //$NON-NLS-1$
+                    continue;
+                if (!(item instanceof Type type) || type.eIsProxy()
+                    || !("ClientApplicationForm".equals(name) || "ManagedForm".equals(name))) //$NON-NLS-1$ //$NON-NLS-2$
+                    return null;
+                Set<Form> forms = Collections.newSetFromMap(new IdentityHashMap<>());
+                collectForms(type.getContextDef(), forms, Collections.newSetFromMap(new IdentityHashMap<>()));
+                if (forms.size() != 1)
+                    return null;
+                Form form = forms.iterator().next();
+                if (result != null && result != form)
+                    return null;
+                result = form;
+            }
+        }
+        catch (BmAssertionException missingContainer)
+        {
+            return null;
+        }
+        return result;
+    }
+
+    private static void collectForms(ContextDef context, Set<Form> forms, Set<ContextDef> visited)
+    {
+        if (context == null || context.eIsProxy() || !visited.add(context))
+            return;
+        if (context.eContainer() instanceof Form form && !form.eIsProxy())
+            forms.add(form);
+        for (ContextDef ref : context.getRefContextDefs())
+            collectForms(ref, forms, visited);
+    }
+
+    public static boolean isCommonMember(IProject project, FormMemberCollection collection, String name)
+    {
+        ProjectNames names = index(project);
+        return names != null && names.load() && names.common.containsKey(Member.of(collection, name));
+    }
+
     /** Объявленные члены формы и коллекции, состав которых меняется в её модуле. */
     public static final class FormMembers
     {
         private final Map<FormMemberCollection, Map<String, String>> declared = new EnumMap<>(FormMemberCollection.class);
         private final Set<FormAttribute> attributes = Collections.newSetFromMap(new IdentityHashMap<>());
         private final Set<FormMemberCollection> modified = EnumSet.noneOf(FormMemberCollection.class);
-        private final boolean attributeHierarchyComplete;
+        private final boolean hierarchyComplete;
+        private final boolean unresolvedAttributes;
 
         public FormMembers(Form form)
         {
@@ -240,13 +305,12 @@ public final class BslFormDynamicNames
             boolean unresolvedBase = current != null && current.eIsProxy();
             var mdForm = unresolvedBase && visited.size() == 1 ? form.getMdForm() : null;
             ObjectBelonging belonging = mdForm == null || mdForm.eIsProxy() ? null : mdForm.getObjectBelonging();
-            boolean hierarchyComplete = current == null || unresolvedBase
+            hierarchyComplete = current == null || unresolvedBase
                 && (visited.size() > 1 || belonging != null && belonging != ObjectBelonging.ADOPTED);
-            boolean unresolvedAttributes = attributes.stream().anyMatch(FormAttribute::eIsProxy);
-            attributeHierarchyComplete = hierarchyComplete && !unresolvedAttributes;
+            unresolvedAttributes = attributes.stream().anyMatch(FormAttribute::eIsProxy);
             Global.tempLog("bsl-form-attribute-completeness", "form=" + EcoreUtil.getURI(form) //$NON-NLS-1$ //$NON-NLS-2$
                 + " forms=" + visited.size() + " unresolvedBase=" + unresolvedBase + " belonging=" + belonging //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " unresolvedAttributes=" + unresolvedAttributes + " hierarchyComplete=" + attributeHierarchyComplete); //$NON-NLS-1$ //$NON-NLS-2$
+                + " unresolvedAttributes=" + unresolvedAttributes + " hierarchyComplete=" + hierarchyComplete); //$NON-NLS-1$ //$NON-NLS-2$
         }
 
         public boolean isDeclared(FormMemberCollection collection, String name)
@@ -298,7 +362,8 @@ public final class BslFormDynamicNames
 
         public boolean isComplete(FormMemberCollection collection)
         {
-            return !modified.contains(collection) && (collection != FormMemberCollection.ATTRIBUTES || attributeHierarchyComplete);
+            return hierarchyComplete && !modified.contains(collection)
+                && (collection != FormMemberCollection.ATTRIBUTES || !unresolvedAttributes);
         }
 
         public void observe(Invocation call, DynamicFeatureAccessComputer computer)
@@ -474,7 +539,7 @@ public final class BslFormDynamicNames
         Set<URI> refresh = new HashSet<>();
         Set<Member> common = index.observe(formId, moduleUri, spellings, refresh);
         if (!refresh.isEmpty())
-            refreshFirstModules(project, refresh);
+            refreshModules(project, refresh);
         Set<Reference> suppressed = new HashSet<>();
         Map<Expression, Set<Member>> sites = new IdentityHashMap<>();
         List<ModuleOccurrence> occurrences = new ArrayList<>();
@@ -511,8 +576,56 @@ public final class BslFormDynamicNames
         return suppressed;
     }
 
-    /** Первая форма уже могла опубликовать проблему. Обновляем её редактор и сохранённый модуль. */
-    private static void refreshFirstModules(IProject project, Set<URI> modules)
+    static void refreshSuppressionAfterSave(URI formModule, URI sourceModule)
+    {
+        if (!ForeignModuleModel.isBslResource(formModule) || !ForeignModuleModel.isBslResource(sourceModule))
+            return;
+        IPath path = org.eclipse.core.runtime.Path.fromPortableString(formModule.toPlatformString(true));
+        synchronized (PENDING_SUPPRESSION_REFRESH)
+        {
+            PENDING_SUPPRESSION_REFRESH.computeIfAbsent(path, key -> new HashSet<>()).add(sourceModule);
+        }
+    }
+
+    private static void afterSuppressionSave(IResourceChangeEvent event)
+    {
+        Set<URI> sources = takeSuppressionRefresh(event.getDelta());
+        if (sources.isEmpty())
+            return;
+        Map<IProject, Set<URI>> byProject = new HashMap<>();
+        for (URI source : sources)
+        {
+            var file = ForeignModuleModel.fileOf(source);
+            if (file != null)
+                byProject.computeIfAbsent(file.getProject(), project -> new HashSet<>()).add(source);
+        }
+        byProject.forEach(BslFormDynamicNames::refreshModules);
+    }
+
+    private static Set<URI> takeSuppressionRefresh(IResourceDelta delta)
+    {
+        if (delta == null)
+            return Set.of();
+        Set<URI> sources = new HashSet<>();
+        synchronized (PENDING_SUPPRESSION_REFRESH)
+        {
+            PENDING_SUPPRESSION_REFRESH.entrySet().removeIf(entry ->
+            {
+                IResourceDelta formDelta = delta.findMember(entry.getKey());
+                if (formDelta == null)
+                    return false;
+                if (formDelta.getKind() == IResourceDelta.REMOVED)
+                    return true;
+                if (formDelta.getKind() != IResourceDelta.CHANGED || (formDelta.getFlags() & IResourceDelta.CONTENT) == 0)
+                    return false;
+                sources.addAll(entry.getValue());
+                return true;
+            });
+        }
+        return sources;
+    }
+
+    private static void refreshModules(IProject project, Set<URI> modules)
     {
         if (PlatformUI.isWorkbenchRunning())
         {
@@ -542,7 +655,7 @@ public final class BslFormDynamicNames
 
     private static void queueRefresh(IProject project, Set<URI> modules, Set<XtextDocument> open)
     {
-        Job job = Job.create("Обновление проверок первой формы", monitor ->
+        Job job = Job.create("Обновление проверок элементов формы", monitor ->
         {
             for (XtextDocument document : open)
             {

@@ -29,7 +29,6 @@ import org.eclipse.ui.IWorkbenchWindow;
 import org.eclipse.ui.PlatformUI;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.resource.XtextResource;
-import org.eclipse.xtext.ui.editor.validation.ValidationJob;
 import org.eclipse.xtext.util.CancelIndicator;
 import org.eclipse.xtext.validation.CancelableDiagnostician;
 
@@ -833,7 +832,6 @@ public class BackgroundJobsStatusLineHook implements IStartup
 
         Integer mainPercent = percentOf(mainJobInfo);
         String taskName = mainJob.getName();
-        boolean showMainPercent = mainPercent != null || !(mainJob instanceof ValidationJob);
 
         List<Integer> otherPercents = new ArrayList<>();
         for (Object jobInfo : jobInfos)
@@ -846,8 +844,8 @@ public class BackgroundJobsStatusLineHook implements IStartup
         }
 
         StringBuilder suffix = new StringBuilder();
-        if (showMainPercent)
-            suffix.append(' ').append(mainPercent != null ? mainPercent : 0).append('%');
+        if (mainPercent != null)
+            suffix.append(' ').append(mainPercent).append('%');
         for (int percent : otherPercents)
             suffix.append(suffix.length() == 0 ? " " : ", ").append(percent).append('%'); //$NON-NLS-1$
 
@@ -857,7 +855,7 @@ public class BackgroundJobsStatusLineHook implements IStartup
         // гонки, когда mainJobInfo к моменту вызова уже не входит в jobInfos (тогда цикл выше не находит
         // и не пропускает "свой" элемент, и otherPercents.size() может доходить до jobInfos.length) —
         // берём max, чтобы N никогда не оказалось меньше количества реально показанных процентов.
-        int shownPercents = (showMainPercent ? 1 : 0) + otherPercents.size();
+        int shownPercents = (mainPercent != null ? 1 : 0) + otherPercents.size();
         String prefix = Math.max(jobInfos.length, shownPercents) + ". "; //$NON-NLS-1$
         return new String[] { prefix, taskName, suffix.toString() };
     }

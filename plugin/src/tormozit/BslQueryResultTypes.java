@@ -1670,12 +1670,17 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
     static void registerOpeningQueryRefresh(IXtextDocument document)
     {
         OPENING_REFRESHES.putIfAbsent(document, new OpeningRefresh());
+        Global.tempLog("bsl-opening-query-types", "registered module=" + document.getResourceURI());
     }
 
     /** Штатная проверка уже читает модель документа и ещё не передала её валидатору. */
     static void prepareOpeningQueryTypes(IXtextDocument document, XtextResource resource, CancelIndicator cancel)
     {
         OpeningRefresh opening = OPENING_REFRESHES.get(document);
+        String scope = " module=" + document.getResourceURI();
+        Global.tempLog("bsl-opening-query-types", "prepare registered=" + (opening != null)
+            + " preparedStamp=" + (opening == null ? null : opening.preparedStamp)
+            + " fallback=" + (opening != null && opening.fallback) + scope);
         if (opening == null || opening.preparedStamp != null || opening.fallback
             || !(document instanceof IDocumentExtension4 stamped))
             return;
@@ -1704,14 +1709,17 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 throw new OperationCanceledException();
             if (ready)
                 opening.preparedStamp = stamp;
+            Global.tempLog("bsl-opening-query-types", "prepared ready=" + ready + " stamp=" + stamp + scope);
         }
         catch (OperationCanceledException canceled)
         {
+            Global.tempLog("bsl-opening-query-types", "canceled stamp=" + stamp + scope);
             throw canceled;
         }
-        catch (RuntimeException | LinkageError ignored)
+        catch (RuntimeException | LinkageError failure)
         {
             // Если подготовка не удалась, досчёт повторит старый фоновый путь.
+            Global.tempLog("bsl-opening-query-types", "failed " + failure + scope);
         }
         finally
         {
@@ -1840,6 +1848,9 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 return;
             }
             // Проверка модуля после разбора идёт раньше досчёта плана и ставит маркеры полей по штатным типам.
+            Global.tempLog("bsl-opening-query-types", "schedule source=model-listener wholeModule=" + wholeModule
+                + " registered=" + (opening != null)
+                + " fallback=" + (opening != null && opening.fallback) + " module=" + document.getResourceURI());
             if (wholeModule && (opening == null || opening.fallback))
                 scheduleTypesRefresh(document, WHOLE_MODULE, true);
             wholeModule = false;
@@ -1957,6 +1968,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             }
             if (!closed && completed && drained && needsValidation)
             {
+                Global.tempLog("bsl-opening-query-types", "restart-validation module=" + document.getResourceURI());
                 ContentAssistSessionReloader.restartEditorValidation(document);
                 needsValidation = false;
             }
@@ -1991,6 +2003,8 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
     private static void scheduleTypesRefresh(Resource resource, int offset)
     {
         List<XtextDocument> documents = openDocuments(resource.getURI());
+        Global.tempLog("bsl-opening-query-types", "schedule source=query-field-check offset=" + offset
+            + " openDocuments=" + documents.size() + " module=" + resource.getURI());
         if (!documents.isEmpty())
             scheduleTypesRefresh(documents.get(0), offset, true);
     }

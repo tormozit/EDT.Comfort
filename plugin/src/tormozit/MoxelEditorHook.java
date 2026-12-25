@@ -47,6 +47,7 @@ import org.eclipse.ui.IEditorPart;
 import org.eclipse.ui.forms.editor.IFormPage;
 import org.eclipse.ui.IPartListener2;
 import org.eclipse.jface.dialogs.IPageChangedListener;
+import org.eclipse.jface.dialogs.MessageDialog;
 import org.eclipse.jface.dialogs.PageChangedEvent;
 import org.eclipse.ui.IStartup;
 import org.eclipse.ui.IWorkbenchPartReference;
@@ -78,7 +79,10 @@ import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
 import com._1c.g5.v8.dt.md.ui.editor.base.DtGranularEditor;
 import com._1c.g5.v8.dt.md.ui.editor.base.DtGranularEditorEmbeddedEditorPage;
 import com._1c.g5.v8.dt.moxel.Columns;
+import com._1c.g5.v8.dt.moxel.Drawing;
 import com._1c.g5.v8.dt.moxel.MoxelFactory;
+import com._1c.g5.v8.dt.moxel.NamedItem;
+import com._1c.g5.v8.dt.moxel.NamedItemDrawing;
 import com._1c.g5.v8.dt.moxel.SpreadsheetDocument;
 import com._1c.g5.v8.dt.moxel.ViewSettings;
 import com._1c.g5.v8.dt.moxel.content.impl.TablePropertiesImpl;
@@ -108,6 +112,31 @@ public class MoxelEditorHook implements IStartup
         ColorResetSupport.install();
         FixedTableScrollSupport.install();
         DetachedSheetProjectSupport.install();
+        NamedAreasDialogHook.install();
+    }
+
+    /** Переход к именованному рисунку по идентификатору, который хранит макет. */
+    public static boolean selectNamedDrawing(NamedItem item, MoxelControl control)
+    {
+        if (!(item instanceof NamedItemDrawing namedDrawing))
+            return false;
+        int id = namedDrawing.getDrawingId();
+        List<Drawing> drawings = control.getSheet().getAllDrawings();
+        Global.tempLog("moxel-named-drawing", "select id=" + id + " count=" + drawings.size()); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        for (Drawing drawing : drawings)
+        {
+            if (drawing.getDrawingId() == id)
+            {
+                control.replaceSelectionToDrawing(drawing);
+                control.ensureSelectionVisible();
+                Global.tempLog("moxel-named-drawing", "selected id=" + id); //$NON-NLS-1$ //$NON-NLS-2$
+                return true;
+            }
+        }
+        Global.tempLog("moxel-named-drawing", "missing id=" + id); //$NON-NLS-1$ //$NON-NLS-2$
+        MessageDialog.openWarning(control.getDisplay().getActiveShell(), Global.withPluginWindowTitle("Имена"), //$NON-NLS-1$
+            "Рисунок, связанный с выбранным именем, отсутствует в макете."); //$NON-NLS-1$
+        return true;
     }
 
     /**
@@ -959,6 +988,94 @@ public class MoxelEditorHook implements IStartup
             {
                 org.eclipse.swt.internal.win32.OS.ValidateRect(control.handle, null);
             }
+        }
+    }
+
+    /** NamedAreasDialog использует drawingId - 1 как индекс списка рисунков. */
+    private static final class NamedAreasDialogHook implements WeavingHook
+    {
+        private static final String TARGET = "com._1c.g5.v8.dt.moxel.ui.editor.dialogs.NamedAreasDialog"; //$NON-NLS-1$
+        private static final String NAMED_ITEM = "com/_1c/g5/v8/dt/moxel/NamedItem"; //$NON-NLS-1$
+        private static final String CONTROL_DESC = "Lcom/_1c/g5/v8/dt/moxel/ui/editor/MoxelControl;"; //$NON-NLS-1$
+        private static final AtomicBoolean installed = new AtomicBoolean();
+
+        static void install()
+        {
+            if (!installed.compareAndSet(false, true))
+                return;
+            Bundle bundle = FrameworkUtil.getBundle(MoxelEditorHook.class);
+            BundleContext context = bundle != null ? bundle.getBundleContext() : null;
+            if (context != null)
+                context.registerService(WeavingHook.class, new NamedAreasDialogHook(), null);
+        }
+
+        @Override
+        public void weave(WovenClass wovenClass)
+        {
+            if (!TARGET.equals(wovenClass.getClassName()))
+                return;
+            try
+            {
+                ClassReader reader = new ClassReader(wovenClass.getBytes());
+                ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                int[] namedItemReads = { 0 };
+                int[] drawingIdReads = { 0 };
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String descriptor,
+                        String signature, String[] exceptions)
+                    {
+                        MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        if (!"goToCurrentSelection".equals(name) || !"()V".equals(descriptor)) //$NON-NLS-1$ //$NON-NLS-2$
+                            return mv;
+                        return new MethodVisitor(Opcodes.ASM9, mv)
+                        {
+                            @Override
+                            public void visitMethodInsn(int opcode, String owner, String method,
+                                String desc, boolean isInterface)
+                            {
+                                super.visitMethodInsn(opcode, owner, method, desc, isInterface);
+                                if (opcode == Opcodes.INVOKEINTERFACE && (NAMED_ITEM + "Drawing").equals(owner) //$NON-NLS-1$
+                                    && "getDrawingId".equals(method) && "()I".equals(desc)) //$NON-NLS-1$ //$NON-NLS-2$
+                                    drawingIdReads[0]++;
+                                if (opcode == Opcodes.INVOKEVIRTUAL
+                                    && "com/_1c/g5/v8/dt/moxel/sheet/NamedItemInfo".equals(owner) //$NON-NLS-1$
+                                    && "getNamedItem".equals(method) && ("()L" + NAMED_ITEM + ";").equals(desc) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                                    && ++namedItemReads[0] == 1)
+                                    emitDrawingSelection(mv);
+                            }
+                        };
+                    }
+                }, 0);
+                if (namedItemReads[0] == 4 && drawingIdReads[0] == 1)
+                {
+                    wovenClass.getDynamicImports().add("tormozit"); //$NON-NLS-1$
+                    wovenClass.setBytes(writer.toByteArray());
+                }
+                else
+                    Global.tempLog("moxel-named-drawing", "Dialog bytecode does not match"); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+            catch (RuntimeException | LinkageError e)
+            {
+                Global.tempLog("moxel-named-drawing", "Cannot weave dialog: " + e); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+        }
+
+        private static void emitDrawingSelection(MethodVisitor mv)
+        {
+            // Первый getNamedItem уже проверил выделение в диалоге. Оставляем его результат для EDT.
+            Label useOriginal = new Label();
+            mv.visitInsn(Opcodes.DUP);
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitFieldInsn(Opcodes.GETFIELD, TARGET.replace('.', '/'), "control", CONTROL_DESC); //$NON-NLS-1$
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, "tormozit/MoxelEditorHook", "selectNamedDrawing", //$NON-NLS-1$ //$NON-NLS-2$
+                "(L" + NAMED_ITEM + ";" + CONTROL_DESC + ")Z", false); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            mv.visitJumpInsn(Opcodes.IFEQ, useOriginal);
+            mv.visitInsn(Opcodes.POP);
+            mv.visitInsn(Opcodes.RETURN);
+            mv.visitLabel(useOriginal);
+            mv.visitFrame(Opcodes.F_SAME1, 0, null, 1, new Object[] { NAMED_ITEM });
         }
     }
 

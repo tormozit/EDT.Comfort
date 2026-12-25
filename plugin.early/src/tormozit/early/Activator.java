@@ -5655,6 +5655,7 @@ public final class Activator
         private static final String CALLBACK = "tormozit.docCommentLink.resolve";
         private static final String PROPOSAL_TARGET = "com._1c.g5.v8.dt.bsl.ui.contentassist.BslProposalProvider";
         private static final String PROPOSALS = "tormozit.docCommentLink.proposals";
+        private static final String PROPOSAL_TRACE = "tormozit.docCommentLink.proposalTrace";
         private static final String HYPERLINK_TARGET = "com._1c.g5.v8.dt.bsl.ui.editor.BslHyperlinkHelper";
         private static final String DOCUMENTATION_NODE = "tormozit.docCommentLink.documentationNode";
 
@@ -5664,6 +5665,7 @@ public final class Activator
                 (Function<Object[], Object>)args -> args[0]);
             System.setProperty(CALLBACK + ".status", "registered");
             System.getProperties().put(PROPOSALS, (Consumer<Object[]>)args -> {});
+            System.getProperties().put(PROPOSAL_TRACE, (Consumer<Object[]>)args -> {});
             System.setProperty(PROPOSALS + ".status", "registered");
             System.getProperties().put(DOCUMENTATION_NODE, (Function<Object[], Object>)args -> args[0]);
             System.setProperty(DOCUMENTATION_NODE + ".status", "registered");
@@ -5855,6 +5857,83 @@ public final class Activator
                         String signature, String[] exceptions)
                     {
                         MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        if ("createProposals".equals(name)
+                            && ("(Lorg/eclipse/xtext/ui/editor/contentassist/ContentAssistContext;"
+                                + "Lorg/eclipse/xtext/ui/editor/contentassist/ICompletionProposalAcceptor;)V").equals(descriptor))
+                            return new MethodVisitor(Opcodes.ASM9, mv)
+                            {
+                                @Override
+                                public void visitCode()
+                                {
+                                    super.visitCode();
+                                    traceProposal(mv, "provider-dispatch", -1, -1, 1, false);
+                                }
+
+                                @Override
+                                public void visitMethodInsn(int opcode, String owner, String name, String descriptor,
+                                    boolean isInterface)
+                                {
+                                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                                    if ("com/_1c/g5/v8/dt/bsl/ui/contentassist/BslProposalProvider".equals(owner)
+                                        && "isCommentNode".equals(name)
+                                        && "(Lorg/eclipse/xtext/nodemodel/INode;Ljava/lang/String;)Z".equals(descriptor))
+                                        traceProposalFlag(mv, "provider-is-comment", -1, -1, 1);
+                                }
+                            };
+                        if ("createProposalsForComment".equals(name)
+                            && ("(Lorg/eclipse/xtext/ui/editor/contentassist/ContentAssistContext;"
+                                + "Lcom/_1c/g5/v8/dt/bsl/ui/contentassist/BslProposalProvider$KeywordCompletionProposalAcceptor;"
+                                + "Lcom/e1c/g5/dt/core/api/platform/BmOperationContext;)V").equals(descriptor))
+                            return new MethodVisitor(Opcodes.ASM9, mv)
+                            {
+                                @Override
+                                public void visitCode()
+                                {
+                                    super.visitCode();
+                                    traceProposal(mv, "provider-enter", -1, -1, 1, false);
+                                }
+                            };
+                        if ("createProposalsForTypeSectionComment".equals(name)
+                            && ("(IIZLjava/lang/String;"
+                                + "Lcom/_1c/g5/v8/dt/bsl/documentation/comment/BslDocumentationComment$Section;"
+                                + "Lcom/_1c/g5/v8/dt/bsl/documentation/comment/IDescriptionPart;"
+                                + "Lorg/eclipse/emf/ecore/EObject;"
+                                + "Lorg/eclipse/xtext/ui/editor/contentassist/ContentAssistContext;"
+                                + "Lcom/_1c/g5/v8/dt/bsl/ui/contentassist/BslProposalProvider$KeywordCompletionProposalAcceptor;)Z")
+                                .equals(descriptor))
+                            return new MethodVisitor(Opcodes.ASM9, mv)
+                            {
+                                @Override
+                                public void visitInsn(int opcode)
+                                {
+                                    if (opcode == Opcodes.IRETURN)
+                                        traceProposalFlag(mv, "type-result", 6, 2, 8);
+                                    super.visitInsn(opcode);
+                                }
+                            };
+                        if ("createProposalsForFormInLinkPart".equals(name)
+                            && ("(Lcom/_1c/g5/v8/dt/bsl/documentation/comment/LinkPart;I"
+                                + "Lorg/eclipse/emf/ecore/EReference;Lorg/eclipse/emf/ecore/EStructuralFeature;"
+                                + "Lorg/eclipse/emf/ecore/EObject;"
+                                + "Lorg/eclipse/xtext/ui/editor/contentassist/ContentAssistContext;"
+                                + "Lorg/eclipse/xtext/ui/editor/contentassist/ICompletionProposalAcceptor;)V").equals(descriptor))
+                            return traceFormProposals(mv);
+                        if ("createProposalsForLinkPartCommentContent".equals(name)
+                            && ("(ZIILcom/_1c/g5/v8/dt/bsl/documentation/comment/BslDocumentationComment$Section;"
+                                + "Lcom/_1c/g5/v8/dt/bsl/documentation/comment/IDescriptionPart;"
+                                + "Lorg/eclipse/emf/ecore/EObject;Z"
+                                + "Lorg/eclipse/xtext/ui/editor/contentassist/ContentAssistContext;"
+                                + "Lcom/_1c/g5/v8/dt/bsl/ui/contentassist/BslProposalProvider$KeywordCompletionProposalAcceptor;"
+                                + "Lcom/e1c/g5/dt/core/api/platform/BmOperationContext;)V").equals(descriptor))
+                            return new MethodVisitor(Opcodes.ASM9, mv)
+                            {
+                                @Override
+                                public void visitCode()
+                                {
+                                    super.visitCode();
+                                    traceProposal(mv, "comment-enter", 5, 3, 8, false);
+                                }
+                            };
                         if (!"createProposalsForLinkPartCommentContent".equals(name)
                             || !("(Lcom/_1c/g5/v8/dt/bsl/documentation/comment/LinkPart;I"
                                 + "Lorg/eclipse/emf/ecore/EObject;"
@@ -5865,10 +5944,18 @@ public final class Activator
                         return new MethodVisitor(Opcodes.ASM9, mv)
                         {
                             @Override
+                            public void visitCode()
+                            {
+                                super.visitCode();
+                                traceProposal(mv, "link-enter", 1, 2, 4, false);
+                            }
+
+                            @Override
                             public void visitInsn(int opcode)
                             {
                                 if (opcode == Opcodes.RETURN)
                                 {
+                                    traceProposal(mv, "link-exit", 1, 2, 4, false);
                                     mv.visitIntInsn(Opcodes.BIPUSH, 7);
                                     mv.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
                                     for (int i = 0; i <= 6; i++)
@@ -5912,6 +5999,101 @@ public final class Activator
                 WeavingFailures.failed(woven, DocCommentLinkWeaving.class, failure);
                 System.setProperty(PROPOSALS + ".status", failure.toString());
             }
+        }
+
+        private static MethodVisitor traceFormProposals(MethodVisitor mv)
+        {
+            return new MethodVisitor(Opcodes.ASM9, mv)
+            {
+                @Override
+                public void visitCode()
+                {
+                    super.visitCode();
+                    traceProposal(mv, "form-enter", 1, 2, 6, false);
+                }
+
+                @Override
+                public void visitMethodInsn(int opcode, String owner, String name, String descriptor,
+                    boolean isInterface)
+                {
+                    if ("org/eclipse/xtext/ui/editor/contentassist/ICompletionProposalAcceptor".equals(owner)
+                        && "accept".equals(name)
+                        && "(Lorg/eclipse/jface/text/contentassist/ICompletionProposal;)V".equals(descriptor))
+                        traceProposal(mv, "form-accept", 1, 2, 6, true);
+                    super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                    if ("org/eclipse/emf/ecore/util/EcoreUtil".equals(owner) && "resolve".equals(name)
+                        && ("(Lorg/eclipse/emf/ecore/EObject;Lorg/eclipse/emf/ecore/EObject;)"
+                            + "Lorg/eclipse/emf/ecore/EObject;").equals(descriptor))
+                        traceProposal(mv, "form-resolved", 1, 2, 6, true);
+                }
+
+                @Override
+                public void visitInsn(int opcode)
+                {
+                    if (opcode == Opcodes.RETURN)
+                        traceProposal(mv, "form-exit", 1, 2, 6, false);
+                    super.visitInsn(opcode);
+                }
+            };
+        }
+
+        private static void traceProposalFlag(MethodVisitor mv, String phase, int descriptionSlot, int positionSlot,
+            int assistSlot)
+        {
+            mv.visitInsn(Opcodes.DUP);
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;", false);
+            traceProposal(mv, phase, descriptionSlot, positionSlot, assistSlot, true);
+            mv.visitInsn(Opcodes.POP);
+        }
+
+        /** Временная трассировка штатного поставщика. Сохраняет значение на стеке для EDT. */
+        private static void traceProposal(MethodVisitor mv, String phase, int descriptionSlot, int positionSlot,
+            int assistSlot, boolean valueOnStack)
+        {
+            if (valueOnStack)
+                mv.visitInsn(Opcodes.DUP);
+            mv.visitInsn(Opcodes.ICONST_5);
+            mv.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
+            if (valueOnStack)
+            {
+                mv.visitInsn(Opcodes.DUP_X1);
+                mv.visitInsn(Opcodes.SWAP);
+                mv.visitInsn(Opcodes.ICONST_4);
+                mv.visitInsn(Opcodes.SWAP);
+                mv.visitInsn(Opcodes.AASTORE);
+            }
+            mv.visitInsn(Opcodes.DUP);
+            mv.visitInsn(Opcodes.ICONST_0);
+            mv.visitLdcInsn(phase);
+            mv.visitInsn(Opcodes.AASTORE);
+            mv.visitInsn(Opcodes.DUP);
+            mv.visitInsn(Opcodes.ICONST_1);
+            if (descriptionSlot < 0)
+                mv.visitInsn(Opcodes.ACONST_NULL);
+            else
+                mv.visitVarInsn(Opcodes.ALOAD, descriptionSlot);
+            mv.visitInsn(Opcodes.AASTORE);
+            mv.visitInsn(Opcodes.DUP);
+            mv.visitInsn(Opcodes.ICONST_2);
+            if (positionSlot < 0)
+                mv.visitInsn(Opcodes.ICONST_M1);
+            else
+                mv.visitVarInsn(Opcodes.ILOAD, positionSlot);
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", false);
+            mv.visitInsn(Opcodes.AASTORE);
+            mv.visitInsn(Opcodes.DUP);
+            mv.visitInsn(Opcodes.ICONST_3);
+            mv.visitVarInsn(Opcodes.ALOAD, assistSlot);
+            mv.visitInsn(Opcodes.AASTORE);
+            mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "getProperties",
+                "()Ljava/util/Properties;", false);
+            mv.visitLdcInsn(PROPOSAL_TRACE);
+            mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/Properties", "get",
+                "(Ljava/lang/Object;)Ljava/lang/Object;", false);
+            mv.visitTypeInsn(Opcodes.CHECKCAST, "java/util/function/Consumer");
+            mv.visitInsn(Opcodes.SWAP);
+            mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Consumer", "accept",
+                "(Ljava/lang/Object;)V", true);
         }
     }
 

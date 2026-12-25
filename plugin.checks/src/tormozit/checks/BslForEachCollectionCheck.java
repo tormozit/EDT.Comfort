@@ -19,6 +19,7 @@ import com._1c.g5.v8.dt.bsl.validation.IMessages;
 import com._1c.g5.v8.dt.mcore.Environmental;
 import com._1c.g5.v8.dt.mcore.Type;
 import com._1c.g5.v8.dt.mcore.TypeItem;
+import com._1c.g5.v8.dt.mcore.util.Environments;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
 import com.e1c.g5.v8.dt.check.CheckComplexity;
 import com.e1c.g5.v8.dt.check.ICheckParameters;
@@ -88,8 +89,16 @@ public final class BslForEachCollectionCheck extends BasicCheck<Object>
     {
         Expression collection = loop.getCollection();
         Environmental environmental = EcoreUtil2.getContainerOfType(loop, Environmental.class);
-        List<TypeItem> computed = BslStructureInsertCommentTypes.expressionTypes(collection,
-            environmental == null ? null : environmental.environments(), monitor::isCanceled);
+        Environments environments = environmental == null ? null : environmental.environments();
+        List<TypeItem> light = BslStructureInsertCommentTypes.expressionTypes(collection, environments, monitor::isCanceled, true);
+        for (TypeItem item : light)
+        {
+            TypeItem resolved = (TypeItem)EcoreUtil.resolve(item, loop);
+            String name = McoreUtil.getTypeName(resolved);
+            if (!"Arbitrary".equals(name) && acceptsCollection(resolved, name))
+                return null;
+        }
+        List<TypeItem> computed = BslStructureInsertCommentTypes.expressionTypes(collection, environments, monitor::isCanceled);
         if (computed.isEmpty())
             return null;
         List<TypeItem> candidates = new ArrayList<>(computed.size());
@@ -97,7 +106,7 @@ public final class BslForEachCollectionCheck extends BasicCheck<Object>
         {
             TypeItem resolved = (TypeItem)EcoreUtil.resolve(item, loop);
             String name = McoreUtil.getTypeName(resolved);
-            if (resolved instanceof Type type && type.isIterable() || COLLECTION_NAMES.contains(name))
+            if (acceptsCollection(resolved, name))
                 return null;
             if ("Undefined".equals(name) && !BslUndefinedOrigin.isKnownValue(collection)) //$NON-NLS-1$
                 return null;
@@ -106,5 +115,10 @@ public final class BslForEachCollectionCheck extends BasicCheck<Object>
         String typeName = MdTypeMapping.diagnosticTypeName(candidates);
         return typeName == null ? IMessages.INSTANCE.possible_expression_is_not_collection()
             : "Тип '" + typeName + "' не является коллекцией";
+    }
+
+    private static boolean acceptsCollection(TypeItem type, String name)
+    {
+        return type instanceof Type concrete && concrete.isIterable() || name != null && COLLECTION_NAMES.contains(name);
     }
 }

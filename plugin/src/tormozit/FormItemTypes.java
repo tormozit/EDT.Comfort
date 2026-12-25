@@ -12,6 +12,8 @@ import java.util.concurrent.ConcurrentHashMap;
 
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
+import org.eclipse.emf.ecore.InternalEObject;
+import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.xtext.resource.IEObjectDescription;
 
@@ -358,7 +360,15 @@ public final class FormItemTypes
     /** Имя типа платформы по URI: {@code .../types/FormField.type#/} → {@code FormField}. */
     static String segmentOf(TypeItem item)
     {
-        URI uri = EcoreUtil.getURI(item);
+        // Для имени типа нужен только путь ресурса. Фрагмент BM обходит владельцев объекта.
+        URI uri;
+        if (item.eIsProxy())
+            uri = ((InternalEObject)item).eProxyURI();
+        else
+        {
+            Resource resource = item.eResource();
+            uri = resource == null ? null : resource.getURI();
+        }
         String last = uri != null ? uri.lastSegment() : null;
         return last != null && last.endsWith(".type") ? last.substring(0, last.length() - ".type".length()) : null; //$NON-NLS-1$ //$NON-NLS-2$
     }

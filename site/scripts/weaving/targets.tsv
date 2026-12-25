@@ -28,6 +28,9 @@ early	com._1c.g5.v8.derived	com._1c.g5.v8.internal.derived.DerivedDataProgressRe
 early	com._1c.g5.v8.derived	com._1c.g5.v8.internal.derived.DerivedDataProgressReporter	tormozit.early.Activator$DerivedProgressWeaving
 early	com._1c.g5.v8.derived	com._1c.g5.v8.internal.derived.DerivedDataProgressReporter$ProgressIndicatingJob	tormozit.early.Activator$DerivedCheckCancellation
 early	com._1c.g5.v8.derived	com._1c.g5.v8.internal.derived.DerivedDataProgressReporter$ProgressIndicatingJob	tormozit.early.Activator$DerivedProgressWeaving
+early	com._1c.g5.v8.derived	com._1c.g5.v8.internal.derived.scheduler.DerivedDataTaskScheduler	tormozit.early.Activator$NavigatorIdleCancellationWeaving
+early	com._1c.g5.v8.derived	com._1c.g5.v8.internal.derived.scheduler.DerivedDataExecutorPool	tormozit.early.Activator$NavigatorIdleCancellationWeaving
+early	com._1c.g5.v8.derived	com._1c.g5.v8.internal.derived.WorkerManager$TaskProcessor	tormozit.early.Activator$NavigatorIdleCancellationWeaving
 early	com._1c.g5.v8.dt.bm.xtext	com._1c.g5.v8.dt.bm.xtext.validation.BmAwareResourceValidatorListener	tormozit.early.Activator$MarkerCreationDateWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.parser.antlr.BslParser	tormozit.early.Activator$EarlyWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.parser.antlr.BslPartialParsingHelper	tormozit.early.Activator$EarlyWeaving
@@ -42,6 +45,7 @@ early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.typesystem.UnloadRecordSetInvoca
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.typesystem.util.TypeSystemUtil	tormozit.early.Activator$ArrayElementTypesWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.util.BslUtil	tormozit.early.PlatformDocWeaving$StructureKeyWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.validation.BslCancelableDiagnostician	tormozit.early.Activator$IncrementalEditorValidationWeaving
+early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.common.ValidatorProcessor	tormozit.early.Activator$IncrementalEditorValidationWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.validation.BslJavaValidator	tormozit.early.Activator$DeprecatedMethodWeaving	[0,29)
 early	com.e1c.g5.v8.dt.bsl.check	com.e1c.g5.v8.dt.internal.bsl.check.BslDeprecatedObjectCheck	tormozit.early.Activator$DeprecatedMethodWeaving	4.0.303
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.validation.BslJavaValidator	tormozit.early.Activator$PreprocessorPartRangeWeaving
@@ -210,6 +214,7 @@ early	com.e1c.g5.dt.applications.ui.editor	com.e1c.g5.dt.internal.applications.u
 early	org.eclipse.jface.text	org.eclipse.jface.text.TextViewer	tormozit.early.Activator$BslEditorClipboardFoldingWeaving
 early	org.eclipse.jface.text	org.eclipse.jface.text.source.projection.ProjectionViewer	tormozit.early.Activator$BslEditorClipboardFoldingWeaving
 early	org.eclipse.ui.workbench	org.eclipse.ui.internal.NavigationHistoryEntry	tormozit.early.Activator$NavigationHistoryWeaving
+early	org.eclipse.ui.workbench	org.eclipse.ui.internal.progress.ProgressInfoItem	tormozit.early.Activator$ValidationPanelWeaving
 main	com.e1c.v8codestyle.bsl	com.e1c.v8codestyle.bsl.strict.check.AbstractTypeCheck	tormozit.BslDocCommentTypeMerge$InvocationIntersectWeaving
 main	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.BslDerivedStateComputer$StaticFeatureAccessInstaller	tormozit.BslDocCommentComputedTypes$ParseWeavingHook
 main	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.BslResource$StaticFeatureAccessResolver	tormozit.BslDocCommentComputedTypes$ParseWeavingHook
@@ -236,6 +241,7 @@ main	com._1c.g5.v8.dt.md.ui	com._1c.g5.v8.dt.md.ui.editor.base.DtGranularEditor	
 main	com._1c.g5.v8.dt.moxel	com._1c.g5.v8.dt.moxel.sheet.SheetAccessor	tormozit.MoxelEditorHook$DetachedSheetProjectSupport
 main	com._1c.g5.v8.dt.moxel.ui	com._1c.g5.v8.dt.moxel.ui.editor.MoxelControl	tormozit.MoxelEditorHook$DetachedSheetProjectSupport
 main	com._1c.g5.v8.dt.moxel.ui	com._1c.g5.v8.dt.moxel.ui.editor.MoxelControl	tormozit.MoxelEditorHook$FixedTableScrollSupport
+main	com._1c.g5.v8.dt.moxel.ui	com._1c.g5.v8.dt.moxel.ui.editor.dialogs.NamedAreasDialog	tormozit.MoxelEditorHook$NamedAreasDialogHook
 main	com._1c.g5.v8.dt.navigator.ui	com._1c.g5.v8.dt.navigator.ui.NavigatorProblemsLabelDecorator	tormozit.NavigatorFilterHook$ProblemSeverityWeaving
 main	com._1c.g5.v8.dt.platform.core	com._1c.g5.v8.dt.internal.platform.core.uconverter.UObjectConverterServiceProvider	tormozit.BslFormDataTypes$PresentationWeavingHook
 main	com._1c.g5.v8.dt.ql.ui	com._1c.g5.v8.dt.ql.ui.contentassist.QlProposalProvider	tormozit.BslQueryLiteralSupport$QueryLiteralWeaving
