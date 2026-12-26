@@ -61,6 +61,7 @@ final class BslTypesComputerHook
         if (!installed.compareAndSet(false, true))
             return;
         BslInvocationTypeRules.installTabularUnload();
+        BslInvocationTypeRules.installAttributesValues();
         System.getProperties().put(CALLBACK, (Function<Object[], Object>) BslTypesComputerHook::afterBinaryTypes);
         System.getProperties().put(EXPORT_CALLBACK, (Function<Object[], Object>) BslTypesComputerHook::afterExportMethodTypes);
         if (Boolean.TRUE.equals(System.getProperties().get("tormozit.typeComputation.early"))) //$NON-NLS-1$
@@ -443,6 +444,12 @@ final class BslTypesComputerHook
     static byte[] transformReturnCallback(String className, byte[] bytes, String method, String descriptor,
         String callback)
     {
+        return transformReturnCallback(className, bytes, method, descriptor, callback, 1);
+    }
+
+    static byte[] transformReturnCallback(String className, byte[] bytes, String method, String descriptor,
+        String callback, int contextSlot)
+    {
         String owner = className.replace('.', '/');
         String cast = org.objectweb.asm.Type.getReturnType(descriptor).getInternalName();
         ClassReader reader = new ClassReader(bytes);
@@ -493,7 +500,7 @@ final class BslTypesComputerHook
                         super.visitInsn(Opcodes.AASTORE);
                         super.visitInsn(Opcodes.DUP);
                         super.visitInsn(Opcodes.ICONST_1);
-                        super.visitVarInsn(Opcodes.ALOAD, 1);
+                        super.visitVarInsn(Opcodes.ALOAD, contextSlot);
                         super.visitInsn(Opcodes.AASTORE);
                         super.visitInsn(Opcodes.DUP);
                         super.visitInsn(Opcodes.ICONST_2);

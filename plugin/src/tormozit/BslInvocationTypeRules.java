@@ -8,6 +8,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -443,6 +444,94 @@ public class BslInvocationTypeRules
         private UnloadComposition(boolean complete)
         {
             this.complete = complete;
+        }
+    }
+
+    static void installAttributesValues()
+    {
+        AttributesValues.install();
+    }
+
+    static boolean isAttributesValuesInvocation(Invocation invocation)
+    {
+        FeatureAccess access = invocation.getMethodAccess();
+        if (access == null || access.getName() == null)
+            return false;
+        Entry entry = RULES.get(access.getName().toLowerCase(Locale.ROOT));
+        return entry != null && entry.rule() == Rule.ATTRIBUTES_VALUES;
+    }
+
+    static boolean isComputedAttributesValues(TypeItem item)
+    {
+        if (hasComputedAttributeFields(item))
+            return true;
+        return item instanceof Type type && "Map".equals(Call.typeName(type)) && type.getContextDef() != null //$NON-NLS-1$
+            && type.getContextDef().allMethods().stream()
+                .filter(method -> "Get".equals(method.getName())) //$NON-NLS-1$
+                .flatMap(method -> method.getRetValType().stream())
+                .anyMatch(BslInvocationTypeRules::hasComputedAttributeFields);
+    }
+
+    private static boolean hasComputedAttributeFields(TypeItem item)
+    {
+        return item.eAdapters().stream().anyMatch(ComputedAttributeFields.class::isInstance);
+    }
+
+    private static final class ComputedAttributeFields extends AdapterImpl
+    {
+    }
+
+    /** БСП 0.7.0 и 0.8.0 строит структуру обеих функций в одном вычислителе. */
+    private static final class AttributesValues implements ClassFileTransformer
+    {
+        private static final String TARGET = "com.e1c.ssl.bsl.CommonFunctionObjectAttributesValuesTypesComputer"; //$NON-NLS-1$
+        private static final String CALLBACK = "tormozit.invocation.attributesValues"; //$NON-NLS-1$
+        private static final String METHOD = "createCustomTypeByPropertyNames"; //$NON-NLS-1$
+        private static final String DESCRIPTOR =
+            "(Ljava/util/List;Ljava/util/Map;Lorg/eclipse/emf/ecore/EObject;)Ljava/util/List;"; //$NON-NLS-1$
+
+        static void install()
+        {
+            System.getProperties().put(CALLBACK, (Function<Object[], Object>)AttributesValues::correct);
+            if (!Boolean.TRUE.equals(System.getProperties().get("tormozit.typeComputation.early"))) //$NON-NLS-1$
+                BslDocCommentDescriptionFix.registerExtraTransformer(new AttributesValues(), TARGET);
+        }
+
+        private static Object correct(Object[] args)
+        {
+            if (!(args[0] instanceof List<?> results) || !(args[1] instanceof Invocation invocation))
+                return args[0];
+            FeatureAccess access = invocation.getMethodAccess();
+            if (access == null || invocation.eResource() == null)
+                return args[0];
+            try
+            {
+                Call call = new Call(invocation, access);
+                String names = Call.stringValue(call.param(1));
+                List<TypeItem> refs = call.typesOf(call.param(0));
+                if (!refs.isEmpty() && "Array".equals(Call.typeName(refs.get(0)))) //$NON-NLS-1$
+                    refs = new ArrayList<>(TypeSystemUtil.getCollectionElementTypes(List.of(refs.get(0)), invocation));
+                Type projected = results.isEmpty() || refs.isEmpty() ? null : call.attributesStructure(refs.get(0), names);
+                // Множественная форма БСП сама помещает эту структуру в значение соответствия.
+                if (projected != null)
+                    return List.of(projected);
+            }
+            catch (java.util.concurrent.CancellationException | org.eclipse.core.runtime.OperationCanceledException canceled)
+            {
+                throw canceled;
+            }
+            catch (RuntimeException | LinkageError ignored)
+            {
+                // Сохраняем штатный результат при недоступности схемы.
+            }
+            return args[0];
+        }
+
+        @Override
+        public byte[] transform(ClassLoader loader, String name, Class<?> redefining, ProtectionDomain domain, byte[] bytes)
+        {
+            return TARGET.replace('.', '/').equals(name)
+                ? BslTypesComputerHook.transformReturnCallback(TARGET, bytes, METHOD, DESCRIPTOR, CALLBACK, 3) : null;
         }
     }
 
@@ -1026,19 +1115,13 @@ public class BslInvocationTypeRules
         {
             if (params.size() < 2)
                 return null;
-            String names = null;
+            String names = stringValue(param(1));
             Type structure = null;
-            List<TypeItem> nameTypes = typesOf(param(1));
-            if (!nameTypes.isEmpty())
+            if (names == null)
             {
-                String first = typeName(nameTypes.get(0));
-                if ("String".equals(first)) //$NON-NLS-1$
-                {
-                    names = stringValue(param(1));
-                    if (names == null)
-                        return null;
-                }
-                else if ("Structure".equals(first) && resolve(nameTypes.get(0)) instanceof Type type) //$NON-NLS-1$
+                List<TypeItem> nameTypes = typesOf(param(1));
+                if (!nameTypes.isEmpty() && "Structure".equals(typeName(nameTypes.get(0))) //$NON-NLS-1$
+                    && resolve(nameTypes.get(0)) instanceof Type type)
                     structure = type;
                 else
                     return null;
@@ -1051,7 +1134,7 @@ public class BslInvocationTypeRules
                 refs = new ArrayList<>(TypeSystemUtil.getCollectionElementTypes(List.of(refs.get(0)), invocation));
             }
             Type result = null;
-            if (names != null && !names.isBlank() && !refs.isEmpty() && MdTypeUtil.getTypeProducer(refs.get(0)) != null)
+            if (!refs.isEmpty())
                 result = attributesStructure(refs.get(0), names);
             if (result == null)
                 result = structure != null ? copyStructure(structure) : namesStructure(names);
@@ -1062,26 +1145,56 @@ public class BslInvocationTypeRules
             return List.of(mapType(refs, List.of(result)));
         }
 
-        /**
-         * Поля пустого запроса ИР {@code ВЫБРАТЬ ПЕРВЫЕ 0 Т.<Имена> ИЗ <Таблица> КАК Т}: имя колонки — псевдоним
-         * или путь без точек, тип — тип реквизита по пути. Путь не найден — запрос ИР падает, полей нет.
-         */
+        /** Проекция пустого запроса, как в ИР {@code ВычислитьЗначенияРеквизитовОбъектаБСП}. */
         Type attributesStructure(TypeItem ref, String names)
         {
-            Map<String, Collection<TypeItem>> fields = new LinkedHashMap<>();
+            if (names == null || names.isBlank())
+                return null;
+            TypeItem resolved = resolve(ref);
+            MdObject metadata = resolved == null ? null : MdTypeUtil.getTypeProducer(resolved);
+            if (metadata == null || metadata.eIsProxy())
+                return null;
+            String tableKind = metadata.eClass().getName();
+            String tableName = metadata.getName();
+            if (tableName == null || !IDENTIFIER.matcher(tableName).matches() || !IDENTIFIER.matcher(tableKind).matches())
+                return null;
+            List<String> selection = new ArrayList<>();
+            Set<String> keys = new LinkedHashSet<>();
             for (String part : names.replace("\r", "").replace("\n", " ").split(",")) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$ //$NON-NLS-5$
             {
                 String[] pathAndAlias = ALIAS.split(part.trim(), 2);
-                String path = pathAndAlias[0].trim();
-                if (path.isEmpty())
+                String[] segments = pathAndAlias[0].trim().split("\\.", -1); //$NON-NLS-1$
+                for (int i = 0; i < segments.length; i++)
+                {
+                    segments[i] = segments[i].trim();
+                    if (!IDENTIFIER.matcher(segments[i]).matches())
+                        return null;
+                }
+                String key = pathAndAlias.length > 1 ? pathAndAlias[1].trim() : String.join("", segments); //$NON-NLS-1$
+                if (!IDENTIFIER.matcher(key).matches() || !keys.add(key))
                     return null;
-                String key = pathAndAlias.length > 1 ? pathAndAlias[1].trim() : path.replace(".", ""); //$NON-NLS-1$ //$NON-NLS-2$
-                Property property = propertyByPath(List.of(ref), path);
-                if (property == null || !IDENTIFIER.matcher(key).matches())
-                    return null;
-                fields.put(key, property.getTypes());
+                selection.add("Т." + String.join(".", segments) + " КАК " + key); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             }
-            return newStructure(fields);
+            String query = "ВЫБРАТЬ ПЕРВЫЕ 0 " + String.join(", ", selection) //$NON-NLS-1$ //$NON-NLS-2$
+                + " ИЗ " + tableKind + "." + tableName + " КАК Т"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            Map<String, Collection<TypeItem>> projection =
+                BslQueryResultTypes.virtualQueryFields(invocation, query, environments, this::platformType);
+            if (projection == null)
+                return null;
+            Map<String, Collection<TypeItem>> byName = new java.util.TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            byName.putAll(projection);
+            Map<String, Collection<TypeItem>> fields = new LinkedHashMap<>();
+            for (String key : keys)
+            {
+                Collection<TypeItem> types = byName.get(key);
+                if (types == null)
+                    return null;
+                fields.put(key, types);
+            }
+            Type result = newStructure(fields);
+            if (result != null)
+                result.eAdapters().add(new ComputedAttributeFields());
+            return result;
         }
 
         /** {@code Новый Структура(ИменаРеквизитов)}: ключи без типов; не имена — структуры нет. */

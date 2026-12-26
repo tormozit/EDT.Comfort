@@ -11954,6 +11954,8 @@ public final class Activator
         private static final String UNLOAD =
             "com._1c.g5.v8.dt.bsl.typesystem.UnloadRecordSetInvocationTypesComputer"; //$NON-NLS-1$
         private static final String TABULAR_UNLOAD = "tormozit.invocation.tabularUnload"; //$NON-NLS-1$
+        private static final String SSL_ATTRIBUTES = "com.e1c.ssl.bsl.CommonFunctionObjectAttributesValuesTypesComputer"; //$NON-NLS-1$
+        private static final String ATTRIBUTES_VALUES = "tormozit.invocation.attributesValues"; //$NON-NLS-1$
         private static final String ATTRIBUTE = "tormozit.formAttribute.types"; //$NON-NLS-1$
         private static final String BINARY = "tormozit.expression.plusTypes"; //$NON-NLS-1$
         private static final String ATTRIBUTE_ACCESS = "tormozit.formAttribute.accessTypes"; //$NON-NLS-1$
@@ -11975,6 +11977,7 @@ public final class Activator
             System.getProperties().putIfAbsent(INDEX_ACCESS, (Function<Object[], Object>) args -> args[0]);
             System.getProperties().putIfAbsent(EXPORTED, (Function<Object[], Object>) args -> args[0]);
             System.getProperties().putIfAbsent(TABULAR_UNLOAD, (Function<Object[], Object>) args -> args[0]);
+            System.getProperties().putIfAbsent(ATTRIBUTES_VALUES, (Function<Object[], Object>) args -> args[0]);
             context.registerService(WeavingHook.class, new TypeComputationWeaving(context), null);
             System.getProperties().put(STATUS, Boolean.TRUE);
         }
@@ -11985,7 +11988,7 @@ public final class Activator
             String name = woven.getClassName();
             boolean inferrer = isFormInferrer(name);
             if (woven.getState() != WovenClass.TRANSFORMING
-                || !inferrer && !COMPUTER.equals(name) && !UNLOAD.equals(name))
+                || !inferrer && !COMPUTER.equals(name) && !UNLOAD.equals(name) && !SSL_ATTRIBUTES.equals(name))
                 return;
             try
             {
@@ -12048,6 +12051,7 @@ public final class Activator
             AtomicBoolean indexAccess = new AtomicBoolean();
             AtomicBoolean exported = new AtomicBoolean();
             AtomicBoolean tabularUnload = new AtomicBoolean();
+            AtomicBoolean attributesValues = new AtomicBoolean();
             reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
             {
                 @Override
@@ -12061,6 +12065,12 @@ public final class Activator
                     {
                         callback = TABULAR_UNLOAD;
                         tabularUnload.set(true);
+                    }
+                    else if (SSL_ATTRIBUTES.equals(className) && "createCustomTypeByPropertyNames".equals(name) //$NON-NLS-1$
+                        && "(Ljava/util/List;Ljava/util/Map;Lorg/eclipse/emf/ecore/EObject;)Ljava/util/List;".equals(descriptor)) //$NON-NLS-1$
+                    {
+                        callback = ATTRIBUTES_VALUES;
+                        attributesValues.set(true);
                     }
                     else if (isFormInferrer(className) && "inferProperty".equals(name) //$NON-NLS-1$
                         && "(Lcom/_1c/g5/v8/dt/form/model/FormAttribute;Lcom/_1c/g5/v8/dt/mcore/util/Environments;)Lcom/_1c/g5/v8/dt/mcore/DerivedProperty;".equals(descriptor)) //$NON-NLS-1$
@@ -12143,7 +12153,11 @@ public final class Activator
                                 if (index == 4 && TABULAR_UNLOAD.equals(callback))
                                     super.visitInsn(Opcodes.ACONST_NULL);
                                 else
-                                    super.visitVarInsn(Opcodes.ALOAD, index == 1 ? 1 : index == 3 ? 0 : 2);
+                                {
+                                    int slot = index == 1 ? (ATTRIBUTES_VALUES.equals(callback) ? 3 : 1)
+                                        : index == 3 ? 0 : 2;
+                                    super.visitVarInsn(Opcodes.ALOAD, slot);
+                                }
                                 super.visitInsn(Opcodes.AASTORE);
                             }
                             super.visitInsn(Opcodes.DUP);
@@ -12157,7 +12171,7 @@ public final class Activator
                     };
                 }
             }, 0);
-            return tabularUnload.get() || property.get()
+            return tabularUnload.get() || attributesValues.get() || property.get()
                 && (!COMPUTER.equals(className) || binary.get() && attributeAccess.get() && indexAccess.get()
                     && exported.get())
                 ? writer.toByteArray() : null;

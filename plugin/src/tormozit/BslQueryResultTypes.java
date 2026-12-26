@@ -14,6 +14,7 @@ import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Predicate;
 
 import org.eclipse.core.resources.IProject;
@@ -197,6 +198,26 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         Session session = session(resource, false);
         Method method = EcoreUtil2.getContainerOfType(invocation, Method.class);
         Plan plan = session == null || method == null ? null : session.plans.get(method);
+        if (method != null && invocation.getMethodAccess() instanceof DynamicFeatureAccess access)
+        {
+            String name = lower(access.getName());
+            if (isQueryOperation(name))
+            {
+                Shape source = queryColumnsShape(access.getSource());
+                Shape output = queryOperation(invocation, name, source);
+                if (output != null)
+                {
+                    try
+                    {
+                        return List.of(new Plan(method, "", List.of()).resultType(output)); //$NON-NLS-1$
+                    }
+                    catch (PlatformTypeUnavailableException ignored)
+                    {
+                        // Тип может быть доступен в уже рассчитанном плане.
+                    }
+                }
+            }
+        }
         List<TypeItem> planned = plan == null ? null : plan.types.get(invocation);
         if (planned != null)
             return planned;
@@ -2580,6 +2601,249 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         }
     }
 
+    /** Схема значений хранится у коллекции Колонки вместе с её именованными членами. */
+    private static final class QueryColumnSchema extends AdapterImpl
+    {
+        private final Result result;
+
+        QueryColumnSchema(Result result)
+        {
+            this.result = result;
+        }
+    }
+
+    static boolean hasCompleteQueryColumns(TypeItem item)
+    {
+        Result schema = queryColumnSchema(item);
+        return schema != null && schema.columnsComplete && !schema.fields.isEmpty()
+            && schema.fields.stream().allMatch(field -> field.name != null && !field.name.isBlank());
+    }
+
+    private static Result queryColumnSchema(TypeItem item)
+    {
+        if (item instanceof Type type && !type.eIsProxy() && type.getContextDef() != null
+            && "QueryResultColumnsCollection".equals(McoreUtil.getTypeName(type))) //$NON-NLS-1$
+            for (var adapter : type.eAdapters())
+                if (adapter instanceof QueryColumnSchema schema)
+                    return schema.result;
+        return null;
+    }
+
+    /** Готовая коллекция с проекцией, уже привязанная к свойству Колонки. */
+    static Type queryResultColumnCollection(TypeItem item)
+    {
+        if (item instanceof Type type && !type.eIsProxy() && type.getContextDef() != null
+            && "QueryResult".equals(McoreUtil.getTypeName(type))) //$NON-NLS-1$
+            for (Property property : type.getContextDef().getProperties())
+                if ("Columns".equals(property.getName()) && property.getTypes().size() == 1 //$NON-NLS-1$
+                    && property.getTypes().get(0) instanceof Type collection && queryColumnSchema(collection) != null)
+                    return collection;
+        return null;
+    }
+
+    private static Shape queryColumnsShape(Expression expression)
+    {
+        if (expression == null)
+            return null;
+        if (expression instanceof DynamicFeatureAccess access && !access.getFeatureEntries().isEmpty())
+        {
+            List<TypeItem> types = new ArrayList<>();
+            for (var entry : access.getFeatureEntries())
+            {
+                if (!(entry.getFeature() instanceof Property property))
+                    return null;
+                types.addAll(property.getTypes());
+            }
+            Shape linked = queryColumnsShape(types);
+            if (linked != null)
+                return linked;
+        }
+        return queryColumnsShape(BslStructureInsertCommentTypes.readyExpressionTypes(expression,
+            BslLiteralValues.memberValidationEnvironments(expression)));
+    }
+
+    private static Shape queryColumnsShape(List<TypeItem> types)
+    {
+        if (types == null)
+            return null;
+        Result result = null;
+        for (TypeItem item : types)
+        {
+            Result candidate = queryColumnSchema(queryResultColumnCollection(item));
+            if (candidate == null || result != null && !result.equals(candidate))
+                return null;
+            result = candidate;
+        }
+        return result == null ? null : new Shape("QueryResult", List.of(result)); //$NON-NLS-1$
+    }
+
+    private static boolean isQueryOperation(String name)
+    {
+        return "select".equals(name) || "выбрать".equals(name) || "unload".equals(name) || "выгрузить".equals(name); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+    }
+
+    private static Shape queryOperation(Invocation invocation, String name, Shape source)
+    {
+        if (source == null || !("QueryResult".equals(source.kind) || "QueryResultSelection".equals(source.kind))) //$NON-NLS-1$ //$NON-NLS-2$
+            return null;
+        if ("select".equals(name) || "выбрать".equals(name)) //$NON-NLS-1$ //$NON-NLS-2$
+            return new Shape("QueryResultSelection", source.results); //$NON-NLS-1$
+        if ("unload".equals(name) || "выгрузить".equals(name)) //$NON-NLS-1$ //$NON-NLS-2$
+        {
+            String kind = Plan.unloadKind(invocation, source.kind);
+            if (kind != null)
+                return new Shape(kind, source.results);
+        }
+        return null;
+    }
+
+    private record VirtualProjection(String text, long generation, WeakReference<QuerySchema> schema,
+        Map<String, Collection<TypeItem>> fields) {}
+
+    private static final class VirtualQuery extends AdapterImpl
+    {
+        private final AtomicBoolean calculating = new AtomicBoolean();
+        private volatile VirtualProjection projection;
+
+        @Override
+        public boolean isAdapterForType(Object type)
+        {
+            return type == VirtualQuery.class;
+        }
+    }
+
+    /** Проекция виртуального запроса. В модели БСЛ текст аргументов не меняется. */
+    static Map<String, Collection<TypeItem>> virtualQueryFields(Invocation invocation, String text,
+        Environments environments, Function<String, Type> platformType)
+    {
+        long generation = METADATA_GENERATION.get();
+        var cache = (VirtualQuery)EcoreUtil.getExistingAdapter(invocation, VirtualQuery.class);
+        VirtualProjection saved = cache == null ? null : cache.projection;
+        if (saved != null && saved.generation == generation && saved.text.equals(text))
+            return saved.fields;
+        if (Display.getCurrent() != null || Boolean.TRUE.equals(QUERY_CACHE_ONLY.get()))
+            return null;
+        if (cache == null)
+            synchronized (invocation.eAdapters())
+            {
+                cache = (VirtualQuery)EcoreUtil.getExistingAdapter(invocation, VirtualQuery.class);
+                if (cache == null)
+                {
+                    cache = new VirtualQuery();
+                    invocation.eAdapters().add(cache);
+                }
+            }
+        if (!cache.calculating.compareAndSet(false, true))
+            return null;
+        try
+        {
+            saved = cache.projection;
+            if (saved != null && saved.generation == generation && saved.text.equals(text))
+                return saved.fields;
+            var provider = Global.getOsgiService(IDependentQuerySchemaProvider.class);
+            if (provider == null)
+                return null;
+            QuerySchema previous = saved == null ? null : saved.schema.get();
+            if (previous != null)
+            {
+                cache.projection = null;
+                provider.unload(previous);
+            }
+            QuerySchema schema = provider.getQuerySchema(invocation,
+                com._1c.g5.v8.dt.bsl.model.BslPackage.Literals.INVOCATION__PARAMS,
+                (object, feature) -> text, Thread.currentThread()::isInterrupted);
+            Map<String, Collection<TypeItem>> fields = new java.util.LinkedHashMap<>();
+            if (schema != null && schema.eResource() instanceof XtextResource resource
+                && resource.getErrors().isEmpty() && schema.getQueries().size() == 1
+                && schema.getQueries().get(0) instanceof QuerySchemaSelectQuery select
+                && select.getDbViewByThis() != null && !select.getDbViewByThis().eIsProxy())
+            {
+                var services = resource.getResourceServiceProvider();
+                var computer = services.get(DerivedTypeComputerForDbViewQuery.class);
+                var mapper = services.get(QlMapper.class);
+                for (DbViewFieldDef selected : select.getDbViewByThis().getActualFields())
+                    for (DbViewFieldDef field : resultFields(selected, resource))
+                    {
+                        Field column = Plan.schemaField(field, selected, select, mapper, computer, null, -1, 0);
+                        String name = column.nameRu == null || column.nameRu.isBlank() ? column.name : column.nameRu;
+                        if (name != null && !name.isBlank())
+                        {
+                            Type nested = column.nested == null ? null
+                                : queryResultType(column.nested, environments, platformType);
+                            fields.put(name, nested == null ? column.types : List.of(nested));
+                        }
+                    }
+            }
+            Map<String, Collection<TypeItem>> projection = fields.isEmpty() ? null : Collections.unmodifiableMap(fields);
+            if (schema != null)
+                cache.projection = new VirtualProjection(text, generation, new WeakReference<>(schema), projection);
+            return projection;
+        }
+        catch (java.util.concurrent.CancellationException | OperationCanceledException canceled)
+        {
+            throw canceled;
+        }
+        catch (RuntimeException | LinkageError ignored)
+        {
+            return null;
+        }
+        finally
+        {
+            cache.calculating.set(false);
+        }
+    }
+
+    /** Результат запроса с именованными колонками из проекции. */
+    private static Type queryResultType(Result result, Environments environments, Function<String, Type> platformType)
+    {
+        Type resultType = platformType.apply("QueryResult"); //$NON-NLS-1$
+        if (resultType == null)
+            return null;
+        Type collectionType = result.fields.isEmpty() ? null : platformType.apply("QueryResultColumnsCollection"); //$NON-NLS-1$
+        Type columnType = collectionType == null ? null : platformType.apply("QueryResultColumn"); //$NON-NLS-1$
+        if (columnType == null)
+            return BslDocCommentTypeMerge.copyWithRefContext(resultType, environments, false);
+
+        Type collection = BslDocCommentTypeMerge.copyWithRefContext(collectionType, environments, false);
+        collection.setIndexAccessible(collectionType.isIndexAccessible());
+        collection.setCollectionElementTypes(EcoreUtil.copy(collectionType.getCollectionElementTypes()));
+        if (result.columnsComplete)
+            stripColumnNameTemplate(collection);
+        for (Field field : result.fields)
+            if (field.name != null && !field.name.isBlank())
+                collection.getContextDef().getProperties().add(namedColumn(field.name, field.nameRu, columnType));
+        collection.eAdapters().add(new QueryColumnSchema(result));
+
+        Type typed = BslDocCommentTypeMerge.copyWithRefContext(resultType, environments, false);
+        ContextDefWithRefItem context = (ContextDefWithRefItem)typed.getContextDef();
+        for (Property property : List.copyOf(context.getRefProperties()))
+            if ("Columns".equals(property.getName())) //$NON-NLS-1$
+            {
+                Property columns = EcoreUtil.copy(property);
+                TypeContainerRef container = McoreFactory.eINSTANCE.createTypeContainerRef();
+                container.getTypes().add(collection);
+                columns.setTypeContainer(container);
+                context.getRefProperties().remove(property);
+                context.getProperties().add(columns);
+                return typed;
+            }
+        return resultType;
+    }
+
+    private static DerivedProperty namedColumn(String name, String nameRu, Type columnType)
+    {
+        DerivedProperty property = McoreFactory.eINSTANCE.createDerivedProperty();
+        property.setName(name);
+        property.setNameRu(nameRu == null || nameRu.isBlank() ? name : nameRu);
+        property.setReadable(true);
+        property.setWritable(false);
+        property.setEnvironments(Environments.ALL);
+        TypeContainerRef container = McoreFactory.eINSTANCE.createTypeContainerRef();
+        container.getTypes().add(columnType);
+        property.setTypeContainer(container);
+        return property;
+    }
+
     private static final class QuerySchemaUnavailableException extends IllegalStateException
     {
         private static final long serialVersionUID = 1L;
@@ -2622,9 +2886,14 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
 
         Plan(Method method, String text)
         {
+            this(method, text, EcoreUtil2.getAllContentsOfType(method, SimpleStatement.class));
+        }
+
+        Plan(Method method, String text, List<SimpleStatement> assignments)
+        {
             this.method = method;
             this.text = text;
-            assignments = EcoreUtil2.getAllContentsOfType(method, SimpleStatement.class);
+            this.assignments = assignments;
         }
 
         void prepare()
@@ -2783,7 +3052,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                         return owner;
                     if (owner == null || owner.results.size() != 1
                         || !(owner.kind.equals("QueryResultSelection") || owner.kind.equals("ValueTableRow"))) //$NON-NLS-1$ //$NON-NLS-2$
-                        return null;
+                        return queryColumnsShape(fieldAccess);
                     String fieldName = lower(fieldAccess.getName());
                     for (Field field : owner.results.get(0).fields)
                         if (field.nested != null && (fieldName.equals(lower(field.name)) || fieldName.equals(lower(field.nameRu))))
@@ -2845,18 +3114,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 if ((name.equals("getdata") || name.equals("получитьданные")) && invocation.getParams().isEmpty() //$NON-NLS-1$ //$NON-NLS-2$
                     && source.kind.equals("QueryTempTable")) //$NON-NLS-1$
                     return new Shape("QueryResult", source.results); //$NON-NLS-1$
-                if (source.kind.equals("QueryResult") || source.kind.equals("QueryResultSelection")) //$NON-NLS-1$ //$NON-NLS-2$
-                {
-                    if (name.equals("select") || name.equals("выбрать")) //$NON-NLS-1$ //$NON-NLS-2$
-                        return new Shape("QueryResultSelection", source.results); //$NON-NLS-1$
-                    if (name.equals("unload") || name.equals("выгрузить")) //$NON-NLS-1$ //$NON-NLS-2$
-                    {
-                        String kind = unloadKind(invocation, source.kind);
-                        if (kind != null)
-                            return new Shape(kind, source.results);
-                    }
-                }
-                return null;
+                return queryOperation(invocation, name, source);
             }
             finally
             {
@@ -3434,7 +3692,6 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                     for (DbViewFieldDef selected : view.getActualFields())
                     for (DbViewFieldDef field : resultFields(selected, (XtextResource)schema.eResource()))
                     {
-                        TypeDescription type = computer.getFieldType(field).getFirst();
                         int offset;
                         int length;
                         INode source = fieldNode(selected, select, mapper);
@@ -3443,14 +3700,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                         offset = location == null ? -1 : firstLine + location.getSecond();
                         length = location == null || endLocation == null ? 0
                             : endLocation.getSecond() - location.getSecond();
-                        fields.add(new Field(field.getName(), field.getNameRu(),
-                            type == null ? List.of() : List.copyOf(type.getTypes()),
-                            literalUri, offset, length,
-                            field instanceof DbViewNestedTableFromQuery nestedTable
-                                ? nestedResult(nestedTable, computer, literalUri, offset, length)
-                                : field == selected
-                                    ? tableResult(selected, select, mapper, computer, literalUri, offset, length)
-                                    : null));
+                        fields.add(schemaField(field, selected, select, mapper, computer, literalUri, offset, length));
                     }
                 }
                 // Сохраняем место УНИЧТОЖИТЬ/ПОМЕСТИТЬ в пакете. Его колонки
@@ -3466,6 +3716,18 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             cached = List.copyOf(results);
             queries.put(literal, cached);
             return cached;
+        }
+
+        private static Field schemaField(DbViewFieldDef field, DbViewFieldDef selected, QuerySchemaSelectQuery select,
+            QlMapper mapper, DerivedTypeComputerForDbViewQuery computer, URI literalUri, int offset, int length)
+        {
+            TypeDescription type = computer.getFieldType(field).getFirst();
+            return new Field(field.getName(), field.getNameRu(), type == null ? List.of() : List.copyOf(type.getTypes()),
+                literalUri, offset, length,
+                field instanceof DbViewNestedTableFromQuery nestedTable
+                    ? nestedResult(nestedTable, computer, literalUri, offset, length)
+                    : field == selected ? tableResult(selected, select, mapper, computer, literalUri, offset, length)
+                        : null);
         }
 
         /** Автоколонка может пройти через ВЫБРАТЬ * из вложенного запроса. */
@@ -3983,6 +4245,8 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 return valueTableType(shape.results.get(0));
             if (shape.kind.equals("ValueTree")) //$NON-NLS-1$
                 return valueTreeType(shape.results.get(0));
+            if (shape.kind.equals("QueryResult")) //$NON-NLS-1$
+                return queryResultType(shape.results.get(0), method.environments(), this::platformType);
             Type type = baseType(shape.kind);
             if (type == null)
                 return null;
@@ -4053,25 +4317,15 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 .computeDerivedValueTableType(method,
                     EcoreUtil2.cloneWithProxies(platformType("ValueTable"))); //$NON-NLS-1$
             Type row = (Type) table.getCollectionElementTypes().allTypes().get(0);
-            fillFields(row, result);
+            stripColumnNameTemplate(row);
+            List<DerivedProperty> fields = fillFields(row, result);
             // Как expandValueTableAndTreeType в EDT: те же имена доступны через Колонки,
             // но тип значения там — колонка таблицы, а не значение ячейки.
             Type columns = (Type) ValueTableDynamicContextDefProvider.getColumnCollectionType(table)
                 .allTypes().get(0);
-            stripColumnNameTemplate(row);
             stripColumnNameTemplate(columns);
             Type columnType = platformType("ValueTableColumn"); //$NON-NLS-1$
-            for (var property : row.getContextDef().getProperties())
-                if (property instanceof DerivedProperty derived
-                    && derived.getSource() instanceof BslDerivedPropertySource)
-                {
-                    DerivedProperty column = EcoreUtil2.cloneWithProxies(derived);
-                    column.setWritable(false);
-                    TypeContainerRef types = McoreFactory.eINSTANCE.createTypeContainerRef();
-                    types.getTypes().add(columnType);
-                    column.setTypeContainer(types);
-                    columns.getContextDef().getProperties().add(column);
-                }
+            addUnloadedColumns(columns, columnType, fields);
             return table;
         }
 
@@ -4119,15 +4373,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             {
                 if (field.name == null || field.name.isBlank())
                     continue;
-                DerivedProperty property = McoreFactory.eINSTANCE.createDerivedProperty();
-                property.setName(field.name);
-                property.setNameRu(field.nameRu == null || field.nameRu.isBlank() ? field.name : field.nameRu);
-                property.setReadable(true);
-                property.setWritable(false);
-                property.setEnvironments(Environments.ALL);
-                TypeContainerRef container = McoreFactory.eINSTANCE.createTypeContainerRef();
-                container.getTypes().add(columnType);
-                property.setTypeContainer(container);
+                DerivedProperty property = namedColumn(field.name, field.nameRu, columnType);
                 if (field.offset >= 0 && field.length > 0)
                 {
                     BslDerivedPropertySource source = BslFactory.eINSTANCE.createBslDerivedPropertySource();
@@ -4145,7 +4391,14 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             }
             if (added == 0)
                 return null;
-            stripColumnNameTemplate(collection);
+            if ("QueryResult".equals(shape.kind)) //$NON-NLS-1$
+            {
+                collection.eAdapters().add(new QueryColumnSchema(result));
+                if (result.columnsComplete)
+                    stripColumnNameTemplate(collection);
+            }
+            else
+                stripColumnNameTemplate(collection);
             byKind.put(shape.kind, collection);
             return collection;
         }
@@ -4163,24 +4416,27 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                     EcoreUtil2.cloneWithProxies(platformType("ValueTree"))); //$NON-NLS-1$
             Type row = (Type) ValueTreeDynamicContextDefProvider.getValueTreeCollectionElementType(tree)
                 .allTypes().get(0);
-            fillFields(row, result);
+            stripColumnNameTemplate(row);
+            List<DerivedProperty> fields = fillFields(row, result);
             Type columns = (Type) ValueTreeDynamicContextDefProvider.getColumnCollectionType(tree)
                 .allTypes().get(0);
-            stripColumnNameTemplate(row);
             stripColumnNameTemplate(columns);
             Type columnType = platformType("ValueTreeColumn"); //$NON-NLS-1$
-            for (var property : row.getContextDef().getProperties())
-                if (property instanceof DerivedProperty derived
-                    && derived.getSource() instanceof BslDerivedPropertySource)
-                {
-                    DerivedProperty column = EcoreUtil2.cloneWithProxies(derived);
-                    column.setWritable(false);
-                    TypeContainerRef types = McoreFactory.eINSTANCE.createTypeContainerRef();
-                    types.getTypes().add(columnType);
-                    column.setTypeContainer(types);
-                    columns.getContextDef().getProperties().add(column);
-                }
+            addUnloadedColumns(columns, columnType, fields);
             return tree;
+        }
+
+        private static void addUnloadedColumns(Type columns, Type columnType, List<DerivedProperty> fields)
+        {
+            for (DerivedProperty field : fields)
+            {
+                DerivedProperty column = EcoreUtil2.cloneWithProxies(field);
+                column.setWritable(false);
+                TypeContainerRef types = McoreFactory.eINSTANCE.createTypeContainerRef();
+                types.getTypes().add(columnType);
+                column.setTypeContainer(types);
+                columns.getContextDef().getProperties().add(column);
+            }
         }
 
         private Type baseType(String name)
@@ -4206,8 +4462,9 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             return IEObjectProvider.Registry.INSTANCE.get(McorePackage.Literals.TYPE_ITEM, version);
         }
 
-        private void fillFields(Type type, Result result)
+        private List<DerivedProperty> fillFields(Type type, Result result)
         {
+            List<DerivedProperty> fields = new ArrayList<>(result.fields.size());
             for (Field field : result.fields)
             {
                 if (field.name == null || field.name.isBlank())
@@ -4224,7 +4481,8 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 if (field.nested != null)
                     // Выгрузка преобразует вложенные результаты на всех уровнях, сохраняя их колонки.
                     container.getTypes().add(unloadedRow
-                        ? valueTableType(field.nested) : baseType("QueryResult")); //$NON-NLS-1$
+                        ? valueTableType(field.nested)
+                        : queryResultType(field.nested, method.environments(), this::platformType));
                 else
                     container.getTypes().addAll(field.types);
                 property.setTypeContainer(container);
@@ -4239,7 +4497,9 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                         new BslStructureInsertCommentTypes.PropertySourceTarget(field.literalUri, field.offset, field.length));
                 }
                 type.getContextDef().getProperties().add(property);
+                fields.add(property);
             }
+            return fields;
         }
     }
 

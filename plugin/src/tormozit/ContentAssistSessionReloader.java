@@ -7198,6 +7198,8 @@ processor.applyIrCompletion(snapshot);
         }
         if (!(viewer instanceof SourceViewer sv))
         {
+            SmartContentAssistProcessor.uiBlockLog("openPopup.memberBg", "ok=false why=viewerType type=" //$NON-NLS-1$ //$NON-NLS-2$
+                + (viewer == null ? null : viewer.getClass().getName()));
             return false;
         }
         ContentAssistSessionReloader reloader = forViewer(sv);

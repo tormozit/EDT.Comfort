@@ -3704,8 +3704,7 @@ public final class BslModuleSpellCheckHook implements IStartup
     }
 
     /**
-     * issue #176: для штатной ошибки EDT "не найдено" - предложить существующее имя, если оно
-     * отличается от введённого ровно на одну правку (вставка/удаление/замена символа). См.
+     * issue #176: для штатной ошибки EDT "не найдено" - предложить близкое существующее имя. См.
      * {@link #buildSimilarNameProposal} - сначала {@link IScope} несвязавшейся ссылки (когда BSL
      * резолвит имя как cross-reference), затем {@link #candidateNameTable}. {@code undefined-type}
      * покрывается платформенными типами из {@link #platformApiNames()} (каталог
@@ -3714,9 +3713,8 @@ public final class BslModuleSpellCheckHook implements IStartup
      * только из меток той же процедуры или функции - {@link #labelNamesAt}.
      *
      * <p>"Свойство (метод) объекта не обнаружено" - обращение через точку (`Объект.Метод`) к
-     * несуществующему свойству/методу. Кандидаты ищутся в той же общей таблице (не только среди
-     * членов конкретного типа объекта слева от точки) - при опечатке на расстоянии 1 это обычно
-     * не даёт ложных срабатываний. Проверка определяется через реестр, как в
+     * несуществующему свойству/методу. Если состав членов получателя полный, поиск ограничен
+     * этим составом. Проверка определяется через реестр, как в
      * {@link CreateMethodFix}: короткие коды SU… зависят от проекта.
      */
     private static final Set<String> DECLARED_NAME_ERROR_CODES = Set.of(
@@ -4013,6 +4011,30 @@ public final class BslModuleSpellCheckHook implements IStartup
         // Для результата запроса допустимы только поля конкретной выборки.
         if (queryFields)
             return new LockedNameLookup(typed, matchInNames(BslQueryResultTypes.fieldNamesAt(resource, offset), typed));
+        FeatureAccess feature = findFeatureAccessForNameLeaf(leaf);
+        boolean member = feature instanceof DynamicFeatureAccess dynamic && dynamic.getSource() != null;
+        Global.tempLog("bsl-member-quick-fix", "lookup module=" + resource.getURI() + " offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            + " name=" + typed + " member=" + member); //$NON-NLS-1$ //$NON-NLS-2$
+        if (feature instanceof DynamicFeatureAccess access && access.getSource() != null)
+        {
+            if (Display.getCurrent() != null)
+            {
+                Global.tempLog("bsl-member-quick-fix", "deferred module=" + resource.getURI() //$NON-NLS-1$ //$NON-NLS-2$
+                    + " offset=" + offset + " name=" + typed); //$NON-NLS-1$ //$NON-NLS-2$
+                return null;
+            }
+            List<String> names = DynamicFeatureAccessComputerHook.completeMemberNames(access);
+            if (names != null)
+            {
+                NameMatch match = matchInNames(names, typed);
+                Global.tempLog("bsl-member-quick-fix", "module=" + resource.getURI() + " offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    + " name=" + typed + " complete=true candidates=" + names.size() //$NON-NLS-1$ //$NON-NLS-2$
+                    + " match=" + (match == null ? null : match.name)); //$NON-NLS-1$
+                return new LockedNameLookup(typed, match);
+            }
+            Global.tempLog("bsl-member-quick-fix", "module=" + resource.getURI() + " offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " name=" + typed + " complete=false"); //$NON-NLS-1$ //$NON-NLS-2$
+        }
         NameMatch match = matchFromScope(resource, leaf, typed);
         if (match == null)
             match = matchFromTable(resource, typed);
@@ -5798,6 +5820,9 @@ public final class BslModuleSpellCheckHook implements IStartup
             : (cached != null && cached.length > 0 ? cached : withoutComfortSpellingProposals(
                 curInfo != null && Global.getField(curInfo, "proposals") instanceof ICompletionProposal[] arr //$NON-NLS-1$
                     ? arr : new ICompletionProposal[0]));
+        // Замена относится к имени и позиции предыдущей отметки.
+        if (target != current)
+            nonSpell = withoutIssue176Proposals(nonSpell);
         if (!(target instanceof SpellingAnnotation) && nonSpell.length > 0)
             NON_SPELL_PROPOSALS.put(viewer, nonSpell);
         boolean prepareFixes = !(target instanceof SpellingAnnotation)

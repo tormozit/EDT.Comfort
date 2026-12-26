@@ -115,6 +115,7 @@ import com._1c.g5.v8.dt.bsl.parser.antlr.PartialParseResult;
 import com._1c.g5.v8.dt.bsl.resource.BslResource;
 import com._1c.g5.v8.dt.bsl.model.typesytem.ThreadSafeVariableTypeStateProvider;
 import com._1c.g5.v8.dt.bsl.model.typesytem.TypeSystemMode;
+import com._1c.g5.v8.dt.bsl.model.typesytem.VariableTreeTypeState;
 import com._1c.g5.v8.dt.bsl.model.typesytem.VariableTypeState;
 import com._1c.g5.v8.dt.bsl.model.typesytem.VariableTypeStateProvider;
 import com._1c.g5.v8.dt.bsl.model.typesytem.VariableTypeStateProviderCollector;
@@ -11341,6 +11342,14 @@ public final class BslStructureInsertCommentTypes
                     BslInvocationTypeRules.compositionOutputTypes(call, argument -> expression(argument, environments, null, false)));
             if (!compositionOutput.isEmpty())
                 return new InvocationResult(compositionOutput);
+            if (BslInvocationTypeRules.isAttributesValuesInvocation(call))
+            {
+                List<TypeItem> calculated = nativeTypes(call, environments, provided);
+                boolean computed = calculated.stream().anyMatch(BslInvocationTypeRules::isComputedAttributesValues);
+                if (computed)
+                    return new InvocationResult(calculated);
+                provided = calculated;
+            }
             List<FeatureEntry> entries = List.of();
             if (call.getMethodAccess() instanceof StaticFeatureAccess access)
                 entries = access.getFeatureEntries();

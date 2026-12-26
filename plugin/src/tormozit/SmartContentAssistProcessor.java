@@ -10773,9 +10773,10 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
         return runMemberStockCaptureInBackground(viewer, display, dotContextKey, contextGen, contextReceiver, true);
     }
 
-    private boolean runMemberStockCaptureInBackground(ITextViewer viewer, org.eclipse.swt.widgets.Display display,
+    private boolean runMemberStockCaptureInBackground(ITextViewer requestViewer, org.eclipse.swt.widgets.Display display,
         int dotContextKey, int contextGen, String contextReceiver, boolean openIfClosed)
     {
+        ITextViewer viewer = memberStockEditor(requestViewer);
         IDocument doc = viewer.getDocument();
         final long dependencyRevision = FunctionReturnTypes.localContextRevision(doc);
         if (doc == null || !(doc instanceof IXtextDocument))
@@ -10828,7 +10829,9 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                 Runnable resumeCallers = ContentAssistSessionReloader.deferCallersAndValidationForAssist((IXtextDocument)doc);
                 try (var external = new BslStructureInsertCommentTypes.ExportedMemberTypesPreparation(callingModules.pending()))
                 {
-                    uiBlockLog("memberStock.bg.run", "dot=" + dotContextKey); //$NON-NLS-1$ //$NON-NLS-2$
+                    uiBlockLog("memberStock.bg.run", "dot=" + dotContextKey //$NON-NLS-1$ //$NON-NLS-2$
+                        + " selectionProxy=" + (viewer != requestViewer) //$NON-NLS-1$
+                        + " sourceViewer=" + (viewer instanceof SourceViewer)); //$NON-NLS-1$
                     ICompletionProposal[] raw = EMPTY;
                     List<String> rawParentTypes = List.of();
                     java.util.Map<Object, Object> dataEvents = java.util.Collections.emptyMap();
@@ -11093,10 +11096,11 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
             dependencyRevision, parentTypes, true);
     }
 
-    private void publishMemberStock(ITextViewer viewer, int dotContextKey, int contextGen, String contextReceiver,
+    private void publishMemberStock(ITextViewer requestViewer, int dotContextKey, int contextGen, String contextReceiver,
         ICompletionProposal[] result, Map<Object, Object> dataEvents, boolean refined, long dependencyRevision,
         List<String> parentTypes, boolean openIfClosed)
     {
+        ITextViewer viewer = memberStockEditor(requestViewer);
         // Поколение контекста результат больше не бракует: годность решает живой контекст
         // (точка и получатель проверяются ниже). По поколению выбрасывался уже посчитанный
         // список, и второе задание считало то же самое заново — замер 12.09.2026 11:29 для
@@ -11841,7 +11845,24 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
         return false;
     }
 
-    /** Временная диагностика потери глобального свойства на границах расчёта и фильтрации. */
+    private record MemberSelectionProxy(ITextViewer editor, java.lang.reflect.InvocationHandler delegate)
+        implements java.lang.reflect.InvocationHandler
+    {
+        @Override
+        public Object invoke(Object proxy, java.lang.reflect.Method method, Object[] args) throws Throwable
+        {
+            return delegate.invoke(proxy, method, args);
+        }
+    }
+
+    /** Повторный расчёт из делегата открывает список в редакторе, который создал selection-прокси. */
+    private static ITextViewer memberStockEditor(ITextViewer viewer)
+    {
+        while (viewer != null && java.lang.reflect.Proxy.isProxyClass(viewer.getClass())
+            && java.lang.reflect.Proxy.getInvocationHandler(viewer) instanceof MemberSelectionProxy proxy)
+            viewer = proxy.editor();
+        return viewer;
+    }
 
     private ICompletionProposal[] computeMemberStockViaSelectionProxy(ITextViewer real,
                                                                       int probeOffset)
@@ -11900,7 +11921,7 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
             }
         };
         ITextViewer proxy = (ITextViewer) java.lang.reflect.Proxy.newProxyInstance(
-            real.getClass().getClassLoader(), ifaces.toArray(new Class<?>[0]), h);
+            real.getClass().getClassLoader(), ifaces.toArray(new Class<?>[0]), new MemberSelectionProxy(real, h));
         ICompletionProposal[] r = probeDelegateOnce(proxy, probeOffset);
         return unwrapProposals(r != null ? r : EMPTY);
     }

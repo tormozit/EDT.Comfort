@@ -584,6 +584,15 @@ final class BslExpectedTypePremiums
     {
         if (raw == null)
             return null;
+        // Полный набор значений уже собран провайдером литерала. В кэше могут остаться слова
+        // общего контекста, добавленные при предыдущей обработке списка.
+        if (Arrays.stream(raw).anyMatch(BslLiteralValues::hasCompleteValues))
+        {
+            return Arrays.stream(raw)
+                .filter(proposal -> !(SmartContentAssistProcessor.unwrapProposal(proposal) instanceof BslAddedWordProposal)
+                    || BslLiteralValues.hasCompleteValues(proposal))
+                .toArray(ICompletionProposal[]::new);
+        }
         if (snapshot == null)
             return raw;
         List<BslAddedWordProposal> added = snapshot.added();

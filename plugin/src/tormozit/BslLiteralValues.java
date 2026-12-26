@@ -1854,6 +1854,23 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             composition.sourceTree() != null);
     }
 
+    static DynamicFeatureAccessComputerHook.PropertyComposition describeQueryColumns(List<TypeItem> types)
+    {
+        Set<String> names = new LinkedHashSet<>();
+        Set<String> aliases = new LinkedHashSet<>();
+        boolean complete = !types.isEmpty() && types.stream().allMatch(BslQueryResultTypes::hasCompleteQueryColumns);
+        for (TypeItem item : types)
+            if (item instanceof Type type && !type.eIsProxy() && type.getContextDef() != null)
+                for (Property property : type.getContextDef().getProperties())
+                    if (!property.eIsProxy() && !isPropertyNameTemplate(property))
+                    {
+                        names.add(dualName(property));
+                        if (property.getName() != null)
+                            aliases.add(property.getName());
+                    }
+        return new DynamicFeatureAccessComputerHook.PropertyComposition(List.copyOf(names), complete, false, List.copyOf(aliases));
+    }
+
     /** Колонки коллекции Строки имеют тот же состав, что и у исходного дерева. */
     static DynamicFeatureAccessComputerHook.PropertyComposition describeValueTreeRows(Expression access,
         Expression proposedOwner, List<TypeItem> collectionTypes, XtextResource resource)
@@ -1900,7 +1917,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if (isScalarPropertyType(resolved) || DynamicFeatureAccessComputerHook.isFixedMetadataPropertyType(resolved))
                 return false;
             if (BslTemplateTypes.hasCompleteSpreadsheetCollection(resolved)
-                || DynamicFeatureAccessComputerHook.hasKnownDynamicProperties(resolved))
+                || DynamicFeatureAccessComputerHook.hasKnownDynamicProperties(resolved)
+                || BslQueryResultTypes.queryResultColumnCollection(resolved) != null)
                 return true;
             if (resolved.eIsProxy())
                 return false;
@@ -8183,6 +8201,10 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 if (formReceiverOnly)
                     return DynamicFeatureAccessComputerHook.isExtensibleFormData(type.getName())
                         ? dynamicOwnerProperties(type, context, localFormSchema, true) : null;
+
+                Type queryColumns = BslQueryResultTypes.queryResultColumnCollection(type);
+                if (queryColumns != null)
+                    return describeQueryColumns(List.of(queryColumns));
 
                 TypeContainer elements = collectionElements(type);
                 var nested = elements == null ? null
