@@ -3,6 +3,7 @@ package tormozit;
 import java.io.IOException;
 import java.lang.instrument.ClassFileTransformer;
 import java.security.ProtectionDomain;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -1217,8 +1218,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             return null;
         try
         {
-            boolean missing = BslLiteralValues.columnRowMemberMissing(access, types, environments);
-            return missing ? formatUnknownMemberMessage(access, message, types) : null;
+            return unknownColumnDiagnostic(access, message, types, BslLiteralValues.missingColumnInRow(access, types, environments));
         }
         catch (org.eclipse.core.runtime.OperationCanceledException | java.util.concurrent.CancellationException canceled)
         {
@@ -1235,6 +1235,38 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
     private static final Map<DynamicFeatureAccess, StructureKeyCorrection> STRUCTURE_KEY_CORRECTIONS =
         Collections.synchronizedMap(new WeakHashMap<>());
 
+    record OpenConstructor(WeakReference<com._1c.g5.v8.dt.bsl.model.Function> function,
+        BslStructureInsertCommentTypes.OpenReturnKind kind) {}
+
+    private static final Map<DynamicFeatureAccess, OpenConstructor> OPEN_CONSTRUCTORS =
+        Collections.synchronizedMap(new WeakHashMap<>());
+
+    static OpenConstructor openConstructor(DynamicFeatureAccess access)
+    {
+        return OPEN_CONSTRUCTORS.get(access);
+    }
+
+    private static void rememberOpenConstructor(DynamicFeatureAccess access, com._1c.g5.v8.dt.bsl.model.Function function,
+        BslStructureInsertCommentTypes.OpenReturnKind kind)
+    {
+        boolean local = function != null && function.eResource() == access.eResource();
+        Global.tempLog("bsl-open-structure-fix", "module=" + access.eResource().getURI() + " member=" + access.getName()
+            + " kind=" + kind + " constructor=" + (function == null ? "" : function.getName()) + " local=" + local);
+        if (local)
+            OPEN_CONSTRUCTORS.put(access, new OpenConstructor(new WeakReference<>(function), kind));
+    }
+
+    private static String unknownColumnDiagnostic(DynamicFeatureAccess access, String message, List<TypeItem> types,
+        BslLiteralValues.ColumnComposition missing)
+    {
+        if (missing == null)
+            return null;
+        var constructor = missing.constructor();
+        rememberOpenConstructor(access, constructor == null ? null : constructor.function(),
+            constructor == null ? null : constructor.kind());
+        return formatUnknownMemberMessage(access, message, types);
+    }
+
     static String structureKeyCorrection(DynamicFeatureAccess access)
     {
         StructureKeyCorrection correction = STRUCTURE_KEY_CORRECTIONS.get(access);
@@ -1246,10 +1278,13 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         Environments environments, List<TypeItem> types)
     {
         STRUCTURE_KEY_CORRECTIONS.remove(access);
+        OPEN_CONSTRUCTORS.remove(access);
         if (isMethodAccess(access) || types.stream().anyMatch(DynamicFeatureAccessComputerHook::isFormPropertyOwner))
             return null;
+        // Поля выборки проверяет отдельная проверка плана запроса.
         if (access.eResource() instanceof XtextResource resource
-            && !types.isEmpty() && types.stream().allMatch(DynamicFeatureAccessComputerHook::isQueryColumnCollection))
+            && !types.isEmpty() && types.stream().allMatch(type -> isQueryColumnCollection(type)
+                || BslQueryResultTypes.hasCompleteQueryParameters(type)))
         {
             PropertyComposition composition = describeDynamicProperties(access, access.getSource(), null,
                 types, resource, environments);
@@ -1276,6 +1311,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 + " member=" + name + " complete=" + composition.complete() + " missing=" + missing); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             if (!missing)
                 return null;
+            rememberOpenConstructor(access, composition.constructor(), BslStructureInsertCommentTypes.OpenReturnKind.STRUCTURE);
             // Подсказка проблемы и Ctrl+1 читают готовый вариант из модели редактора.
             String replacement = BslModuleSpellCheckHook.similarNameCorrection(composition.names(), name);
             if (replacement != null)
@@ -1286,9 +1322,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             return null;
 
         boolean columnCollection = types.stream().allMatch(type -> isColumnCollectionName(McoreUtil.getTypeName(type)));
-        boolean missing = columnCollection && BslLiteralValues.columnCollectionMemberMissing(access, types)
-            || BslQueryResultTypes.isUnknownQueryParameterMember(access, types);
-        return missing ? formatUnknownMemberMessage(access, message, types) : null;
+        return columnCollection ? unknownColumnDiagnostic(access, message, types,
+            BslLiteralValues.missingColumnInCollection(access, types)) : null;
     }
 
     /** Возвращает null, если по типу получателя отсутствие члена установить нельзя. */
@@ -1441,7 +1476,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             || DYNAMIC_PROPERTY_OWNER_NAMES.stream().map(ITypeNameMapping.DEFAULT::getRussianTypeName).anyMatch(name::equals));
     }
 
-    record PropertyComposition(List<String> names, boolean complete, boolean independentOfReceiver, List<String> aliases)
+    record PropertyComposition(List<String> names, boolean complete, boolean independentOfReceiver, List<String> aliases,
+        com._1c.g5.v8.dt.bsl.model.Function constructor)
     {
         PropertyComposition(List<String> names, boolean complete)
         {
@@ -1451,6 +1487,11 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         PropertyComposition(List<String> names, boolean complete, boolean independentOfReceiver)
         {
             this(names, complete, independentOfReceiver, List.of());
+        }
+
+        PropertyComposition(List<String> names, boolean complete, boolean independentOfReceiver, List<String> aliases)
+        {
+            this(names, complete, independentOfReceiver, aliases, null);
         }
 
         boolean missing(String name)
@@ -1485,8 +1526,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
 
     static boolean isRuntimePropertyModelComplete(Type type, EObject context)
     {
-        if (BslDocCommentTypeMerge.isDocumentedCollectionElement(type) || BslQueryResultTypes.hasCompleteQueryParameters(type)
-            || BslQueryResultTypes.hasCompleteQueryColumns(type) || BslTemplateTypes.hasCompleteSpreadsheetCollection(type))
+        if (BslDocCommentTypeMerge.isDocumentedCollectionElement(type) || BslQueryResultTypes.hasCompleteQueryMembers(type)
+            || BslTemplateTypes.hasCompleteSpreadsheetCollection(type))
             return true;
         String name = McoreUtil.getTypeName(type);
         return !hasOpenMembers(name) && !isExtensibleFormData(name) && !BslLiteralValues.isColumnRow(type)
@@ -1496,7 +1537,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
     }
 
     /** Динамические свойства значения и элементов его коллекций. */
-    static PropertyComposition describeDynamicProperties(EObject object, Expression expression, Expression proposedRowsOwner,
+    static PropertyComposition describeDynamicProperties(EObject object, Expression expression, Expression proposalOwner,
         List<TypeItem> input, XtextResource resource, Environments environments)
     {
         List<TypeItem> types = new ArrayList<>();
@@ -1518,10 +1559,11 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         List<TypeItem> candidates = types.stream()
             .filter(item -> BslLiteralValues.canDescribeDynamicProperties(item, object, resource)).toList();
         if (candidates.isEmpty())
-            return null;
-        boolean queryColumns = candidates.stream().allMatch(DynamicFeatureAccessComputerHook::isQueryColumnCollection);
-        PropertyComposition specialized = queryColumns ? BslLiteralValues.describeQueryColumns(candidates)
-            : specializedPropertyComposition(expression, proposedRowsOwner, candidates, resource, environments);
+            return input.isEmpty() && expression instanceof StaticFeatureAccess
+                ? structurePropertyComposition(expression, input, resource, environments) : null;
+        boolean queryMembers = candidates.stream().allMatch(BslQueryResultTypes::isQueryMemberType);
+        PropertyComposition specialized = queryMembers ? BslLiteralValues.describeQueryMembers(candidates)
+            : specializedPropertyComposition(expression, proposalOwner, candidates, resource, environments);
         if (specialized == null && expression != null
             && candidates.stream().anyMatch(BslStructureInsertCommentTypes::hasStructureKeys))
         {
@@ -1531,9 +1573,10 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 return specialized;
         }
         PropertyComposition composition = specialized;
-        if (specialized == null || !specialized.complete() && !queryColumns)
+        if (specialized == null || !specialized.complete() && !queryMembers)
         {
-            PropertyComposition model = BslLiteralValues.modelDynamicProperties(candidates, object, expression, resource);
+            PropertyComposition model = BslLiteralValues.modelDynamicProperties(candidates, object, expression, proposalOwner,
+                resource);
             if (specialized == null)
                 composition = model;
             else if (model != null)
@@ -1568,12 +1611,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             return BslLiteralValues.describeDynamicColumns(expression, types, resource, false);
         if (types.stream().allMatch(type -> "ValueTreeRowCollection".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
             return BslLiteralValues.describeValueTreeRows(expression, proposedRowsOwner, types, resource);
-        if (expression != null && types.stream().allMatch(type -> "QueryResultSelection".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
-        {
-            var fields = BslQueryResultTypes.selectionColumnsOf(expression);
-            if (fields != null)
-                return new PropertyComposition(List.copyOf(fields.keySet()), true);
-        }
         return null;
     }
 
@@ -1597,7 +1634,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         var node = org.eclipse.xtext.nodemodel.util.NodeModelUtils.findActualNodeFor(expression);
         Global.tempLog("bsl-structure-members", "module=" + resource.getURI() + " offset=" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             + (node == null ? -1 : node.getOffset()) + " complete=" + complete + " names=" + names); //$NON-NLS-1$ //$NON-NLS-2$
-        return new PropertyComposition(List.copyOf(names), complete, independentOfReceiver);
+        return new PropertyComposition(List.copyOf(names), complete, independentOfReceiver, List.of(),
+            exact == null ? null : exact.constructor());
     }
 
     /** Готовый список кандидатов для замены. Null означает, что полнота не установлена. */

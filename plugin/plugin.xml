@@ -108,6 +108,7 @@
     <startup class="tormozit.ExternalOpenRequestHook"/>
     <startup class="tormozit.EditorStatusFieldsFixHook"/>
     <startup class="tormozit.CompileContextStatusHook"/>
+    <startup class="tormozit.BslStickyScrollingHook"/>
     <startup class="tormozit.CurrentMethodStatusLineHook"/>
     <startup class="tormozit.LwtComboPopupFixHook"/>
     <startup class="tormozit.FormWysiwygScrollHook"/>

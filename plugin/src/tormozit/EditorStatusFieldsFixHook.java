@@ -2,7 +2,11 @@ package tormozit;
 
 import java.util.Map;
 
+import org.eclipse.jface.action.SubContributionItem;
+import org.eclipse.swt.SWT;
+import org.eclipse.swt.custom.CLabel;
 import org.eclipse.swt.widgets.Display;
+import org.eclipse.swt.widgets.Event;
 import org.eclipse.ui.IEditorPart;
 import org.eclipse.ui.IEditorReference;
 import org.eclipse.ui.IPartListener2;
@@ -13,11 +17,15 @@ import org.eclipse.ui.IWorkbenchPartReference;
 import org.eclipse.ui.IWorkbenchWindow;
 import org.eclipse.ui.PlatformUI;
 import org.eclipse.ui.part.MultiPageEditorActionBarContributor;
+import org.eclipse.ui.texteditor.ITextEditorActionConstants;
+import org.eclipse.ui.texteditor.StatusLineContributionItem;
 
 import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
 import com._1c.g5.v8.dt.md.ui.editor.base.DtGranularEditor;
 
 /**
+ * Добавляет подсказку к штатному индикатору позиции в тексте.
+ *
  * Восстанавливает штатный индикатор позиции в строке состояния («2979 : 16 : 110732», «Запись»,
  * «Insert») у редакторов модулей, встроенных в {@link DtGranularEditor} (модуль формы и т.п.).
  *
@@ -35,8 +43,11 @@ import com._1c.g5.v8.dt.md.ui.editor.base.DtGranularEditor;
  */
 public class EditorStatusFieldsFixHook implements IStartup
 {
-    /** Категория штатного поля позиции ({@code AbstractTextEditor.CATEGORY_INPUT_POSITION}). */
-    private static final String POSITION_CATEGORY = "InputPosition"; //$NON-NLS-1$
+    private static final String POSITION_CATEGORY = ITextEditorActionConstants.STATUS_CATEGORY_INPUT_POSITION;
+    private static final String POSITION_TOOLTIP = "Первое число — номер строки.\n"
+        + "Второе число — номер столбца.\n"
+        + "Третье число — смещение каретки от начала текста (с нуля).\n"
+        + "Число в квадратных скобках — длина выделения.";
     private static final int MAX_ATTEMPTS = 5;
     private static final int RETRY_DELAY_MS = 300;
 
@@ -51,6 +62,7 @@ public class EditorStatusFieldsFixHook implements IStartup
         if (!PlatformUI.isWorkbenchRunning() || PlatformUI.getWorkbench() == null)
             return;
 
+        Display.getCurrent().addFilter(SWT.MouseEnter, EditorStatusFieldsFixHook::addPositionTooltip);
         PlatformUI.getWorkbench().addWindowListener(new IWindowListener()
         {
             @Override public void windowOpened(IWorkbenchWindow w)      { hookWindow(w); }
@@ -61,6 +73,23 @@ public class EditorStatusFieldsFixHook implements IStartup
 
         for (IWorkbenchWindow window : PlatformUI.getWorkbench().getWorkbenchWindows())
             hookWindow(window);
+    }
+
+    private static void addPositionTooltip(Event event)
+    {
+        if (!(event.widget instanceof CLabel label) || label.isDisposed())
+            return;
+
+        // StatusLineManager связывает каждый контрол с элементом, создавшим его.
+        Object item = label.getData();
+        while (item instanceof SubContributionItem wrapper)
+            item = wrapper.getInnerItem();
+        if (!(item instanceof StatusLineContributionItem status) || !POSITION_CATEGORY.equals(status.getId()))
+            return;
+
+        String tooltip = TooltipText.wrap(label, POSITION_TOOLTIP + Global.pluginSignForTooltip());
+        if (!tooltip.equals(label.getToolTipText()))
+            status.setToolTipText(tooltip);
     }
 
     private static void hookWindow(IWorkbenchWindow window)

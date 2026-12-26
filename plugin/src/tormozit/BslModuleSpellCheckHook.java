@@ -62,6 +62,7 @@ import org.eclipse.jface.text.IInformationControlCreator;
 import org.eclipse.jface.text.IInformationControlExtension2;
 import org.eclipse.jface.text.IInformationControlExtension3;
 import org.eclipse.jface.text.IInformationControlExtension5;
+import org.eclipse.jface.text.BadLocationException;
 import org.eclipse.jface.text.IRegion;
 import org.eclipse.jface.text.Region;
 import org.eclipse.jface.text.ITextHover;
@@ -156,6 +157,9 @@ import org.eclipse.xtext.validation.Issue;
 import com._1c.g5.v8.dt.bm.index.emf.IBmEmfIndexManager;
 import com._1c.g5.v8.dt.bm.index.emf.IBmEmfIndexProvider;
 import com._1c.g5.v8.dt.bsl.linking.BslLinkingDiagnosticErrorCodes;
+import com._1c.g5.v8.dt.bsl.documentation.comment.BslCommentUtils;
+import com._1c.g5.v8.dt.bsl.documentation.comment.BslDocumentationComment;
+import com._1c.g5.v8.dt.bsl.documentation.comment.BslMultiLineCommentDocumentationProvider;
 import com._1c.g5.v8.dt.bsl.model.BslContextDefMethod;
 import com._1c.g5.v8.dt.bsl.model.BslContextDefProperty;
 import com._1c.g5.v8.dt.bsl.model.BslPackage;
@@ -3463,6 +3467,9 @@ public final class BslModuleSpellCheckHook implements IStartup
                 base = Arrays.copyOf(base, base.length + 1);
                 base[base.length - 1] = addParameter;
             }
+            ICompletionProposal openReturn = OpenReturnProposal.from(createAnnotation, fallbackIcon);
+            if (openReturn != null)
+                base = appendProposals(base, new ICompletionProposal[] {openReturn});
             ICompletionProposal editExpected = BslExpectedTypeQuickFix.proposal(createAnnotation, fallbackIcon);
             if (editExpected != null
                 && Arrays.stream(base).noneMatch(p -> p != null
@@ -3594,6 +3601,170 @@ public final class BslModuleSpellCheckHook implements IStartup
         }
     }
 
+    private record OpenReturnProposal(XtextAnnotation annotation, Image icon, CommentInsertion insertion)
+        implements ICompletionProposal
+    {
+        private record CommentInsertion(String method, int offset, String text,
+            BslStructureInsertCommentTypes.OpenReturnKind kind) {}
+
+        static ICompletionProposal from(XtextAnnotation annotation, Image icon)
+        {
+            CommentInsertion insertion = findInsertion(annotation);
+            return insertion == null ? null : new OpenReturnProposal(annotation, icon, insertion);
+        }
+
+        private static CommentInsertion findInsertion(XtextAnnotation annotation)
+        {
+            Issue issue = annotation.getIssue();
+            IXtextDocument document = annotation.getDocument();
+            if (issue == null || document == null || issue.getCode() == null
+                || issue.getOffset() == null || issue.getLength() == null)
+                return null;
+            return ContentAssistSessionReloader.readOnlyPeekAst(document, resource -> {
+                if (resource == null || resource.getParseResult() == null)
+                    return null;
+                ILeafNode leaf = BslNodeLookup.leafAt(resource.getParseResult().getRootNode(), issue.getOffset());
+                if (leaf == null || leaf.getOffset() != issue.getOffset() || leaf.getLength() != issue.getLength()
+                    || !(findFeatureAccessForNameLeaf(leaf) instanceof DynamicFeatureAccess access))
+                    return null;
+                var target = DynamicFeatureAccessComputerHook.openConstructor(access);
+                var constructor = target == null ? null : target.function().get();
+                if (constructor == null || constructor.eResource() != resource)
+                    return null;
+                IProject project = projectOf(resource);
+                ICheckRepository repository = Global.getOsgiService(ICheckRepository.class);
+                CheckUid uid = project == null || repository == null ? null
+                    : repository.getUidForShortUid(issue.getCode(), project);
+                if (!new CheckUid(ComfortCheckIds.BSL_UNKNOWN_DYNAMIC_PROPERTY, "tormozit.comfort.checks").equals(uid))
+                    return null;
+                CommentInsertion result = commentInsertion(document, resource, constructor, target.kind());
+                Global.tempLog("bsl-open-structure-fix", "module=" + resource.getURI() + " member=" + access.getName()
+                    + " method=" + constructor.getName() + " insertion=" + (result == null ? "none" : result.offset()));
+                return result;
+            });
+        }
+
+        private static CommentInsertion commentInsertion(IDocument document, XtextResource resource,
+            com._1c.g5.v8.dt.bsl.model.Function constructor, BslStructureInsertCommentTypes.OpenReturnKind kind)
+            throws BadLocationException
+        {
+            var provider = resource.getResourceServiceProvider().get(BslMultiLineCommentDocumentationProvider.class);
+            if (provider == null)
+                return null;
+            List<INode> nodes = provider.getDocumentationNodes(constructor);
+            if (nodes.isEmpty())
+                return null;
+            List<String> lines = nodes.stream().map(node -> node.getText().stripTrailing()).toList();
+            // Этот же разбор сохраняет пустое имя свойства при расчёте полноты структуры.
+            var comment = BslCommentUtils.parseTemplateComment(lines, constructor, true);
+            var type = kind.returnType(comment);
+            if (type == null)
+                return null;
+            var fields = type.getFieldDefinitionExtension();
+            if (fields.stream().anyMatch(BslStructureInsertCommentTypes.OpenReturnKind::isOpenField))
+                return null;
+
+            int typeLine = type.getLineNumber();
+            if (typeLine < 0 || typeLine >= lines.size())
+                return null;
+            int last = lines.size() - 1;
+            for (var section : new BslDocumentationComment.Section[] {
+                comment.getParametersSection(), comment.getExampleSection(), comment.getCallOptionsSection() })
+            {
+                if (section != null && section.getLineNumber() > typeLine)
+                    last = Math.min(last, section.getLineNumber() - 1);
+            }
+            while (last > typeLine && lines.get(last).equals("//"))
+                last--;
+            String property;
+            if (fields.isEmpty())
+            {
+                String typeText = lines.get(typeLine);
+                int start = 2;
+                while (start < typeText.length() && Character.isWhitespace(typeText.charAt(start)))
+                    start++;
+                property = typeText.substring(0, start) + "  * -";
+            }
+            else
+            {
+                int fieldIndex = fields.get(0).getLineNumber();
+                if (fieldIndex <= typeLine || fieldIndex > last)
+                    return null;
+                String fieldLine = lines.get(fieldIndex);
+                int star = fieldLine.indexOf('*');
+                if (star < 0)
+                    return null;
+                property = fieldLine.substring(0, star + 1) + " -";
+            }
+            List<String> edited = new ArrayList<>(lines);
+            int propertyLine = last + 1;
+            edited.add(propertyLine, property);
+            var proposed = kind.returnType(BslCommentUtils.parseTemplateComment(edited, constructor, true));
+            if (proposed == null || proposed.getFieldDefinitionExtension().stream().noneMatch(field ->
+                field.getLineNumber() == propertyLine
+                    && BslStructureInsertCommentTypes.OpenReturnKind.isOpenField(field)))
+                return null;
+
+            int commentOffset = nodes.get(last).getOffset();
+            IRegion line = document.getLineInformationOfOffset(commentOffset);
+            String indent = document.get(line.getOffset(), commentOffset - line.getOffset());
+            if (!indent.isBlank() || !document.get(commentOffset, line.getOffset() + line.getLength() - commentOffset)
+                .stripTrailing().equals(lines.get(last)))
+                return null;
+            String delimiter = document.getLineDelimiter(document.getLineOfOffset(commentOffset));
+            if (delimiter == null)
+                return null;
+            return new CommentInsertion(constructor.getName(), line.getOffset() + line.getLength(),
+                delimiter + indent + property, kind);
+        }
+
+        @Override
+        public void apply(IDocument document)
+        {
+            if (annotation.getDocument() != document || !insertion.equals(findInsertion(annotation)))
+                return;
+            try
+            {
+                Global.tempLog("bsl-open-structure-fix", "method=" + insertion.method() + " apply=" + insertion.offset());
+                document.replace(insertion.offset(), 0, insertion.text());
+            }
+            catch (BadLocationException e)
+            {
+                Global.tempLog("bsl-open-structure-fix", "method=" + insertion.method() + " apply error=" + e);
+            }
+        }
+
+        @Override
+        public Point getSelection(IDocument document)
+        {
+            return null;
+        }
+
+        @Override
+        public String getAdditionalProposalInfo()
+        {
+            return null;
+        }
+
+        @Override
+        public String getDisplayString()
+        {
+            return "Сделать состав нестрогим в " + insertion.method() + "()";
+        }
+
+        @Override
+        public Image getImage()
+        {
+            return icon;
+        }
+
+        @Override
+        public IContextInformation getContextInformation()
+        {
+            return null;
+        }
+    }
+
     /** Штатный Ctrl+1 плюс общие исправления имён и литералов из подсказки ошибки. */
     private static final class QueryResultQuickAssistProcessor implements IQuickAssistProcessor
     {
@@ -3617,6 +3788,7 @@ public final class BslModuleSpellCheckHook implements IStartup
                 || delegate != null && delegate.canFix(annotation)
                 || annotation instanceof XtextAnnotation live
                     && (FormCollectionSuppression.from(live, null) != null
+                        || OpenReturnProposal.from(live, null) != null
                         || similarNameProposalForUnresolvedReference(live, null, true) != null);
         }
 
@@ -3662,6 +3834,9 @@ public final class BslModuleSpellCheckHook implements IStartup
                 if (!(annotation instanceof XtextAnnotation live))
                     continue;
                 ICompletionProposal proposal = FormCollectionSuppression.from(live, null);
+                if (proposal != null)
+                    result.add(proposal);
+                proposal = OpenReturnProposal.from(live, null);
                 if (proposal != null)
                     result.add(proposal);
                 proposal = similarNameProposalForUnresolvedReference(live, null, true);

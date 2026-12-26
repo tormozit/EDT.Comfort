@@ -209,6 +209,8 @@ public final class BracketContentHintHook implements IStartup
             if (document == null)
                 return;
 
+            BslStickyScrollingHook.configureEditor(editor, widget);
+
             // XtextSourceViewer extends ProjectionViewer implements ITextViewerExtension5 —
             // нужен для перевода номеров строк документа в номера строк виджета
             // с учётом свёрнутых (folding) блоков, см. BracketContentHintPresenter.

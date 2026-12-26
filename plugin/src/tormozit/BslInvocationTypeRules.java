@@ -30,6 +30,7 @@ import org.eclipse.xtext.nodemodel.ICompositeNode;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.resource.IEObjectDescription;
 import org.eclipse.xtext.resource.IResourceServiceProvider;
+import org.eclipse.xtext.resource.XtextResource;
 import org.eclipse.xtext.scoping.IScope;
 import org.eclipse.xtext.scoping.IGlobalScopeProvider;
 import org.eclipse.xtext.scoping.IScopeProvider;
@@ -396,10 +397,11 @@ public class BslInvocationTypeRules
             UnloadColumns result = new Call(invocation, access).unloadColumns(receivers, argument);
             return result == null ? null : result.complete();
         }
-        if (!isValueTableCopy(access.getName()) || receivers.stream().noneMatch(Call::isValueTable))
+        int copyArgument = valueTableCopyColumnArgument(access.getName());
+        if (copyArgument < 0 || receivers.stream().noneMatch(Call::isValueTable))
             return null;
         Call call = new Call(invocation, access);
-        String names = call.columnArgument(1);
+        String names = call.columnArgument(copyArgument);
         if (names == null || names.isBlank())
             return null;
         List<TypeItem> result = typesOf.apply(invocation);
@@ -415,19 +417,24 @@ public class BslInvocationTypeRules
         int argument = unloadColumnArgument(access.getName());
         if (argument >= 0)
             return new Call(invocation, access).collectionUnload(receivers, argument);
-        if (isValueTableCopy(access.getName()) && receivers.stream().anyMatch(Call::isValueTable))
+        int copyArgument = valueTableCopyColumnArgument(access.getName());
+        if (copyArgument >= 0 && receivers.stream().anyMatch(Call::isValueTable))
         {
             Call call = new Call(invocation, access);
-            String names = call.columnArgument(1);
+            String names = call.columnArgument(copyArgument);
             if (names != null && !names.isBlank())
                 return call.explicitTableCopy(receivers, names);
         }
         return null;
     }
 
-    private static boolean isValueTableCopy(String name)
+    private static int valueTableCopyColumnArgument(String name)
     {
-        return "Скопировать".equalsIgnoreCase(name) || "Copy".equalsIgnoreCase(name); //$NON-NLS-1$ //$NON-NLS-2$
+        if ("Скопировать".equalsIgnoreCase(name) || "Copy".equalsIgnoreCase(name)) //$NON-NLS-1$ //$NON-NLS-2$
+            return 1;
+        if ("СкопироватьКолонки".equalsIgnoreCase(name) || "CopyColumns".equalsIgnoreCase(name)) //$NON-NLS-1$ //$NON-NLS-2$
+            return 0;
+        return -1;
     }
 
     /** Схема получателя после свёртки. Общий тип платформы не меняется. */
@@ -477,8 +484,30 @@ public class BslInvocationTypeRules
         return item.eAdapters().stream().anyMatch(ComputedAttributeFields.class::isInstance);
     }
 
-    private static final class ComputedAttributeFields extends AdapterImpl
+    private static class CompleteStructureFields extends AdapterImpl
     {
+    }
+
+    private static final class ComputedAttributeFields extends CompleteStructureFields
+    {
+    }
+
+    static boolean hasCompleteStructureFields(TypeItem item)
+    {
+        return item instanceof Type type && !type.eIsProxy() && type.getContextDef() != null
+            && type.eAdapters().stream().anyMatch(CompleteStructureFields.class::isInstance);
+    }
+
+    static boolean mayReturnComputedStructure(Invocation invocation)
+    {
+        FeatureAccess access = invocation.getMethodAccess();
+        Entry entry = access == null ? null : RULES.get(Call.lower(access.getName()));
+        return entry != null && switch (entry.rule())
+        {
+            case ATTRIBUTES_VALUES, ATTRIBUTE_VALUE, COPY_RECURSIVE, ROW_TO_STRUCTURE, TABLE_TO_ARRAY, READ_JSON, STORED_VALUE,
+                READ_JSON_VALUE, STORAGE_CONTENT -> true;
+            default -> false;
+        };
     }
 
     /** БСП 0.7.0 и 0.8.0 строит структуру обеих функций в одном вычислителе. */
@@ -1137,7 +1166,8 @@ public class BslInvocationTypeRules
             if (!refs.isEmpty())
                 result = attributesStructure(refs.get(0), names);
             if (result == null)
-                result = structure != null ? copyStructure(structure) : namesStructure(names);
+                result = structure != null ? copyStructure(structure, completeArgumentFields(param(1), List.of(structure)))
+                    : namesStructure(names);
             if (result == null)
                 return null;
             if (single)
@@ -1210,7 +1240,7 @@ public class BslInvocationTypeRules
                     return null;
                 fields.put(key, List.of());
             }
-            return newStructure(fields);
+            return completeStructure(newStructure(fields));
         }
 
         /** {@code ВычислитьЗначениеРеквизитаОбъектаБСП}: значение реквизита пустой ссылки первого подходящего типа. */
@@ -1235,14 +1265,16 @@ public class BslInvocationTypeRules
         /** {@code ВычислитьФункцияКопированияПараметра}. */
         List<TypeItem> copyRecursive()
         {
-            List<TypeItem> types = params.isEmpty() ? List.of() : typesOf(param(0));
-            return types.isEmpty() ? null : new ArrayList<>(types);
+            Expression source = param(0);
+            List<TypeItem> types = typesOf(source);
+            return types.isEmpty() ? null : copyStructureCompositions(source, types, true);
         }
 
         /** {@code ВычислитьСтрокаТаблицыЗначенийВСтруктуруБСП}. */
         List<TypeItem> rowToStructure()
         {
-            Type structure = params.isEmpty() ? null : rowStructure(typesOf(param(0)));
+            Expression row = param(0);
+            Type structure = row == null ? null : rowStructure(typesOf(row), row, true);
             return structure == null ? null : List.of(structure);
         }
 
@@ -1251,8 +1283,9 @@ public class BslInvocationTypeRules
         {
             if (params.isEmpty())
                 return null;
-            List<TypeItem> rows = new ArrayList<>(TypeSystemUtil.getCollectionElementTypes(typesOf(param(0)), invocation));
-            Type structure = rowStructure(rows);
+            Expression table = param(0);
+            List<TypeItem> rows = new ArrayList<>(TypeSystemUtil.getCollectionElementTypes(typesOf(table), invocation));
+            Type structure = rowStructure(rows, table, false);
             return List.of(arrayType(structure == null ? List.of() : List.of(structure)));
         }
 
@@ -1299,7 +1332,8 @@ public class BslInvocationTypeRules
             List<Property> columns = new ArrayList<>();
             for (String name : names)
                 columns.add(newProperty(name, List.of(), true));
-            Type table = valueTableType(columns);
+            // Имена подсказаны по заголовку макета. Преобразование не доказывает, что только они будут в результате.
+            Type table = projectedTable(new UnloadColumns(columns, false));
             return table == null ? null : List.of(table);
         }
 
@@ -1550,17 +1584,22 @@ public class BslInvocationTypeRules
          */
         List<TypeItem> copyColumns()
         {
-            boolean copyTable = isValueTableCopy(name);
-            String names = columnArgument(copyTable || unloadColumnArgument(name) == 1 ? 1 : 0);
-            if (copyTable && names != null && !names.isBlank())
+            int copyArgument = valueTableCopyColumnArgument(name);
+            String names = columnArgument(copyArgument >= 0 ? copyArgument : unloadColumnArgument(name));
+            if (copyArgument >= 0 && names != null && !names.isBlank())
                 return explicitTableCopy(receiverTypes(), names);
             if (names == null)
                 return null;
+            List<TypeItem> receivers = receiverTypes();
             List<Property> all = concreteColumns(allRowProperties(receiverRows()));
             if (all.isEmpty() && names.isBlank())
                 return null;
             List<Property> columns = names.isBlank() ? all : columnsByNames(all, names, false);
-            Type table = columns != null ? valueTableType(columns) : null;
+            UnloadColumns source = unloadSourceColumns(receivers, invocation);
+            Expression receiver = access instanceof DynamicFeatureAccess dynamic ? dynamic.getSource() : null;
+            boolean complete = source != null ? !names.isBlank() || source.complete()
+                : copyArgument >= 0 && completeSourceColumns(receiver, receivers, all, false);
+            Type table = columns != null ? projectedTable(new UnloadColumns(columns, complete)) : null;
             return table == null ? null : List.of(table);
         }
 
@@ -1780,7 +1819,7 @@ public class BslInvocationTypeRules
                 Object data = json == null ? null : Json.parse(json);
                 if (data == null || structures && !Json.allKeysAreNames(data))
                     return List.of();
-                TypeItem type = jsonType(data, structures, jsonPropertySource(origin));
+                TypeItem type = jsonType(data, structures, jsonPropertySource(origin), true);
                 if (type == null)
                     return List.of();
                 types.add(type);
@@ -1922,7 +1961,7 @@ public class BslInvocationTypeRules
                 Object data = json == null ? null : Json.parse(json);
                 if (data == null)
                     continue;
-                TypeItem type = jsonType(data, Json.allKeysAreNames(data), jsonPropertySource(origin));
+                TypeItem type = jsonType(data, Json.allKeysAreNames(data), jsonPropertySource(origin), origins.size() == 1);
                 if (type != null)
                     return List.of(type);
             }
@@ -1935,7 +1974,10 @@ public class BslInvocationTypeRules
             boolean moduleRoot = ROOT_TYPES.get() != null && moduleMember(source) != null;
             for (Expression origin : origins)
                 if (origin instanceof Invocation call && isWriter(call) && !call.getParams().isEmpty())
-                    types.addAll(typesOf(call.getParams().get(0), moduleRoot));
+                {
+                    Expression value = call.getParams().get(0);
+                    types.addAll(copyStructureCompositions(value, typesOf(value, moduleRoot), origins.size() == 1));
+                }
             return types;
         }
 
@@ -2066,7 +2108,7 @@ public class BslInvocationTypeRules
         }
 
         /** Тип данных JSON ({@code ОбъектИзТекстаЖСОНЛкс}): объекты — структуры, а если ключ не имя — соответствия. */
-        TypeItem jsonType(Object data, boolean structures, BslDerivedPropertySource source)
+        TypeItem jsonType(Object data, boolean structures, BslDerivedPropertySource source, boolean complete)
         {
             if (data == Json.NULL)
                 return platformType("Undefined"); //$NON-NLS-1$
@@ -2080,7 +2122,7 @@ public class BslInvocationTypeRules
             {
                 List<TypeItem> elements = new ArrayList<>();
                 for (Object element : list)
-                    addDistinct(elements, jsonType(element, structures, source));
+                    addDistinct(elements, jsonType(element, structures, source, complete));
                 return arrayType(elements);
             }
             if (!(data instanceof Map<?, ?> object))
@@ -2091,7 +2133,7 @@ public class BslInvocationTypeRules
                 Map<String, List<TypeItem>> entries = new LinkedHashMap<>();
                 for (Map.Entry<?, ?> field : object.entrySet())
                 {
-                    TypeItem value = jsonType(field.getValue(), false, source);
+                    TypeItem value = jsonType(field.getValue(), false, source, complete);
                     addDistinct(values, value);
                     entries.put((String)field.getKey(), value == null ? List.of() : List.of(value));
                 }
@@ -2101,10 +2143,11 @@ public class BslInvocationTypeRules
             Map<String, Collection<TypeItem>> fields = new LinkedHashMap<>();
             for (Map.Entry<?, ?> field : object.entrySet())
             {
-                TypeItem type = jsonType(field.getValue(), true, source);
+                TypeItem type = jsonType(field.getValue(), true, source, complete);
                 fields.put(String.valueOf(field.getKey()), type == null ? List.of() : List.of(type));
             }
-            return newStructure(fields, source);
+            Type result = newStructure(fields, source);
+            return complete ? completeStructure(result) : result;
         }
 
         /** Простые типы — по одному на имя; составные (структуры с полями и т.п.) — все. */
@@ -2345,7 +2388,7 @@ public class BslInvocationTypeRules
             }
         }
 
-        Type rowStructure(List<TypeItem> rows)
+        Type rowStructure(List<TypeItem> rows, Expression source, boolean singleRow)
         {
             List<Property> properties = allRowProperties(rows);
             if (properties.isEmpty())
@@ -2355,7 +2398,24 @@ public class BslInvocationTypeRules
                 return null;
             for (Property property : properties)
                 structure.getContextDef().getProperties().add(copyProperty(property, true));
-            return structure;
+            List<TypeItem> owners = singleRow ? rows : typesOf(source);
+            return completeSourceColumns(source, owners, properties, singleRow) ? completeStructure(structure) : structure;
+        }
+
+        private boolean completeSourceColumns(Expression source, List<TypeItem> types, List<Property> properties, boolean rows)
+        {
+            if (source == null || types.isEmpty())
+                return false;
+            if (rows && types.stream().allMatch(item -> resolve(item) instanceof Type type
+                && "LineOfATabularSection".equals(typeName(type)) //$NON-NLS-1$
+                && DynamicFeatureAccessComputerHook.hasFixedMetadataProducer(type) && type.getContextDef() != null
+                && type.getContextDef().allProperties().stream().noneMatch(Property::isDependsOnMetadata)))
+                return true;
+            if (!(source.eResource() instanceof XtextResource xtext)
+                || !types.stream().allMatch(rows ? BslLiteralValues::isColumnRow : BslLiteralValues::isColumnTable))
+                return false;
+            var composition = BslLiteralValues.describeDynamicColumns(source, types, xtext, rows);
+            return composition.complete() && composition.names().stream().allMatch(column -> byName(properties, column) != null);
         }
 
         List<Property> properties(Collection<TypeItem> types)
@@ -2467,13 +2527,49 @@ public class BslInvocationTypeRules
         }
 
         /** Структура с теми же ключами и типами значений, что у структуры-параметра. */
-        Type copyStructure(Type source)
+        private List<TypeItem> copyStructureCompositions(Expression argument, List<TypeItem> types, boolean mayBeComplete)
+        {
+            if (types.stream().noneMatch(BslStructureInsertCommentTypes::hasStructureKeys))
+                return types;
+            boolean complete = mayBeComplete && completeArgumentFields(argument, types);
+            List<TypeItem> result = new ArrayList<>(types.size());
+            for (TypeItem item : types)
+                if (resolve(item) instanceof Type type && BslStructureInsertCommentTypes.hasStructureKeys(type)
+                    && (complete || hasCompleteStructureFields(type)))
+                {
+                    Type copy = BslDocCommentTypeMerge.copyWithRefContext(type, environments, true);
+                    result.add(complete ? completeStructure(copy) : copy);
+                }
+                else
+                    result.add(item);
+            return result;
+        }
+
+        private boolean completeArgumentFields(Expression argument, List<TypeItem> types)
+        {
+            var composition = BslStructureInsertCommentTypes.structureKeyComposition(argument, types, environments);
+            return composition != null && composition.complete()
+                && types.stream().allMatch(item -> resolve(item) instanceof Type type && type.getContextDef() != null
+                    && composition.keys().stream().allMatch(key -> byName(type.getContextDef().getProperties(), key) != null)
+                    && type.getContextDef().getProperties().stream().filter(property -> !BslLiteralValues.isPropertyNameTemplate(property))
+                        .allMatch(property -> (property.getName() != null && composition.keys().contains(property.getName()))
+                            || (property.getNameRu() != null && composition.keys().contains(property.getNameRu()))));
+        }
+
+        private Type copyStructure(Type source, boolean complete)
         {
             Type structure = baseStructure();
-            if (structure == null)
+            if (structure == null || source.getContextDef() == null)
                 return null;
             for (Property property : source.getContextDef().getProperties())
                 structure.getContextDef().getProperties().add(copyProperty(property, true));
+            return complete ? completeStructure(structure) : structure;
+        }
+
+        private static Type completeStructure(Type structure)
+        {
+            if (structure != null)
+                structure.eAdapters().add(new CompleteStructureFields());
             return structure;
         }
 

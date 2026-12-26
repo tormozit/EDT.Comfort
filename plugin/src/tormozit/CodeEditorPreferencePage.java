@@ -17,6 +17,7 @@ import org.eclipse.swt.widgets.Text;
 import org.eclipse.ui.IWorkbenchWindow;
 import org.eclipse.ui.PlatformUI;
 import org.eclipse.ui.dialogs.PreferencesUtil;
+import org.eclipse.ui.preferences.IWorkbenchPreferenceContainer;
 
 /** Страница «Параметры → Комфорт → Редактор кода». */
 public final class CodeEditorPreferencePage extends ComfortPreferencePage
@@ -173,16 +174,46 @@ public final class CodeEditorPreferencePage extends ComfortPreferencePage
                 ProblemViewHook.openCheckSettings(queryCheckLink.getShell(), project, "bsl-ql-hub"); //$NON-NLS-1$
         });
 
+        boolean stickyScrollingAvailable = BslStickyScrollingHook.isAvailable();
+        Composite bracketHintHost = parent;
+        if (stickyScrollingAvailable)
+        {
+            bracketHintHost = new Composite(parent, SWT.NONE);
+            bracketHintHost.setLayoutData(new GridData(SWT.LEFT, SWT.CENTER, false, false));
+        }
         BooleanFieldEditor bracketHintField = new BooleanFieldEditor(
             ComfortSettings.PREF_BRACKET_CONTENT_HINT_ENABLED,
             ComfortVisibleSettings.label(ComfortSettings.PREF_BRACKET_CONTENT_HINT_ENABLED),
-            parent);
+            bracketHintHost);
         addField(bracketHintField);
-        setFieldTooltip(bracketHintField,
+        String bracketHintTooltip =
             "Показывать начало блочной конструкции (Процедура, Если, Пока, Для, Попытка, #Область, #Если) "
             + "полупрозрачным текстом рядом с её закрывающим словом (КонецПроцедуры, КонецЕсли и т.д.), "
-            + "если конструкция занимает много видимых строк.", //$NON-NLS-1$
-            parent);
+            + "если конструкция занимает много видимых строк."; //$NON-NLS-1$
+        if (stickyScrollingAvailable)
+        {
+            bracketHintTooltip += "\nТакже включает закрепление заголовков при прокрутке в модулях BSL. "
+                + "Значение штатного флажка сохраняется.";
+            Link stickyScrollingLink = new Link(parent, SWT.NONE);
+            stickyScrollingLink.setText("<a>" + BslStickyScrollingHook.PREFERENCE_LABEL + "</a>"); //$NON-NLS-1$ //$NON-NLS-2$
+            stickyScrollingLink.setLayoutData(new GridData(SWT.LEFT, SWT.CENTER, false, false));
+            stickyScrollingLink.setToolTipText(TooltipText.wrap(stickyScrollingLink,
+                "Перейти к штатному флажку на странице «Текстовые редакторы»."));
+            stickyScrollingLink.addListener(SWT.Selection, event ->
+            {
+                if (getContainer() instanceof IWorkbenchPreferenceContainer container)
+                {
+                    var shell = stickyScrollingLink.getShell();
+                    container.openPage(BslStickyScrollingHook.PREFERENCE_PAGE, null);
+                    shell.getDisplay().asyncExec(() ->
+                    {
+                        if (!shell.isDisposed())
+                            BslStickyScrollingHook.focusPreference(shell);
+                    });
+                }
+            });
+        }
+        setFieldTooltip(bracketHintField, bracketHintTooltip, bracketHintHost);
 
         IntegerFieldEditor bracketHintMinLinesField = new IntegerFieldEditor(
             ComfortSettings.PREF_BRACKET_CONTENT_HINT_MIN_LINES,

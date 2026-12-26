@@ -62,7 +62,6 @@ public class BackgroundJobsStatusLineHook implements IStartup
     private static final int LINE_SAMPLE_NODES = 32;
     private static final int METHOD_STAGE_TENTHS = 100;
     private static final int PERCENT_TENTHS = 1000;
-    private static final String VALIDATION_LOG = "bsl-validation-progress";
     private static final Map<Job, ValidationProgress> VALIDATIONS = new WeakHashMap<>();
     private static final Map<String, NavigatorValidation> NAVIGATOR_VALIDATIONS = new HashMap<>();
     private static final Map<IProgressMonitor, NavigatorValidation> NAVIGATOR_WORKERS = new WeakHashMap<>();
@@ -104,8 +103,6 @@ public class BackgroundJobsStatusLineHook implements IStartup
         {
             VALIDATIONS.put(job, new ValidationProgress(moduleName, false));
         }
-        Global.tempLog(VALIDATION_LOG, "started job=" + System.identityHashCode(job)
-            + " name=" + moduleName + " uri=" + module);
         redrawValidation();
     }
 
@@ -121,7 +118,6 @@ public class BackgroundJobsStatusLineHook implements IStartup
     static void validationPlan(Module module, Map<?, ?> context, List<?> blocks)
     {
         Job job = Job.getJobManager().currentJob();
-        int total;
         boolean nativeModule;
         synchronized (VALIDATIONS)
         {
@@ -134,20 +130,15 @@ public class BackgroundJobsStatusLineHook implements IStartup
                 if (block instanceof Method method)
                     progress.pending.add(method);
             }
-            total = progress.pending.size();
             progress.context = new WeakReference<>(context);
-            progress.total = total;
+            progress.total = progress.pending.size();
             progress.completed = 0;
             nativeModule = progress.nativeModule;
             if (progress.navigator)
                 progress.module = new WeakReference<>(module);
         }
         if (!nativeModule)
-        {
-            Global.tempLog(VALIDATION_LOG, "plan job=" + System.identityHashCode(job)
-                + " methods=" + total + " context=" + System.identityHashCode(context));
             redrawValidation();
-        }
     }
 
     static void validationMethodDone(Map<?, ?> context, Method method)
@@ -188,16 +179,11 @@ public class BackgroundJobsStatusLineHook implements IStartup
         }
         if (progress == null)
             return;
-        Global.tempLog(VALIDATION_LOG, "finished job=" + System.identityHashCode(job)
-            + " completed=" + progress.completed + " methods=" + progress.total
-            + " selectedChecks=" + (progress.checkIndex + 1) + " plannedChecks=" + progress.checkCount);
         redrawValidation();
     }
 
     static void validationModuleChecksStarted(Job job, Module module)
     {
-        int total;
-        int completed;
         synchronized (VALIDATIONS)
         {
             ValidationProgress progress = validationForInput(job, module);
@@ -207,11 +193,7 @@ public class BackgroundJobsStatusLineHook implements IStartup
             progress.checkingModule = true;
             if (progress.nativeModule)
                 return;
-            total = progress.total;
-            completed = progress.completed;
         }
-        Global.tempLog(VALIDATION_LOG, "module-checks.begin job=" + System.identityHashCode(job)
-            + " completed=" + completed + " methods=" + total);
         redrawValidation();
     }
 
@@ -229,7 +211,6 @@ public class BackgroundJobsStatusLineHook implements IStartup
             if (progress.nativeModule)
                 return;
         }
-        Global.tempLog(VALIDATION_LOG, "checks.plan job=" + System.identityHashCode(job) + " checks=" + checkCount);
         redrawValidation();
     }
 
@@ -324,9 +305,6 @@ public class BackgroundJobsStatusLineHook implements IStartup
                 navigator.progress.reset();
             }
         }
-        Global.tempLog(VALIDATION_LOG, "navigator.worker.begin path=" + path + " monitor="
-            + System.identityHashCode(monitor) + " currentMonitor=" + System.identityHashCode(currentMonitor)
-            + " thread=" + Thread.currentThread().getName());
         if (monitor == currentMonitor)
             redrawValidation();
     }
@@ -334,23 +312,19 @@ public class BackgroundJobsStatusLineHook implements IStartup
     static void navigatorWorkerFinished(String path, IProgressMonitor monitor)
     {
         boolean canceled = monitor.isCanceled();
-        boolean completed;
         synchronized (VALIDATIONS)
         {
             NavigatorValidation navigator = NAVIGATOR_WORKERS.get(monitor);
             if (navigator == null || !navigator.path.equals(path))
                 return;
             NAVIGATOR_WORKERS.remove(monitor);
-            completed = !canceled && navigator.progress.module != null;
-            navigator.progress.navigatorDone = completed;
+            navigator.progress.navigatorDone = !canceled && navigator.progress.module != null;
             if (canceled)
             {
                 navigator.progress.reset();
                 navigator.progress.navigatorRetry = true;
             }
         }
-        Global.tempLog(VALIDATION_LOG, "navigator.worker.end path=" + path + " monitor="
-            + System.identityHashCode(monitor) + " completed=" + completed + " canceled=" + canceled);
         redrawValidation();
     }
 
@@ -374,8 +348,6 @@ public class BackgroundJobsStatusLineHook implements IStartup
             {
                 NAVIGATOR_VALIDATIONS.put(path, this);
             }
-            Global.tempLog(VALIDATION_LOG, "navigator.queued path=" + path
-                + " manager=" + System.identityHashCode(manager.get()));
         }
 
         void schedule(Job job)
@@ -429,7 +401,6 @@ public class BackgroundJobsStatusLineHook implements IStartup
                 unregister();
                 VALIDATIONS.remove(job, progress);
             }
-            Global.tempLog(VALIDATION_LOG, "navigator.wait.end path=" + path + " job=" + System.identityHashCode(job));
             redrawValidation();
         }
 
@@ -458,8 +429,6 @@ public class BackgroundJobsStatusLineHook implements IStartup
             NATIVE_VALIDATION_JOBS.put(job,
                 new NativeValidationJob(new WeakReference<>(manager), new WeakReference<>(model), new HashMap<>()));
         }
-        Global.tempLog(VALIDATION_LOG, "panel.native job=" + System.identityHashCode(job)
-            + " manager=" + System.identityHashCode(manager) + " name=" + job.getName());
     }
 
     private record NativeValidationJob(WeakReference<IDerivedDataManager> manager, WeakReference<Object> model,
@@ -692,11 +661,8 @@ public class BackgroundJobsStatusLineHook implements IStartup
         var parse = module.eResource() instanceof XtextResource resource ? resource.getParseResult() : null;
         var root = parse == null ? null : parse.getRootNode();
         int lastLine = root == null ? 0 : root.getEndLine();
-        if (!progress.nativeModule)
-            Global.tempLog(VALIDATION_LOG, "walk.begin job=" + System.identityHashCode(job)
-                + " check=" + checkId + " pass=" + (pass + 1) + "/" + passes + " lines=" + lastLine);
         return lastLine > 0 && pass < passes
-            ? new ValidationWalk(contents, progress, pass, passes, lastLine, System.identityHashCode(job), checkId)
+            ? new ValidationWalk(contents, progress, pass, passes, lastLine)
             : contents;
     }
 
@@ -716,10 +682,9 @@ public class BackgroundJobsStatusLineHook implements IStartup
                 refreshValidationPanel();
             }));
         }
-        catch (SWTException error)
+        catch (SWTException ignored)
         {
             VALIDATION_REDRAW_PENDING.set(false);
-            Global.tempLogException(VALIDATION_LOG, "redraw", error);
         }
     }
 
@@ -833,22 +798,17 @@ public class BackgroundJobsStatusLineHook implements IStartup
         private final int pass;
         private final int passes;
         private final int lastLine;
-        private final int jobId;
-        private final String checkId;
         private EObject previous;
         private int visited;
         private boolean ended;
 
-        ValidationWalk(TreeIterator<EObject> source, ValidationProgress progress, int pass, int passes, int lastLine,
-            int jobId, String checkId)
+        ValidationWalk(TreeIterator<EObject> source, ValidationProgress progress, int pass, int passes, int lastLine)
         {
             this.source = source;
             this.progress = progress;
             this.pass = pass;
             this.passes = passes;
             this.lastLine = lastLine;
-            this.jobId = jobId;
-            this.checkId = checkId;
         }
 
         @Override public boolean hasNext()
@@ -859,9 +819,6 @@ public class BackgroundJobsStatusLineHook implements IStartup
                 ended = true;
                 previous = null;
                 update(lastLine);
-                if (!progress.nativeModule)
-                    Global.tempLog(VALIDATION_LOG, "walk.end job=" + jobId + " check=" + checkId
-                        + " pass=" + (pass + 1) + "/" + passes + " nodes=" + visited);
             }
             return more;
         }
@@ -944,25 +901,6 @@ public class BackgroundJobsStatusLineHook implements IStartup
         if (currentProvider == null || currentProvider instanceof BackgroundJobsLabelProvider)
             return;
         Global.invoke(viewer, "setLabelProvider", new BackgroundJobsLabelProvider(currentProvider, viewer)); //$NON-NLS-1$
-        if (Global.invoke(viewer, "getControl") instanceof Control control)
-        {
-            control.addPaintListener(event ->
-            {
-                Object displayed = Global.getField(viewer, "displayedItems"); //$NON-NLS-1$
-                if (!(displayed instanceof Object[] items))
-                {
-                    Global.tempLog("bsl-validation-timeline", "paint unavailable control="
-                        + Integer.toHexString(System.identityHashCode(control)));
-                    return;
-                }
-                Object value = items.length == 0 ? null : Global.invoke(items[0], "getJob"); //$NON-NLS-1$
-                Job job = value instanceof Job displayedJob ? displayedJob : null;
-                Global.tempLog("bsl-validation-timeline", "paint control="
-                    + Integer.toHexString(System.identityHashCode(control)) + " visible=" + control.isVisible()
-                    + " rows=" + items.length + " job=" + Integer.toHexString(System.identityHashCode(job))
-                    + " name=" + (job == null ? null : job.getName()));
-            });
-        }
     }
 
     /**
@@ -1194,17 +1132,8 @@ public class BackgroundJobsStatusLineHook implements IStartup
             if (parts == null)
                 return baseText;
             Object control = Global.invoke(viewer, "getControl"); //$NON-NLS-1$
-            String text = fitToControlWidth(control instanceof Control ? (Control) control : null,
+            return fitToControlWidth(control instanceof Control ? (Control) control : null,
                 parts[0], parts[1], parts[2]);
-            List<String> jobs = new ArrayList<>();
-            for (Object info : jobInfos)
-            {
-                if (Global.invoke(info, "getJob") instanceof Job job) //$NON-NLS-1$
-                    jobs.add(Integer.toHexString(System.identityHashCode(job)) + "=" + job.getName());
-            }
-            Global.tempLog("bsl-validation-timeline", "render control="
-                + Integer.toHexString(System.identityHashCode(control)) + " text=" + text + " countedJobs=" + jobs);
-            return text;
         }
 
         @Override

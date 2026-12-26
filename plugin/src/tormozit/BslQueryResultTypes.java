@@ -1367,15 +1367,6 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         return QUERY_PARAMETERS.equals(McoreUtil.getTypeName(item)) && EcoreUtil.getURI(item).isPlatformPlugin();
     }
 
-    /** Проверяет тот же контекст получателя, из которого EDT показывает члены после точки. */
-    public static boolean isUnknownQueryParameterMember(DynamicFeatureAccess access, List<TypeItem> types)
-    {
-        String name = access.getName();
-        return !types.isEmpty() && types.stream().allMatch(BslQueryResultTypes::hasCompleteQueryParameters)
-            && types.stream().map(Type.class::cast).flatMap(type -> type.getContextDef().allProperties().stream())
-                .noneMatch(property -> name.equalsIgnoreCase(property.getName()) || name.equalsIgnoreCase(property.getNameRu()));
-    }
-
     private static final class CompleteQueryParameters extends AdapterImpl {}
 
     /** Имена параметров в порядке первого упоминания, включая табличные параметры. */
@@ -2614,15 +2605,43 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
 
     static boolean hasCompleteQueryColumns(TypeItem item)
     {
-        Result schema = queryColumnSchema(item);
+        return completeNamedColumns(queryColumnSchema(item));
+    }
+
+    static boolean hasCompleteQueryMembers(TypeItem item)
+    {
+        if ("QueryResultSelection".equals(McoreUtil.getTypeName(item))) //$NON-NLS-1$
+            return completeSelectionFields(memberColumnSchema(item));
+        return hasCompleteQueryParameters(item) || hasCompleteQueryColumns(item);
+    }
+
+    static boolean isQueryMemberType(TypeItem item)
+    {
+        String name = McoreUtil.getTypeName(item);
+        return QUERY_PARAMETERS.equals(name) || "QueryResultColumnsCollection".equals(name) //$NON-NLS-1$
+            || "QueryResultSelection".equals(name); //$NON-NLS-1$
+    }
+
+    private static boolean completeNamedColumns(Result schema)
+    {
         return schema != null && schema.columnsComplete && !schema.fields.isEmpty()
             && schema.fields.stream().allMatch(field -> field.name != null && !field.name.isBlank());
     }
 
+    private static boolean completeSelectionFields(Result schema)
+    {
+        return schema != null && schema.ordinary && schema.columnsComplete;
+    }
+
     private static Result queryColumnSchema(TypeItem item)
     {
-        if (item instanceof Type type && !type.eIsProxy() && type.getContextDef() != null
-            && "QueryResultColumnsCollection".equals(McoreUtil.getTypeName(type))) //$NON-NLS-1$
+        return item != null && "QueryResultColumnsCollection".equals(McoreUtil.getTypeName(item)) //$NON-NLS-1$
+            ? memberColumnSchema(item) : null;
+    }
+
+    private static Result memberColumnSchema(TypeItem item)
+    {
+        if (item instanceof Type type && !type.eIsProxy() && type.getContextDef() != null)
             for (var adapter : type.eAdapters())
                 if (adapter instanceof QueryColumnSchema schema)
                     return schema.result;
@@ -2981,7 +3000,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                     || source.results.size() != 1)
                     continue;
                 Result result = source.results.get(0);
-                if (!result.ordinary || !result.columnsComplete)
+                if (!completeSelectionFields(result))
                     continue;
                 String name = lower(access.getName());
                 boolean found = result.fields.stream()
@@ -4267,14 +4286,17 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 type.setCollectionElementTypes(elements);
             }
             else if (shape.kind.equals("QueryResultSelection")) //$NON-NLS-1$
-            {
-                fillFields(type, shape.results.get(0));
-                // При неполной схеме сохраняем платформенное «ИмяПоля» для доступа к остальным полям.
-                if (shape.results.get(0).columnsComplete && !shape.results.get(0).fields.isEmpty()
-                    && type.getContextDef() instanceof ContextDefWithRefItem ref)
-                    ref.getRefProperties().removeIf(property -> "FieldName".equals(property.getName())); //$NON-NLS-1$
-            }
+                fillSelectionFields(type, shape.results.get(0));
             return type;
+        }
+
+        private void fillSelectionFields(Type type, Result result)
+        {
+            fillFields(type, result);
+            type.eAdapters().add(new QueryColumnSchema(result));
+            // При неполной схеме сохраняем платформенное «ИмяПоля» для доступа к остальным полям.
+            if (completeSelectionFields(result) && !result.fields.isEmpty() && type.getContextDef() instanceof ContextDefWithRefItem ref)
+                ref.getRefProperties().removeIf(property -> "FieldName".equals(property.getName())); //$NON-NLS-1$
         }
 
         private Type queryParametersType(List<String> names)

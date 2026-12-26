@@ -434,27 +434,6 @@ public final class BslXtextDocumentHook implements IStartup
             if (source instanceof IXtextDocument document && source instanceof IDocumentExtension4 stamped
                 && candidate instanceof Job job)
             {
-                URI module = document.getResourceURI();
-                job.addJobChangeListener(new JobChangeAdapter()
-                {
-                    @Override
-                    public void scheduled(IJobChangeEvent event)
-                    {
-                        logValidationJob("scheduled delayMs=" + event.getDelay(), module, event.getJob());
-                    }
-
-                    @Override
-                    public void running(IJobChangeEvent event)
-                    {
-                        logValidationJob("running", module, event.getJob());
-                    }
-
-                    @Override
-                    public void done(IJobChangeEvent event)
-                    {
-                        logValidationJob("done result=" + event.getResult(), module, event.getJob());
-                    }
-                });
                 OPENING_DOCUMENT_STAMPS.put(document, stamped.getModificationStamp());
                 BslQueryResultTypes.registerEditorTypeResource(document);
                 if (Integer.valueOf(5).equals(System.getProperties().get(PREFIX + "revision"))
@@ -462,13 +441,6 @@ public final class BslXtextDocumentHook implements IStartup
                     BslQueryResultTypes.registerOpeningQueryRefresh(document);
                 SavedEditorProblems.schedule(document, stamped, job);
             }
-        }
-
-        private static void logValidationJob(String phase, URI module, Job job)
-        {
-            Global.tempLog("bsl-validation-timeline", phase + " module=" + module
-                + " job=" + Integer.toHexString(System.identityHashCode(job))
-                + " thread=" + Thread.currentThread().getName());
         }
 
         /** Показывает сохранённые проблемы проекта до первой публикации живой проверки редактора. */
@@ -777,7 +749,6 @@ public final class BslXtextDocumentHook implements IStartup
                 {
                     String name = String.valueOf(phase);
                     Job job = Job.getJobManager().currentJob();
-                    logValidationJob(name, module.eResource().getURI(), job);
                     if ("moduleChecks.begin".equals(name))
                         BackgroundJobsStatusLineHook.validationModuleChecksStarted(job, module);
                     BslStructureInsertCommentTypes.validationTypeRepeatsPhase(module, name);
@@ -1184,9 +1155,6 @@ public final class BslXtextDocumentHook implements IStartup
                             boolean partialParse = resource.isOnlyMethodReparse();
                             if (partialParse)
                                 resource.setParseResult(BslSyntaxErrors.copyAsFullResult(parse, root));
-                            logValidationJob("baseline.invalidate reason=forced-reconcile previous=" + state.baseline
-                                + " partialParse=" + partialParse + " edits=" + state.edits, resource.getURI(),
-                                Job.getJobManager().currentJob());
                             state.baseline = false;
                         }
                         return;
@@ -1452,7 +1420,6 @@ public final class BslXtextDocumentHook implements IStartup
                     if (typeRefreshScope && !partial)
                     {
                         method = nativeMethod;
-                        reason = "type-refresh-no-ranges";
                     }
                     boolean scopeOverride = partial && (typeRefreshScope || method != nativeMethod);
                     Long openingStamp = OPENING_DOCUMENT_STAMPS.get(document);
@@ -1465,14 +1432,6 @@ public final class BslXtextDocumentHook implements IStartup
                         partial ? List.copyOf(state.bodyEdits) : List.of(), List.copyOf(ranges), formMemberCheckSuppressed);
                     state.active = session;
                     holder.getContext().put(SESSION, session);
-                    logValidationJob("scope reason=" + reason + " partial=" + partial + " edits=" + state.edits
-                        + " sameModel=" + sameModel + " methods="
-                        + (partial ? methods.size() : parsedModule == null ? 0 : parsedModule.allMethods().size())
-                        + " primary=" + (method == null ? null : methodKey(method))
-                        + " parse=" + Integer.toHexString(System.identityHashCode(parse))
-                        + " returnTextKey=" + BslDocCommentComputedTypes.returnTextKey(method)
-                        + " pendingTypeRefresh=" + typeRefresh.size(), resource.getURI(),
-                        Job.getJobManager().currentJob());
                 }
                 catch (RuntimeException ignored)
                 {
@@ -1715,9 +1674,6 @@ public final class BslXtextDocumentHook implements IStartup
                 state.prepared = complete ? session : null;
                 if (!complete)
                 {
-                    logValidationJob("baseline.invalidate reason=validation-incomplete canceled=" + canceled
-                        + " sameParse=" + sameParse + " validationEdits=" + session.edits() + " edits=" + state.edits,
-                        resource.getURI(), Job.getJobManager().currentJob());
                     state.baseline = false;
                 }
             }
@@ -1735,7 +1691,6 @@ public final class BslXtextDocumentHook implements IStartup
             {
                 URI module = document.getResourceURI();
                 Job running = Job.getJobManager().currentJob();
-                logValidationJob("issues.begin currentJob=" + Integer.toHexString(System.identityHashCode(running)), module, job);
                 // Сюда входят и автоматическая задача редактора, и отдельная задача команды «Проверить».
                 if (running == job && module != null)
                 {
@@ -1759,8 +1714,6 @@ public final class BslXtextDocumentHook implements IStartup
                 // Предыдущий createIssues не вернул результат: его слияние могло оборваться.
                 if (state.prepared != null)
                 {
-                    logValidationJob("baseline.invalidate reason=issues-not-published edits=" + state.edits,
-                        state.prepared.resource().getURI(), Job.getJobManager().currentJob());
                     state.baseline = false;
                 }
                 state.prepared = null;
@@ -1822,10 +1775,6 @@ public final class BslXtextDocumentHook implements IStartup
                 }
                 else
                 {
-                    logValidationJob("baseline.invalidate reason=issues-incomplete canceled=" + monitor.isCanceled()
-                        + " sameParse=" + (session.resource().getParseResult() == session.parse())
-                        + " validationEdits=" + session.edits() + " edits=" + state.edits,
-                        session.resource().getURI(), Job.getJobManager().currentJob());
                     monitor.setCanceled(true);
                 }
             }

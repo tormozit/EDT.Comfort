@@ -167,6 +167,7 @@ public class Activator extends AbstractUIPlugin
 
         super.start(context);
         instance = this;
+        BslStickyScrollingHook.registerProvider(context.getBundle());
         ForeignModuleModel.startPreparations();
         BslFormatterHook.installStockTimingCallback();
         PortalLoginNotifications.install();

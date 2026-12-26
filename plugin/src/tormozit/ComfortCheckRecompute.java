@@ -1588,13 +1588,8 @@ public final class ComfortCheckRecompute
                 boolean tracked = languageValidation != null || navigatorChecks != null && navigatorChecks.hasPending();
                 boolean completed = tracked ? waitForNavigatorValidation(manager, project, monitor)
                     : manager.waitAllComputations(WAIT_COMPLETION_TIMEOUT_MS);
-                if (tracked)
-                {
-                    Global.tempLog("bsl-validation-progress", "navigator.wait.result completed=" + completed
-                        + " canceled=" + monitor.isCanceled() + " elapsedMs=" + (System.currentTimeMillis() - startMs));
-                    if (monitor.isCanceled())
-                        return org.eclipse.core.runtime.Status.CANCEL_STATUS;
-                }
+                if (tracked && monitor.isCanceled())
+                    return org.eclipse.core.runtime.Status.CANCEL_STATUS;
                 if (trace)
                     traceWarningCount(sinceMs, "wait.end completed=" + completed + " idle=" + manager.isIdle());
                 if (completed)

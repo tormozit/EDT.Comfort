@@ -183,7 +183,7 @@ final class BslExpressionDetails
             protected IStatus run(IProgressMonitor monitor)
             {
                 Set<HandlerTarget> targets = new LinkedHashSet<>();
-                try (var external = new BslStructureInsertCommentTypes.ExportedMemberTypesPreparation(new LinkedHashSet<>()))
+                try (var external = new BslStructureInsertCommentTypes.ExportedMemberTypesPreparation(request.callingTargets))
                 {
                     if (!isCurrent(monitor))
                         return Status.CANCEL_STATUS;
@@ -756,10 +756,12 @@ final class BslExpressionDetails
                 && BslNodeLookup.resolveContainedElementAt(resource, position) instanceof StaticFeatureAccess access
                 && access.getFeatureEntries().stream().anyMatch(entry -> entry.getFeature() == variable))
                 source = access;
-            Expression rowsOwner = source == null && object instanceof Property property
-                && DynamicFeatureAccessComputerHook.isRowsPropertyName(property.getName())
-                    ? proposedRowsOwner(resource, request) : null;
-            return DynamicFeatureAccessComputerHook.describeDynamicProperties(object, source, rowsOwner, types, resource,
+            Expression proposalOwner = source == null && object instanceof Property property
+                && (DynamicFeatureAccessComputerHook.isRowsPropertyName(property.getName())
+                    || types.stream().map(McoreUtil::getTypeName)
+                        .anyMatch(DynamicFeatureAccessComputerHook::isExtensibleFormData))
+                    ? proposedPropertyOwner(resource, request) : null;
+            return DynamicFeatureAccessComputerHook.describeDynamicProperties(object, source, proposalOwner, types, resource,
                 source == null ? environments : BslLiteralValues.memberValidationEnvironments(source));
         }
         catch (org.eclipse.core.runtime.OperationCanceledException | java.util.concurrent.CancellationException canceled)
@@ -772,19 +774,11 @@ final class BslExpressionDetails
         }
     }
 
-    private static Expression proposedRowsOwner(XtextResource resource, Request request)
+    private static Expression proposedPropertyOwner(XtextResource resource, Request request)
     {
-        int dot = request.proposalOffset - 1;
         IXtextDocument document = request.document.get();
-        try
-        {
-            return dot >= 0 && document != null && document.getChar(dot) == '.'
-                ? SmartContentAssistProcessor.ReceiverTypeLabel.receiverInResource(resource, dot, dot + 1) : null;
-        }
-        catch (org.eclipse.jface.text.BadLocationException ignored)
-        {
-            return null;
-        }
+        int dot = SmartContentAssistProcessor.ReceiverTypeLabel.findMemberAccessDot(document, request.proposalOffset);
+        return dot >= 0 ? SmartContentAssistProcessor.ReceiverTypeLabel.receiverInResource(resource, dot, dot + 1) : null;
     }
 
     private static void collectHandlerTargets(EObject object, XtextResource context, Set<HandlerTarget> targets)
