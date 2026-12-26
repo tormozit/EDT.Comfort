@@ -20,6 +20,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
+import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -211,19 +212,22 @@ public final class ComfortCheckRecompute
         var properties = System.getProperties();
         properties.put("tormozit.moduleCheckOrder.prepare", (Consumer<Object>) ModuleCheckOrder::prepare);
         properties.put("tormozit.moduleCheckOrder.iterator", (Function<Object[], Object>) ModuleCheckOrder::iterator);
-        properties.put("tormozit.moduleCheckOrder.cancel", (Consumer<String>) ModuleCheckOrder::logCancellation);
+        properties.put("tormozit.moduleCheckOrder.cancel", (BiConsumer<String, Object>) ModuleCheckOrder::logCancellation);
         properties.put("tormozit.moduleCheckOrder.capacityLog",
             (Consumer<String>) message -> Global.tempLog("bsl-check-capacity-cancel", message));
         properties.put("tormozit.navigatorValidation.begin",
-            (BiConsumer<Object, Object>) (task, monitor) -> navigatorWorker(task, monitor, true));
+            (Consumer<Object[]>) args -> navigatorWorker(args[0], args[1], args[2], true));
         properties.put("tormozit.navigatorValidation.end",
-            (BiConsumer<Object, Object>) (task, monitor) -> navigatorWorker(task, monitor, false));
+            (BiConsumer<Object, Object>) (task, monitor) -> navigatorWorker(task, null, monitor, false));
         properties.put("tormozit.navigatorValidation.protectedFromIdleCancel",
             (Predicate<Object>) NavigatorModuleChecks::protectFromIdleCancel);
         properties.put("tormozit.navigatorValidation.workerFinished", (Consumer<Object>) monitor ->
         {
             if (monitor instanceof IProgressMonitor progressMonitor)
+            {
                 NavigatorModuleChecks.workerFinished(progressMonitor);
+                BackgroundJobsStatusLineHook.nativeModuleFinished(progressMonitor);
+            }
         });
         properties.put("tormozit.validationPanel.derivedJob", (Consumer<Object[]>) args ->
         {
@@ -233,7 +237,7 @@ public final class ComfortCheckRecompute
         });
     }
 
-    private static void navigatorWorker(Object task, Object monitor, boolean running)
+    private static void navigatorWorker(Object task, Object model, Object monitor, boolean running)
     {
         if (task instanceof IObjectDerivedDataContext context && L_CHECKS_SEGMENT.equals(context.getSegmentId())
             && context.getObjectId() instanceof String path && monitor instanceof IProgressMonitor progressMonitor)
@@ -242,6 +246,8 @@ public final class ComfortCheckRecompute
             {
                 NavigatorModuleChecks.workerStarted(path, progressMonitor);
                 BackgroundJobsStatusLineHook.navigatorWorkerStarted(path, progressMonitor);
+                if (model instanceof IBmModel bmModel)
+                    BackgroundJobsStatusLineHook.nativeModuleStarted(path, bmModel, progressMonitor);
             }
             else
                 BackgroundJobsStatusLineHook.navigatorWorkerFinished(path, progressMonitor);
@@ -301,12 +307,13 @@ public final class ComfortCheckRecompute
 
         static boolean protectFromIdleCancel(Object worker)
         {
+            boolean projectCheck = !ACTIVE_PROJECT_CHECKS.isEmpty();
+            boolean navigatorCheck;
             synchronized (QUEUED)
             {
-                if (QUEUED.isEmpty())
-                    return false;
+                navigatorCheck = !QUEUED.isEmpty();
             }
-            if (worker == null
+            if ((!projectCheck && !navigatorCheck) || worker == null
                 || !"com._1c.g5.v8.internal.derived.WorkerManager$TaskProcessor".equals(worker.getClass().getName()))
                 return false;
             Object task = Global.getField(worker, "task"); //$NON-NLS-1$
@@ -314,12 +321,26 @@ public final class ComfortCheckRecompute
                 || !"com._1c.g5.v8.internal.derived.pipeline.AsyncProcessingTask".equals(task.getClass().getName()))
                 return false;
             Object segment = Global.invoke(task, "getSegmentId"); //$NON-NLS-1$
+            if (projectCheck && segment instanceof String checkSegment && protectManualProjectTask(worker, checkSegment))
+                return true;
+            if (!navigatorCheck || !L_CHECKS_SEGMENT.equals(segment))
+                return false;
             Object objectId = Global.invoke(task, "getObjectId"); //$NON-NLS-1$
             String path = objectId instanceof String file ? file : null;
             synchronized (QUEUED)
             {
-                return L_CHECKS_SEGMENT.equals(segment) && QUEUED.containsKey(path);
+                return QUEUED.containsKey(path);
             }
+        }
+
+        @SuppressWarnings("unchecked")
+        private static boolean protectManualProjectTask(Object worker, String segment)
+        {
+            Object owner = Global.getField(worker, "this$0"); //$NON-NLS-1$
+            Object model = Global.getField(owner, "bmModel"); //$NON-NLS-1$
+            Object check = System.getProperties().get("tormozit.derivedCancel.protectProjectCheck");
+            return check instanceof BiPredicate<?, ?> predicate
+                && ((BiPredicate<Object, String>) predicate).test(model, segment);
         }
 
         void keepUntil(Job waitJob)
@@ -416,12 +437,36 @@ public final class ComfortCheckRecompute
             return longest;
         }
 
-        private static void logCancellation(String worker)
+        private static void logCancellation(String worker, Object processor)
         {
             String caller = StackWalker.getInstance().walk(frames -> frames.skip(1).limit(12)
                 .map(frame -> frame.getClassName() + "." + frame.getMethodName()).collect(Collectors.joining(" <- ")));
             Global.tempLog("bsl-check-task-cancel", "worker=" + worker + " requester=" + Thread.currentThread().getName()
                 + " stack=" + caller);
+            if ((caller.contains("DerivedDataExecutorPool.cancelNonPriorityTasks")
+                || caller.contains("DerivedDataExecutorPool.dropTasksBeyondCapacity"))
+                && Global.getField(processor, "progressMonitor") instanceof IProgressMonitor progressMonitor)
+            {
+                BackgroundJobsStatusLineHook.nativeModuleRescheduled(progressMonitor);
+                if (!ACTIVE_PROJECT_CHECKS.isEmpty() && !progressMonitor.isCanceled()
+                    && Global.getField(processor, "currentThread") != null
+                    && !Boolean.TRUE.equals(Global.getField(processor, "isFinished")))
+                    recordProjectReset(processor, progressMonitor);
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        private static void recordProjectReset(Object processor, IProgressMonitor monitor)
+        {
+            Object task = Global.getField(processor, "task");
+            if (task == null
+                || !"com._1c.g5.v8.internal.derived.pipeline.AsyncProcessingTask".equals(task.getClass().getName()))
+                return;
+            Object owner = Global.getField(processor, "this$0");
+            Object model = Global.getField(owner, "bmModel");
+            Object segment = Global.invoke(task, "getSegmentId");
+            if (System.getProperties().get("tormozit.derivedCancel.projectReset") instanceof Consumer<?> consumer)
+                ((Consumer<Object[]>) consumer).accept(new Object[] {model, segment, monitor});
         }
 
         private static void prepare(Object value)
@@ -632,7 +677,7 @@ public final class ComfortCheckRecompute
                 // Ход расчёта показывает штатный индикатор EDT; ожидание конца — ради уведомления, в «Состоянии» его не видно
                 Job wait = Job.create(jobTitle + ": ожидание завершения", waitMonitor -> //$NON-NLS-1$
                 {
-                    if (notifyProjectComplete(manager, project, checkIds, startMs, durationsBefore, waitMonitor, null))
+                    if (notifyProjectComplete(manager, project, checkIds, startMs, durationsBefore, waitMonitor, null, null))
                         completeDeferredResults(project, resultTokens);
                     return org.eclipse.core.runtime.Status.OK_STATUS;
                 });
@@ -667,7 +712,9 @@ public final class ComfortCheckRecompute
         @SuppressWarnings("unchecked")
         BiConsumer<String, Object[]> control = (BiConsumer<String, Object[]>) callback;
         AtomicBoolean canceled = new AtomicBoolean();
-        Object[] request = {derivedDataManager, model, project, canceled, (BooleanSupplier) derivedDataManager::isIdle};
+        ProjectResets resets = new ProjectResets();
+        Object[] request = {derivedDataManager, model, project, canceled, (BooleanSupplier) derivedDataManager::isIdle,
+            (Consumer<Object>) resets::record};
         Job job = new Job(title)
         {
             @Override
@@ -681,7 +728,7 @@ public final class ComfortCheckRecompute
                         return Status.CANCEL_STATUS;
                     scheduleProjectValidation(scheduler, project, Set.of(), monitor);
                     if (notifyProjectComplete(derivedDataManager, project, Set.of(), startMs, durationsBefore, monitor,
-                        canceled))
+                        canceled, resets))
                     {
                         DeferredCheckContexts.clear(project);
                         completeDeferredResults(project, resultTokens);
@@ -1013,6 +1060,30 @@ public final class ComfortCheckRecompute
                 .apply(new Object[] { "complete", String.valueOf(project), tokens });
     }
 
+    private static final class ProjectResets
+    {
+        private final Map<Object, Boolean> counted = new WeakHashMap<>();
+        private int total;
+
+        synchronized void record(Object monitor)
+        {
+            if (counted.putIfAbsent(monitor, Boolean.TRUE) == null)
+                total++;
+        }
+
+        synchronized String suffix()
+        {
+            int lastTwo = total % 100;
+            String noun = lastTwo >= 11 && lastTwo <= 14 ? "сбросов" : switch (total % 10)
+            {
+                case 1 -> "сброс";
+                case 2, 3, 4 -> "сброса";
+                default -> "сбросов";
+            };
+            return " (" + total + " " + noun + ")";
+        }
+    }
+
     /**
      * Ждёт завершения проверки проекта. Ожидание идёт отрезками: полная проверка большой
      * конфигурации длится куда дольше {@link #WAIT_COMPLETION_TIMEOUT_MS}, а отменить задачу
@@ -1020,7 +1091,7 @@ public final class ComfortCheckRecompute
      */
     private static boolean notifyProjectComplete(IDerivedDataManager manager, IProject project,
         Set<String> checkIds, long startMs, Map<Object, Long> durationsBefore,
-        IProgressMonitor monitor, AtomicBoolean canceled)
+        IProgressMonitor monitor, AtomicBoolean canceled, ProjectResets resets)
     {
         long deadline = System.currentTimeMillis() + PROJECT_WAIT_TIMEOUT_MS;
         long endMs;
@@ -1062,6 +1133,7 @@ public final class ComfortCheckRecompute
             return false;
         toastWithAction("Запустить проверки", "Завершен пересчет " + checkCount(checkIds) + " проверок проекта " //$NON-NLS-1$ //$NON-NLS-2$
             + project.getName() + " за " + LongOperationNotifyHook.formatDuration(endMs - startMs) //$NON-NLS-1$
+            + (resets == null ? "" : resets.suffix())
             + ". Ошибок: " + counts[0] + ", Предупреждений: " + counts[1] //$NON-NLS-1$ //$NON-NLS-2$
             + DynamicFeatureAccessComputerHook.unpreparedCommonModuleSummary(startMs)
             + CheckDurations.top(durationsBefore, project, endMs - startMs),

@@ -3,11 +3,13 @@ package tormozit;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 
@@ -32,6 +34,7 @@ import org.eclipse.xtext.resource.XtextResource;
 import org.eclipse.xtext.util.CancelIndicator;
 import org.eclipse.xtext.validation.CancelableDiagnostician;
 
+import com._1c.g5.v8.bm.integration.IBmModel;
 import com._1c.g5.v8.derived.IDerivedDataManager;
 import com._1c.g5.v8.derived.computer.DerivedDataComputerMonitorHolder;
 import com._1c.g5.v8.dt.bsl.model.Method;
@@ -63,7 +66,11 @@ public class BackgroundJobsStatusLineHook implements IStartup
     private static final Map<Job, ValidationProgress> VALIDATIONS = new WeakHashMap<>();
     private static final Map<String, NavigatorValidation> NAVIGATOR_VALIDATIONS = new HashMap<>();
     private static final Map<IProgressMonitor, NavigatorValidation> NAVIGATOR_WORKERS = new WeakHashMap<>();
-    private static final Map<Job, WeakReference<IDerivedDataManager>> NATIVE_VALIDATION_JOBS = new WeakHashMap<>();
+    private static final Map<Job, NativeValidationJob> NATIVE_VALIDATION_JOBS = new WeakHashMap<>();
+    private static final Map<IProgressMonitor, NativeModuleRun> NATIVE_MODULE_RUNS = new WeakHashMap<>();
+    private static final long LONG_MODULE_NANOS = TimeUnit.SECONDS.toNanos(5);
+    private static final String RESTART_LABEL = "перезапуск";
+    private static final AtomicBoolean NATIVE_REFRESH_PENDING = new AtomicBoolean();
     private static final AtomicBoolean VALIDATION_REDRAW_PENDING = new AtomicBoolean();
 
     private static boolean isInstalled = false;
@@ -83,6 +90,8 @@ public class BackgroundJobsStatusLineHook implements IStartup
         statusDisplay = display;
         System.getProperties().put("tormozit.validationPanel.title",
             (BiFunction<String, Job, String>) BackgroundJobsStatusLineHook::panelTitle);
+        System.getProperties().put("tormozit.validationPanel.status",
+            (BiFunction<String, Job, String>) BackgroundJobsStatusLineHook::panelStatus);
         scheduleRecheck(display);
     }
 
@@ -113,6 +122,7 @@ public class BackgroundJobsStatusLineHook implements IStartup
     {
         Job job = Job.getJobManager().currentJob();
         int total;
+        boolean nativeModule;
         synchronized (VALIDATIONS)
         {
             ValidationProgress progress = validationForInput(job, module);
@@ -128,12 +138,16 @@ public class BackgroundJobsStatusLineHook implements IStartup
             progress.context = new WeakReference<>(context);
             progress.total = total;
             progress.completed = 0;
+            nativeModule = progress.nativeModule;
             if (progress.navigator)
                 progress.module = new WeakReference<>(module);
         }
-        Global.tempLog(VALIDATION_LOG, "plan job=" + System.identityHashCode(job)
-            + " methods=" + total + " context=" + System.identityHashCode(context));
-        redrawValidation();
+        if (!nativeModule)
+        {
+            Global.tempLog(VALIDATION_LOG, "plan job=" + System.identityHashCode(job)
+                + " methods=" + total + " context=" + System.identityHashCode(context));
+            redrawValidation();
+        }
     }
 
     static void validationMethodDone(Map<?, ?> context, Method method)
@@ -144,9 +158,11 @@ public class BackgroundJobsStatusLineHook implements IStartup
         boolean percentChanged;
         synchronized (VALIDATIONS)
         {
+            NativeModuleRun nativeRun = nativeModuleRun();
             NavigatorValidation navigator = navigatorWorker();
-            if (navigator != null && navigator.progress.context != null && navigator.progress.context.get() == context)
-                percentChanged = navigator.progress.methodDone(method);
+            ValidationProgress running = navigator != null ? navigator.progress : nativeRun == null ? null : nativeRun.progress();
+            if (running != null && running.context != null && running.context.get() == context)
+                percentChanged = running.methodDone(method) && !running.nativeModule;
             else
             {
                 percentChanged = false;
@@ -189,6 +205,8 @@ public class BackgroundJobsStatusLineHook implements IStartup
                 return;
             progress.module = new WeakReference<>(module);
             progress.checkingModule = true;
+            if (progress.nativeModule)
+                return;
             total = progress.total;
             completed = progress.completed;
         }
@@ -208,6 +226,8 @@ public class BackgroundJobsStatusLineHook implements IStartup
             progress.checkCount = checkCount;
             progress.checkIndex = -1;
             progress.checkFraction = 0;
+            if (progress.nativeModule)
+                return;
         }
         Global.tempLog(VALIDATION_LOG, "checks.plan job=" + System.identityHashCode(job) + " checks=" + checkCount);
         redrawValidation();
@@ -225,6 +245,8 @@ public class BackgroundJobsStatusLineHook implements IStartup
             progress.checkFraction = 0;
             progress.checkId = null;
             progress.checkTitle = null;
+            if (progress.nativeModule)
+                return;
         }
         redrawValidation();
     }
@@ -239,6 +261,8 @@ public class BackgroundJobsStatusLineHook implements IStartup
                 return;
             progress.checkId = entering ? check.getCheckId() : null;
             progress.walksStarted = 0;
+            if (progress.nativeModule)
+                return;
             String title = entering && settings != null ? settings.getTitle() : null;
             titleChanged = !java.util.Objects.equals(progress.checkTitle, title);
             progress.checkTitle = title;
@@ -254,7 +278,8 @@ public class BackgroundJobsStatusLineHook implements IStartup
         if (progress == null || progress.navigator)
         {
             NavigatorValidation navigator = navigatorWorker();
-            progress = navigator == null ? null : navigator.progress;
+            NativeModuleRun nativeRun = nativeModuleRun();
+            progress = navigator != null ? navigator.progress : nativeRun == null ? null : nativeRun.progress();
         }
         return progress != null && progress.module != null && progress.module.get() == module ? progress : null;
     }
@@ -266,9 +291,15 @@ public class BackgroundJobsStatusLineHook implements IStartup
         if (progress != null && !progress.navigator)
             return progress;
         NavigatorValidation navigator = navigatorWorker();
-        var resource = navigator == null ? null : module.eResource();
+        NativeModuleRun nativeRun = nativeModuleRun();
+        var resource = navigator == null && nativeRun == null ? null : module.eResource();
         URI uri = resource == null ? null : resource.getURI();
-        return uri != null && navigator.path.equals(uri.toPlatformString(false)) ? navigator.progress : null;
+        if (uri == null)
+            return null;
+        String path = uri.toPlatformString(false);
+        if (navigator != null && navigator.path.equals(path))
+            return navigator.progress;
+        return nativeRun != null && nativeRun.path().equals(path) ? nativeRun.progress() : null;
     }
 
     private static NavigatorValidation navigatorWorker()
@@ -421,12 +452,189 @@ public class BackgroundJobsStatusLineHook implements IStartup
 
     static void registerNativeValidationJob(Job job, IDerivedDataManager manager)
     {
+        Object model = Global.getField(manager, "model");
         synchronized (VALIDATIONS)
         {
-            NATIVE_VALIDATION_JOBS.put(job, new WeakReference<>(manager));
+            NATIVE_VALIDATION_JOBS.put(job,
+                new NativeValidationJob(new WeakReference<>(manager), new WeakReference<>(model), new HashMap<>()));
         }
         Global.tempLog(VALIDATION_LOG, "panel.native job=" + System.identityHashCode(job)
             + " manager=" + System.identityHashCode(manager) + " name=" + job.getName());
+    }
+
+    private record NativeValidationJob(WeakReference<IDerivedDataManager> manager, WeakReference<Object> model,
+        Map<String, NativeModuleAge> retries) {}
+
+    private record NativeModuleAge(long firstStarted, boolean alreadyLong) {}
+
+    private record NativeModuleRun(String path, IBmModel model, long started, NativeModuleAge age,
+        ValidationProgress progress, boolean rescheduled)
+    {
+        boolean isLong(long now)
+        {
+            return age.alreadyLong() || now - started >= LONG_MODULE_NANOS;
+        }
+    }
+
+    private record NativeModuleStatus(String path, long firstStarted, String suffix) {}
+
+    private static NativeModuleRun nativeModuleRun()
+    {
+        return NATIVE_MODULE_RUNS.isEmpty() ? null
+            : NATIVE_MODULE_RUNS.get(DerivedDataComputerMonitorHolder.getCurrentMonitor());
+    }
+
+    static void nativeModuleStarted(String path, IBmModel model, IProgressMonitor monitor)
+    {
+        synchronized (VALIDATIONS)
+        {
+            long started = System.nanoTime();
+            long firstStarted = started;
+            boolean alreadyLong = false;
+            for (var entry : NATIVE_VALIDATION_JOBS.entrySet())
+            {
+                NativeValidationJob job = entry.getValue();
+                if (job.model().get() != model || entry.getKey().getState() != Job.RUNNING)
+                    continue;
+                NativeModuleAge previous = job.retries().remove(path);
+                if (previous != null)
+                {
+                    firstStarted = Math.min(firstStarted, previous.firstStarted());
+                    alreadyLong |= previous.alreadyLong();
+                }
+            }
+            NavigatorValidation navigator = NAVIGATOR_WORKERS.get(monitor);
+            ValidationProgress progress = navigator == null ? new ValidationProgress(path, true, true) : navigator.progress;
+            NATIVE_MODULE_RUNS.put(monitor,
+                new NativeModuleRun(path, model, started, new NativeModuleAge(firstStarted, alreadyLong), progress, false));
+        }
+        scheduleNativeRefresh();
+    }
+
+    static void nativeModuleRescheduled(IProgressMonitor monitor)
+    {
+        synchronized (VALIDATIONS)
+        {
+            NativeModuleRun run = NATIVE_MODULE_RUNS.get(monitor);
+            if (run != null && !run.rescheduled())
+                NATIVE_MODULE_RUNS.put(monitor,
+                    new NativeModuleRun(run.path(), run.model(), run.started(), run.age(), run.progress(), true));
+        }
+    }
+
+    static void nativeModuleFinished(IProgressMonitor monitor)
+    {
+        synchronized (VALIDATIONS)
+        {
+            NativeModuleRun run = NATIVE_MODULE_RUNS.remove(monitor);
+            if (run == null)
+                return;
+            boolean longRun = run.isLong(System.nanoTime());
+            if (run.rescheduled() && monitor.isCanceled())
+                for (var entry : NATIVE_VALIDATION_JOBS.entrySet())
+                {
+                    NativeValidationJob job = entry.getValue();
+                    if (job.model().get() == run.model() && entry.getKey().getState() == Job.RUNNING)
+                        job.retries().put(run.path(), new NativeModuleAge(run.age().firstStarted(), longRun));
+                }
+            if (!longRun)
+                return;
+        }
+        redrawValidation();
+    }
+
+    private static void scheduleNativeRefresh()
+    {
+        Display display = statusDisplay;
+        if (display == null || display.isDisposed() || !NATIVE_REFRESH_PENDING.compareAndSet(false, true))
+            return;
+        try
+        {
+            display.asyncExec(() -> display.timerExec(500, () ->
+            {
+                NATIVE_REFRESH_PENDING.set(false);
+                boolean longRunning;
+                synchronized (VALIDATIONS)
+                {
+                    if (NATIVE_MODULE_RUNS.isEmpty())
+                        return;
+                    long now = System.nanoTime();
+                    longRunning = NATIVE_MODULE_RUNS.values().stream()
+                        .anyMatch(run -> run.isLong(now));
+                }
+                if (longRunning)
+                    refreshValidationPanel();
+                scheduleNativeRefresh();
+            }));
+        }
+        catch (SWTException ignored)
+        {
+            NATIVE_REFRESH_PENDING.set(false);
+        }
+    }
+
+    private static String panelStatus(String status, Job job)
+    {
+        if (status == null || job.getState() != Job.RUNNING)
+            return status;
+        synchronized (VALIDATIONS)
+        {
+            NativeValidationJob nativeJob = NATIVE_VALIDATION_JOBS.get(job);
+            Object model = nativeJob == null ? null : nativeJob.model().get();
+            if (model == null)
+                return status;
+            long now = System.nanoTime();
+            List<NativeModuleStatus> modules = new ArrayList<>();
+            for (NativeModuleRun run : NATIVE_MODULE_RUNS.values())
+            {
+                if (run.model() != model || !run.isLong(now))
+                    continue;
+                int tenths = run.progress().percentTenths();
+                String suffix = tenths >= 0 ? " " + tenths / 10 + "%" : "";
+                modules.add(new NativeModuleStatus(run.path(), run.age().firstStarted(), suffix));
+            }
+            nativeJob.retries().forEach((path, age) ->
+            {
+                if (age.alreadyLong())
+                    modules.add(new NativeModuleStatus(path, age.firstStarted(), " (" + RESTART_LABEL + ")"));
+            });
+            if (modules.isEmpty())
+                return status;
+            modules.sort(Comparator.comparingLong(NativeModuleStatus::firstStarted).thenComparing(NativeModuleStatus::path));
+            StringBuilder result = new StringBuilder(status.stripTrailing());
+            if (!result.isEmpty())
+                result.append(result.charAt(result.length() - 1) == '.' ? " " : ". ");
+            result.append("Текущие долгие: ");
+            var names = new java.util.StringJoiner(", ");
+            for (NativeModuleStatus module : modules)
+                names.add(qualifiedModuleName(module.path()) + module.suffix());
+            return result.append(names).toString();
+        }
+    }
+
+    private static String qualifiedModuleName(String path)
+    {
+        int src = path.indexOf("/src/", 1);
+        String[] parts = path.substring(src < 0 ? 0 : src + "/src/".length()).split("/");
+        String file = parts[parts.length - 1];
+        String module = MdTypeMapping.bslFilenameToModuleRu(file);
+        if (module == null)
+            module = file.endsWith(".bsl") ? file.substring(0, file.length() - 4) : file;
+        StringBuilder name = new StringBuilder();
+        for (int i = 0; i + 1 < parts.length - 1; i += 2)
+        {
+            String type = MdTypeMapping.anyToRu(parts[i]);
+            if (type == null)
+                break;
+            if (!name.isEmpty())
+                name.append('.');
+            name.append(type).append('.').append(parts[i + 1]);
+        }
+        if (name.isEmpty())
+            return module;
+        if (!"CommonModules".equals(parts[0]) || !"Module.bsl".equals(file))
+            name.append('.').append(module);
+        return name.toString();
     }
 
     private static String panelTitle(String title, Job job)
@@ -451,8 +659,8 @@ public class BackgroundJobsStatusLineHook implements IStartup
         ValidationProgress progress = VALIDATIONS.get(job);
         if (progress != null)
             return progress;
-        WeakReference<IDerivedDataManager> reference = NATIVE_VALIDATION_JOBS.get(job);
-        IDerivedDataManager manager = reference == null ? null : reference.get();
+        NativeValidationJob nativeJob = NATIVE_VALIDATION_JOBS.get(job);
+        IDerivedDataManager manager = nativeJob == null ? null : nativeJob.manager().get();
         if (manager != null)
         {
             for (NavigatorValidation navigator : NAVIGATOR_VALIDATIONS.values())
@@ -484,8 +692,9 @@ public class BackgroundJobsStatusLineHook implements IStartup
         var parse = module.eResource() instanceof XtextResource resource ? resource.getParseResult() : null;
         var root = parse == null ? null : parse.getRootNode();
         int lastLine = root == null ? 0 : root.getEndLine();
-        Global.tempLog(VALIDATION_LOG, "walk.begin job=" + System.identityHashCode(job)
-            + " check=" + checkId + " pass=" + (pass + 1) + "/" + passes + " lines=" + lastLine);
+        if (!progress.nativeModule)
+            Global.tempLog(VALIDATION_LOG, "walk.begin job=" + System.identityHashCode(job)
+                + " check=" + checkId + " pass=" + (pass + 1) + "/" + passes + " lines=" + lastLine);
         return lastLine > 0 && pass < passes
             ? new ValidationWalk(contents, progress, pass, passes, lastLine, System.identityHashCode(job), checkId)
             : contents;
@@ -538,6 +747,7 @@ public class BackgroundJobsStatusLineHook implements IStartup
     {
         final String moduleName;
         final boolean navigator;
+        final boolean nativeModule;
         final Set<Method> pending = Collections.newSetFromMap(new WeakHashMap<>());
         WeakReference<Map<?, ?>> context;
         int total;
@@ -555,8 +765,14 @@ public class BackgroundJobsStatusLineHook implements IStartup
 
         ValidationProgress(String moduleName, boolean navigator)
         {
+            this(moduleName, navigator, false);
+        }
+
+        ValidationProgress(String moduleName, boolean navigator, boolean nativeModule)
+        {
             this.moduleName = moduleName;
             this.navigator = navigator;
+            this.nativeModule = nativeModule;
         }
 
         void reset()
@@ -602,7 +818,7 @@ public class BackgroundJobsStatusLineHook implements IStartup
                 return " · готово";
             int tenths = percentTenths();
             if (navigatorRetry && tenths < 10)
-                return " · повтор";
+                return " · " + RESTART_LABEL;
             if (tenths < 0)
                 return "";
             return " " + (tenths / 10) + "%";
@@ -643,8 +859,9 @@ public class BackgroundJobsStatusLineHook implements IStartup
                 ended = true;
                 previous = null;
                 update(lastLine);
-                Global.tempLog(VALIDATION_LOG, "walk.end job=" + jobId + " check=" + checkId
-                    + " pass=" + (pass + 1) + "/" + passes + " nodes=" + visited);
+                if (!progress.nativeModule)
+                    Global.tempLog(VALIDATION_LOG, "walk.end job=" + jobId + " check=" + checkId
+                        + " pass=" + (pass + 1) + "/" + passes + " nodes=" + visited);
             }
             return more;
         }
@@ -683,7 +900,7 @@ public class BackgroundJobsStatusLineHook implements IStartup
                 progress.checkFraction = Math.max(progress.checkFraction, fraction);
                 changed = progress.percentTenths() != previousPercent;
             }
-            if (changed)
+            if (changed && !progress.nativeModule)
                 redrawValidation();
         }
     }

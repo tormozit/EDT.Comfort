@@ -8018,7 +8018,7 @@ public final class Activator
             System.getProperties().put(PREFIX + "prepare", (Consumer<Object>) contexts -> { });
             System.getProperties().put(PREFIX + "iterator",
                 (Function<Object[], Object>) args -> ((Set<?>) args[0]).iterator());
-            System.getProperties().put(PREFIX + "cancel", (Consumer<String>) worker -> { });
+            System.getProperties().put(PREFIX + "cancel", (BiConsumer<String, Object>) (worker, monitor) -> { });
             System.getProperties().put(PREFIX + "submitted",
                 (BiConsumer<Object, Boolean>) CapacityTasks::submitted);
             System.getProperties().put(PREFIX + "started", (Consumer<Object>) CapacityTasks::started);
@@ -8074,12 +8074,13 @@ public final class Activator
                                 {
                                     super.visitCode();
                                     passTask(this, "cancelling", 0);
-                                    callback(this, "cancel", "Consumer");
+                                    callback(this, "cancel", "BiConsumer");
                                     super.visitVarInsn(Opcodes.ALOAD, 0);
                                     super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, WORKER.replace('.', '/'),
                                         "getTaskName", "()Ljava/lang/String;", false);
-                                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Consumer",
-                                        "accept", "(Ljava/lang/Object;)V", true);
+                                    super.visitVarInsn(Opcodes.ALOAD, 0);
+                                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer",
+                                        "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
                                     sites[0]++;
                                 }
                             };
@@ -8599,7 +8600,8 @@ public final class Activator
             }
         }
 
-        private record ProjectCheck(Object model, Object project, AtomicBoolean canceled, BooleanSupplier idle) {}
+        private record ProjectCheck(Object model, Object project, AtomicBoolean canceled, BooleanSupplier idle,
+            Consumer<Object> reset) {}
 
         private final BundleContext context;
         /** Индикатор → {менеджер производных данных, сегмент}. */
@@ -8627,9 +8629,11 @@ public final class Activator
             System.getProperties().put(CALLBACK + ".canceling", (Consumer<Object[]>) hook::canceling); //$NON-NLS-1$
             System.getProperties().put(CALLBACK + ".gate", (Function<Object[], Object>) hook::gate); //$NON-NLS-1$
             System.getProperties().put(CALLBACK + ".project", (BiConsumer<String, Object[]>) hook::projectCheck);
+            System.getProperties().put(CALLBACK + ".protectProjectCheck", (BiPredicate<Object, String>) hook::protectProjectCheck);
+            System.getProperties().put(CALLBACK + ".projectReset", (Consumer<Object[]>) hook::projectReset);
             System.getProperties().put(CALLBACK + ".projectStopped", (Predicate<Object>) hook::projectStopped);
             System.getProperties().put(CALLBACK + ".resumeProject", (Consumer<Object>) hook::resumeProject);
-            System.getProperties().put(NAVIGATOR_PROGRESS + "begin", (BiConsumer<Object, Object>) (task, monitor) -> { });
+            System.getProperties().put(NAVIGATOR_PROGRESS + "begin", (Consumer<Object[]>) args -> { });
             System.getProperties().put(NAVIGATOR_PROGRESS + "end", (BiConsumer<Object, Object>) (task, monitor) -> { });
             instance = hook;
             context.registerService(WeavingHook.class, hook, null);
@@ -8669,11 +8673,13 @@ public final class Activator
             }
         }
 
+        @SuppressWarnings("unchecked")
         private void projectCheck(String phase, Object[] args)
         {
             Object manager = args[0];
             AtomicBoolean canceled = (AtomicBoolean) args[3];
-            ProjectCheck check = new ProjectCheck(args[1], args[2], canceled, (BooleanSupplier) args[4]);
+            ProjectCheck check = new ProjectCheck(args[1], args[2], canceled, (BooleanSupplier) args[4],
+                (Consumer<Object>) args[5]);
             switch (phase)
             {
                 case "begin" ->
@@ -8699,6 +8705,21 @@ public final class Activator
         {
             stop(check.model(), check.project(), PROJECT_CHECK_SEGMENTS, check.idle());
             check.canceled().set(true);
+        }
+
+        private boolean protectProjectCheck(Object model, String segment)
+        {
+            return model != null && PROJECT_CHECK_SEGMENTS.contains(segment)
+                && projectChecks.values().stream().anyMatch(check -> check.model() == model && !check.canceled().get());
+        }
+
+        private void projectReset(Object[] args)
+        {
+            if (args[0] == null || !(args[1] instanceof String segment) || !PROJECT_CHECK_SEGMENTS.contains(segment))
+                return;
+            for (ProjectCheck check : projectChecks.values())
+                if (check.model() == args[0] && !check.canceled().get())
+                    check.reset().accept(args[2]);
         }
 
         private void stop(Object model, Object project, java.util.Set<String> segments, BooleanSupplier projectIdle)
@@ -9061,7 +9082,20 @@ public final class Activator
                                     super.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
                                     super.visitInsn(Opcodes.NOP);
                                     if (LANGUAGE_COMPUTER.equals(name))
-                                        navigatorProgress("begin"); //$NON-NLS-1$
+                                    {
+                                        EarlyWeaving.emitGetProperty(this, NAVIGATOR_PROGRESS + "begin", "java/util/function/Consumer");
+                                        super.visitLdcInsn(3);
+                                        super.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
+                                        for (int i = 0; i < 3; i++)
+                                        {
+                                            super.visitInsn(Opcodes.DUP);
+                                            super.visitLdcInsn(i);
+                                            super.visitVarInsn(Opcodes.ALOAD, i + 1);
+                                            super.visitInsn(Opcodes.AASTORE);
+                                        }
+                                        super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Consumer",
+                                            "accept", "(Ljava/lang/Object;)V", true);
+                                    }
                                 }
 
                                 @Override
@@ -9094,12 +9128,14 @@ public final class Activator
     {
         private static final String TARGET = "org.eclipse.ui.internal.progress.ProgressInfoItem"; //$NON-NLS-1$
         private static final String TITLE = "tormozit.validationPanel.title"; //$NON-NLS-1$
+        private static final String STATUS = "tormozit.validationPanel.status";
         private static final String DERIVED_JOB = "tormozit.validationPanel.derivedJob"; //$NON-NLS-1$
         private static final String JOB_INFO = "org/eclipse/ui/internal/progress/JobInfo"; //$NON-NLS-1$
 
         static void install(BundleContext context)
         {
             System.getProperties().put(TITLE, (BiFunction<Object, Object, Object>) (name, job) -> name);
+            System.getProperties().put(STATUS, (BiFunction<Object, Object, Object>) (status, job) -> status);
             System.getProperties().put(DERIVED_JOB, (Consumer<Object[]>) args -> { });
             context.registerService(WeavingHook.class, new ValidationPanelWeaving(), null);
         }
@@ -9122,6 +9158,7 @@ public final class Activator
                 var reader = new ClassReader(woven.getBytes());
                 var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
                 int[] returns = {0};
+                boolean[] status = {false};
                 reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
                 {
                     @Override
@@ -9129,6 +9166,24 @@ public final class Activator
                         String[] exceptions)
                     {
                         MethodVisitor original = super.visitMethod(access, name, desc, signature, exceptions);
+                        if ("setLinkText".equals(name)
+                            && "(Lorg/eclipse/core/runtime/jobs/Job;Ljava/lang/String;I)V".equals(desc))
+                            return new MethodVisitor(Opcodes.ASM9, original)
+                            {
+                                @Override
+                                public void visitCode()
+                                {
+                                    super.visitCode();
+                                    EarlyWeaving.emitGetProperty(this, STATUS, "java/util/function/BiFunction");
+                                    super.visitVarInsn(Opcodes.ALOAD, 2);
+                                    super.visitVarInsn(Opcodes.ALOAD, 1);
+                                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiFunction",
+                                        "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", true);
+                                    super.visitTypeInsn(Opcodes.CHECKCAST, "java/lang/String");
+                                    super.visitVarInsn(Opcodes.ASTORE, 2);
+                                    status[0] = true;
+                                }
+                            };
                         if (!"getJobNameAndStatus".equals(name) || !("(L" + JOB_INFO + ";)Ljava/lang/String;").equals(desc))
                             return original;
                         return new MethodVisitor(Opcodes.ASM9, original)
@@ -9153,7 +9208,7 @@ public final class Activator
                         };
                     }
                 }, 0);
-                if (returns[0] == 7)
+                if (returns[0] == 7 && status[0])
                     woven.setBytes(writer.toByteArray());
                 else
                     WeavingFailures.unmatched(woven, getClass());
