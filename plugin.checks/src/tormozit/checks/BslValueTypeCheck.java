@@ -171,8 +171,6 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             private final Set<TypeItem> callTypes = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
             private final Set<TypeItem> signatureTypes = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
             private final Map<EObject, Set<TypeItem>> contextTypes = new IdentityHashMap<>();
-            private record IndexAccess(URI method, String status, int parameter) {}
-            private final Map<IndexAccess, Integer> indexAccesses = new HashMap<>();
             private final Map<URI, Integer> coldSourceModules = new HashMap<>();
             private final Map<URI, Integer> loadedBySourceModules = new HashMap<>();
             private boolean active;
@@ -267,9 +265,6 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                     .append(" signatureToArgumentUs=").append(signatureToArgumentNanos / 1_000)
                     .append(" signatureToArgumentRepeats=").append(signatureToArgumentItems)
                     .append(commentTimings).toString());
-                indexAccesses.forEach((access, count) -> Global.tempLog("bsl-value-type-export-index",
-                    scope + " method=" + access.method() + " status=" + access.status()
-                        + " parameter=" + access.parameter() + " calls=" + count));
                 coldSourceModules.forEach((source, count) -> Global.tempLog("bsl-value-type-source-modules",
                     scope + " source=" + source + " coldResolves=" + count
                         + " loadsIntoCallerResourceSet=" + loadedBySourceModules.getOrDefault(source, 0)));
@@ -684,8 +679,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
          * параметров, а его {@code sourceUri} указывает на метод в модуле, где есть документирующий
          * комментарий. Проверка проекта может прочитать метод из уже подготовленной модели.
          */
-        private com._1c.g5.v8.dt.bsl.model.Method sourceMethod(BslContextDefMethod exported, Invocation context,
-            InputLookup lookup)
+        private com._1c.g5.v8.dt.bsl.model.Method sourceMethod(BslContextDefMethod exported, Invocation context)
         {
             URI uri = sourceUri(exported, context);
             if (uri == null)
@@ -700,8 +694,6 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             ResourceSet set = contextResource == null ? null : contextResource.getResourceSet();
             URI sourceModule = uri.trimFragment();
             boolean loaded = set != null && set.getResource(sourceModule, false) != null;
-            String sourcePath = loaded ? "loaded-resource" : "cold-resolve";
-            boolean loadedIntoCaller = false;
             try
             {
                 if (projectValidation && !loaded && contextResource != null)
@@ -713,10 +705,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                             () -> BslMethodParameterTypes.peekPreparedSourceMethod(sourceUri, contextResource.getURI(),
                                 exported.getName()));
                         if (method != null)
-                        {
                             invocationProfile.preparedSourceHits++;
-                            sourcePath = "prepared-model";
-                        }
                     }
                     catch (RuntimeException ignored)
                     {
@@ -739,7 +728,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                     finally
                     {
                         if (!loaded && set != null)
-                            loadedIntoCaller = recordSourceLoad(set, sourceModule);
+                            recordSourceLoad(set, sourceModule);
                     }
                     if (candidate instanceof com._1c.g5.v8.dt.bsl.model.Method resolved
                         && !resolved.eIsProxy())
@@ -750,33 +739,22 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             {
                 // Контекст модели недоступен: вызов остаётся непроверенным, как и раньше.
             }
-            var node = NodeModelUtils.getNode(context);
-            Global.tempLog("bsl-value-type-source-methods", "caller=" + (contextResource != null ? contextResource.getURI() : null)
-                + " line=" + (node != null ? node.getStartLine() : -1) + " offset=" + (node != null ? node.getOffset() : -1)
-                + " target=" + uri + " method=" + exported.getName() + " arguments=" + context.getParams().size()
-                + " index=" + (lookup != null ? lookup.status() : "not-used")
-                + " parameter=" + (lookup != null ? lookup.parameter() : 0)
-                + " path=" + sourcePath + " resolved=" + (method != null) + " loadedIntoCaller=" + loadedIntoCaller);
             sourceMethods.put(uri, method);
             return method;
         }
 
-        private boolean recordSourceLoad(ResourceSet set, URI module)
+        private void recordSourceLoad(ResourceSet set, URI module)
         {
             try
             {
                 Resource after = set.getResource(module, false);
                 if (after != null && after.isLoaded())
-                {
                     invocationProfile.loadedBySourceModules.merge(module, 1, Integer::sum);
-                    return true;
-                }
             }
             catch (RuntimeException failure)
             {
                 Global.tempLogException("bsl-value-type-source-modules", "load observation module=" + module, failure);
             }
-            return false;
         }
 
         private static URI sourceUri(BslContextDefMethod exported, EObject caller)
@@ -801,8 +779,6 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 Global.tempLogException("bsl-export-method-types", "lookup " + uri, failure);
                 result = new InputLookup("error", 0, null);
             }
-            invocationProfile.indexAccesses.merge(new InvocationProfile.IndexAccess(uri, result.status(),
-                result.parameter()), 1, Integer::sum);
             return result;
         }
 
@@ -848,7 +824,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                         continue;
                     }
                     com._1c.g5.v8.dt.bsl.model.Method source = invocationProfile.measure(InvocationPhase.SOURCE_METHOD,
-                        () -> sourceMethod(exported, invocation, lookup));
+                        () -> sourceMethod(exported, invocation));
                     if (source != null)
                         feature = source;
                 }
@@ -1204,6 +1180,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             for (TypeItem target : expected)
                 for (TypeItem value : actual)
                     if (isAnyRefOf(target, value) || isAnyRefOf(value, target)
+                        || isReferenceSetOf(target, value) || isReferenceSetOf(value, target)
                         || BslReferenceObjectType.intersects(target, value)
                         || PlatformTemplateTypes.isTemplateOf(value, target, context)
                         || PlatformTemplateTypes.isTemplateOf(target, value, context)
@@ -1284,6 +1261,18 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             }
             return (reference instanceof TypeSet || name.indexOf('.') > 0)
                 && McoreUtil.getTypeCategory(reference).endsWith("Ref"); //$NON-NLS-1$
+        }
+
+        /** Набор ссылок одного вида метаданных пересекается с конкретной ссылкой из этого набора. */
+        private static boolean isReferenceSetOf(TypeItem set, TypeItem reference)
+        {
+            if (!(set instanceof TypeSet))
+                return false;
+            String name = McoreUtil.getTypeName(set);
+            if (name == null || !name.endsWith("Ref")) //$NON-NLS-1$
+                return false;
+            String referenceName = McoreUtil.getTypeName(reference);
+            return referenceName != null && referenceName.startsWith(name + '.');
         }
 
         /** Базовый тип с единственным видом в refContextDefs сравнивается как этот вид. */

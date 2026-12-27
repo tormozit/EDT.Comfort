@@ -1,5 +1,6 @@
 package tormozit;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -37,15 +38,12 @@ import com._1c.g5.v8.dt.common.ui.controls.search.SearchBox;
 
 import tormozit.PlatformTypeSearchResult.Entry;
 
-/** Страница ссылок на тип платформы в общей панели «Поиск». */
-public final class PlatformTypeSearchResultPage extends Page implements ISearchResultPage
+/** Общая страница результатов поиска по платформе. */
+public class PlatformTypeSearchResultPage extends Page implements ISearchResultPage
 {
     private static final String COLUMN_ORDER = "columnOrder"; //$NON-NLS-1$
     private static final String WIDTH_LOG = "syntax-assist-platform-type-columns"; //$NON-NLS-1$
-    private static final String[] WIDTH_KEYS = { "nameWidth", "valueMarkWidth", "parameterMarkWidth" }; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-    private static final String[] HEADERS = { "Имя", "Значение", "Параметр" }; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-    private static final int[] DEFAULT_WIDTHS = { 470, 72, 76 };
-
+    private final Presentation presentation;
     private String id;
     private ISearchResultViewPart viewPart;
     private PlatformTypeSearchResult result;
@@ -63,6 +61,24 @@ public final class PlatformTypeSearchResultPage extends Page implements ISearchR
     private boolean restoringInput;
     private boolean refreshing;
 
+    public PlatformTypeSearchResultPage()
+    {
+        this(Presentation.TYPE_REFERENCES);
+    }
+
+    private PlatformTypeSearchResultPage(Presentation presentation)
+    {
+        this.presentation = presentation;
+    }
+
+    public static final class Templates extends PlatformTypeSearchResultPage
+    {
+        public Templates()
+        {
+            super(Presentation.TEMPLATES);
+        }
+    }
+
     @Override
     public void createControl(Composite parent)
     {
@@ -71,7 +87,7 @@ public final class PlatformTypeSearchResultPage extends Page implements ISearchR
         area.setLayout(new GridLayout());
         Composite filterRow = new Composite(area, SWT.NONE);
         filterRow.setLayoutData(new GridData(SWT.FILL, SWT.CENTER, true, false));
-        GridLayout filterLayout = new GridLayout(2, false);
+        GridLayout filterLayout = new GridLayout(presentation.hasScopes ? 2 : 1, false);
         filterLayout.marginWidth = 0;
         filterLayout.marginHeight = 0;
         filterRow.setLayout(filterLayout);
@@ -83,6 +99,24 @@ public final class PlatformTypeSearchResultPage extends Page implements ISearchR
         SearchBox searchBox = filter.widget();
         searchBox.setRunSearchOnTextChange(false);
 
+        if (presentation.hasScopes)
+            createScopeButtons(filterRow);
+        createTable(area);
+        searchBox.addModifyListener(e -> refreshResults());
+        viewer.addSelectionChangedListener(e ->
+        {
+            if (!refreshing && e.getStructuredSelection().getFirstElement() instanceof Entry row)
+                rememberedRow = row;
+        });
+        viewer.getTable().addListener(SWT.DefaultSelection, e -> openSelectedArticle());
+        FilterInputBoxListNavigation.installTableOpenOnEnter(filter.inputControl(), viewer.getTable(), null,
+            this::openSelectedArticle);
+        getSite().setSelectionProvider(viewer);
+        updateScopeButtons();
+    }
+
+    private void createScopeButtons(Composite filterRow)
+    {
         Composite scopes = new Composite(filterRow, SWT.NONE);
         scopes.setLayoutData(new GridData(SWT.BEGINNING, SWT.CENTER, false, false));
         scopes.setLayout(new RowLayout());
@@ -100,18 +134,6 @@ public final class PlatformTypeSearchResultPage extends Page implements ISearchR
             });
         }
 
-        createTable(area);
-        searchBox.addModifyListener(e -> refreshResults());
-        viewer.addSelectionChangedListener(e ->
-        {
-            if (!refreshing && e.getStructuredSelection().getFirstElement() instanceof Entry row)
-                rememberedRow = row;
-        });
-        viewer.getTable().addListener(SWT.DefaultSelection, e -> openSelectedArticle());
-        FilterInputBoxListNavigation.installTableOpenOnEnter(filter.inputControl(), viewer.getTable(), null,
-            this::openSelectedArticle);
-        getSite().setSelectionProvider(viewer);
-        updateScopeButtons();
     }
 
     private void createTable(Composite parent)
@@ -128,17 +150,23 @@ public final class PlatformTypeSearchResultPage extends Page implements ISearchR
         ThemeAwareColors.applyGridLines(table);
 
         IDialogSettings settings = settings();
-        int[] initialWidths = new int[HEADERS.length];
-        for (int i = 0; i < HEADERS.length; i++)
+        int[] initialWidths = new int[presentation.headers.length];
+        List<TableColumn> highlightedColumns = new ArrayList<>();
+        for (int i = 0; i < initialWidths.length; i++)
         {
             int index = i;
-            TableViewerColumn viewerColumn = new TableViewerColumn(viewer, i == 0 ? SWT.LEFT : SWT.CENTER);
+            int alignment = presentation.hasScopes && i != presentation.nameColumn ? SWT.CENTER : SWT.LEFT;
+            TableViewerColumn viewerColumn = new TableViewerColumn(viewer, alignment);
             TableColumn column = viewerColumn.getColumn();
-            column.setText(HEADERS[i]);
-            initialWidths[i] = FormTableColumnState.readWidth(settings, WIDTH_KEYS[i], DEFAULT_WIDTHS[i], 45);
+            column.setText(presentation.headers[i]);
+            initialWidths[i] = FormTableColumnState.readWidth(settings, presentation.widthKeys[i],
+                presentation.defaultWidths[i], 45);
             layout.setColumnData(column, new ColumnPixelData(initialWidths[i], true, true));
-            if (i == 0)
-                viewerColumn.setLabelProvider(new SelectionAwareStyledCellLabelProvider(new NameLabel()));
+            if (i == presentation.nameColumn || i == presentation.contextColumn)
+            {
+                viewerColumn.setLabelProvider(new SelectionAwareStyledCellLabelProvider(new MatchLabel(i)));
+                highlightedColumns.add(column);
+            }
             else
                 viewerColumn.setLabelProvider(new ColumnLabelProvider()
                 {
@@ -153,7 +181,7 @@ public final class PlatformTypeSearchResultPage extends Page implements ISearchR
         FormTableColumnState.loadOrder(settings, COLUMN_ORDER, table);
         FormTableInteraction interaction = new FormTableInteraction(table, viewer, (item, index) ->
             item.getData() instanceof Entry row ? row.cellText(index) : ""); //$NON-NLS-1$
-        interaction.setOwnerDrawColumns(table.getColumn(0));
+        interaction.setOwnerDrawColumns(highlightedColumns.toArray(TableColumn[]::new));
         interaction.install();
         interaction.restoreColumnWidths(initialWidths, true);
         logWidths(table, "initial"); //$NON-NLS-1$
@@ -235,6 +263,8 @@ public final class PlatformTypeSearchResultPage extends Page implements ISearchR
 
     private void updateScopeButtons()
     {
+        if (!presentation.hasScopes)
+            return;
         for (Scope choice : Scope.values())
         {
             Button button = scopeButtons[choice.ordinal()];
@@ -252,7 +282,8 @@ public final class PlatformTypeSearchResultPage extends Page implements ISearchR
         String text = filter.getText();
         matcher = new SmartMatcher(text);
         List<Entry> visible = entries.stream().filter(scope::includes)
-            .filter(row -> matcher.matches(row.name())).toList();
+            .filter(row -> matcher.matches(row.name()) || presentation.contextColumn >= 0 && matcher.matches(row.context()))
+            .toList();
         Global.tempLog(PlatformTypeSearchResult.LOG, "name filter=" + text + ", scope=" + scope //$NON-NLS-1$ //$NON-NLS-2$
             + ", rows=" + visible.size()); //$NON-NLS-1$
         refreshing = true;
@@ -281,7 +312,7 @@ public final class PlatformTypeSearchResultPage extends Page implements ISearchR
             result.language(), result.typeNames());
         Global.tempLog(PlatformTypeSearchResult.LOG, "open from Search view: " + row.path() + ", opened=" + opened); //$NON-NLS-1$ //$NON-NLS-2$
         if (!opened)
-            ToastNotification.show("Ссылки на тип", "Не удалось открыть статью синтакс-помощника.", 8000); //$NON-NLS-1$ //$NON-NLS-2$
+            ToastNotification.show(presentation.title, "Не удалось открыть статью синтакс-помощника.", 8000); //$NON-NLS-1$
     }
 
     private void saveColumnLayout()
@@ -289,13 +320,13 @@ public final class PlatformTypeSearchResultPage extends Page implements ISearchR
         if (viewer != null && !viewer.getTable().isDisposed())
         {
             Table table = viewer.getTable();
-            FormTableColumnState.saveOrderAndWidths(settings(), COLUMN_ORDER, WIDTH_KEYS, table.getColumns(), table);
+            FormTableColumnState.saveOrderAndWidths(settings(), COLUMN_ORDER, presentation.widthKeys, table.getColumns(), table);
         }
     }
 
-    private static IDialogSettings settings()
+    private IDialogSettings settings()
     {
-        return DialogSettings.getOrCreateSection(Activator.getDefault().getDialogSettings(), "platformValueTypeSearch"); //$NON-NLS-1$
+        return DialogSettings.getOrCreateSection(Activator.getDefault().getDialogSettings(), presentation.settingsSection);
     }
 
     @Override
@@ -317,7 +348,7 @@ public final class PlatformTypeSearchResultPage extends Page implements ISearchR
     @Override
     public String getLabel()
     {
-        return result == null ? "Ссылки на тип в платформе" : result.getLabel(); //$NON-NLS-1$
+        return result == null ? presentation.title : result.getLabel();
     }
 
     @Override
@@ -351,6 +382,38 @@ public final class PlatformTypeSearchResultPage extends Page implements ISearchR
 
     private record UiState(String text, Scope scope, Entry selected) {}
 
+    private enum Presentation
+    {
+        TYPE_REFERENCES("Ссылки на тип в платформе", "platformValueTypeSearch", true, 0, -1,
+            new String[] { "Имя", "Значение", "Параметр" },
+            new String[] { "nameWidth", "valueMarkWidth", "parameterMarkWidth" }, new int[] { 470, 72, 76 }),
+        TEMPLATES(PlatformTypeSearchResult.TEMPLATES_TITLE, "platformTemplateSearch", false, 1, 0,
+            new String[] { "Контекст", "Шаблон", "Вид" },
+            new String[] { "contextWidth", "nameWidth", "kindWidth" }, new int[] { 340, 250, 95 });
+
+        private final String title;
+        private final String settingsSection;
+        private final boolean hasScopes;
+        private final int nameColumn;
+        private final int contextColumn;
+        private final String[] headers;
+        private final String[] widthKeys;
+        private final int[] defaultWidths;
+
+        Presentation(String title, String settingsSection, boolean hasScopes, int nameColumn, int contextColumn, String[] headers,
+            String[] widthKeys, int[] defaultWidths)
+        {
+            this.title = title;
+            this.settingsSection = settingsSection;
+            this.hasScopes = hasScopes;
+            this.nameColumn = nameColumn;
+            this.contextColumn = contextColumn;
+            this.headers = headers;
+            this.widthKeys = widthKeys;
+            this.defaultWidths = defaultWidths;
+        }
+    }
+
     private enum Scope
     {
         ALL("Все"), VALUE("Значение"), PARAMETER("Параметр"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
@@ -370,14 +433,22 @@ public final class PlatformTypeSearchResultPage extends Page implements ISearchR
         }
     }
 
-    private final class NameLabel extends LabelProvider implements IStyledLabelProvider
+    private final class MatchLabel extends LabelProvider implements IStyledLabelProvider
     {
+        private final int column;
+
+        MatchLabel(int column)
+        {
+            this.column = column;
+        }
+
         @Override
         public StyledString getStyledText(Object element)
         {
             Entry row = (Entry)element;
-            StyledString label = new StyledString(row.cellText(0));
-            SmartMatchHighlight.applyRanges(label, matcher.getHighlightRanges(row.name()), viewer.getTable());
+            StyledString label = new StyledString(row.cellText(column));
+            String matchedText = column == presentation.contextColumn ? row.context() : row.name();
+            SmartMatchHighlight.applyRanges(label, matcher.getHighlightRanges(matchedText), viewer.getTable());
             return label;
         }
     }

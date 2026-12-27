@@ -107,6 +107,16 @@ public final class PlatformTemplateTypes
         return templates.isEmpty() ? null : templates;
     }
 
+    /**
+     * Шаблон для общего типа объекта, объявленного отдельно от набора метатипов.
+     * Контекст такого объекта содержит общие члены платформы.
+     */
+    static String genericObjectTemplateName(String name)
+    {
+        return "ReportObject".equalsIgnoreCase(name) || "ОтчетОбъект".equalsIgnoreCase(name) //$NON-NLS-1$ //$NON-NLS-2$
+            ? "ReportObjectReportName" : null; //$NON-NLS-1$
+    }
+
     /** Имя шаблонного типа, английское или русское, без учёта регистра. */
     static boolean isTemplateName(String name)
     {

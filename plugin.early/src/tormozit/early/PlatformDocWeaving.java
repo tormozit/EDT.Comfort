@@ -58,16 +58,18 @@ public final class PlatformDocWeaving implements WeavingHook
     private static final Pattern SERVER_ENVIRONMENTS = Pattern.compile(
         "(<(?:core:Type|contextDef|properties|methods)\\s[^>]*?\\benvironments=\"\\[)(?![^\\]]*\\bSERVER\\b)([^\\]]*)(\\]\")");
     private static final List<String> THIN_AND_WEB_CLIENTS = List.of("THIN_CLIENT", "WEB_CLIENT");
-    private static final Map<String, List<String>> CLIENT_ENVIRONMENTS = Map.of(
-        "COMSafeArray.type", List.of("THIN_CLIENT"),
-        "ChartPoints.type", THIN_AND_WEB_CLIENTS,
-        "ChartSeriesCollection.type", THIN_AND_WEB_CLIENTS,
-        "DataCompositionChartStructureItemCollection.type", THIN_AND_WEB_CLIENTS,
-        "DataCompositionSettingStructureItemCollection.type", THIN_AND_WEB_CLIENTS,
-        "DataCompositionTableStructureItemCollection.type", THIN_AND_WEB_CLIENTS,
-        "DataCompositionUserSettingsItemCollection.type", THIN_AND_WEB_CLIENTS,
-        "JobSchedule.type", THIN_AND_WEB_CLIENTS);
-    private static final String CLIENT_ENVIRONMENTS_LOG = "temp-logs/platform-client-environments.log";
+    private static final Map<String, List<String>> CLIENT_ENVIRONMENTS = Map.ofEntries(
+        Map.entry("COMSafeArray.type", List.of("THIN_CLIENT")),
+        Map.entry("ChartPoints.type", THIN_AND_WEB_CLIENTS),
+        Map.entry("ChartSeriesCollection.type", THIN_AND_WEB_CLIENTS),
+        Map.entry("DataCompositionChartGroup.type", THIN_AND_WEB_CLIENTS),
+        Map.entry("DataCompositionChartStructureItemCollection.type", THIN_AND_WEB_CLIENTS),
+        Map.entry("DataCompositionGroup.type", THIN_AND_WEB_CLIENTS),
+        Map.entry("DataCompositionSettingStructureItemCollection.type", THIN_AND_WEB_CLIENTS),
+        Map.entry("DataCompositionTableGroup.type", THIN_AND_WEB_CLIENTS),
+        Map.entry("DataCompositionTableStructureItemCollection.type", THIN_AND_WEB_CLIENTS),
+        Map.entry("DataCompositionUserSettingsItemCollection.type", THIN_AND_WEB_CLIENTS),
+        Map.entry("JobSchedule.type", THIN_AND_WEB_CLIENTS));
     private static final Pattern CLIENT_ENVIRONMENT_PAGE = Pattern.compile(
         "nl/(?:ru|en)/html/SyntaxHelperContext/objects/(?:catalog\\d+/)+"
             + "([A-Za-z][A-Za-z0-9]*)(?:/(?:methods|properties)/[^/]+)?\\.html");
@@ -110,6 +112,15 @@ public final class PlatformDocWeaving implements WeavingHook
         "$CalculationRegisterRecordSet$",
         "$SequenceRecordSet$",
         "$RecalculationRecordSet$");
+    // Типы свойства Ref у объектов из DATA_OBJECT_TYPES.
+    private static final List<String> DATA_REFERENCE_TYPES = List.of(
+        "$CatalogRef$",
+        "$DocumentRef$",
+        "$BusinessProcessRef$",
+        "$TaskRef$",
+        "$ChartOfCharacteristicTypesRef$",
+        "$ChartOfAccountsRef$",
+        "$ChartOfCalculationTypesRef$");
     private static final Pattern DATA_PARAMETER = Pattern.compile(
         "(<params\\s[^>]*?\\bcode=\"(?:1731|1733)\"[^>]*?\\btype=\")([^\"]+)(\")");
     private static final Pattern DATA_SELECTION_RESULT = Pattern.compile(
@@ -182,6 +193,11 @@ public final class PlatformDocWeaving implements WeavingHook
                 String[] exceptions)
             {
                 MethodVisitor original = super.visitMethod(access, name, desc, signature, exceptions);
+                if (bsl && "getDocByNotEventFormalParam".equals(name)
+                    && ("(Lcom/_1c/g5/v8/dt/bsl/model/FormalParam;Ljava/lang/String;Lorg/eclipse/emf/ecore/EObject;"
+                        + "Ljava/lang/Integer;)Lcom/_1c/g5/v8/dt/internal/bsl/ui/documentation/page/"
+                        + "ParameterLikeBslDocumentationPage;").equals(desc))
+                    return guardFormalParameterDocumentation(original, changed);
                 if (bsl && "getDocByNotDerivedProperty".equals(name)
                     && ("(Lcom/_1c/g5/v8/dt/mcore/Property;Ljava/lang/String;)"
                         + "Lcom/_1c/g5/v8/dt/internal/bsl/ui/documentation/page/IBslDocumentationViewPage;").equals(desc))
@@ -234,6 +250,62 @@ public final class PlatformDocWeaving implements WeavingHook
             }
         }, 0);
         return changed.get() ? writer.toByteArray() : null;
+    }
+
+    private static MethodVisitor guardFormalParameterDocumentation(MethodVisitor original, AtomicBoolean changed)
+    {
+        return new MethodVisitor(Opcodes.ASM9, original)
+        {
+            private boolean methodResourceOnStack;
+            private Label missingResource;
+
+            @Override
+            public void visitMethodInsn(int opcode, String owner, String name, String desc, boolean isInterface)
+            {
+                if (missingResource == null && methodResourceOnStack && opcode == Opcodes.INVOKEINTERFACE
+                    && "org/eclipse/emf/ecore/resource/Resource".equals(owner) && "getURI".equals(name)
+                    && "()Lorg/eclipse/emf/common/util/URI;".equals(desc))
+                {
+                    // Проверяем тот же экземпляр ресурса, который EDT использует для ссылки.
+                    Label start = new Label();
+                    Label end = new Label();
+                    missingResource = new Label();
+                    mv.visitTryCatchBlock(start, end, missingResource, "java/lang/NullPointerException");
+                    mv.visitInsn(Opcodes.DUP);
+                    mv.visitLabel(start);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE, "requireFormalParameterMethodResource",
+                        "(Ljava/lang/Object;)V", false);
+                    mv.visitLabel(end);
+                    changed.set(true);
+                }
+                methodResourceOnStack = opcode == Opcodes.INVOKEINTERFACE
+                    && "com/_1c/g5/v8/dt/bsl/model/Method".equals(owner) && "eResource".equals(name)
+                    && "()Lorg/eclipse/emf/ecore/resource/Resource;".equals(desc);
+                super.visitMethodInsn(opcode, owner, name, desc, isInterface);
+            }
+
+            @Override
+            public void visitMaxs(int maxStack, int maxLocals)
+            {
+                if (missingResource != null)
+                {
+                    mv.visitLabel(missingResource);
+                    mv.visitFrame(Opcodes.F_FULL, 0, null, 1, new Object[] { "java/lang/NullPointerException" });
+                    mv.visitInsn(Opcodes.POP);
+                    // EDT принимает null как отсутствие страницы для этого параметра.
+                    mv.visitInsn(Opcodes.ACONST_NULL);
+                    mv.visitInsn(Opcodes.ARETURN);
+                }
+                super.visitMaxs(maxStack, maxLocals);
+            }
+        };
+    }
+
+    public static void requireFormalParameterMethodResource(Object resource)
+    {
+        writePlatformCorrectionLog("temp-logs/bsl-formal-parameter-documentation.log",
+            "methodResourcePresent=" + (resource != null) + " thread=" + Thread.currentThread().getName());
+        java.util.Objects.requireNonNull(resource);
     }
 
     private static MethodVisitor correctPropertyDocumentationLookup(MethodVisitor original, AtomicBoolean changed)
@@ -373,9 +445,6 @@ public final class PlatformDocWeaving implements WeavingHook
         boolean model = (nodeType != null || pointInTimeModel || selection || choiceParameterLink || usersSeparation
             || domModel || xdtoFactory || clientEnvironments != null || resource.endsWith("/ExchangePlansManager.type"))
             && resource.startsWith(PLATFORM_MODEL_PREFIX + "v");
-        if (clientEnvironments != null && (!model || stream == null))
-            writePlatformCorrectionLog(CLIENT_ENVIRONMENTS_LOG,
-                "resource=" + resource + " model=" + model + " stream=" + (stream != null));
         boolean russian = resource.startsWith("nl/ru/html/");
         String code = null;
         VirtualTypeDocumentation collectionNode = null;
@@ -443,11 +512,6 @@ public final class PlatformDocWeaving implements WeavingHook
             var modelAvailability = formattedDocument ? SET_HTML_ENVIRONMENTS : TYPE_AND_MEMBER_ENVIRONMENTS;
             corrected = model ? addClientEnvironments(modelAvailability, content, clientEnvironments)
                 : correctClientAvailability(content, russian, clientEnvironments);
-            var availability = model ? modelAvailability : DOCUMENTATION_AVAILABILITY;
-            writePlatformCorrectionLog(CLIENT_ENVIRONMENTS_LOG,
-                "resource=" + resource + " clients=" + clientEnvironments
-                    + " matched=" + availability.matcher(content).results().count()
-                    + " changed=" + !content.equals(corrected));
         }
         else if (model && xdtoFactory)
             corrected = appendModelTypeReference(XDTO_CREATE_RESULT, content, resource.substring(0, fileStart),
@@ -910,6 +974,8 @@ public final class PlatformDocWeaving implements WeavingHook
             if (!selection)
                 appendModelType(additional, types, prefix, "MetadataObject");
             for (String type : DATA_OBJECT_TYPES)
+                appendModelType(additional, types, prefix, type);
+            for (String type : DATA_REFERENCE_TYPES)
                 appendModelType(additional, types, prefix, type);
             return Matcher.quoteReplacement(signature.group(1) + types + additional + signature.group(3));
         });

@@ -1061,26 +1061,7 @@ final class FunctionReturnTypes
                 continue;
             long revision = CONTEXT_REVISIONS.merge(module, 1L, Long::sum);
             newRevisions.put(module, revision);
-            String prefix = module + "#"; //$NON-NLS-1$
-            String suffix = "!dependency-" + revision; //$NON-NLS-1$
-            Set<String> lineKeys = LINE_CONTEXT_KEYS.getOrDefault(module, java.util.Collections.emptySet());
-            VARIABLE_RESULTS.replaceAll((key, value) ->
-            {
-                if (!key.startsWith(prefix) || value.lineStart() < 0 && !lineKeys.contains(key))
-                    return value;
-                invalidated[0]++;
-                REQUEST_STAMPS.remove(key);
-                return new VariableComputed(suffix, value.offset(), value.type());
-            });
-            RESULTS.replaceAll((key, value) ->
-            {
-                if (!key.startsWith(prefix) || !value.linePreserved() && !lineKeys.contains(key))
-                    return value;
-                invalidated[0]++;
-                REQUEST_STAMPS.remove(key);
-                INDEX_STAMPS.remove(key);
-                return new Computed(suffix, value.type());
-            });
+            invalidatePreservedResults(module, revision, invalidated);
         }
         if (!newRevisions.isEmpty())
         {
@@ -1090,6 +1071,41 @@ final class FunctionReturnTypes
         }
         if (invalidated[0] > 0)
             publish();
+    }
+
+    static void invalidatePublishedReturnContext(URI module)
+    {
+        long revision = CONTEXT_REVISIONS.merge(module, 1L, Long::sum);
+        int[] invalidated = { 0 };
+        invalidatePreservedResults(module, revision, invalidated);
+        Global.tempLog("bsl-export-index-editor-refresh", "cache caller=" + module + " revision=" + revision
+            + " invalidated=" + invalidated[0]);
+        if (invalidated[0] > 0)
+            publish();
+    }
+
+    private static void invalidatePreservedResults(URI module, long revision, int[] invalidated)
+    {
+        String prefix = module + "#"; //$NON-NLS-1$
+        String suffix = "!dependency-" + revision; //$NON-NLS-1$
+        Set<String> lineKeys = LINE_CONTEXT_KEYS.getOrDefault(module, java.util.Collections.emptySet());
+        VARIABLE_RESULTS.replaceAll((key, value) ->
+        {
+            if (!key.startsWith(prefix) || value.lineStart() < 0 && !lineKeys.contains(key))
+                return value;
+            invalidated[0]++;
+            REQUEST_STAMPS.remove(key);
+            return new VariableComputed(suffix, value.offset(), value.type());
+        });
+        RESULTS.replaceAll((key, value) ->
+        {
+            if (!key.startsWith(prefix) || !value.linePreserved() && !lineKeys.contains(key))
+                return value;
+            invalidated[0]++;
+            REQUEST_STAMPS.remove(key);
+            INDEX_STAMPS.remove(key);
+            return new Computed(suffix, value.type());
+        });
     }
 
     /** Правки открытых буферов, в том числе без автодополнения, и изменения файлов вне редактора. */
@@ -1540,9 +1556,6 @@ final class FunctionReturnTypes
         {
             // Тип остаётся неизвестным.
         }
-        if (BslDocCommentComputedTypes.isSettingReturnTarget(target.module(), target.name()))
-            Global.tempLog("available-setting-return", "index module=" + target.module() + " type=" + type //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " reliable=" + request.reliable()); //$NON-NLS-1$
         var knownDocument = KNOWN_DOCUMENTS.get(target.module());
         if (knownDocument == null || knownDocument.get() == null)
         {
@@ -1623,7 +1636,6 @@ final class FunctionReturnTypes
                             node.getOffset() + node.getLength() - 1,
                             status -> {});
                         List<?> ready = BslDocCommentComputedTypes.readyNormalReturnTypes(method);
-                        BslDocCommentComputedTypes.traceSettingReturnSnapshot("closed-model", module, method, ready); //$NON-NLS-1$
                         if (ready == null || ready.isEmpty())
                             return null;
                         List<Object> parts = new java.util.ArrayList<>();
@@ -2039,7 +2051,6 @@ final class FunctionReturnTypes
                 continue;
             String key = request.module() + "#" + method.getName().toLowerCase(Locale.ROOT); //$NON-NLS-1$
             List<?> ready = BslDocCommentComputedTypes.readyNormalReturnTypes(method);
-            BslDocCommentComputedTypes.traceSettingReturnSnapshot("editor-model", module, method, ready); //$NON-NLS-1$
             List<Object> parts = new java.util.ArrayList<>();
             boolean unloaded = false;
             boolean complete = ready != null && !ready.isEmpty();
@@ -2219,9 +2230,6 @@ final class FunctionReturnTypes
         BslXtextEditor editor = SmartContentAssistProcessor.resolveEditorForLiteralAudit(viewer);
         State current = state(target);
         String result = injectFunctionTypeHeading(html, current, viewer, editor);
-        if (BslDocCommentComputedTypes.isSettingReturnTarget(target.module(), target.name()))
-            Global.tempLog("available-setting-return", "heading module=" + target.module() + " state=" + current //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " updated=" + !result.equals(html)); //$NON-NLS-1$
         if (browserInput)
             FUNCTION_HINTS.put(info, new FunctionHint(target, new java.lang.ref.WeakReference<>(viewer), current));
         return result.equals(html) ? info : browserInput ? IrBslHoverHtml.withHtml(info, result) : result;

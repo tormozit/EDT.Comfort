@@ -109,7 +109,9 @@ import com._1c.g5.v8.dt.bsl.documentation.comment.BslCommentUtils;
 import com._1c.g5.v8.dt.bsl.model.BooleanLiteral;
 import com._1c.g5.v8.dt.bsl.model.BslPackage;
 import com._1c.g5.v8.dt.bsl.model.DateLiteral;
+import com._1c.g5.v8.dt.bsl.model.DeclareStatement;
 import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
+import com._1c.g5.v8.dt.bsl.model.EmptyExpression;
 import com._1c.g5.v8.dt.bsl.model.Expression;
 import com._1c.g5.v8.dt.bsl.model.FeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.ProposalElement;
@@ -138,6 +140,7 @@ import com._1c.g5.v8.dt.mcore.Parameter;
 import com._1c.g5.v8.dt.mcore.Type;
 import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.util.Environments;
+import com._1c.g5.v8.dt.metadata.mdclass.ScriptVariant;
 import com._1c.g5.v8.dt.platform.doc.PlatformDocTreeNodeId;
 import com._1c.g5.v8.dt.platform.version.Version;
 
@@ -149,6 +152,8 @@ import com._1c.g5.v8.dt.platform.version.Version;
  */
 public final class ParamHintHtmlModifier
 {
+    private static final String CREATE_VARIABLE_LABEL = "Создать через переменную";
+    private static final String CONSTRUCTOR_VARIABLE_ACTION = "constructorVariable:"; //$NON-NLS-1$
     private static final String HEADING_CLASS = "contentassist-heading-content"; //$NON-NLS-1$
     /** Маркер окрашенной части заголовка до списка параметров. */
     private static final String HEADING_PREFIX_CLASS = "comfort-heading-prefix"; //$NON-NLS-1$
@@ -182,6 +187,8 @@ public final class ParamHintHtmlModifier
     private static final String PARAM_DIRECTION_LINK_OPEN = "<span class=\"comfort-param-direction\">"; //$NON-NLS-1$
     private static final java.util.regex.Pattern CONTENT_PARAM_INDEX =
         java.util.regex.Pattern.compile(" data-comfort-param-index=[\"'](-?\\d+)[\"']"); //$NON-NLS-1$
+    private static final java.util.regex.Pattern CONSTRUCTOR_PARAMETER_INDEX =
+        java.util.regex.Pattern.compile(" " + MetadataTypeMenu.CONSTRUCTOR_PARAMETER_ATTRIBUTE + "=[\"']\\d+[\"']"); //$NON-NLS-1$ //$NON-NLS-2$
     private static final String INVOCATION_PARAMETERS_HOVER_COMMAND =
         "com._1c.g5.v8.dt.bsl.ui.hover.InvocationParametersHover"; //$NON-NLS-1$
     private static final String PARAMETERS_HOVER_CLASS =
@@ -219,6 +226,7 @@ public final class ParamHintHtmlModifier
     private static final String STRUCTURE_KEYS_MARK = "tormozit.paramHintStructureKeys"; //$NON-NLS-1$
     /** Уже патчили HTML этого browser — не трогать до смены документа EDT. */
     private static final String HTML_PATCHED_MARK = "tormozit.paramHintHtmlPatched"; //$NON-NLS-1$
+    private static final String CONSTRUCTOR_PAGE_MARK = "tormozit.paramHintConstructorPage"; //$NON-NLS-1$
     /** CaretListener на редакторе, пока открыт этот Browser подсказки. */
     private static final String CURRENT_PARAM_CARET_MARK = "tormozit.paramHintCaretSync"; //$NON-NLS-1$
     /** Точный слот после изменения документа, рассчитанный по ParameterInfo EDT. */
@@ -3930,6 +3938,13 @@ public final class ParamHintHtmlModifier
         try
         {
             String html = browser.getText();
+            if (browser.getData(CONSTRUCTOR_PAGE_MARK) != null)
+            {
+                Global.tempLog("bsl-parameter-variable", "browser=" + browser.getBrowserType() //$NON-NLS-1$ //$NON-NLS-2$
+                    + " visible=" + browser.isVisible() //$NON-NLS-1$
+                    + " htmlAfterLoad=" + (html != null && html.contains(CONSTRUCTOR_VARIABLE_ACTION)) //$NON-NLS-1$
+                    + " parameterMarker=" + (html != null && html.contains(MetadataTypeMenu.CONSTRUCTOR_PARAMETER_ATTRIBUTE))); //$NON-NLS-1$
+            }
             if (html == null || html.indexOf(HEADING_CLASS) < 0 || findParametersHover(browser) == null)
                 return;
 
@@ -4203,6 +4218,13 @@ public final class ParamHintHtmlModifier
                         jumpToActualParameter(browser, viewer, paramIndex, true);
                     else if (action.startsWith("seeOpen:") || action.startsWith("seeInsert:")) //$NON-NLS-1$ //$NON-NLS-2$
                         ParameterSeeLinks.perform(browser, viewer, paramIndex, action);
+                    else if (action.startsWith(CONSTRUCTOR_VARIABLE_ACTION))
+                    {
+                        var constructor = MetadataTypeMenu.constructorRequest(
+                            action.substring(CONSTRUCTOR_VARIABLE_ACTION.length()), viewer, paramIndex);
+                        if (constructor != null && !browser.isDisposed())
+                            createConstructorVariable(browser, viewer, constructor);
+                    }
                 });
                 return Boolean.TRUE;
             }
@@ -4703,6 +4725,9 @@ public final class ParamHintHtmlModifier
             return null;
         for (Expression param : params)
         {
+            // EDT создаёт узел нулевой длины для явно пропущенного аргумента.
+            if (param instanceof EmptyExpression)
+                continue;
             ICompositeNode node = param != null ? NodeModelUtils.findActualNodeFor(param) : null;
             if (node == null)
                 continue;
@@ -4869,7 +4894,17 @@ public final class ParamHintHtmlModifier
     {
         if (browser == null || browser.isDisposed() || html == null)
             return;
-        browser.setText(decorateTypeLinks(html));
+        String decorated = decorateTypeLinks(html);
+        boolean hasConstructor = decorated.contains(CONSTRUCTOR_VARIABLE_ACTION);
+        if (hasConstructor)
+            browser.setData(CONSTRUCTOR_PAGE_MARK, Boolean.TRUE);
+        boolean loaded = browser.setText(decorated);
+        if (html.contains(MetadataTypeMenu.CONSTRUCTOR_PARAMETER_ATTRIBUTE))
+        {
+            Global.tempLog("bsl-parameter-variable", "browser=" + browser.getBrowserType() //$NON-NLS-1$ //$NON-NLS-2$
+                + " parameter page submitted=" + loaded + " actionInHtml=" + hasConstructor //$NON-NLS-1$ //$NON-NLS-2$
+                + " javascript=" + browser.getJavascriptEnabled()); //$NON-NLS-1$
+        }
     }
 
     /** Меню у ссылок на типы — как в подсказке при наведении ({@link MetadataTypeMenu}). */
@@ -5221,7 +5256,7 @@ public final class ParamHintHtmlModifier
         String script = "<script>" //$NON-NLS-1$
             + "window.comfortParamSelecting=false;" //$NON-NLS-1$
             + "function comfortParamMenuBlocked(e){if(window.comfortParamSelecting)return true;" //$NON-NLS-1$
-            + "var s=window.getSelection();if(!s||s.isCollapsed)return false;" //$NON-NLS-1$
+            + "var s=window.getSelection?window.getSelection():null;if(!s||s.isCollapsed)return false;" //$NON-NLS-1$
             + "var sourceStart=document.createRange();sourceStart.selectNodeContents(e);" //$NON-NLS-1$
             + "sourceStart.setEndBefore(e.lastElementChild);var sourceEnd=sourceStart.cloneRange();" //$NON-NLS-1$
             + "sourceStart.collapse(true);sourceEnd.collapse(false);" //$NON-NLS-1$
@@ -5229,7 +5264,7 @@ public final class ParamHintHtmlModifier
             + "start.collapse(true);end.collapse(false);" //$NON-NLS-1$
             + "if(0>start.compareBoundaryPoints(0,sourceEnd)&&end.compareBoundaryPoints(0,sourceStart)>0)return true;}" //$NON-NLS-1$
             + "return false;}" //$NON-NLS-1$
-            + "document.addEventListener('selectionchange',function(){" //$NON-NLS-1$
+            + "if(document.addEventListener)document.addEventListener('selectionchange',function(){" //$NON-NLS-1$
             + "var menus=document.querySelectorAll('span." + PARAM_MENU_CLASS + "');" //$NON-NLS-1$ //$NON-NLS-2$
             + "for(var i=0;menus.length>i;i++)if(comfortParamMenuBlocked(menus[i].parentNode))" //$NON-NLS-1$
             + "menus[i].style.display='none';},true);" //$NON-NLS-1$
@@ -5242,18 +5277,19 @@ public final class ParamHintHtmlModifier
             + "if(window.comfortParamSelecting===down)return;window.comfortParamSelecting=down;" //$NON-NLS-1$
             + "if(down){var menus=document.querySelectorAll('span." + PARAM_MENU_CLASS + "');" //$NON-NLS-1$ //$NON-NLS-2$
             + "for(var i=0;menus.length>i;i++)menus[i].style.display='none';}}" //$NON-NLS-1$
-            + "['mousedown','mouseup','mousemove','mouseover'].forEach(function(t){" //$NON-NLS-1$
+            + "if(document.addEventListener)['mousedown','mouseup','mousemove','mouseover'].forEach(function(t){" //$NON-NLS-1$
             + "document.addEventListener(t,comfortTrackParamSelection,true);});" //$NON-NLS-1$
-            + "function comfortShowParamMenu(e){var m=e.lastElementChild,g=4;" //$NON-NLS-1$
+            + "function comfortShowParamMenu(e){var m=e.lastChild,g=4;" //$NON-NLS-1$
             + "if(comfortParamMenuBlocked(e)){m.style.display='none';" //$NON-NLS-1$
             + "return;}" //$NON-NLS-1$
-            + "m.style.fontSize=window.getComputedStyle(e).fontSize;" //$NON-NLS-1$
+            + "m.style.fontSize=(window.getComputedStyle?window.getComputedStyle(e):e.currentStyle).fontSize;" //$NON-NLS-1$
             + "m.style.display='block';m.style.left='0px';m.style.top='0px';" //$NON-NLS-1$
             + "var r=e.getBoundingClientRect(),w=m.offsetWidth,h=m.offsetHeight;" //$NON-NLS-1$
-            + "m.style.left=Math.max(g,Math.min(r.left,window.innerWidth-w-g))+'px';" //$NON-NLS-1$
-            + "m.style.top=Math.max(g,Math.min(r.bottom,window.innerHeight-h-g))+'px';" //$NON-NLS-1$
+            + "var vw=window.innerWidth||document.documentElement.clientWidth, vh=window.innerHeight||document.documentElement.clientHeight;" //$NON-NLS-1$
+            + "m.style.left=Math.max(g,Math.min(r.left,vw-w-g))+'px';" //$NON-NLS-1$
+            + "m.style.top=Math.max(g,Math.min(r.bottom,vh-h-g))+'px';" //$NON-NLS-1$
             + "}" //$NON-NLS-1$
-            + "function comfortHideParamMenu(e){var m=e.lastElementChild;" //$NON-NLS-1$
+            + "function comfortHideParamMenu(e){var m=e.lastChild;" //$NON-NLS-1$
             + "m.style.display='';m.style.left='';m.style.top='';}" //$NON-NLS-1$
             + "</script>"; //$NON-NLS-1$
         return html.substring(0, headEnd) + style + script + html.substring(headEnd);
@@ -5558,6 +5594,11 @@ public final class ParamHintHtmlModifier
             html.append("('").append(action).append("',"); //$NON-NLS-1$ //$NON-NLS-2$
         html.append(paramIndex).append(");return false;\">") //$NON-NLS-1$
             .append(escapeHtml(text)).append("</span>"); //$NON-NLS-1$
+    }
+
+    static void appendConstructorVariableMenuItem(StringBuilder html, String token, int index)
+    {
+        appendParameterMenuItem(html, CONSTRUCTOR_VARIABLE_ACTION + token, index, CREATE_VARIABLE_LABEL, false);
     }
 
     /**
@@ -6011,6 +6052,7 @@ public final class ParamHintHtmlModifier
         String paramName = null;
         Object paramContent = null;
         boolean currentParam = false;
+        int parameterIndex = -1;
         boolean virtualParam = false;
         boolean staleContent = false;
 
@@ -6030,6 +6072,7 @@ public final class ParamHintHtmlModifier
             typeOpen = typeOpen.substring(0, typeOpen.length() - 1)
                 + " data-comfort-param-index=\"" + selectedIndex + "\">"; //$NON-NLS-1$ //$NON-NLS-2$
             currentParam = highlight >= 0;
+            parameterIndex = highlight;
             paramContent = currentParam ? Global.invoke(page, "getParameter", //$NON-NLS-1$
                 Integer.valueOf(highlight)) : null;
             if (paramContent != null)
@@ -6102,6 +6145,13 @@ public final class ParamHintHtmlModifier
         String suffix = buildMetaSuffix(defaultDescription, description, descriptionHtml);
         String seeLinks = !virtualParam && paramName != null
             ? ParameterSeeLinks.html(ctx, paramName) : ""; //$NON-NLS-1$
+        typeOpen = CONSTRUCTOR_PARAMETER_INDEX.matcher(typeOpen).replaceFirst(""); //$NON-NLS-1$
+        if (!virtualParam && paramName != null && parameterIndex >= 0 && actualArgTextBlank(ctx, parameterIndex))
+        {
+            typeBase = MetadataTypeMenu.markParameterTypes(typeBase, parameterIndex);
+            typeOpen = typeOpen.substring(0, typeOpen.length() - 1) + " " //$NON-NLS-1$
+                + MetadataTypeMenu.CONSTRUCTOR_PARAMETER_ATTRIBUTE + "=\"" + parameterIndex + "\">"; //$NON-NLS-1$ //$NON-NLS-2$
+        }
         // Единый вид с подсказкой члена: «<Типы : Конструктор()>».
         String newTypeInner = directionPrefix
             + (stripHtml(typeBase).isEmpty() && seeLinks.isEmpty() ? "" //$NON-NLS-1$
@@ -6245,15 +6295,20 @@ public final class ParamHintHtmlModifier
         private static String memberLinkHtml(String label, EObject target, String call,
             java.util.function.Function<Runnable, String> register)
         {
+            String openToken = target != null && !target.eIsProxy()
+                ? register.apply(() -> openTarget(target)) : null;
             StringBuilder html = new StringBuilder();
             html.append("<span class=\"").append(PARAM_ENTRY_CLASS) //$NON-NLS-1$
                 .append("\" onmouseenter=\"comfortShowParamMenu(this)\"") //$NON-NLS-1$
                 .append(" onmouseleave=\"comfortHideParamMenu(this)\">") //$NON-NLS-1$
-                .append("<span class=\"").append(PARAM_LINK_CLASS).append("\">") //$NON-NLS-1$ //$NON-NLS-2$
-                .append(escapeHtml(label)).append("</span><span class=\"") //$NON-NLS-1$
+                .append("<span class=\"").append(PARAM_LINK_CLASS).append('"'); //$NON-NLS-1$
+            if (openToken != null)
+                html.append(" onclick=\"if(!comfortParamMenuBlocked(this.parentNode))comfortOpenMethodDefinition('") //$NON-NLS-1$
+                    .append(openToken).append("',true);return false;\""); //$NON-NLS-1$
+            html.append('>').append(escapeHtml(label)).append("</span><span class=\"") //$NON-NLS-1$
                 .append(PARAM_MENU_CLASS).append("\">"); //$NON-NLS-1$
-            if (target != null && !target.eIsProxy())
-                appendMemberMenuItem(html, register.apply(() -> openTarget(target)), "Открыть", true); //$NON-NLS-1$
+            if (openToken != null)
+                appendMemberMenuItem(html, openToken, "Открыть", true); //$NON-NLS-1$
             if (call != null)
                 appendMemberMenuItem(html, register.apply(() -> copyText(call)), "Скопировать вызов", false); //$NON-NLS-1$
             html.append("</span></span>"); //$NON-NLS-1$
@@ -6285,13 +6340,15 @@ public final class ParamHintHtmlModifier
 
         private static void openTarget(EObject target)
         {
+            var uri = EcoreUtil.getURI(target);
+            Global.tempLog("bsl-hover-see-link", "open target=" + uri);
             if (target instanceof com._1c.g5.v8.dt.bsl.model.Method)
             {
                 // Как в perform: OpenHelper(EObject) для BSL Method может создать вход без документа.
-                var uri = EcoreUtil.getURI(target);
                 var provider = IResourceServiceProvider.Registry.INSTANCE
                     .getResourceServiceProvider(uri.trimFragment());
                 IURIEditorOpener opener = provider != null ? provider.get(IURIEditorOpener.class) : null;
+                Global.tempLog("bsl-hover-see-link", "method opener=" + (opener != null) + " target=" + uri);
                 if (opener != null)
                     opener.open(uri, true);
             }
@@ -6518,7 +6575,7 @@ public final class ParamHintHtmlModifier
             return result;
         }
 
-        /** Меню ссылки «Открыть / Вставить вызов»: индекс ссылки — в {@link #links(HoverContext, String, boolean)}. */
+        /** Индекс ссылки меню — в {@link #links(HoverContext, String, boolean)}. */
         private static String entryHtml(String label, int linkIndex, int paramIndex, boolean open, boolean insert)
         {
             StringBuilder html = new StringBuilder();
@@ -6531,7 +6588,7 @@ public final class ParamHintHtmlModifier
             if (open)
                 appendParameterMenuItem(html, "seeOpen:" + linkIndex, paramIndex, "Открыть", false); //$NON-NLS-1$ //$NON-NLS-2$
             if (insert)
-                appendParameterMenuItem(html, "seeInsert:" + linkIndex, paramIndex, "Вставить вызов", false); //$NON-NLS-1$ //$NON-NLS-2$
+                appendParameterMenuItem(html, "seeInsert:" + linkIndex, paramIndex, CREATE_VARIABLE_LABEL, false); //$NON-NLS-1$
             return html.append("</span></span>").toString(); //$NON-NLS-1$
         }
 
@@ -6732,22 +6789,6 @@ public final class ParamHintHtmlModifier
             return html.toString();
         }
 
-        /** Начало оператора нужно только для присваивания; место аргумента остаётся кареткой. */
-        private static int assignmentOffset(IXtextDocument document, int caret)
-        {
-            return document.readOnly((IUnitOfWork<Integer, XtextResource>) resource -> {
-                ICompositeNode root = resource != null && resource.getParseResult() != null
-                    ? resource.getParseResult().getRootNode() : null;
-                boolean current = root != null && document.get().equals(root.getText());
-                CallSiteInfo site = current ? findCallSiteAt(resource, caret) : null;
-                Statement statement = site != null
-                    ? EcoreUtil2.getContainerOfType(site.owner, Statement.class) : null;
-                ICompositeNode node = statement != null ? NodeModelUtils.findActualNodeFor(statement) : null;
-                int offset = node != null ? node.getOffset() : -1;
-                return offset;
-            });
-        }
-
         static void perform(Browser browser, ITextViewer viewer, int index, String action)
         {
             try
@@ -6795,7 +6836,9 @@ public final class ParamHintHtmlModifier
                     });
                     return;
                 }
-                String call = callText(ctx, target);
+                if (!(target instanceof Function function))
+                    return;
+                String call = callText(ctx, function);
                 if (call == null || !viewer.isEditable())
                     return;
                 if (!(viewer.getDocument() instanceof IXtextDocument document))
@@ -6804,37 +6847,184 @@ public final class ParamHintHtmlModifier
                     return;
                 if (name == null || name.isBlank())
                     return;
-                int assignmentOffset = assignmentOffset(document, insertionOffset);
-                if (assignmentOffset < 0 || assignmentOffset > insertionOffset)
-                    return;
-                int line = document.getLineOfOffset(assignmentOffset);
-                int lineStart = document.getLineOffset(line);
-                String linePrefix = document.get(lineStart, assignmentOffset - lineStart);
-                int indentEnd = 0;
-                while (indentEnd < linePrefix.length()
-                    && (linePrefix.charAt(indentEnd) == ' ' || linePrefix.charAt(indentEnd) == '\t'))
-                    indentEnd++;
-                String indent = linePrefix.substring(0, indentEnd);
-                String assignment = name + " = " + call + ";" //$NON-NLS-1$ //$NON-NLS-2$
-                    + TextUtilities.getDefaultLineDelimiter(document) + indent;
-                String prefix = document.get(assignmentOffset, insertionOffset - assignmentOffset);
-                // Одна замена: присваивание перед оператором и имя переменной ровно в каретке.
-                // Содержимое между началом оператора и кареткой сохраняется целиком.
-                document.replace(assignmentOffset, prefix.length(), assignment + prefix + name);
-                int caret = insertionOffset + assignment.length() + name.length();
-                StyledText widget = viewer.getTextWidget();
-                widget.setData(PENDING_PARAM_INDEX_MARK, new ParamIndexAtCaret(caret, index));
-                synchronizeStockCaretListener(browser, viewer, widget, caret, index);
-                removeStockPopupFocusClose(browser);
-                widget.setFocus();
-                viewer.setSelectedRange(caret, 0);
-                viewer.revealRange(caret, 0);
-                restoreViewerFocusAfterParamHint(widget);
+                boolean requiresArgument = function.getFormalParams().stream().anyMatch(param -> param.getDefaultValue() == null);
+                int firstArgumentOffset = requiresArgument ? call.length() - 1 : -1;
+                insertParameterVariable(browser, viewer, document, index, insertionOffset, name, call,
+                    firstArgumentOffset, null, null);
             }
             catch (Exception | LinkageError ex)
             {
             }
         }
+    }
+
+    record ConstructorVariable(int index, String head, String placeholder, int required)
+    {
+        String expression()
+        {
+            return head + String.join(", ", Collections.nCopies(required, placeholder)) + ")"; //$NON-NLS-1$ //$NON-NLS-2$
+        }
+    }
+
+    static ConstructorVariable constructorVariable(XtextResource resource, TypeItem item, int index)
+    {
+        if (!(item instanceof Type type))
+            return null;
+        int required = Global.typeConstructors(type).stream()
+            .filter(ctor -> ctor != null && !ctor.eIsProxy())
+            .mapToInt(ctor -> Math.max(0, ctor.getMinParams())).min().orElse(-1);
+        if (required < 0)
+            return null;
+        var projects = (IV8ProjectManager)Global.getServiceByClass(IV8ProjectManager.class);
+        var project = projects == null ? null : projects.getProject(resource.getURI());
+        boolean english = project != null && project.getScriptVariant() == ScriptVariant.ENGLISH;
+        String typeName = english ? type.getName() : formatTypeItem(type);
+        if (typeName == null || typeName.isBlank())
+            return null;
+        return new ConstructorVariable(index, (english ? "New " : "Новый ") + typeName + "(", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            english ? "Undefined" : "Неопределено", required); //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
+    private static void createConstructorVariable(Browser browser, ITextViewer viewer, ConstructorVariable constructor)
+    {
+        try
+        {
+            HoverContext ctx = resolveHoverContext(browser);
+            int index = constructor.index();
+            if (viewer == null || !viewer.isEditable() || !(viewer.getDocument() instanceof IXtextDocument document)
+                || ctx == null || ctx.pageIndex < 0 || ctx.pageIndex >= ctx.pages.size()
+                || !(Global.getField(ctx.parametersHover, "textViewer") instanceof ITextViewer hoverViewer) //$NON-NLS-1$
+                || hoverViewer.getDocument() != document
+                || !actualArgTextBlank(ctx, index)
+                || currentParamHighlightIndex(ctx, countPageParams(ctx.pages.get(ctx.pageIndex))) != index)
+            {
+                Global.tempLog("bsl-parameter-variable", "constructor unavailable at index=" + index); //$NON-NLS-1$ //$NON-NLS-2$
+                return;
+            }
+            Object parameter = Global.invoke(ctx.pages.get(ctx.pageIndex), "getParameter", index); //$NON-NLS-1$
+            String name = asString(Global.invoke(parameter, "getName")); //$NON-NLS-1$
+            int caret = SmartContentAssistProcessor.resolveWidgetCaret(viewer);
+            int firstArgumentOffset = constructor.required() > 0 ? constructor.head().length() : -1;
+            insertParameterVariable(browser, hoverViewer, document, index, caret, name, constructor.expression(),
+                firstArgumentOffset, constructor, hintMethodName(ctx));
+        }
+        catch (Exception | LinkageError error)
+        {
+            Global.tempLog("bsl-parameter-variable", "constructor insertion failed: " + error); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+    }
+
+    private record ParameterVariableEdit(int statement, int argument, int missingCommas, String name)
+    {
+    }
+
+    private static void insertParameterVariable(Browser browser, ITextViewer viewer, IXtextDocument document,
+        int index, int caret, String baseName, String expression, int firstArgumentOffset,
+        ConstructorVariable constructor, String hintName)
+        throws BadLocationException
+    {
+        StyledText widget = viewer.getTextWidget();
+        if (widget == null || widget.isDisposed() || caret < 0 || caret > document.getLength()
+            || baseName == null || !baseName.matches("[\\p{L}_][\\p{L}\\p{N}_]*")) //$NON-NLS-1$
+            return;
+        ParameterVariableEdit edit = document.readOnly((IUnitOfWork<ParameterVariableEdit, XtextResource>) resource -> {
+            ICompositeNode root = resource != null && resource.getParseResult() != null
+                ? resource.getParseResult().getRootNode() : null;
+            boolean current = root != null && document.get().equals(root.getText());
+            CallSiteInfo site = current ? findCallSiteAt(resource, caret) : null;
+            Statement statement = site != null ? EcoreUtil2.getContainerOfType(site.owner, Statement.class) : null;
+            ICompositeNode node = statement != null ? NodeModelUtils.findActualNodeFor(statement) : null;
+            ParameterJumpTarget target = constructor != null ? parameterJumpTarget(site, index) : null;
+            boolean matchingCall = site != null && (hintName == null || matchesHintMethod(site.owner, hintName));
+            Global.tempLog("bsl-parameter-variable", "index=" + index + " caret=" + caret + " currentAst=" + current //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+                + " hint=" + hintName + " matchingCall=" + matchingCall //$NON-NLS-1$ //$NON-NLS-2$
+                + " statement=" + (node != null ? node.getOffset() : -1) //$NON-NLS-1$
+                + " slot=" + (target != null ? target.slotStart : -1) //$NON-NLS-1$
+                + " actual=" + (target != null ? target.argumentOffset : -1) //$NON-NLS-1$
+                + " actualEnd=" + (target != null ? target.argumentEndOffset : -1)); //$NON-NLS-1$
+            if (node == null || constructor != null && (!matchingCall || target == null || target.argumentOffset >= 0))
+                return null;
+            int argument = caret;
+            int missingCommas = 0;
+            if (target != null)
+            {
+                missingCommas = target.missingCommas;
+                if (missingCommas > 0)
+                    argument = closingParenOffset(document, target.callEnd, target.minimumOffset);
+                else
+                {
+                    int slotStart = target.slotStart;
+                    if (index == 0 && slotStart < target.slotEnd && document.getChar(slotStart) == '(')
+                        slotStart++;
+                    argument = caret >= slotStart && caret <= target.slotEnd
+                        ? caret : skipWhitespace(document, slotStart, target.slotEnd);
+                }
+            }
+            if (argument < node.getOffset() || argument > document.getLength())
+                return null;
+            return new ParameterVariableEdit(node.getOffset(), argument, missingCommas,
+                freeParameterVariableName(statement, baseName));
+        });
+        if (edit == null)
+            return;
+        int line = document.getLineOfOffset(edit.statement());
+        int lineStart = document.getLineOffset(line);
+        String linePrefix = document.get(lineStart, edit.statement() - lineStart);
+        int indentEnd = 0;
+        while (indentEnd < linePrefix.length()
+            && (linePrefix.charAt(indentEnd) == ' ' || linePrefix.charAt(indentEnd) == '\t'))
+            indentEnd++;
+        String indent = linePrefix.substring(0, indentEnd);
+        String declarationStart = edit.name() + " = "; //$NON-NLS-1$
+        String assignment = declarationStart + expression + ";" //$NON-NLS-1$
+            + TextUtilities.getDefaultLineDelimiter(document) + indent;
+        String prefix = document.get(edit.statement(), edit.argument() - edit.statement());
+        String commas = ", ".repeat(edit.missingCommas()); //$NON-NLS-1$
+        // Одно изменение документа, которое штатная отмена применяет целиком.
+        document.replace(edit.statement(), prefix.length(), assignment + prefix + commas + edit.name());
+        int afterArgument = edit.argument() + assignment.length() + commas.length() + edit.name().length();
+        int selectionOffset = firstArgumentOffset >= 0
+            ? edit.statement() + declarationStart.length() + firstArgumentOffset : afterArgument;
+        if (firstArgumentOffset < 0)
+        {
+            widget.setData(PENDING_PARAM_INDEX_MARK, new ParamIndexAtCaret(afterArgument, index));
+            synchronizeStockCaretListener(browser, viewer, widget, afterArgument, index);
+        }
+        removeStockPopupFocusClose(browser);
+        if (firstArgumentOffset >= 0 && !browser.isDisposed())
+            browser.getShell().setVisible(false);
+        widget.setFocus();
+        viewer.setSelectedRange(selectionOffset, 0);
+        viewer.revealRange(selectionOffset, 0);
+        Global.tempLog("bsl-parameter-variable", "inserted=" + edit.name() + " index=" + index //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            + " statement=" + edit.statement() + " argument=" + edit.argument() //$NON-NLS-1$ //$NON-NLS-2$
+            + " selection=" + viewer.getSelectedRange()); //$NON-NLS-1$
+        restoreViewerFocusAfterParamHint(widget);
+    }
+
+    private static String freeParameterVariableName(Statement statement, String baseName)
+    {
+        Set<String> names = new java.util.TreeSet<>(java.util.Comparator.nullsFirst(String.CASE_INSENSITIVE_ORDER));
+        var method = EcoreUtil2.getContainerOfType(statement, com._1c.g5.v8.dt.bsl.model.Method.class);
+        if (method != null)
+        {
+            method.getFormalParams().forEach(param -> names.add(param.getName()));
+            method.getImplicitVariables().forEach(variable -> names.add(variable.getName()));
+            addDeclaredVariableNames(names, method.getDeclareStatements());
+        }
+        var module = EcoreUtil2.getContainerOfType(statement, com._1c.g5.v8.dt.bsl.model.Module.class);
+        if (module != null)
+            addDeclaredVariableNames(names, module.getDeclareStatements());
+        String name = baseName;
+        for (int suffix = 1; names.contains(name); suffix++)
+            name = baseName + suffix;
+        return name;
+    }
+
+    private static void addDeclaredVariableNames(Set<String> names, List<DeclareStatement> declarations)
+    {
+        for (DeclareStatement declaration : declarations)
+            declaration.getVariables().forEach(variable -> names.add(variable.getName()));
     }
 
     /**
@@ -7293,7 +7483,7 @@ public final class ParamHintHtmlModifier
     {
         if (typeInnerHtml == null || typeInnerHtml.isEmpty())
             return ""; //$NON-NLS-1$
-        String s = typeInnerHtml.trim();
+        String s = MetadataTypeMenu.unmarkParameterTypes(typeInnerHtml).trim();
         String plain = stripHtml(s);
         if (plain == null)
             return s;

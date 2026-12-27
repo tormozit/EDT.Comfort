@@ -478,6 +478,10 @@ public class FormEditorHook implements IStartup
         display.addFilter(SWT.MenuDetect, FormEditorHook::handleMenuDetect);
         WysiwygHeaderClick.install(display);
         Preview.install();
+        trackFormEditors(editor -> {
+            if (!editor.isDirty())
+                BslFormDynamicNames.rememberSavedFormParameters(editor.getForm());
+        });
         TabCounts.install();
         AttributesDrop.install();
         AttributesTypePresentation.install();

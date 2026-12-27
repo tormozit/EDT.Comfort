@@ -89,29 +89,37 @@ final class BslFormTypePresentation
         if (context.eContainer() instanceof AbstractForm form)
         {
             MdObject md = form.getMdForm();
-            if (md != null && !md.eIsProxy())
+            String fullName = fullName(md);
+            if (fullName != null)
             {
-                List<String> path = new ArrayList<>();
-                for (EObject owner = md; owner != null && !(owner instanceof Configuration); owner = owner.eContainer())
-                    if (owner instanceof MdObject object)
-                    {
-                        // EDT использует CatalogForm, DocumentForm и другие подклассы BasicForm.
-                        String kind = object instanceof CommonForm ? "ОбщаяФорма" //$NON-NLS-1$
-                            : object instanceof BasicForm ? "Форма" //$NON-NLS-1$
-                            : MdTypeMapping.anyToRu(object.eClass().getName());
-                        if (kind == null || object.getName() == null || object.getName().isBlank())
-                            return;
-                        path.add(0, kind + "." + object.getName()); //$NON-NLS-1$
-                    }
                 var uri = EcoreUtil.getURI(md);
                 if (md.eResource() != null && md.eResource().getResourceSet() != null)
                     uri = md.eResource().getResourceSet().getURIConverter().normalize(uri);
                 String encoded = URLEncoder.encode(uri.toString(), StandardCharsets.UTF_8);
-                forms.putIfAbsent(encoded, new FormLink(String.join(".", path), encoded)); //$NON-NLS-1$
+                forms.putIfAbsent(encoded, new FormLink(fullName, encoded));
             }
         }
         for (ContextDef ref : context.getRefContextDefs())
             collect(ref, forms, visited);
+    }
+
+    static String fullName(MdObject form)
+    {
+        if (form == null || form.eIsProxy())
+            return null;
+        List<String> path = new ArrayList<>();
+        for (EObject owner = form; owner != null && !(owner instanceof Configuration); owner = owner.eContainer())
+            if (owner instanceof MdObject object)
+            {
+                // EDT использует CatalogForm, DocumentForm и другие подклассы BasicForm.
+                String kind = object instanceof CommonForm ? "ОбщаяФорма" //$NON-NLS-1$
+                    : object instanceof BasicForm ? "Форма" //$NON-NLS-1$
+                    : MdTypeMapping.anyToRu(object.eClass().getName());
+                if (kind == null || object.getName() == null || object.getName().isBlank())
+                    return null;
+                path.add(0, kind + "." + object.getName()); //$NON-NLS-1$
+            }
+        return String.join(".", path); //$NON-NLS-1$
     }
 
 }

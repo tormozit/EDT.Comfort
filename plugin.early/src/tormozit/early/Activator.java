@@ -85,11 +85,19 @@ public final class Activator
         return root.resolve(relativePath);
     }
 
+    /** Для случая, когда EDT загрузила провайдер экспортных типов до раннего бандла. */
+    public static byte[] weaveExportIndexPublication(byte[] bytes)
+    {
+        return TypeComputationWeaving.transformExportIndexPublication(bytes);
+    }
+
     @Override
     public void start(BundleContext context)
     {
         WeavingFailures.install();
+        TypeComputationWeaving.installExportPublication(context);
         context.registerService(WeavingHook.class, new NavigationHistoryWeaving(), null);
+        context.registerService(WeavingHook.class, new DirtyStateDeltaWeaving(), null);
         LocalModelNetworkGuard.install(context);
         PlatformModelUriWeaving.install(context);
         PlatformDocWeaving.install(context);
@@ -200,6 +208,126 @@ public final class Activator
         catch (RuntimeException ignored)
         {
             // Некорректный URI обработает штатный загрузчик ресурса.
+        }
+    }
+
+    /** Xtext 2.33 откладывает события изменения, добавления и снятия dirty-состояния редактора. */
+    private static final class DirtyStateDeltaWeaving implements WeavingHook
+    {
+        private static final String MANAGER = "org/eclipse/xtext/ui/editor/DirtyStateManager";
+        private static final String RESOURCE = "org/eclipse/xtext/ui/editor/IDirtyResource";
+        private static final String DESCRIPTION = "org/eclipse/xtext/resource/IResourceDescription";
+        private static final String DESCRIPTION_TYPE = "L" + DESCRIPTION + ";";
+        private static final String URI_TYPE = "Lorg/eclipse/emf/common/util/URI;";
+        private static final String DESCRIPTION_FIELD = "comfort$description";
+        private static final String URI_FIELD = "comfort$uri";
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            String name = woven.getClassName().replace('.', '/');
+            if (woven.getState() != WovenClass.TRANSFORMING || !isDirtyDelta(name))
+                return;
+            try
+            {
+                byte[] result = transform(woven.getBytes());
+                if (result != null)
+                    woven.setBytes(result);
+                else
+                    WeavingFailures.unmatched(woven, getClass());
+                var log = diagnosticPath("dirty-state-delta-weaving.log");
+                java.nio.file.Files.createDirectories(log.getParent());
+                java.nio.file.Files.writeString(log, java.time.Instant.now() + " class=" + woven.getClassName()
+                    + " matched=" + (result != null) + System.lineSeparator(),
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+            }
+            catch (Throwable failure)
+            {
+                WeavingFailures.failed(woven, getClass(), failure);
+            }
+        }
+
+        private static boolean isDirtyDelta(String name)
+        {
+            return (MANAGER + "$1").equals(name) || (MANAGER + "$2").equals(name) || (MANAGER + "$3").equals(name);
+        }
+
+        private static byte[] transform(byte[] bytes)
+        {
+            ClassReader reader = new ClassReader(bytes);
+            String owner = reader.getClassName();
+            if (!isDirtyDelta(owner))
+                return null;
+            boolean change = owner.endsWith("$1");
+            String constructor = "(L" + MANAGER + ";" + (change ? DESCRIPTION_TYPE : "") + "L" + RESOURCE + ";)V";
+            String descriptionGetter = owner.endsWith("$3") ? "getOld" : "getNew";
+            ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+            boolean[] patched = new boolean[3];
+            reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+            {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor,
+                    String signature, String[] exceptions)
+                {
+                    MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                    if ("getUri".equals(name) && ("()" + URI_TYPE).equals(descriptor))
+                    {
+                        patched[0] = true;
+                        writeGetter(mv, owner, URI_FIELD, URI_TYPE);
+                        return null;
+                    }
+                    if (descriptionGetter.equals(name) && ("()" + DESCRIPTION_TYPE).equals(descriptor))
+                    {
+                        patched[1] = true;
+                        writeGetter(mv, owner, DESCRIPTION_FIELD, DESCRIPTION_TYPE);
+                        return null;
+                    }
+                    if (!"<init>".equals(name) || !constructor.equals(descriptor))
+                        return mv;
+                    return new MethodVisitor(Opcodes.ASM9, mv)
+                    {
+                        @Override
+                        public void visitInsn(int opcode)
+                        {
+                            if (opcode == Opcodes.RETURN)
+                            {
+                                patched[2] = true;
+                                mv.visitVarInsn(Opcodes.ALOAD, 0);
+                                mv.visitVarInsn(Opcodes.ALOAD, change ? 3 : 2);
+                                mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, RESOURCE, "getDescription",
+                                    "()" + DESCRIPTION_TYPE, true);
+                                mv.visitFieldInsn(Opcodes.PUTFIELD, owner, DESCRIPTION_FIELD, DESCRIPTION_TYPE);
+                                mv.visitVarInsn(Opcodes.ALOAD, 0);
+                                mv.visitVarInsn(Opcodes.ALOAD, 0);
+                                mv.visitFieldInsn(Opcodes.GETFIELD, owner, DESCRIPTION_FIELD, DESCRIPTION_TYPE);
+                                mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, DESCRIPTION, "getURI", "()" + URI_TYPE, true);
+                                mv.visitFieldInsn(Opcodes.PUTFIELD, owner, URI_FIELD, URI_TYPE);
+                            }
+                            super.visitInsn(opcode);
+                        }
+                    };
+                }
+
+                @Override
+                public void visitEnd()
+                {
+                    int access = Opcodes.ACC_PRIVATE | Opcodes.ACC_FINAL | Opcodes.ACC_SYNTHETIC;
+                    super.visitField(access, DESCRIPTION_FIELD, DESCRIPTION_TYPE, null, null).visitEnd();
+                    super.visitField(access, URI_FIELD, URI_TYPE, null, null).visitEnd();
+                    super.visitEnd();
+                }
+            }, 0);
+            return patched[0] && patched[1] && patched[2] ? writer.toByteArray() : null;
+        }
+
+        private static void writeGetter(MethodVisitor mv, String owner, String field, String descriptor)
+        {
+            mv.visitCode();
+            mv.visitVarInsn(Opcodes.ALOAD, 0);
+            mv.visitFieldInsn(Opcodes.GETFIELD, owner, field, descriptor);
+            mv.visitInsn(Opcodes.ARETURN);
+            mv.visitMaxs(1, 1);
+            mv.visitEnd();
         }
     }
 
@@ -8018,7 +8146,7 @@ public final class Activator
             System.getProperties().put(PREFIX + "prepare", (Consumer<Object>) contexts -> { });
             System.getProperties().put(PREFIX + "iterator",
                 (Function<Object[], Object>) args -> ((Set<?>) args[0]).iterator());
-            System.getProperties().put(PREFIX + "cancel", (BiConsumer<String, Object>) (worker, monitor) -> { });
+            System.getProperties().put(PREFIX + "cancel", (Consumer<Object>) worker -> { });
             System.getProperties().put(PREFIX + "submitted",
                 (BiConsumer<Object, Boolean>) CapacityTasks::submitted);
             System.getProperties().put(PREFIX + "started", (Consumer<Object>) CapacityTasks::started);
@@ -8074,13 +8202,10 @@ public final class Activator
                                 {
                                     super.visitCode();
                                     passTask(this, "cancelling", 0);
-                                    callback(this, "cancel", "BiConsumer");
+                                    callback(this, "cancel", "Consumer");
                                     super.visitVarInsn(Opcodes.ALOAD, 0);
-                                    super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, WORKER.replace('.', '/'),
-                                        "getTaskName", "()Ljava/lang/String;", false);
-                                    super.visitVarInsn(Opcodes.ALOAD, 0);
-                                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer",
-                                        "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
+                                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Consumer",
+                                        "accept", "(Ljava/lang/Object;)V", true);
                                     sites[0]++;
                                 }
                             };
@@ -8335,6 +8460,7 @@ public final class Activator
         private static final String WRAPPER_DESCRIPTOR = "(L" + POOL_API + ";" + BUCKET + "I)V";
         private static final String BRIDGE = "tormozit/early/Activator";
         private static final String PROTECTED = "tormozit.navigatorValidation.protectedFromIdleCancel";
+        private static final String KEEP_LONGEST = "tormozit.navigatorValidation.keepLongestOnIdleExit";
         private static final String WORKER_FINISHED = "tormozit.navigatorValidation.workerFinished";
         private static final int IDLE_ONLY = 2;
         private static final ThreadLocal<Boolean> IDLE_CANCELLATION = new ThreadLocal<>();
@@ -8540,7 +8666,11 @@ public final class Activator
     {
         if (Boolean.TRUE.equals(NavigatorIdleCancellationWeaving.IDLE_CANCELLATION.get())
             && System.getProperties().get(NavigatorIdleCancellationWeaving.PROTECTED) instanceof Predicate<?> policy)
-            return tasks.stream().filter(((Predicate<Object>)policy).negate()).iterator();
+        {
+            Object keep = System.getProperties().get(NavigatorIdleCancellationWeaving.KEEP_LONGEST) instanceof Function<?, ?> select
+                ? ((Function<Collection<?>, ?>)select).apply(tasks) : null;
+            return tasks.stream().filter(task -> task != keep && !((Predicate<Object>)policy).test(task)).iterator();
+        }
         return tasks.iterator();
     }
 
@@ -12006,6 +12136,12 @@ public final class Activator
         private static final String INFERRER = "com._1c.g5.v8.dt.form.resource.FormImplicitRefInferrer"; //$NON-NLS-1$
         private static final String INTERNAL_INFERRER = "com._1c.g5.v8.dt.internal.form.resource.FormImplicitRefInferrer";
         private static final String COMPUTER = "com._1c.g5.v8.dt.bsl.resource.TypesComputer"; //$NON-NLS-1$
+        private static final String CONTEXT_ITEM =
+            "com._1c.g5.v8.dt.bsl.resource.BslAdditionalIndexInformationHelper$ContextDefItemInformation"; //$NON-NLS-1$
+        private static final String RETURN_INDEX = "tormozit.export.returnIndexSignature"; //$NON-NLS-1$
+        private static final String EXPORT_INDEX_PROVIDER = "com._1c.g5.v8.dt.bsl.typesystem.ExportMethodTypeProvider";
+        private static final String EXPORT_INDEX_PUBLISHED = "tormozit.export.indexPublished";
+        private static final String EXPORT_INDEX_DELTA = "tormozit.export.indexDelta";
         private static final String UNLOAD =
             "com._1c.g5.v8.dt.bsl.typesystem.UnloadRecordSetInvocationTypesComputer"; //$NON-NLS-1$
         private static final String TABULAR_UNLOAD = "tormozit.invocation.tabularUnload"; //$NON-NLS-1$
@@ -12018,10 +12154,19 @@ public final class Activator
         /** Состав таблиц в возврате экспортного метода. Список типов не подменяется. */
         private static final String EXPORTED = "tormozit.export.methodTypes"; //$NON-NLS-1$
         private final BundleContext context;
+        private final boolean publicationOnly;
 
-        private TypeComputationWeaving(BundleContext context)
+        private TypeComputationWeaving(BundleContext context, boolean publicationOnly)
         {
             this.context = context;
+            this.publicationOnly = publicationOnly;
+        }
+
+        static void installExportPublication(BundleContext context)
+        {
+            System.getProperties().putIfAbsent(EXPORT_INDEX_PUBLISHED, (BiConsumer<Object, Object>) (contextDef, monitor) -> {});
+            System.getProperties().putIfAbsent(EXPORT_INDEX_DELTA, (Function<Object[], Object>) args -> null);
+            context.registerService(WeavingHook.class, new TypeComputationWeaving(context, true), null);
         }
 
         static void install(BundleContext context)
@@ -12031,9 +12176,10 @@ public final class Activator
             System.getProperties().putIfAbsent(ATTRIBUTE_ACCESS, (Function<Object[], Object>) args -> args[0]);
             System.getProperties().putIfAbsent(INDEX_ACCESS, (Function<Object[], Object>) args -> args[0]);
             System.getProperties().putIfAbsent(EXPORTED, (Function<Object[], Object>) args -> args[0]);
+            System.getProperties().putIfAbsent(RETURN_INDEX, (BiFunction<String, Object, String>) (names, method) -> names);
             System.getProperties().putIfAbsent(TABULAR_UNLOAD, (Function<Object[], Object>) args -> args[0]);
             System.getProperties().putIfAbsent(ATTRIBUTES_VALUES, (Function<Object[], Object>) args -> args[0]);
-            context.registerService(WeavingHook.class, new TypeComputationWeaving(context), null);
+            context.registerService(WeavingHook.class, new TypeComputationWeaving(context, false), null);
             System.getProperties().put(STATUS, Boolean.TRUE);
         }
 
@@ -12042,8 +12188,9 @@ public final class Activator
         {
             String name = woven.getClassName();
             boolean inferrer = isFormInferrer(name);
-            if (woven.getState() != WovenClass.TRANSFORMING
-                || !inferrer && !COMPUTER.equals(name) && !UNLOAD.equals(name) && !SSL_ATTRIBUTES.equals(name))
+            boolean supported = publicationOnly ? EXPORT_INDEX_PROVIDER.equals(name)
+                : inferrer || COMPUTER.equals(name) || UNLOAD.equals(name) || SSL_ATTRIBUTES.equals(name) || CONTEXT_ITEM.equals(name);
+            if (woven.getState() != WovenClass.TRANSFORMING || !supported)
                 return;
             try
             {
@@ -12097,6 +12244,8 @@ public final class Activator
 
         static byte[] transform(String className, byte[] bytes)
         {
+            if (EXPORT_INDEX_PROVIDER.equals(className))
+                return transformExportIndexPublication(bytes);
             String owner = className.replace('.', '/');
             ClassReader reader = new ClassReader(bytes);
             ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
@@ -12107,6 +12256,7 @@ public final class Activator
             AtomicBoolean exported = new AtomicBoolean();
             AtomicBoolean tabularUnload = new AtomicBoolean();
             AtomicBoolean attributesValues = new AtomicBoolean();
+            AtomicBoolean returnIndex = new AtomicBoolean();
             reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
             {
                 @Override
@@ -12114,6 +12264,9 @@ public final class Activator
                     String[] exceptions)
                 {
                     MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                    if (CONTEXT_ITEM.equals(className) && "fill".equals(name) //$NON-NLS-1$
+                        && "(Lcom/_1c/g5/v8/dt/mcore/Method;)V".equals(descriptor)) //$NON-NLS-1$
+                        return returnIndexVisitor(mv, owner, returnIndex);
                     String callback;
                     if (UNLOAD.equals(className) && "getTypes".equals(name) //$NON-NLS-1$
                         && "(Lcom/_1c/g5/v8/dt/bsl/model/Invocation;)Ljava/util/List;".equals(descriptor)) //$NON-NLS-1$
@@ -12226,10 +12379,136 @@ public final class Activator
                     };
                 }
             }, 0);
-            return tabularUnload.get() || attributesValues.get() || property.get()
+            return returnIndex.get() || tabularUnload.get() || attributesValues.get() || property.get()
                 && (!COMPUTER.equals(className) || binary.get() && attributeAccess.get() && indexAccess.get()
                     && exported.get())
                 ? writer.toByteArray() : null;
+        }
+
+        private static MethodVisitor returnIndexVisitor(MethodVisitor delegate, String owner, AtomicBoolean matched)
+        {
+            return new MethodVisitor(Opcodes.ASM9, delegate)
+            {
+                @Override
+                public void visitFieldInsn(int opcode, String fieldOwner, String name, String descriptor)
+                {
+                    // fill(Method) записывает штатную строку типов возврата после getSortedTypeNames.
+                    if (opcode == Opcodes.PUTFIELD && owner.equals(fieldOwner) && "returnTypeNames".equals(name) //$NON-NLS-1$
+                        && "Ljava/lang/String;".equals(descriptor)) //$NON-NLS-1$
+                    {
+                        super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "getProperties",
+                            "()Ljava/util/Properties;", false);
+                        super.visitLdcInsn(RETURN_INDEX);
+                        super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/Properties", "get",
+                            "(Ljava/lang/Object;)Ljava/lang/Object;", false);
+                        super.visitTypeInsn(Opcodes.CHECKCAST, "java/util/function/BiFunction");
+                        super.visitInsn(Opcodes.SWAP);
+                        super.visitVarInsn(Opcodes.ALOAD, 1);
+                        super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiFunction", "apply",
+                            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", true);
+                        super.visitTypeInsn(Opcodes.CHECKCAST, "java/lang/String");
+                        matched.set(true);
+                    }
+                    super.visitFieldInsn(opcode, fieldOwner, name, descriptor);
+                }
+            };
+        }
+
+        static byte[] transformExportIndexPublication(byte[] bytes)
+        {
+            var reader = new ClassReader(bytes);
+            var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+            int[] sites = {0};
+            boolean[] alreadyWoven = {false};
+            boolean[] spareLocals = {false};
+            reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+            {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
+                    String[] exceptions)
+                {
+                    var method = super.visitMethod(access, name, descriptor, signature, exceptions);
+                    if (!"doSaveContextDefMethodType".equals(name)
+                        || !("(Lcom/_1c/g5/v8/bm/core/IBmBlob;Lcom/_1c/g5/v8/dt/bsl/model/BslContextDef;Ljava/lang/String;"
+                            + "Lcom/_1c/g5/v8/dt/bsl/typesystem/ExportMethodTypeProvider$ProjectInfo;"
+                            + "Lcom/_1c/g5/v8/bm/core/IBmPlatformTransaction;Lorg/eclipse/xtext/util/CancelIndicator;)V")
+                                .equals(descriptor))
+                        return method;
+                    return new MethodVisitor(Opcodes.ASM9, method)
+                    {
+                        @Override
+                        public void visitLdcInsn(Object value)
+                        {
+                            if (EXPORT_INDEX_PUBLISHED.equals(value))
+                                alreadyWoven[0] = true;
+                            super.visitLdcInsn(value);
+                        }
+
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String name, String descriptor,
+                            boolean isInterface)
+                        {
+                            if (opcode != Opcodes.INVOKEINTERFACE || !"com/_1c/g5/v8/bm/core/IBmBlob".equals(owner)
+                                || !"setContent".equals(name) || !"(Ljava/lang/String;Ljava/io/InputStream;)V".equals(descriptor))
+                            {
+                                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                                return;
+                            }
+                            // Временные слоты используются только вокруг setContent, внутри одного базового блока.
+                            super.visitVarInsn(Opcodes.ASTORE, 32);
+                            callback(EXPORT_INDEX_DELTA, "java/util/function/Function");
+                            super.visitInsn(Opcodes.ICONST_5);
+                            super.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
+                            argument(Opcodes.ICONST_0, 0); // провайдер EDT
+                            argument(Opcodes.ICONST_1, 1); // индекс до записи
+                            argument(Opcodes.ICONST_2, 2); // контекст модуля
+                            argument(Opcodes.ICONST_3, 32); // поток для записи
+                            argument(Opcodes.ICONST_4, 6); // отмена
+                            super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Function", "apply",
+                                "(Ljava/lang/Object;)Ljava/lang/Object;", true);
+                            super.visitVarInsn(Opcodes.ASTORE, 33);
+                            super.visitVarInsn(Opcodes.ALOAD, 32);
+                            super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+
+                            callback(EXPORT_INDEX_PUBLISHED, "java/util/function/BiConsumer");
+                            super.visitVarInsn(Opcodes.ALOAD, 2);
+                            super.visitInsn(Opcodes.ICONST_2);
+                            super.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
+                            argument(Opcodes.ICONST_0, 6);
+                            argument(Opcodes.ICONST_1, 33);
+                            super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer", "accept",
+                                "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
+                            sites[0]++;
+                        }
+
+                        private void callback(String key, String type)
+                        {
+                            super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "getProperties",
+                                "()Ljava/util/Properties;", false);
+                            super.visitLdcInsn(key);
+                            super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/Properties", "get",
+                                "(Ljava/lang/Object;)Ljava/lang/Object;", false);
+                            super.visitTypeInsn(Opcodes.CHECKCAST, type);
+                        }
+
+                        private void argument(int index, int local)
+                        {
+                            super.visitInsn(Opcodes.DUP);
+                            super.visitInsn(index);
+                            super.visitVarInsn(Opcodes.ALOAD, local);
+                            super.visitInsn(Opcodes.AASTORE);
+                        }
+
+                        @Override
+                        public void visitMaxs(int maxStack, int maxLocals)
+                        {
+                            spareLocals[0] = maxLocals <= 32;
+                            super.visitMaxs(maxStack, maxLocals);
+                        }
+                    };
+                }
+            }, 0);
+            return sites[0] == 2 && spareLocals[0] && !alreadyWoven[0] ? writer.toByteArray() : null;
         }
     }
 
@@ -12420,21 +12699,27 @@ public final class Activator
         private static final String PAGE = "com._1c.g5.v8.dt.internal.bsl.ui.documentation.page.PageUtil"; //$NON-NLS-1$
         private static final String RETURN_MEMO = "returnMemo"; //$NON-NLS-1$
         private static final String FORM_LINK_CONTEXT = "formLinkContext"; //$NON-NLS-1$
+        private static final String LINKED_COLLECTION_TYPE = "linkedCollectionType"; //$NON-NLS-1$
+        private static final String LINKED_EXPORT_COMMENT = "linkedExportComment"; //$NON-NLS-1$
         private static final String VALUE_TABLE_ROW_AVAILABLE = "valueTableRowAvailable"; //$NON-NLS-1$
         private static final String CONTEXT_DEF = "com/_1c/g5/v8/dt/mcore/ContextDef"; //$NON-NLS-1$
         private static final String VALUE_TABLE_DESCRIPTOR = "(Lcom/_1c/g5/v8/dt/mcore/Type;" //$NON-NLS-1$
             + "Lorg/eclipse/emf/ecore/EObject;Lorg/eclipse/xtext/scoping/IScope;)Lcom/_1c/g5/v8/dt/mcore/Type;"; //$NON-NLS-1$
-        /** Закрытый {@code computeReturnTypes} с множеством посещённых: вход запоминания типов возврата. */
-        private static final String RETURN_TYPES_DESCRIPTOR = "(Lorg/eclipse/xtext/scoping/IScope;" //$NON-NLS-1$
+        private static final String COMMENT_TYPE_ARGUMENTS = "Lorg/eclipse/xtext/scoping/IScope;" //$NON-NLS-1$
             + "Lorg/eclipse/xtext/scoping/IScopeProvider;Lorg/eclipse/xtext/naming/IQualifiedNameConverter;" //$NON-NLS-1$
             + "Lcom/_1c/g5/v8/dt/bsl/documentation/comment/BslMultiLineCommentDocumentationProvider;" //$NON-NLS-1$
             + "Lcom/_1c/g5/v8/dt/core/platform/IV8ProjectManager;ZLorg/eclipse/emf/ecore/EObject;Ljava/util/Set;" //$NON-NLS-1$
-            + "Lcom/e1c/g5/dt/core/api/platform/BmOperationContext;)Ljava/util/Collection;"; //$NON-NLS-1$
+            + "Lcom/e1c/g5/dt/core/api/platform/BmOperationContext;"; //$NON-NLS-1$
+        /** Закрытый {@code computeReturnTypes} с множеством посещённых: вход запоминания типов возврата. */
+        private static final String RETURN_TYPES_DESCRIPTOR = "(" + COMMENT_TYPE_ARGUMENTS + ")Ljava/util/Collection;"; //$NON-NLS-1$ //$NON-NLS-2$
+        private static final String COMPUTE_TYPE_DESCRIPTOR =
+            "(Lcom/_1c/g5/v8/dt/bsl/documentation/comment/TypeSection$TypeDefinition;" //$NON-NLS-1$
+                + COMMENT_TYPE_ARGUMENTS + ")Lcom/_1c/g5/v8/dt/mcore/TypeItem;"; //$NON-NLS-1$
 
         static void install(BundleContext context)
         {
             for (String operation : List.of("comment", "convert", "reference", "html", "property", "docDependency", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$ //$NON-NLS-5$ //$NON-NLS-6$
-                FORM_LINK_CONTEXT))
+                FORM_LINK_CONTEXT, LINKED_COLLECTION_TYPE, LINKED_EXPORT_COMMENT))
                 System.getProperties().putIfAbsent(PREFIX + operation, (Function<Object[], Object>) args -> args[0]);
             // null — штатный расчёт; основной бандл подставляет запомненный результат.
             System.getProperties().putIfAbsent(PREFIX + RETURN_MEMO, (Function<Object[], Object>) args -> null);
@@ -12560,8 +12845,9 @@ public final class Activator
                             }
                         };
                     }
+                    boolean extensionFields = "getDerivedPropertiesByLinkPartToExtensionFields".equals(name); //$NON-NLS-1$
                     if (visitor != null && COMMENT.equals(className)
-                        && "computeTypesByLinkPart".equals(name)) //$NON-NLS-1$
+                        && ("computeTypesByLinkPart".equals(name) || extensionFields)) //$NON-NLS-1$
                     {
                         // Слот множества посещённых методов (единственный параметр Set) — третьим
                         // аргументом колбэка: по нему основной бандл пропускает разбор
@@ -12584,6 +12870,16 @@ public final class Activator
                                 String desc, boolean isInterface)
                             {
                                 super.visitMethodInsn(opcode, owner, called, desc, isInterface);
+                                if (extensionFields && opcode == Opcodes.INVOKESTATIC
+                                    && "com/_1c/g5/v8/dt/bsl/documentation/comment/BslCommentUtils".equals(owner) //$NON-NLS-1$
+                                    && "parseTemplateComment".equals(called) //$NON-NLS-1$
+                                    && desc.startsWith("(Lcom/_1c/g5/v8/dt/bsl/model/Method;Z")) //$NON-NLS-1$
+                                {
+                                    // Слот 12 хранит цель getObjectByLinkPart до перехода к исходному методу.
+                                    DynamicFeatureWeaving.callbackResult(this, PREFIX + LINKED_EXPORT_COMMENT,
+                                        COMMENT.replace('.', '/'), 12);
+                                    touched.set(true);
+                                }
                                 if (opcode == Opcodes.INVOKEINTERFACE && "com/_1c/g5/v8/dt/form/model/Form".equals(owner) //$NON-NLS-1$
                                     && "getFormContext".equals(called) && ("()L" + CONTEXT_DEF + ";").equals(desc)) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                                 {
@@ -12694,7 +12990,13 @@ public final class Activator
                     }
                     String operation;
                     int[] slots;
-                    if (COMMENT.equals(className) && ("computeTypes".equals(name) //$NON-NLS-1$
+                    if (COMMENT.equals(className) && "computeType".equals(name) //$NON-NLS-1$
+                        && COMPUTE_TYPE_DESCRIPTOR.equals(descriptor))
+                    {
+                        operation = LINKED_COLLECTION_TYPE;
+                        slots = new int[] {1, 3, 6, 8, 10};
+                    }
+                    else if (COMMENT.equals(className) && ("computeTypes".equals(name) //$NON-NLS-1$
                         || "computeParameterTypes".equals(name)) //$NON-NLS-1$
                         && descriptor.endsWith(")Ljava/util/Collection;")) //$NON-NLS-1$
                     {
@@ -13097,6 +13399,7 @@ public final class Activator
         private static final String PROP_PART_TYPES = "tormozit.dynamicFeatureAccess.partTypes"; //$NON-NLS-1$
         /** Результат {@code getLastObject}: {@code {записи, обращение, окружения}} → записи. */
         private static final String PROP_LAST_OBJECT = "tormozit.dynamicFeatureAccess.lastObject"; //$NON-NLS-1$
+        private static final String PROP_CACHED_FEATURES = "tormozit.dynamicFeatureAccess.cachedFeatures"; //$NON-NLS-1$
         private static final String PART_TYPES_DESC = "(Ljava/util/List;ILcom/_1c/g5/v8/dt/mcore/util/Environments;" //$NON-NLS-1$
             + "Lorg/eclipse/xtext/util/CancelIndicator;)Ljava/util/List;"; //$NON-NLS-1$
 
@@ -13107,6 +13410,7 @@ public final class Activator
             System.getProperties().putIfAbsent(PROP_PROPERTY_TYPES, (Function<Object[], Object>) args -> args[0]);
             System.getProperties().putIfAbsent(PROP_PART_TYPES, (Function<Object[], Object>) args -> args[0]);
             System.getProperties().putIfAbsent(PROP_LAST_OBJECT, (Function<Object[], Object>) args -> args[0]);
+            System.getProperties().putIfAbsent(PROP_CACHED_FEATURES, (Function<Object[], Object>) args -> args[0]);
             // Основной бандл позже заменит эти функции; до него результат строго штатный.
             System.getProperties().putIfAbsent(PROP_PROPERTY_TRACE, (Function<Object[], Object>) args -> args[0]);
             System.getProperties().putIfAbsent(PROP_ALL_MEMBERS, (Function<Object[], Object>) args -> args[0]);
@@ -13256,6 +13560,25 @@ public final class Activator
                     String signature, String[] exceptions)
                 {
                     MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                    if (mv != null && "featuresAlreadyComputed".equals(name) //$NON-NLS-1$
+                        && "(Lcom/_1c/g5/v8/dt/bsl/model/DynamicFeatureAccess;Z)Z".equals(descriptor)) //$NON-NLS-1$
+                        return new MethodVisitor(Opcodes.ASM9, mv)
+                        {
+                            @Override
+                            public void visitInsn(int opcode)
+                            {
+                                if (opcode == Opcodes.IRETURN)
+                                {
+                                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Boolean", "valueOf", //$NON-NLS-1$ //$NON-NLS-2$
+                                        "(Z)Ljava/lang/Boolean;", false); //$NON-NLS-1$
+                                    callbackResult(mv, PROP_CACHED_FEATURES, "java/lang/Boolean", 1); //$NON-NLS-1$
+                                    mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/lang/Boolean", "booleanValue", //$NON-NLS-1$ //$NON-NLS-2$
+                                        "()Z", false); //$NON-NLS-1$
+                                    touched.set(true);
+                                }
+                                super.visitInsn(opcode);
+                            }
+                        };
                     int propertyResource = switch (name)
                     {
                         case "getAllProperties", "getAllPropertiesFromRefContextDef" -> //$NON-NLS-1$ //$NON-NLS-2$

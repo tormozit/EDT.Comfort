@@ -65,6 +65,12 @@ public final class DeclareExpressionTypeHandler
         return LocalDeclaration.withTypeNames(LocalDeclaration.sideCommentEdit(suffix, end), types);
     }
 
+    static Edit planParameterType(XtextResource resource, IDocument document, Method method,
+        FormalParam parameter, EObject argument) throws BadLocationException
+    {
+        return LocalDeclaration.methodEdit(resource, document, method, parameter, argument);
+    }
+
     static void applyEdit(BslXtextEditor editor, Edit edit) throws BadLocationException
     {
         var viewer = editor.getInternalSourceViewer();
@@ -415,10 +421,18 @@ public final class DeclareExpressionTypeHandler
         private static Edit methodEdit(XtextResource resource, IDocument document, Method method,
             FormalParam parameter) throws BadLocationException
         {
+            return methodEdit(resource, document, method, parameter, null);
+        }
+
+        private static Edit methodEdit(XtextResource resource, IDocument document, Method method,
+            FormalParam parameter, EObject typeSource) throws BadLocationException
+        {
             if (parameter == null && !(method instanceof Function))
                 parameter = method.getFormalParams().isEmpty() ? null : method.getFormalParams().get(0);
             if (parameter == null && !(method instanceof Function))
                 return null;
+            if (typeSource == null)
+                typeSource = parameter == null ? method : parameter;
             var services = resource.getResourceServiceProvider();
             var provider = services.get(BslMultiLineCommentDocumentationProvider.class);
             var manager = services.get(IV8ProjectManager.class);
@@ -467,8 +481,8 @@ public final class DeclareExpressionTypeHandler
                 Edit target = commentEdit(generated, parsed, parameter, starts,
                     text.length() - separator.length(), delimiter, indent, parameterIndent, old);
                 return withComputedType(new Edit(offset, text.substring(0, target.offset()) + target.text()
-                    + text.substring(target.offset()), offset + target.selection(), target.length()),
-                    parameter == null ? method : parameter, resource);
+                    + text.substring(target.offset() + target.replaced()), offset + target.selection(), target.length()),
+                    typeSource, resource);
             }
             // В SL_COMMENT входит перевод строки. Парсеру передаём ровно одну строку на узел;
             // вставку делаем перед её переводом, чтобы не превратить заголовок метода в комментарий.
@@ -482,7 +496,7 @@ public final class DeclareExpressionTypeHandler
             IRegion line = document.getLineInformationOfOffset(nodes.get(0).getOffset());
             String indent = document.get(line.getOffset(), nodes.get(0).getOffset() - line.getOffset());
             return withComputedType(commentEdit(document, parsed, parameter, nodes.stream().map(INode::getOffset).toList(),
-                end, separator, indent, parameterIndent, old), parameter == null ? method : parameter, resource);
+                end, separator, indent, parameterIndent, old), typeSource, resource);
         }
 
         /**

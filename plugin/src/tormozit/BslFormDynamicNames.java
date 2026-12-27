@@ -26,6 +26,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
 import java.util.regex.Pattern;
 
+import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.resources.IResourceChangeEvent;
 import org.eclipse.core.resources.IResourceChangeListener;
@@ -35,11 +36,13 @@ import org.eclipse.core.resources.IncrementalProjectBuilder;
 import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.IPath;
+import org.eclipse.core.runtime.QualifiedName;
 import org.eclipse.core.runtime.Status;
 import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.emf.common.notify.impl.AdapterImpl;
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
+import org.eclipse.emf.ecore.resource.impl.ResourceSetImpl;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.jface.text.ITextViewer;
 import org.eclipse.jface.text.contentassist.ICompletionProposal;
@@ -65,6 +68,7 @@ import com._1c.g5.v8.dt.bsl.model.Module;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.StringLiteral;
 import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
+import com._1c.g5.v8.dt.core.platform.IResourceLookup;
 import com._1c.g5.v8.dt.form.model.Form;
 import com._1c.g5.v8.dt.form.model.FormAttribute;
 import com._1c.g5.v8.dt.form.model.FormItemContainer;
@@ -77,6 +81,7 @@ import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
 
 import tormozit.ComfortCheckIds.FormMemberCollection;
+import tormozit.early.BslSyntaxErrors;
 
 /** Накопительный индекс неизвестных имён по проекту и коллекции формы. */
 public final class BslFormDynamicNames
@@ -91,6 +96,20 @@ public final class BslFormDynamicNames
     private static final IResourceChangeListener BUILD_LISTENER = BslFormDynamicNames::beforeBuild;
     private static final IResourceChangeListener SUPPRESSION_SAVE_LISTENER = BslFormDynamicNames::afterSuppressionSave;
     private static final Map<IPath, Set<URI>> PENDING_SUPPRESSION_REFRESH = new HashMap<>();
+    private static final QualifiedName SAVED_FORM_STRICTNESS = new QualifiedName("tormozit.comfort", "savedFormStrictness"); //$NON-NLS-1$ //$NON-NLS-2$
+    private static final QualifiedName SAVED_FORM_PARAMETERS = new QualifiedName("tormozit.comfort", "savedFormParameters"); //$NON-NLS-1$ //$NON-NLS-2$
+    private static final Set<String> FORM_MEMBER_CHECKS = Set.of(ComfortCheckIds.BSL_UNKNOWN_FORM_MEMBER);
+    private static final Set<String> FORM_PARAMETER_CHECKS = Set.of(ComfortCheckIds.BSL_UNKNOWN_LITERAL);
+
+    private record SavedFormStrictness(String version, boolean strict, String fullName)
+    {
+        boolean differsFrom(SavedFormStrictness previous)
+        {
+            return previous != null && !version.equals(previous.version()) && strict != previous.strict();
+        }
+    }
+
+    private record SavedFormParameters(String version, Set<String> names) {}
 
     private BslFormDynamicNames() {}
 
@@ -177,6 +196,106 @@ public final class BslFormDynamicNames
         return false;
     }
 
+    private record FormAttributeExport(boolean strict, boolean suppressed, boolean hasAttributeChange) {}
+
+    private static final BslSourceModelCache FORM_ATTRIBUTE_EXPORTS = new BslSourceModelCache(true);
+
+    private static FormAttributeExport formAttributeExport(Module module, BooleanSupplier canceled)
+    {
+        if (!(module.eResource() instanceof XtextResource resource) || resource.getParseResult() == null)
+            return new FormAttributeExport(false, false, false);
+        return FORM_ATTRIBUTE_EXPORTS.get(FormAttributeExport.class, resource, () ->
+        {
+            boolean suppressed = isFormMemberCheckSuppressed(module, resource.getParseResult().getRootNode(), canceled);
+            boolean changesOwn = false;
+            boolean hasAttributeChange = false;
+            var contents = module.eAllContents();
+            while (contents.hasNext())
+            {
+                checkAttributeScanCanceled(canceled);
+                if (contents.next() instanceof Invocation call && changesAttributes(call.getMethodAccess()))
+                {
+                    hasAttributeChange = true;
+                    changesOwn |= FormMembers.modifiedCollection(call, null) == FormMemberCollection.ATTRIBUTES;
+                }
+            }
+            checkAttributeScanCanceled(canceled);
+            return new FormAttributeExport(!suppressed && !changesOwn, suppressed, hasAttributeChange);
+        });
+    }
+
+    private static void checkAttributeScanCanceled(BooleanSupplier canceled)
+    {
+        if (canceled.getAsBoolean())
+            throw new org.eclipse.core.runtime.OperationCanceledException();
+    }
+
+    static boolean formAttributesStrict(Module module, BooleanSupplier canceled)
+    {
+        return formAttributeExport(module, canceled).strict();
+    }
+
+    static boolean hasAttributeChange(Module module, BooleanSupplier canceled)
+    {
+        return formAttributeExport(module, canceled).hasAttributeChange();
+    }
+
+    public static void rememberSavedFormStrictness(Module module, boolean strict)
+    {
+        if (!(module.eResource() instanceof XtextResource resource) || Activator.getDefault() == null)
+            return;
+        URI uri = resource.getURI();
+        IFile file = ForeignModuleModel.fileOf(uri);
+        if (file == null)
+            return;
+        try
+        {
+            if (file.getSessionProperty(SAVED_FORM_STRICTNESS) != null)
+                return;
+            String version = BslModuleVersion.savedFile(uri);
+            if (version != null && version.equals(BslModuleVersion.ofModel(resource)))
+                file.setSessionProperty(SAVED_FORM_STRICTNESS, new SavedFormStrictness(version, strict, null));
+        }
+        catch (CoreException ignored)
+        {
+        }
+    }
+
+    static void rememberSavedFormParameters(Form form)
+    {
+        if (form == null || form.eIsProxy())
+            return;
+        IResourceLookup lookup = Global.getOsgiService(IResourceLookup.class);
+        IFile file = lookup != null ? lookup.getPlatformResource(form) : null;
+        if (file == null)
+            return;
+        try
+        {
+            if (file.getSessionProperty(SAVED_FORM_PARAMETERS) != null)
+                return;
+            String version = BslModuleVersion.synchronizedFile(file);
+            if (version != null)
+                file.setSessionProperty(SAVED_FORM_PARAMETERS, new SavedFormParameters(version, formParameterNames(form)));
+        }
+        catch (CoreException | RuntimeException ignored)
+        {
+        }
+    }
+
+    private static Set<String> formParameterNames(Form form)
+    {
+        Set<String> names = new HashSet<>();
+        for (var parameter : form.getParameters())
+            if (parameter.getName() != null && !parameter.getName().isBlank())
+                names.add(parameter.getName().toLowerCase(Locale.ROOT));
+        return names;
+    }
+
+    public static boolean changesAttributes(FeatureAccess access)
+    {
+        return access != null && matches(access.getName(), "ИзменитьРеквизиты", "ChangeAttributes"); //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
     /** Только коллекция текущей формы, распознанная по готовой привязке свойства. */
     public static FormMemberCollection collection(Expression source, DynamicFeatureAccessComputer computer)
     {
@@ -205,6 +324,23 @@ public final class BslFormDynamicNames
         if (matches(name, "Команды", "Commands")) //$NON-NLS-1$
             return FormMemberCollection.COMMANDS;
         return null;
+    }
+
+    static FormMemberCollection collectionType(List<? extends TypeItem> types)
+    {
+        if (types == null || types.isEmpty())
+            return null;
+        if (types.stream().map(McoreUtil::getTypeName)
+            .allMatch(name -> "FormAllItems".equals(name) || "FormItems".equals(name))) //$NON-NLS-1$ //$NON-NLS-2$
+            return FormMemberCollection.ELEMENTS;
+        return types.stream().map(McoreUtil::getTypeName).allMatch("FormCommands"::equals) //$NON-NLS-1$
+            ? FormMemberCollection.COMMANDS : null;
+    }
+
+    static boolean addsCollectionMember(FeatureAccess access)
+    {
+        return access != null && (matches(access.getName(), "Добавить", "Add") //$NON-NLS-1$ //$NON-NLS-2$
+            || matches(access.getName(), "Вставить", "Insert")); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     public static boolean currentForm(Expression expression)
@@ -239,8 +375,7 @@ public final class BslFormDynamicNames
                 if (name != null && (name.startsWith("ClientApplicationFormExtensionFor") //$NON-NLS-1$
                     || name.startsWith("ManagedFormExtensionFor"))) //$NON-NLS-1$
                     continue;
-                if (!(item instanceof Type type) || type.eIsProxy()
-                    || !("ClientApplicationForm".equals(name) || "ManagedForm".equals(name))) //$NON-NLS-1$ //$NON-NLS-2$
+                if (!(item instanceof Type type) || type.eIsProxy() || !isFormValueType(name))
                     return null;
                 Set<Form> forms = Collections.newSetFromMap(new IdentityHashMap<>());
                 collectForms(type.getContextDef(), forms, Collections.newSetFromMap(new IdentityHashMap<>()));
@@ -257,6 +392,11 @@ public final class BslFormDynamicNames
             return null;
         }
         return result;
+    }
+
+    static boolean isFormValueType(String name)
+    {
+        return "ClientApplicationForm".equals(name) || "ManagedForm".equals(name); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     private static void collectForms(ContextDef context, Set<Form> forms, Set<ContextDef> visited)
@@ -308,14 +448,22 @@ public final class BslFormDynamicNames
             hierarchyComplete = current == null || unresolvedBase
                 && (visited.size() > 1 || belonging != null && belonging != ObjectBelonging.ADOPTED);
             unresolvedAttributes = attributes.stream().anyMatch(FormAttribute::eIsProxy);
-            Global.tempLog("bsl-form-attribute-completeness", "form=" + EcoreUtil.getURI(form) //$NON-NLS-1$ //$NON-NLS-2$
-                + " forms=" + visited.size() + " unresolvedBase=" + unresolvedBase + " belonging=" + belonging //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
-                + " unresolvedAttributes=" + unresolvedAttributes + " hierarchyComplete=" + hierarchyComplete); //$NON-NLS-1$ //$NON-NLS-2$
         }
 
         public boolean isDeclared(FormMemberCollection collection, String name)
         {
             return declared.get(collection).containsKey(normalize(name));
+        }
+
+        List<String> attributeNames()
+        {
+            return declaredNames(FormMemberCollection.ATTRIBUTES);
+        }
+
+        List<String> declaredNames(FormMemberCollection collection)
+        {
+            return declared.get(collection).values().stream()
+                .filter(name -> name != null && !name.isBlank()).toList();
         }
 
         public void prepareCorrection(Expression target, FormMemberCollection collection, String name)
@@ -366,26 +514,35 @@ public final class BslFormDynamicNames
                 && (collection != FormMemberCollection.ATTRIBUTES || !unresolvedAttributes);
         }
 
+        /** Добавляет к составу формы подтверждённое состояние реквизитов из её модуля. */
+        public boolean observeAttributeModule(Module module, BooleanSupplier canceled)
+        {
+            var export = formAttributeExport(module, canceled);
+            if (!export.strict())
+                modified.add(FormMemberCollection.ATTRIBUTES);
+            return export.suppressed();
+        }
+
         public void observe(Invocation call, DynamicFeatureAccessComputer computer)
         {
+            if (changesAttributes(call.getMethodAccess()))
+                return;
             FormMemberCollection collection = modifiedCollection(call, computer);
             if (collection != null)
                 modified.add(collection);
-            if (collection == FormMemberCollection.ATTRIBUTES)
-                Global.tempLog("bsl-form-attribute-completeness", "changeAttributes=" + EcoreUtil.getURI(call)); //$NON-NLS-1$ //$NON-NLS-2$
         }
 
         private static FormMemberCollection modifiedCollection(Invocation call, DynamicFeatureAccessComputer computer)
         {
             if (call.getMethodAccess() instanceof StaticFeatureAccess access
-                && matches(access.getName(), "ИзменитьРеквизиты", "ChangeAttributes") //$NON-NLS-1$
+                && changesAttributes(access)
                 && access.getFeatureEntries().stream().noneMatch(entry -> entry.getFeature() instanceof Method))
                 return FormMemberCollection.ATTRIBUTES;
             if (call.getMethodAccess() instanceof DynamicFeatureAccess access)
             {
-                if (matches(access.getName(), "ИзменитьРеквизиты", "ChangeAttributes") && currentForm(access.getSource())) //$NON-NLS-1$
+                if (changesAttributes(access) && currentForm(access.getSource()))
                     return FormMemberCollection.ATTRIBUTES;
-                if (matches(access.getName(), "Добавить", "Add") || matches(access.getName(), "Вставить", "Insert")) //$NON-NLS-1$ //$NON-NLS-2$
+                if (addsCollectionMember(access))
                     return collection(access.getSource(), computer);
             }
             return null;
@@ -580,6 +737,10 @@ public final class BslFormDynamicNames
     {
         if (!ForeignModuleModel.isBslResource(formModule) || !ForeignModuleModel.isBslResource(sourceModule))
             return;
+        formModule = formModule.trimFragment();
+        sourceModule = sourceModule.trimFragment();
+        if (formModule.equals(sourceModule))
+            return;
         IPath path = org.eclipse.core.runtime.Path.fromPortableString(formModule.toPlatformString(true));
         synchronized (PENDING_SUPPRESSION_REFRESH)
         {
@@ -589,9 +750,10 @@ public final class BslFormDynamicNames
 
     private static void afterSuppressionSave(IResourceChangeEvent event)
     {
-        Set<URI> sources = takeSuppressionRefresh(event.getDelta());
-        if (sources.isEmpty())
+        var delta = event.getDelta();
+        if (delta == null)
             return;
+        Set<URI> sources = takeSuppressionRefresh(delta);
         Map<IProject, Set<URI>> byProject = new HashMap<>();
         for (URI source : sources)
         {
@@ -600,6 +762,157 @@ public final class BslFormDynamicNames
                 byProject.computeIfAbsent(file.getProject(), project -> new HashSet<>()).add(source);
         }
         byProject.forEach(BslFormDynamicNames::refreshModules);
+        try
+        {
+            delta.accept(change ->
+            {
+                if (!(change.getResource() instanceof IFile file))
+                    return true;
+                String path = file.getFullPath().toPortableString();
+                if (change.getKind() == IResourceDelta.CHANGED && (change.getFlags() & IResourceDelta.CONTENT) != 0
+                    && (path.contains("/Forms/") || path.contains("/CommonForms/"))) //$NON-NLS-1$ //$NON-NLS-2$
+                {
+                    if ("Module.bsl".equals(file.getName())) //$NON-NLS-1$
+                        refreshOpenFormReferences(file, sources);
+                    else if ("Form.form".equals(file.getName())) //$NON-NLS-1$
+                        refreshAfterFormParameterSave(file);
+                }
+                return false;
+            });
+        }
+        catch (CoreException ignored)
+        {
+        }
+    }
+
+    private static void refreshOpenFormReferences(IFile file, Set<URI> alreadyQueued)
+    {
+        Job job = Job.create("Обновление проверок после записи модуля формы", monitor -> //$NON-NLS-1$
+        {
+            URI uri = URI.createPlatformResourceURI(file.getFullPath().toPortableString(), true);
+            try
+            {
+                var previous = (SavedFormStrictness)file.getSessionProperty(SAVED_FORM_STRICTNESS);
+                String version = BslModuleVersion.synchronizedFile(file);
+                if (version == null || previous != null && version.equals(previous.version()))
+                    return Status.OK_STATUS;
+                var saved = ForeignModuleModel.readFresh(uri, file, resource ->
+                {
+                    if (!(resource instanceof XtextResource xtext) || xtext.getParseResult() == null
+                        || BslSyntaxErrors.hasErrors(xtext.getParseResult())
+                        || !(xtext.getParseResult().getRootASTElement() instanceof Module module)
+                        || !(module.getOwner() instanceof Form form))
+                        return null;
+                    var members = new FormMembers(form);
+                    members.observeAttributeModule(module, monitor::isCanceled);
+                    return new SavedFormStrictness(version, members.isComplete(FormMemberCollection.ATTRIBUTES),
+                        BslFormTypePresentation.fullName(form.getMdForm()));
+                }).value();
+                if (saved == null || monitor.isCanceled() || !version.equals(BslModuleVersion.synchronizedFile(file)))
+                    return Status.OK_STATUS;
+                file.setSessionProperty(SAVED_FORM_STRICTNESS, saved);
+                if (saved.differsFrom(previous))
+                    refreshOpenFormReferences(saved.fullName(), alreadyQueued, FORM_MEMBER_CHECKS);
+            }
+            catch (CoreException | RuntimeException | LinkageError ignored)
+            {
+            }
+            return Status.OK_STATUS;
+        });
+        job.setSystem(true);
+        job.setRule(ForeignModuleModel.SERIAL);
+        job.schedule();
+    }
+
+    private static void refreshAfterFormParameterSave(IFile file)
+    {
+        Job job = Job.create("Обновление проверок после записи параметров формы", monitor -> //$NON-NLS-1$
+        {
+            try
+            {
+                var previous = (SavedFormParameters)file.getSessionProperty(SAVED_FORM_PARAMETERS);
+                String version = BslModuleVersion.synchronizedFile(file);
+                if (version == null || previous != null && version.equals(previous.version()))
+                    return Status.OK_STATUS;
+
+                URI uri = URI.createPlatformResourceURI(file.getFullPath().toPortableString(), true);
+                var resource = new ResourceSetImpl().getResource(uri, true);
+                Form form = null;
+                for (EObject root : resource.getContents())
+                    if (root instanceof Form savedForm)
+                    {
+                        form = savedForm;
+                        break;
+                    }
+                if (form == null || !resource.getErrors().isEmpty() || monitor.isCanceled()
+                    || !version.equals(BslModuleVersion.synchronizedFile(file)))
+                    return Status.OK_STATUS;
+
+                Set<String> names = formParameterNames(form);
+                file.setSessionProperty(SAVED_FORM_PARAMETERS, new SavedFormParameters(version, names));
+                String fullName = savedFormFullName(file);
+                // Первое внешнее изменение может прийти до открытия редактора формы.
+                boolean changed = previous == null || !names.equals(previous.names());
+                if (changed)
+                    refreshOpenFormReferences(fullName, Set.of(), FORM_PARAMETER_CHECKS);
+            }
+            catch (CoreException | RuntimeException | LinkageError ignored)
+            {
+            }
+            return Status.OK_STATUS;
+        });
+        job.setSystem(true);
+        job.setRule(ForeignModuleModel.SERIAL);
+        job.schedule();
+    }
+
+    private static String savedFormFullName(IFile file)
+    {
+        String path = GetRef.normalizeToSrcRelative(file.getProjectRelativePath().removeLastSegments(1).toPortableString());
+        if (path.startsWith("src/ext/")) //$NON-NLS-1$
+        {
+            int extensionEnd = path.indexOf('/', "src/ext/".length()); //$NON-NLS-1$
+            if (extensionEnd >= 0)
+                path = "src/" + path.substring(extensionEnd + 1); //$NON-NLS-1$
+        }
+        return GetRef.pathToFullName(path);
+    }
+
+    private static void refreshOpenFormReferences(String fullName, Set<URI> alreadyQueued, Set<String> checkIds)
+    {
+        if (fullName == null)
+            return;
+        Pattern name = formReferencePattern(fullName);
+        Map<IProject, Set<URI>> modules = new HashMap<>();
+        Map<IProject, Set<XtextDocument>> documents = new HashMap<>();
+        for (XtextDocument document : BslQueryResultTypes.openDocuments())
+        {
+            URI uri = document.getResourceURI();
+            if (uri == null || alreadyQueued.contains(uri) || !name.matcher(document.get()).find())
+                continue;
+            IFile file = ForeignModuleModel.fileOf(uri);
+            if (file == null)
+                continue;
+            IProject project = file.getProject();
+            modules.computeIfAbsent(project, ignored -> new HashSet<>()).add(uri);
+            documents.computeIfAbsent(project, ignored -> new HashSet<>()).add(document);
+        }
+        modules.forEach((project, uris) -> queueRefresh(project, uris, documents.get(project), checkIds));
+    }
+
+    private static Pattern formReferencePattern(String fullName)
+    {
+        int form = fullName.lastIndexOf(".Форма."); //$NON-NLS-1$
+        String russian = form < 0 ? fullName : fullName.substring(0, form) + ".Форма"; //$NON-NLS-1$
+        String english = MdTypeMapping.anyFullNameToBmFqn(form < 0 ? fullName : fullName.substring(0, form));
+        if (form >= 0 && english != null)
+            english += ".Form"; //$NON-NLS-1$
+        String alternatives = Pattern.quote(russian);
+        if (english != null && !russian.equalsIgnoreCase(english))
+            alternatives += "|" + Pattern.quote(english); //$NON-NLS-1$
+        String end = form < 0 ? "(?![\\p{L}\\p{N}_])" : ""; //$NON-NLS-1$ //$NON-NLS-2$
+        return Pattern.compile("(?<![\\p{L}\\p{N}_])(?:" + alternatives + ")" + end, //$NON-NLS-1$ //$NON-NLS-2$
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     }
 
     private static Set<URI> takeSuppressionRefresh(IResourceDelta delta)
@@ -645,15 +958,15 @@ public final class BslFormDynamicNames
                                     && modules.contains(document.getResourceURI()))
                                     open.add(document);
                             }
-                    queueRefresh(project, modules, open);
+                    queueRefresh(project, modules, open, FORM_MEMBER_CHECKS);
                 });
                 return;
             }
         }
-        queueRefresh(project, modules, Set.of());
+        queueRefresh(project, modules, Set.of(), FORM_MEMBER_CHECKS);
     }
 
-    private static void queueRefresh(IProject project, Set<URI> modules, Set<XtextDocument> open)
+    private static void queueRefresh(IProject project, Set<URI> modules, Set<XtextDocument> open, Set<String> checkIds)
     {
         Job job = Job.create("Обновление проверок элементов формы", monitor ->
         {
@@ -673,8 +986,7 @@ public final class BslFormDynamicNames
             var root = ResourcesPlugin.getWorkspace().getRoot();
             var files = modules.stream().filter(URI::isPlatformResource)
                 .map(uri -> root.getFile(new org.eclipse.core.runtime.Path(uri.toPlatformString(true)))).toList();
-            boolean scheduled = ComfortCheckRecompute.queueModuleChecks(project, files,
-                Set.of(ComfortCheckIds.BSL_UNKNOWN_FORM_MEMBER));
+            ComfortCheckRecompute.queueModuleChecks(project, files, checkIds);
             return Status.OK_STATUS;
         });
         job.setSystem(true);

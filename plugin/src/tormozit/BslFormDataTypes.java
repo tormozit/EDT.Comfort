@@ -49,9 +49,6 @@ public final class BslFormDataTypes
     private static final String ITEM = "Lcom/_1c/g5/v8/dt/mcore/TypeItem;"; //$NON-NLS-1$
     private static final String BASE_ATTRIBUTE = "data-comfort-form-base"; //$NON-NLS-1$
     private static final Pattern BASE_TYPE = Pattern.compile(BASE_ATTRIBUTE + "=\"([^\"]+)\""); //$NON-NLS-1$
-    /** Именованные двойники составных типов: у них есть коды документации. */
-    private static final Map<String, String> DOCUMENTATION_TWINS =
-        Map.of("ReportObject", "ReportObjectReportName"); //$NON-NLS-1$ //$NON-NLS-2$
     private static final AtomicBoolean weavingInstalled = new AtomicBoolean();
     private static final AtomicBoolean transformerInstalled = new AtomicBoolean();
     // Значения содержат только строки, не удерживают модель проекта через слабый ключ.
@@ -384,7 +381,7 @@ public final class BslFormDataTypes
             var owner = org.eclipse.xtext.EcoreUtil2.getContainerOfType(property,
                 com._1c.g5.v8.dt.mcore.Type.class);
             String twinName = owner != null && owner.getCode() == -1
-                ? DOCUMENTATION_TWINS.get(owner.getName()) : null;
+                ? PlatformTemplateTypes.genericObjectTemplateName(owner.getName()) : null;
             if (twinName == null)
                 return null;
             Object provider = BslSyntaxAssist.documentationProvider();
@@ -437,13 +434,12 @@ public final class BslFormDataTypes
             for (TypeItem item : types)
             {
                 TypeItem resolvedType = (TypeItem)EcoreUtil.resolve(item, attribute);
-                // ReportObject.type не содержит кодов документации; они в ReportObjectReportName.type
-                // той же версии платформы (проверено в platform-v8327).
-                if (resolvedType instanceof com._1c.g5.v8.dt.mcore.Type base
-                    && base.getCode() == -1 && "ReportObject".equals(base.getName())) //$NON-NLS-1$
+                String twinName = resolvedType instanceof com._1c.g5.v8.dt.mcore.Type base && base.getCode() == -1
+                    ? PlatformTemplateTypes.genericObjectTemplateName(base.getName()) : null;
+                if (twinName != null)
                 {
                     Object template = Global.invoke(BslSyntaxAssist.documentationProvider(),
-                        "getTypeItemByName", "ReportObjectReportName", //$NON-NLS-1$ //$NON-NLS-2$
+                        "getTypeItemByName", twinName, //$NON-NLS-1$
                         context != null && context.eResource() != null ? context.eResource() : attribute.eResource());
                     if (template instanceof TypeItem templateType)
                         resolvedType = (TypeItem)EcoreUtil.resolve(templateType, attribute);

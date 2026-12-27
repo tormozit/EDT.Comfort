@@ -1809,6 +1809,11 @@
         searchResultClass="tormozit.PlatformTypeSearchResult"
         class="tormozit.PlatformTypeSearchResultPage">
     </viewPage>
+    <viewPage
+        id="tormozit.platformTemplateSearchResultPage"
+        searchResultClass="tormozit.PlatformTypeSearchResult$Templates"
+        class="tormozit.PlatformTypeSearchResultPage$Templates">
+    </viewPage>
   </extension>
 
   <extension point="com._1c.g5.v8.dt.bsl.ui.bslHoverContributor">

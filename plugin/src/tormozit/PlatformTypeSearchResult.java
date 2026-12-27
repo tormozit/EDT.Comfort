@@ -21,9 +21,10 @@ import org.eclipse.search.ui.SearchResultEvent;
 import com._1c.g5.v8.dt.platform.doc.PlatformDocPageKind;
 import com._1c.g5.v8.dt.platform.version.Version;
 
-/** Поиск ссылок на тип с публикацией результатов по мере обхода справки. */
-public final class PlatformTypeSearchResult implements ISearchResult
+/** Результаты поиска по платформе с публикацией строк по мере их получения. */
+public class PlatformTypeSearchResult implements ISearchResult
 {
+    static final String TEMPLATES_TITLE = "Шаблонные члены"; //$NON-NLS-1$
     @FunctionalInterface
     interface ArticleSearch
     {
@@ -31,10 +32,24 @@ public final class PlatformTypeSearchResult implements ISearchResult
     }
 
     record Entry(String name, String path, PlatformDocPageKind kind, String parameterNames,
-        boolean matchesValue, boolean matchesParameter)
+        boolean matchesValue, boolean matchesParameter, String context, String templateKind)
     {
+        Entry(String name, String path, PlatformDocPageKind kind, String parameterNames, boolean matchesValue,
+            boolean matchesParameter)
+        {
+            this(name, path, kind, parameterNames, matchesValue, matchesParameter, "", null); //$NON-NLS-1$
+        }
+
         String cellText(int column)
         {
+            if (templateKind != null)
+                return switch (column)
+                {
+                case 0 -> context;
+                case 1 -> name;
+                case 2 -> templateKind;
+                default -> ""; //$NON-NLS-1$
+                };
             return switch (column)
             {
             case 0 -> switch (kind)
@@ -55,6 +70,7 @@ public final class PlatformTypeSearchResult implements ISearchResult
     private final Version version;
     private final String language;
     private final List<String> typeNames;
+    private final Comparator<Entry> order;
     private final List<ISearchResultListener> listeners = new CopyOnWriteArrayList<>();
     private final AtomicReference<ArticleSearch> pendingSearch;
     private final ISearchQuery query = new Query();
@@ -62,11 +78,37 @@ public final class PlatformTypeSearchResult implements ISearchResult
 
     PlatformTypeSearchResult(String typeName, Version version, String language, List<String> typeNames, ArticleSearch search)
     {
-        label = "Ссылки на тип " + typeName + " в платформе"; //$NON-NLS-1$ //$NON-NLS-2$
+        this("Ссылки на тип " + typeName + " в платформе", version, language, typeNames, search, //$NON-NLS-1$ //$NON-NLS-2$
+            Comparator.comparing(Entry::name, String.CASE_INSENSITIVE_ORDER));
+    }
+
+    private PlatformTypeSearchResult(String label, Version version, String language, List<String> typeNames,
+        ArticleSearch search, Comparator<Entry> order)
+    {
+        this.label = label;
         this.version = version;
         this.language = language;
         this.typeNames = List.copyOf(typeNames);
+        this.order = order;
         pendingSearch = new AtomicReference<>(search);
+    }
+
+    public static final class Templates extends PlatformTypeSearchResult
+    {
+        Templates(Version version, String language)
+        {
+            super(TEMPLATES_TITLE + " " + version, version, language, List.of(), (monitor, accept) -> //$NON-NLS-1$
+            {
+                for (var row : PlatformMemberTemplates.documentedMembers(version))
+                {
+                    if (monitor.isCanceled())
+                        break;
+                    accept.accept(new Entry(row.name(language), row.path(), null, "", false, false, //$NON-NLS-1$
+                        row.context(language), row.kindLabel()));
+                }
+            }, Comparator.comparing(Entry::context, String.CASE_INSENSITIVE_ORDER)
+                .thenComparing(Entry::name, String.CASE_INSENSITIVE_ORDER));
+        }
     }
 
     Version version() { return version; }
@@ -120,8 +162,7 @@ public final class PlatformTypeSearchResult implements ISearchResult
 
     private void publish(List<Entry> entries, State state)
     {
-        snapshot = new Snapshot(entries.stream().sorted(Comparator.comparing(Entry::name, String.CASE_INSENSITIVE_ORDER))
-            .toList(), state);
+        snapshot = new Snapshot(entries.stream().sorted(order).toList(), state);
         SearchResultEvent event = new SearchResultEvent(this)
         {
             private static final long serialVersionUID = 1L;

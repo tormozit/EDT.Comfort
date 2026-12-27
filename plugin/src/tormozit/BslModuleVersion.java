@@ -57,6 +57,21 @@ final class BslModuleVersion
             document -> matchesEditorFile(document, file, uri, version)) ? null : version;
     }
 
+    /** Только известная версия файла. Чтение кэша типов не открывает исходник для сравнения с редактором. */
+    static String readySavedFile(URI uri)
+    {
+        IFile file = ForeignModuleModel.fileOf(uri);
+        String version = file == null ? null : synchronizedFile(file);
+        if (version == null)
+            return null;
+        return FunctionReturnTypes.hasUnsavedExportLiteralSource(uri, file, document ->
+        {
+            EditorFileMatch cached = EDITOR_MATCHES.get(document);
+            return cached != null && cached.matches() && cached.documentStamp() == editorStamp(document)
+                && version.equals(cached.fileVersion());
+        }) ? null : version;
+    }
+
     /** Для редактора EDT вне FileBuffers подтверждаем версию сравнением исходного текста. */
     private static boolean matchesEditorFile(IDocument document, IFile file, URI uri, String version)
     {

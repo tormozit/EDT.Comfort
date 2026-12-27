@@ -3036,10 +3036,10 @@ IInformationControlCreator creator = trace.creator;
                 list = collapseOptionalOverlapsUsingBase(list, baseList);
                 // Базу (полный список) не затираем отфильтрованным — иначе Backspace
                 // не сможет вернуть отброшенные строки без stock recompute.
+                // После фильтрации на месте снимок recompute описывает прежние строки.
+                invalidateSyncSnapshot();
                 applyMemberAccessFilteredProposals(popup, baseList, list, saved);
-                List<ICompletionProposal> applied =
-                    (List<ICompletionProposal>) fFilteredProposalsField.get(popup);
-finishSyncCycleLight(popup);
+                finishSyncCycleLight(popup);
                 return true;
             }
             return restoreMemberAccessFullListThenCollapse(assistant);

@@ -78,6 +78,7 @@ public final class IrBslHoverHtml
         if (browser == null || browser.isDisposed())
             return;
         DECORATED_CONTROLS.put(information, Boolean.TRUE);
+        BslEditorHoverHook.installMethodDefinitionFunction(browser);
         MetadataTypeMenu.installBrowser(browser);
         if (browser.getData(DECORATION_LISTENER_MARK) == null)
         {
@@ -156,7 +157,7 @@ public final class IrBslHoverHtml
         String html = displayHtml(input, decoratedHtml(input));
         if (html != null)
         {
-            boolean accepted = browser.setText(html);
+            boolean accepted = browser.setText(MetadataTypeMenu.styleMenus(html));
         }
     }
 

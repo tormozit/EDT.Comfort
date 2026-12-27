@@ -13,14 +13,11 @@ import com._1c.g5.v8.dt.bsl.model.FeatureEntry;
 import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.Module;
 import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
-import com._1c.g5.v8.dt.bsl.validation.IMessages;
 import com._1c.g5.v8.dt.mcore.DerivedProperty;
 import com._1c.g5.v8.dt.mcore.Environmental;
 import com._1c.g5.v8.dt.mcore.Property;
 import com._1c.g5.v8.dt.mcore.TypeItem;
-import com._1c.g5.v8.dt.mcore.util.Environment;
 import com._1c.g5.v8.dt.mcore.util.Environments;
-import com._1c.g5.v8.dt.mcore.util.McoreUtil;
 import com.e1c.g5.v8.dt.check.CheckComplexity;
 import com.e1c.g5.v8.dt.check.ICheckParameters;
 import com.e1c.g5.v8.dt.check.components.BasicCheck;
@@ -135,8 +132,7 @@ public final class BslUnknownDynamicPropertyCheck extends BasicCheck<Object>
             String message;
             try
             {
-                message = DynamicFeatureAccessComputerHook.unknownDynamicPropertyDiagnostic(access,
-                    IMessages.INSTANCE.unknown_feature_for_left_part_of_expression(), environments,
+                message = DynamicFeatureAccessComputerHook.unknownDynamicPropertyDiagnostic(access, environments,
                     receivers == null ? List.of() : receivers);
             }
             finally
@@ -156,14 +152,7 @@ public final class BslUnknownDynamicPropertyCheck extends BasicCheck<Object>
             {
                 timings.lastObjectNanos += System.nanoTime() - phaseStarted;
             }
-            var suffix = new StringBuilder(" ["); //$NON-NLS-1$
-            for (Environment environment : environments.toArray())
-            {
-                if (suffix.length() > 2)
-                    suffix.append(", "); //$NON-NLS-1$
-                suffix.append(McoreUtil.getEnvironmentText(environment));
-            }
-            acceptor.addIssue(message + suffix.append(']'), access, BslPackage.Literals.FEATURE_ACCESS__NAME);
+            acceptor.addIssue(message, access, BslPackage.Literals.FEATURE_ACCESS__NAME);
             timings.issues++;
         }
         return true;

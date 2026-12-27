@@ -9,6 +9,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Stream;
 
+import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IProject;
 import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.ui.PlatformUI;
@@ -32,8 +33,11 @@ import com._1c.g5.v8.dt.core.platform.IResourceLookup;
 import com._1c.g5.v8.dt.validation.marker.Marker;
 import com._1c.g5.v8.dt.validation.marker.MarkerFilter;
 import com._1c.g5.v8.dt.validation.marker.MarkerIndex;
+import com._1c.g5.v8.dt.validation.marker.PlainEObjectMarker;
 import com._1c.g5.v8.dt.validation.marker.StandardExtraInfo;
 import com._1c.g5.v8.dt.validation.marker.v2.IMarkerManagerV2;
+import com._1c.g5.v8.dt.validation.marker.v2.IMarkerReader;
+import com.e1c.g5.v8.dt.check.settings.ICheckRepository;
 import org.eclipse.xtext.ui.editor.validation.XtextAnnotation;
 
 /**
@@ -331,12 +335,26 @@ public final class BslCheckSettingsHoverContributor implements IBslHoverContribu
 
     /**
      * «Найти в панели «Проблемы»» (issue 1013): находит маркер проблемы текущей страницы
-     * подсказки и выделяет его в панели. Маркер ищется по проверке проекта: сначала по
-     * ссылке на место проблемы и тексту, затем только по тексту.
+     * подсказки и выделяет его в панели. При разных схемах URI редактора и индекса
+     * сопоставляет предупреждение по модулю и смещению.
      */
     private static final class FindInProblemsAction extends Action
     {
         private static final String TEXT = "Найти в панели «Проблемы»"; //$NON-NLS-1$
+        private static final String NOTIFICATION_TITLE = "Найти в панели";
+        private static final String MISSING_MARKER = "Для этой проблемы редактора нет маркера в панели «Проблемы»";
+
+        private record ProblemLocation(String code, URI uri, Integer offset, String text) {}
+
+        private record ModuleCheck(IFile file, String checkId) {}
+
+        private record MarkerMatch(Marker marker, boolean ambiguous)
+        {
+            boolean present()
+            {
+                return marker != null || ambiguous;
+            }
+        }
 
         private final IProject project;
         private final Collection<Annotation> annotations;
@@ -379,50 +397,123 @@ public final class BslCheckSettingsHoverContributor implements IBslHoverContribu
         public void run()
         {
             XtextAnnotation xtext = currentProblem();
-            if (xtext == null)
-                return;
-            String code = checkCode(xtext);
-            String uri = xtext.getUriToProblem() != null ? xtext.getUriToProblem().toString() : ""; //$NON-NLS-1$
-            String text = xtext.getText();
+            if (xtext != null)
+                search(new ProblemLocation(checkCode(xtext), xtext.getUriToProblem(),
+                    xtext.getIssue().getOffset(), xtext.getText()), null);
+        }
+
+        private void search(ProblemLocation problem, ModuleCheck check)
+        {
             Display display = Display.getCurrent();
-            Job job = Job.create("Поиск проблемы в панели", monitor -> //$NON-NLS-1$
+            Job job = Job.create(check == null ? "Поиск проблемы в панели" : "Проверка модуля для поиска проблемы",
+                monitor ->
             {
-                Marker found = findMarker(code, uri, text);
+                IMarkerManagerV2 manager = Global.getOsgiService(IMarkerManagerV2.class);
+                if (manager == null || problem.uri() == null || problem.text() == null)
+                {
+                    if (!display.isDisposed())
+                        display.asyncExec(() -> ToastNotification.show(NOTIFICATION_TITLE,
+                            "Не удалось выполнить поиск проблемы", 8_000));
+                    return;
+                }
+                if (check != null)
+                {
+                    boolean completed = ComfortCheckRecompute.recomputeModuleChecks(project, List.of(check.file()),
+                        Set.of(check.checkId()), null);
+                    Global.tempLog("find-problem-in-view", "recheck module=" + check.file().getFullPath()
+                        + " check=" + check.checkId() + " completed=" + completed);
+                    if (monitor.isCanceled() || display.isDisposed())
+                        return;
+                    if (!completed)
+                    {
+                        display.asyncExec(() -> ToastNotification.show(NOTIFICATION_TITLE,
+                            "Не удалось завершить проверку модуля", 8_000));
+                        return;
+                    }
+                    // Результаты проверок публикуются в индексе отдельной пачкой.
+                    manager.commit(List.of(project));
+                }
+                MarkerMatch visible = findMarker(manager.createReader(project), problem);
+                // Читатель панели применяет общие отборы. Пропущенный им маркер может быть в индексе.
+                MarkerMatch unfiltered = visible.present() ? visible
+                    : findMarker(manager.createReader(List.of(project), true), problem);
+                ModuleCheck available = check == null && !unfiltered.present() ? availableCheck(problem) : null;
+                Global.tempLog("find-problem-in-view", "code=" + problem.code() + " uri=" + problem.uri()
+                    + " offset=" + problem.offset() + " visible=" + visible.present()
+                    + " indexed=" + unfiltered.present() + " offerCheck=" + (available != null)
+                    + " afterCheck=" + (check != null));
+                if (monitor.isCanceled() || display.isDisposed())
+                    return;
                 display.asyncExec(() ->
                 {
-                    if (found != null)
-                        ProblemViewHook.revealMarker(found);
+                    if (visible.marker() != null)
+                        ProblemViewHook.revealMarker(visible.marker());
+                    else if (unfiltered.ambiguous())
+                        ToastNotification.show(NOTIFICATION_TITLE, "Найдено несколько подходящих проблем", 8_000);
+                    else if (unfiltered.present())
+                        ToastNotification.show(NOTIFICATION_TITLE, "Проблема скрыта общим отбором маркеров", 8_000);
+                    else if (available != null)
+                        ToastNotification.show(NOTIFICATION_TITLE, MISSING_MARKER, 10_000,
+                            () -> search(problem, available), "Повторить эту проверку в модуле");
                     else
-                        ToastNotification.show("Найти в панели", //$NON-NLS-1$
-                            "Проблема не найдена среди маркеров проекта", 6_000); //$NON-NLS-1$
+                        ToastNotification.show(NOTIFICATION_TITLE, MISSING_MARKER, 8_000);
                 });
             });
             job.schedule();
         }
 
-        private Marker findMarker(String code, String uri, String text)
+        private ModuleCheck availableCheck(ProblemLocation problem)
         {
-            IMarkerManagerV2 manager = Global.getOsgiService(IMarkerManagerV2.class);
-            if (manager == null)
+            IFile file = ForeignModuleModel.fileOf(problem.uri().trimFragment());
+            ICheckRepository repository = Global.getOsgiService(ICheckRepository.class);
+            if (file == null || !file.isAccessible() || !project.equals(file.getProject())
+                || repository == null || problem.code() == null)
                 return null;
-            Marker byUri = null;
-            Marker byText = null;
+            var uid = repository.getUidForShortUid(problem.code(), project);
+            if (uid == null || !repository.getLanguageChecks().contains(uid))
+                return null;
+            var settings = repository.getSettings(uid, project);
+            return settings != null && settings.isEnabled() ? new ModuleCheck(file, uid.getCheckId()) : null;
+        }
+
+        private MarkerMatch findMarker(IMarkerReader reader, ProblemLocation problem)
+        {
+            URI module = problem.uri().trimFragment();
+            String problemUri = problem.uri().toString();
+            Integer offset = problem.offset();
+            Marker byLocation = null;
+            boolean ambiguousLocation = false;
             MarkerFilter filter = MarkerFilter.createProjectFilter(project);
-            if (code != null)
-                filter.addValue(MarkerIndex.CHECK_ID, code);
-            try (Stream<Marker> stream = manager.createReader(project).markers(filter))
+            if (problem.code() != null)
+                filter.addValue(MarkerIndex.CHECK_ID, problem.code());
+            try (Stream<Marker> stream = reader.markers(filter))
             {
                 for (Marker marker : (Iterable<Marker>)stream::iterator)
                 {
-                    boolean textEquals = text != null && text.equals(marker.getMessage());
-                    boolean uriEquals = uri.equals(StandardExtraInfo.TEXT_URI_TO_PROBLEM.get(marker));
-                    if (uriEquals && (byUri == null || textEquals))
-                        byUri = marker;
-                    if (textEquals && byText == null)
-                        byText = marker;
+                    if (!problem.text().equals(marker.getMessage()))
+                        continue;
+                    Integer markerOffset = StandardExtraInfo.TEXT_OFFSET.get(marker);
+                    boolean sameOffset = offset != null && offset.equals(markerOffset);
+                    if (problemUri.equals(StandardExtraInfo.TEXT_URI_TO_PROBLEM.get(marker))
+                        && (sameOffset || offset == null || markerOffset == null))
+                        return new MarkerMatch(marker, false);
+                    if (sameOffset && inModule(marker, module))
+                    {
+                        ambiguousLocation |= byLocation != null;
+                        byLocation = marker;
+                    }
                 }
             }
-            return byUri != null ? byUri : byText;
+            return new MarkerMatch(ambiguousLocation ? null : byLocation, ambiguousLocation);
+        }
+
+        private boolean inModule(Marker marker, URI module)
+        {
+            // У сохранённого BSL-маркера адрес узла может быть #RU#, а URI файла хранится отдельно.
+            if (marker instanceof PlainEObjectMarker plain && plain.getURI() != null
+                && plain.getURI().isPlatformResource() && module.isPlatformResource())
+                return module.toPlatformString(true).equals(plain.getURI().trimFragment().toPlatformString(true));
+            return ProblemIndicatorSupport.inModule(marker, module);
         }
     }
 

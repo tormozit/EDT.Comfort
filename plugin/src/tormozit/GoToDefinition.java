@@ -10,6 +10,7 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -42,6 +43,7 @@ import org.eclipse.ui.IEditorPart;
 import org.eclipse.ui.IWorkbenchPage;
 import org.eclipse.ui.IWorkbenchPart;
 import org.eclipse.ui.PartInitException;
+import org.eclipse.ui.forms.editor.IFormPage;
 import org.eclipse.ui.handlers.HandlerUtil;
 import org.eclipse.ui.ide.IDE;
 import org.eclipse.ui.texteditor.ITextEditor;
@@ -79,6 +81,8 @@ import com._1c.g5.v8.dt.ui.util.OpenHelper;
 import org.eclipse.jface.dialogs.Dialog;
 import org.eclipse.jface.dialogs.IDialogConstants;
 import org.eclipse.jface.dialogs.IDialogSettings;
+import org.eclipse.jface.dialogs.IPageChangedListener;
+import org.eclipse.jface.dialogs.PageChangedEvent;
 import org.eclipse.jface.layout.TableColumnLayout;
 import org.eclipse.jface.viewers.ArrayContentProvider;
 import org.eclipse.jface.viewers.ColumnLabelProvider;
@@ -391,6 +395,40 @@ public class GoToDefinition extends AbstractHandler
         return jump(raw, shell, page, project, true);
     }
 
+    static final String RECENT_PLACES_JUMP_LOG = "recent-places-jump"; //$NON-NLS-1$
+    private static final ThreadLocal<Boolean> recentPlacesJump = new ThreadLocal<>();
+
+    static boolean jumpFromRecentPlaces(String raw, Shell shell, IWorkbenchPage page, IProject project)
+    {
+        Boolean previous = recentPlacesJump.get();
+        recentPlacesJump.set(Boolean.TRUE);
+        try
+        {
+            traceRecentPlacesJump("begin: project=" + project.getName() + " ref=" + raw);
+            boolean result = jump(raw, shell, page, project, false);
+            traceRecentPlacesJump("end: success=" + result + " cancelled=" + jumpCancelled);
+            return result;
+        }
+        catch (RuntimeException e)
+        {
+            Global.tempLogException(RECENT_PLACES_JUMP_LOG, "jump aborted", e);
+            throw e;
+        }
+        finally
+        {
+            if (previous == null)
+                recentPlacesJump.remove();
+            else
+                recentPlacesJump.set(previous);
+        }
+    }
+
+    private static void traceRecentPlacesJump(String text)
+    {
+        if (Boolean.TRUE.equals(recentPlacesJump.get()))
+            Global.tempLog(RECENT_PLACES_JUMP_LOG, text);
+    }
+
     /**
      * @param allowIrAutoConnect {@code false} — не запускать ИР (кнопка «Перейти»,
      *     «Последние места»). Уже подключённая сессия используется для нормализации
@@ -401,10 +439,16 @@ public class GoToDefinition extends AbstractHandler
     {
         jumpCancelled = false;
         if (raw == null)
+        {
+            traceRecentPlacesJump("jump failed: null reference");
             return false;
+        }
         String ref = raw.strip();
-        if (ref.isEmpty()) 
+        if (ref.isEmpty())
+        {
+            traceRecentPlacesJump("jump failed: empty reference");
             return false;
+        }
 
         if (ref.startsWith("http://") || ref.startsWith("https://")) //$NON-NLS-1$ //$NON-NLS-2$
         { openUrl(ref); 
@@ -535,6 +579,7 @@ public class GoToDefinition extends AbstractHandler
     private static boolean handleModuleLineRefs(String text, Shell shell, IWorkbenchPage page, IProject project)
     {
         List<ModuleLineRef> refs = parseAllModuleLineRefs(text);
+        traceRecentPlacesJump("parseModuleLineRefs: count=" + refs.size());
         if (refs.isEmpty()) 
             return false;
 
@@ -556,7 +601,10 @@ public class GoToDefinition extends AbstractHandler
             }
             int idx = dlg.getSelectedIndex();
             if (idx < 0 || idx >= refs.size())
+            {
+                traceRecentPlacesJump("selectModuleLineRef failed: index=" + idx);
                 return false;
+            }
             chosen = refs.get(idx);
         }
         return openModuleLineRef(chosen, page, shell, project);
@@ -630,6 +678,8 @@ public class GoToDefinition extends AbstractHandler
     /** Открывает редактор модуля по ссылке строки. */
     private static boolean openModuleLineRef(ModuleLineRef r, IWorkbenchPage page, Shell shell, IProject project)
     {
+        traceRecentPlacesJump("openModuleLineRef: module=" + r.modulePath + " file=" + r.file
+            + " method=" + r.method + " line=" + r.line + " column=" + r.column + " methodOffset=" + r.offset);
         if (r.file != null)
             return openGitFileRef(r.file, r.line, page, shell, project);
         return openModuleRefViaUri(r, page, project);
@@ -658,11 +708,15 @@ public class GoToDefinition extends AbstractHandler
      */
     private static boolean openModuleRefViaUri(ModuleLineRef r, IWorkbenchPage page, IProject project)
     {
-        if (r.modulePath == null) 
+        if (r.modulePath == null)
+        {
+            traceRecentPlacesJump("openModuleRefViaUri failed: null module path");
             return false;
+        }
 
         // 1. Путь к BSL-файлу (src/<Folder>/<Object>/ObjectModule.bsl и т.п.)
         String bslPath = moduleToBslPath(r.modulePath, r.extension);
+        traceRecentPlacesJump("moduleToBslPath: path=" + bslPath);
         if (bslPath == null)
         {
             Global.log("GoToDefinition: moduleToBslPath вернул null для: " + r.modulePath); //$NON-NLS-1$
@@ -671,20 +725,20 @@ public class GoToDefinition extends AbstractHandler
 
         // 2. Находим файл в воркспейсе
         IFile file = findFileInWorkspace(bslPath, page, project);
+        traceRecentPlacesJump("findFileInWorkspace: path=" + bslPath + " found=" + (file != null));
         if (file == null)
         {
             Global.log("GoToDefinition: BSL-файл не найден: " + bslPath); //$NON-NLS-1$
             return false;
         }
 
-        XtextEditor xtextEditor = openBslModuleGranularEditor(file);
-        if (xtextEditor == null)
-        {
-            Global.log("GoToDefinition: не удалось открыть BSL-модуль " + file.getFullPath()); //$NON-NLS-1$
-            return false;
-        }
+        return openBslModuleGranularEditor(file, editor -> revealModuleRef(r, editor));
+    }
 
+    private static boolean revealModuleRef(ModuleLineRef r, XtextEditor xtextEditor)
+    {
         IDocument document = xtextEditor.getDocument();
+        traceRecentPlacesJump("getDocument: present=" + (document != null));
         int declarationLine0 = GetRef.findMethodDeclarationLine(document, r.method);
         long methodLine0 = (long)declarationLine0 + r.offset;
         boolean missingMethodLine = declarationLine0 >= 0
@@ -694,6 +748,9 @@ public class GoToDefinition extends AbstractHandler
         if (declarationLine0 >= 0)
             targetLine0 = missingMethodLine ? Math.max(endLine0, declarationLine0) : (int)methodLine0;
 
+        traceRecentPlacesJump("getLineInformation: targetLine0=" + targetLine0
+            + " declarationLine0=" + declarationLine0 + " methodLine0=" + methodLine0
+            + " missingMethodLine=" + missingMethodLine + " endLine0=" + endLine0);
 
         try
         {
@@ -701,7 +758,10 @@ public class GoToDefinition extends AbstractHandler
             int column = Math.min(r.column, line.getLength());
             if (missingMethodLine)
                 column = endLine0 >= 0 ? line.getLength() : 0;
-            xtextEditor.selectAndReveal(line.getOffset() + column, 0);
+            int offset = line.getOffset() + column;
+            traceRecentPlacesJump("selectAndReveal: offset=" + offset);
+            xtextEditor.selectAndReveal(offset, 0);
+            traceRecentPlacesJump("selectAndReveal: success");
             if (missingMethodLine)
             {
                 String destination = endLine0 >= 0 ? "Каретка установлена в конце метода."
@@ -713,6 +773,7 @@ public class GoToDefinition extends AbstractHandler
         }
         catch (BadLocationException e)
         {
+            traceRecentPlacesJump("openModuleRefViaUri failed: targetLine0=" + targetLine0 + " exception=" + e);
             Global.log("GoToDefinition: selectAndReveal(" + targetLine0 + "): " + e); //$NON-NLS-1$ //$NON-NLS-2$
             return false; 
         }
@@ -747,6 +808,7 @@ public class GoToDefinition extends AbstractHandler
     private static boolean openByFullName(String fullName, Shell shell, IWorkbenchPage page, IProject project,
         boolean allowIrAutoConnect)
     {
+        traceRecentPlacesJump("openByFullName: name=" + fullName);
         if (fullName == null || fullName.isBlank()) 
             return false;
         fullName = fullName.strip();
@@ -1326,17 +1388,125 @@ public class GoToDefinition extends AbstractHandler
      */
     static XtextEditor openBslModuleGranularEditor(IFile file)
     {
+        return findBslModuleEditor(openBslModuleEditorPart(file), file);
+    }
+
+    private static final String LOADING_MODULE_PAGE_ID = "editors.pages.loading"; //$NON-NLS-1$
+
+    /** Выполняет переход после открытия страницы модуля, в том числе при асинхронном открытии EDT. */
+    static boolean openBslModuleGranularEditor(IFile file, Predicate<XtextEditor> reveal)
+    {
+        IEditorPart part = openBslModuleEditorPart(file);
+        XtextEditor editor = findBslModuleEditor(part, file);
+        if (editor != null)
+            return reveal.test(editor);
+
+        if (!(part instanceof DtGranularEditor<?> granular))
+            return false;
+        IFormPage activePage = granular.getActivePageInstance();
+        traceRecentPlacesJump("module page: id=" + (activePage == null ? null : activePage.getId()));
+        Display display = Display.getCurrent();
+        if (!isLoadingModulePage(activePage) || display == null)
+            return false;
+
+        IWorkbenchPage page = granular.getSite().getPage();
+        Boolean trace = recentPlacesJump.get();
+        granular.addPageChangedListener(new IPageChangedListener()
+        {
+            @Override
+            public void pageChanged(PageChangedEvent event)
+            {
+                if (!(event.getSelectedPage() instanceof IFormPage selected) || isLoadingModulePage(selected))
+                    return;
+                granular.removePageChangedListener(this);
+                // EDT ещё может переключить страницу и применить своё выделение в том же вызове.
+                display.asyncExec(() -> {
+                    Boolean previous = recentPlacesJump.get();
+                    if (Boolean.TRUE.equals(trace))
+                        recentPlacesJump.set(Boolean.TRUE);
+                    try
+                    {
+                        traceRecentPlacesJump("module page loaded: file=" + file.getFullPath()
+                            + " firstPage=" + selected.getId());
+                        if (page.getActiveEditor() != granular)
+                        {
+                            traceRecentPlacesJump("deferred reveal skipped: active editor changed");
+                            return;
+                        }
+                        XtextEditor loaded = findBslModuleEditor(granular, file);
+                        boolean success = loaded != null && reveal.test(loaded);
+                        traceRecentPlacesJump("deferred reveal: success=" + success);
+                        if (!success)
+                            ToastNotification.show("Перейти", "Не удалось перейти к строке модуля.\n"
+                                + file.getProjectRelativePath(), 5000);
+                    }
+                    finally
+                    {
+                        if (previous == null)
+                            recentPlacesJump.remove();
+                        else
+                            recentPlacesJump.set(previous);
+                    }
+                });
+            }
+        });
+        traceRecentPlacesJump("deferred reveal: waiting for EDT to open module page " + file.getFullPath());
+        return true;
+    }
+
+    private static boolean isLoadingModulePage(IFormPage page)
+    {
+        return page != null && LOADING_MODULE_PAGE_ID.equals(page.getId());
+    }
+
+    private static IEditorPart openBslModuleEditorPart(IFile file)
+    {
         if (file == null)
             return null;
         try
         {
             URI moduleUri = URI.createPlatformResourceURI(file.getFullPath().toString(), true)
                                .appendFragment("/0"); //$NON-NLS-1$
+            traceRecentPlacesJump("OpenHelper.openEditor: uri=" + moduleUri);
             IEditorPart editorPart = new OpenHelper().openEditor(moduleUri, (ISelection) null);
-            return editorPart != null ? BslHandlerUtil.extractXtextEditor(editorPart) : null;
+            traceRecentPlacesJump("OpenHelper.openEditor: returned="
+                + (editorPart == null ? null : editorPart.getClass().getName()));
+            return editorPart;
         }
         catch (Exception e)
         {
+            if (Boolean.TRUE.equals(recentPlacesJump.get()))
+                Global.tempLogException(RECENT_PLACES_JUMP_LOG, "OpenHelper.openEditor failed", e);
+            return null;
+        }
+    }
+
+    private static XtextEditor findBslModuleEditor(IEditorPart editorPart, IFile file)
+    {
+        if (editorPart == null)
+            return null;
+        try
+        {
+            XtextEditor xtextEditor = BslHandlerUtil.extractXtextEditor(editorPart);
+            traceRecentPlacesJump("extractXtextEditor: returned="
+                + (xtextEditor == null ? null : xtextEditor.getClass().getName()));
+            if (xtextEditor != null)
+                return xtextEditor;
+
+            // OpenHelper может вернуть редактор объекта, в котором уже активна страница модуля.
+            BslXtextEditor embeddedEditor = GetRef.getActiveBslEditor(editorPart);
+            IEditorInput embeddedInput = embeddedEditor == null ? null : embeddedEditor.getEditorInput();
+            IFile embeddedFile = embeddedInput == null ? null : embeddedInput.getAdapter(IFile.class);
+            boolean matchingFile = file.equals(embeddedFile);
+            traceRecentPlacesJump("getActiveBslEditor: editorFound=" + (embeddedEditor != null)
+                + " file=" + (embeddedFile == null ? null : embeddedFile.getFullPath())
+                + " matchingFile=" + matchingFile);
+            return matchingFile ? embeddedEditor : null;
+        }
+        catch (Exception e)
+        {
+            if (Boolean.TRUE.equals(recentPlacesJump.get()))
+                Global.tempLogException(RECENT_PLACES_JUMP_LOG, "findBslModuleEditor failed", e);
             return null;
         }
     }

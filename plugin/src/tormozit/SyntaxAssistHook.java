@@ -1369,6 +1369,17 @@ public final class SyntaxAssistHook implements IStartup
             bindSearch(find, bar, view, browser,
                 "Найти имя типа в типах параметров, свойств и возвращаемых значений. " //$NON-NLS-1$
                     + "Для другого текста искать по статьям синтакс-помощника.", platformSearch::start); //$NON-NLS-1$
+            MenuItem templates = ComfortSubmenuHelper.createSortedMenuItem(menu, SWT.PUSH, PlatformTypeSearchResult.TEMPLATES_TITLE);
+            ComfortSubmenuHelper.setMenuItemTooltip(templates,
+                "Показать шаблонные члены для выбранной версии платформы в панели «Поиск»"); //$NON-NLS-1$
+            templates.addListener(SWT.Selection, e ->
+            {
+                Version version = selectedVersion(view);
+                if (version != null)
+                    new PlatformTypeSearchResult.Templates(version, BslSyntaxAssist.language()).show();
+                else
+                    ToastNotification.show(PlatformTypeSearchResult.TEMPLATES_TITLE, "Не удалось определить версию платформы.", 8000);
+            });
             button.addListener(SWT.Selection, e ->
             {
                 Rectangle bounds = button.getBounds();

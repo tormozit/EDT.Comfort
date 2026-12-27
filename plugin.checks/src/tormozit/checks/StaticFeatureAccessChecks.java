@@ -84,7 +84,7 @@ public abstract class StaticFeatureAccessChecks extends BasicCheck<Object>
         EVENT_HANDLER(ComfortCheckIds.STATIC_ACCESS_EVENT_HANDLER, "Обработчик события",
             "Недопустимый объект, указанный как обработчик события.", IssueSeverity.MAJOR,
             STATIC),
-        UNKNOWN_MEMBER(ComfortCheckIds.DYNAMIC_ACCESS_UNKNOWN_MEMBER, "Отсутствующее свойство или метод после точки",
+        UNKNOWN_MEMBER(ComfortCheckIds.DYNAMIC_ACCESS_UNKNOWN_MEMBER, "Подтвержденный член недоступен в окружении",
             "Свойство или метод найден хотя бы в одном окружении, но недоступен в других окружениях этого обращения.",
             IssueSeverity.MAJOR, DYNAMIC);
 
@@ -282,7 +282,7 @@ public abstract class StaticFeatureAccessChecks extends BasicCheck<Object>
                 if (!notCovered.isEmpty() && !notCovered.containsAll(actualEnvs))
                 {
                     String message = DynamicFeatureAccessComputerHook.partiallyUnavailableMemberDiagnostic(access,
-                        MESSAGES.unknown_feature_for_left_part_of_expression(), actualEnvs, notCovered);
+                        actualEnvs, notCovered);
                     if (message != null)
                         issue(message, access, BslPackage.Literals.FEATURE_ACCESS__NAME, -1, notCovered);
                 }

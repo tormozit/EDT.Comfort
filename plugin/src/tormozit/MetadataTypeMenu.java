@@ -49,6 +49,10 @@ final class MetadataTypeMenu
             + COMMON_MODULE_ATTRIBUTE + "=[^>]*>[^<]*</a>)+"); //$NON-NLS-1$
     private static final Pattern FORM = Pattern.compile("<span data-comfort-form=\"([^\"]+)\">(.*?)</span>"); //$NON-NLS-1$
     private static final Pattern TYPE_NAME = Pattern.compile("[\\p{L}_][\\p{L}\\p{N}_]*(?:\\.[\\p{L}_][\\p{L}\\p{N}_]*)+"); //$NON-NLS-1$
+    private static final Pattern PARAMETER_TYPE_NAME = Pattern.compile("[\\p{L}_][\\p{L}\\p{N}_]*(?:\\.[\\p{L}_][\\p{L}\\p{N}_]*)*"); //$NON-NLS-1$
+    private static final Pattern PARAMETER_TYPES_START = Pattern.compile("<!--comfort-parameter-types:(\\d+)-->"); //$NON-NLS-1$
+    private static final String PARAMETER_TYPES_END = "<!--/comfort-parameter-types-->"; //$NON-NLS-1$
+    static final String CONSTRUCTOR_PARAMETER_ATTRIBUTE = "data-comfort-constructor-parameter"; //$NON-NLS-1$
     private static final String METADATA_OBJECT_PREFIX = "ОбъектМетаданных:"; //$NON-NLS-1$
     /** Ссылка, текст которой начинается с «ОбъектМетаданных: »; группа 1 — всё до приставки. */
     private static final Pattern METADATA_OBJECT_ANCHOR = Pattern.compile(
@@ -65,15 +69,16 @@ final class MetadataTypeMenu
         final TypeItem type;
         final MdObject object;
         final BslXtextEditor source;
-        final boolean menuOnly;
+        final ParamHintHtmlModifier.ConstructorVariable constructor;
         IHyperlink[] links = new IHyperlink[0];
 
-        Request(TypeItem type, MdObject object, BslXtextEditor source, boolean menuOnly)
+        Request(TypeItem type, MdObject object, BslXtextEditor source,
+            ParamHintHtmlModifier.ConstructorVariable constructor)
         {
             this.type = type;
             this.object = object;
             this.source = source;
-            this.menuOnly = menuOnly;
+            this.constructor = constructor;
         }
     }
 
@@ -93,17 +98,33 @@ final class MetadataTypeMenu
             if (scopes == null || converter == null)
                 return null;
             var scope = scopes.getScope(resource.getContents().get(0), McorePackage.Literals.TYPE_DESCRIPTION__TYPES);
-            var description = scope == null ? null : scope.getSingleElement(converter.toQualifiedName(name));
-            if (description == null)
-            {
-                var platform = platformTypes(resource);
-                description = platform == null ? null : platform.getEObjectDescription(name);
-            }
-            var object = description == null ? null : description.getEObjectOrProxy();
-            if (object != null && object.eIsProxy())
-                object = EcoreUtil.resolve(object, resource);
-            return object instanceof TypeItem resolved && !resolved.eIsProxy() ? resolved : null;
+            return resolveType(resource, scope, converter, name, true);
         });
+    }
+
+    private static TypeItem resolveType(XtextResource resource, IScope scope,
+        IQualifiedNameConverter converter, String name, boolean includePlatform)
+    {
+        var description = scope == null ? null : scope.getSingleElement(converter.toQualifiedName(name));
+        if (description == null && includePlatform)
+        {
+            var platform = platformTypes(resource);
+            description = platform == null ? null : platform.getEObjectDescription(name);
+        }
+        var object = description == null ? null : description.getEObjectOrProxy();
+        if (object != null && object.eIsProxy())
+            object = EcoreUtil.resolve(object, resource);
+        return object instanceof TypeItem resolved && !resolved.eIsProxy() ? resolved : null;
+    }
+
+    static String markParameterTypes(String html, int index)
+    {
+        return "<!--comfort-parameter-types:" + index + "-->" + html + PARAMETER_TYPES_END; //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
+    static String unmarkParameterTypes(String html)
+    {
+        return PARAMETER_TYPES_START.matcher(html).replaceAll("").replace(PARAMETER_TYPES_END, ""); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     static void install(Display display)
@@ -254,24 +275,10 @@ final class MetadataTypeMenu
                 return abbreviateMetadataObjectTypes(moduleHtml);
             // Порядок определяется по полным именам, поэтому сортировка — до сокращения «ОМ: ».
             String html = abbreviateMetadataObjectTypes(sortTypeRuns(moduleHtml, resource, scope, converter));
-            var forms = FORM.matcher(html);
-            StringBuilder formMenus = new StringBuilder();
-            while (forms.find())
-            {
-                var uri = org.eclipse.emf.common.util.URI.createURI(java.net.URLDecoder.decode(
-                    forms.group(1), java.nio.charset.StandardCharsets.UTF_8));
-                var object = resource.getResourceSet().getEObject(uri, true);
-                String replacement = forms.group();
-                if (object instanceof MdObject md)
-                {
-                    String token = register(null, md, source, true);
-                    replacement = wrap(token, "<span class=\"" + ParamHintHtmlModifier.LINK_CLASS + "\">" //$NON-NLS-1$ //$NON-NLS-2$
-                        + forms.group(2) + "</span>"); //$NON-NLS-1$
-                }
-                forms.appendReplacement(formMenus, java.util.regex.Matcher.quoteReplacement(replacement));
-            }
-            forms.appendTail(formMenus);
-            html = formMenus.toString();
+            var parameterTypes = PARAMETER_TYPES_START.matcher(html);
+            int parameterIndex = parameterTypes.find() ? Integer.parseInt(parameterTypes.group(1)) : -1;
+            int typesStart = parameterIndex >= 0 ? parameterTypes.end() : -1;
+            int typesEnd = typesStart >= 0 ? html.indexOf(PARAMETER_TYPES_END, typesStart) : -1;
             var matcher = ANCHOR.matcher(html);
             StringBuilder result = new StringBuilder();
             while (matcher.find())
@@ -280,24 +287,67 @@ final class MetadataTypeMenu
                 String formBase = BslFormDataTypes.baseTypeName(matcher.group());
                 if (formBase != null)
                     name = formBase;
-                var description = TYPE_NAME.matcher(name).matches()
-                    ? scope.getSingleElement(converter.toQualifiedName(name)) : null;
-                var object = description == null ? null : description.getEObjectOrProxy();
-                if (object != null && object.eIsProxy())
-                    object = EcoreUtil.resolve(object, resource);
                 String replacement = matcher.group();
-                if (html.startsWith(WRAP_TAIL, matcher.start() - WRAP_TAIL.length()))
-                    object = null;
-                if (object instanceof TypeItem type && BslEditorHyperlinkHook.typeProducer(type) != null)
+                boolean wrapped = html.startsWith(WRAP_TAIL, matcher.start() - WRAP_TAIL.length());
+                boolean parameterType = matcher.start() >= typesStart && matcher.end() <= typesEnd;
+                if (!wrapped && (parameterType ? PARAMETER_TYPE_NAME : TYPE_NAME).matcher(name).matches())
                 {
-                    replacement = wrap(type, source, replacement);
+                    TypeItem type = resolveType(resource, scope, converter, name, parameterType);
+                    var constructor = parameterType
+                        ? ParamHintHtmlModifier.constructorVariable(resource, type, parameterIndex) : null;
+                    if (parameterType)
+                        Global.tempLog("bsl-parameter-variable", "type=" + name + " index=" + parameterIndex //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                            + " resolved=" + (type != null) + " constructor=" + constructor); //$NON-NLS-1$ //$NON-NLS-2$
+                    boolean metadata = type != null && BslEditorHyperlinkHook.typeProducer(type) != null;
+                    if (metadata || constructor != null)
+                    {
+                        String token = register(type, null, source, constructor);
+                        replacement = metadata ? "<a " + primaryClick(token) + replacement.substring(2) : replacement; //$NON-NLS-1$
+                        replacement = constructor == null ? wrap(token, replacement)
+                            : wrapConstructor(token, replacement, constructor.index(), metadata);
+                    }
                 }
                 matcher.appendReplacement(result, java.util.regex.Matcher.quoteReplacement(replacement));
             }
             matcher.appendTail(result);
-            return result.toString();
+            return decorateForms(result.toString(), resource, source);
         });
         return decorated == null || decorated.equals(abbreviated) ? abbreviated : style(decorated);
+    }
+
+    /** Ссылки конкретных форм из штатного и фонового описания типа. */
+    static String decorateForms(String html, XtextResource resource, BslXtextEditor source)
+    {
+        if (html == null)
+            return null;
+        var forms = FORM.matcher(html);
+        StringBuilder result = new StringBuilder();
+        while (forms.find())
+        {
+            String replacement = forms.group();
+            try
+            {
+                var uri = org.eclipse.emf.common.util.URI.createURI(java.net.URLDecoder.decode(
+                    forms.group(1), java.nio.charset.StandardCharsets.UTF_8));
+                var object = source == null ? null : resource.getResourceSet().getEObject(uri, true);
+                if (object instanceof MdObject md && !md.eIsProxy())
+                {
+                    String token = register(null, md, source);
+                    replacement = wrap(token, "<a href=\"#\" " + primaryClick(token) + ">" //$NON-NLS-1$ //$NON-NLS-2$
+                        + forms.group(2) + "</a>"); //$NON-NLS-1$
+                }
+                Global.tempLog("bsl-form-hover-link", "module=" + resource.getURI() + " target=" + uri //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    + " editor=" + (source != null) + " linked=" + !replacement.equals(forms.group())); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                Global.tempLog("bsl-form-hover-link", "module=" + resource.getURI() + " encodedTarget=" + forms.group(1) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    + " error=" + failure); //$NON-NLS-1$
+            }
+            forms.appendReplacement(result, java.util.regex.Matcher.quoteReplacement(replacement));
+        }
+        forms.appendTail(result);
+        return result.toString();
     }
 
     /** Сохраняет конкретный модуль до появления контекста редактора обеих подсказок. */
@@ -545,14 +595,6 @@ final class MetadataTypeMenu
             + text + "</span>"); //$NON-NLS-1$
     }
 
-    /** Штатная ссылка типа: клик вместо описания типа открывает редактор объекта-производителя. */
-    private static String wrap(TypeItem type, BslXtextEditor source, String anchor)
-    {
-        String token = register(type, source);
-        // Свой onclick — первым атрибутом: при повторе атрибута браузер берёт первый.
-        return wrap(token, "<a " + primaryClick(token) + anchor.substring(2)); //$NON-NLS-1$
-    }
-
     private static String wrap(String token, String anchor)
     {
         // Как меню ссылок «см.» в ParamHintHtmlModifier: остаётся в том же Browser
@@ -563,6 +605,44 @@ final class MetadataTypeMenu
             + "if(this.lastElementChild.childElementCount){comfortShowParamMenu(this)}" //$NON-NLS-1$
             + "else{this.lastElementChild.style.display='none'}\" " + WRAP_TAIL //$NON-NLS-1$
             + anchor + "<span class=\"comfort-param-menu\"></span></span>"; //$NON-NLS-1$
+    }
+
+    private static String wrapConstructor(String token, String anchor, int index, boolean metadata)
+    {
+        StringBuilder menu = new StringBuilder();
+        ParamHintHtmlModifier.appendConstructorVariableMenuItem(menu, token, index);
+        // Пункт конструктора уже в HTML, как у ссылок «см.». Мост Java нужен только при нажатии.
+        String extra = metadata
+            ? "if(typeof " + FUNCTION + "==='function')m.lastChild.innerHTML=" //$NON-NLS-1$ //$NON-NLS-2$
+                + FUNCTION + "('" + token + "','menu')||'';" //$NON-NLS-1$ //$NON-NLS-2$
+            : ""; //$NON-NLS-1$
+        return "<span class=\"comfort-meta-type comfort-param-entry\" onmouseenter=\"" //$NON-NLS-1$
+            // SWT может использовать IE, где Element.closest отсутствует даже в режиме документа 11.
+            + "var p=this.parentNode,idx=null,m=this.lastChild;" //$NON-NLS-1$
+            + "while(p&amp;&amp;p.nodeType===1&amp;&amp;idx===null){idx=p.getAttribute('" //$NON-NLS-1$
+            + CONSTRUCTOR_PARAMETER_ATTRIBUTE + "');p=p.parentNode;}" //$NON-NLS-1$
+            + "var active=idx==='" + index + "';m.firstChild.style.display=active?'block':'none';" + extra //$NON-NLS-1$ //$NON-NLS-2$
+            + "if(active||m.lastChild.firstChild)comfortShowParamMenu(this);else comfortHideParamMenu(this);\" " //$NON-NLS-1$
+            + WRAP_TAIL + anchor + "<span class=\"comfort-param-menu\">" + menu + "<span></span></span></span>"; //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
+    static ParamHintHtmlModifier.ConstructorVariable constructorRequest(String token, ITextViewer viewer, int index)
+    {
+        Request request;
+        synchronized (REQUESTS)
+        {
+            request = REQUESTS.get(token);
+        }
+        boolean accepted = request != null && request.constructor != null && request.constructor.index() == index
+            && request.source.getDocument() == viewer.getDocument();
+        Global.tempLog("bsl-parameter-variable", "constructor click index=" + index + " accepted=" + accepted); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        return accepted ? request.constructor : null;
+    }
+
+    /** Стили для ссылок, добавленных после оформления исходной страницы. */
+    static String styleMenus(String html)
+    {
+        return html.contains(WRAP_TAIL) ? style(html) : html;
     }
 
     static String style(String html)
@@ -588,15 +668,16 @@ final class MetadataTypeMenu
 
     private static String register(TypeItem type, MdObject object, BslXtextEditor source)
     {
-        return register(type, object, source, false);
+        return register(type, object, source, null);
     }
 
-    private static String register(TypeItem type, MdObject object, BslXtextEditor source, boolean menuOnly)
+    private static String register(TypeItem type, MdObject object, BslXtextEditor source,
+        ParamHintHtmlModifier.ConstructorVariable constructor)
     {
         String token = UUID.randomUUID().toString();
         synchronized (REQUESTS)
         {
-            REQUESTS.put(token, new Request(type, object, source, menuOnly));
+            REQUESTS.put(token, new Request(type, object, source, constructor));
             while (REQUESTS.size() > 512)
                 REQUESTS.remove(REQUESTS.keySet().iterator().next());
         }
@@ -609,16 +690,20 @@ final class MetadataTypeMenu
         StringBuilder html = new StringBuilder();
         for (int index = 0; index < request.links.length; index++)
         {
-            // У обычного текста основной переход доступен в меню, у ссылки — по клику.
-            if (!request.menuOnly && BslEditorHyperlinkHook.isPrimary(request.links[index]))
+            // Основной переход доступен по клику на ссылку.
+            if (BslEditorHyperlinkHook.isPrimary(request.links[index]))
                 continue;
-            html.append("<span class=\"comfort-param-menu-item\" onclick=\"").append(FUNCTION) //$NON-NLS-1$
-                .append("('").append(token).append("','open:").append(index) //$NON-NLS-1$ //$NON-NLS-2$
-                .append("');event.stopPropagation();return false;\">") //$NON-NLS-1$
-                .append(HTMLPrinter.convertToHTMLContent(request.links[index].getHyperlinkText()))
-                .append("</span>"); //$NON-NLS-1$
+            appendMenuItem(html, token, "open:" + index, request.links[index].getHyperlinkText()); //$NON-NLS-1$
         }
         return html.toString();
+    }
+
+    private static void appendMenuItem(StringBuilder html, String token, String action, String label)
+    {
+        html.append("<span class=\"comfort-param-menu-item\" onclick=\"").append(FUNCTION) //$NON-NLS-1$
+            .append("('").append(token).append("','").append(action) //$NON-NLS-1$ //$NON-NLS-2$
+            .append("');event.stopPropagation();return false;\">") //$NON-NLS-1$
+            .append(HTMLPrinter.convertToHTMLContent(label)).append("</span>"); //$NON-NLS-1$
     }
 
     /** Открытие страницы тем же провайдером и браузером, что у штатного синтакс-помощника. */

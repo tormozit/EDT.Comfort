@@ -1251,6 +1251,11 @@ public class BslInvocationTypeRules
             String attribute = stringValue(param(1));
             if (attribute == null || !IDENTIFIER.matcher(attribute).matches())
                 return null;
+            if ("Представление".equalsIgnoreCase(attribute)) //$NON-NLS-1$
+            {
+                Type string = platformType("String"); //$NON-NLS-1$
+                return string == null ? null : List.of(string);
+            }
             for (TypeItem ref : typesOf(param(0)))
             {
                 if (MdTypeUtil.getTypeProducer(ref) == null)

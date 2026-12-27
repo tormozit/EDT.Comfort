@@ -212,7 +212,7 @@ public final class ComfortCheckRecompute
         var properties = System.getProperties();
         properties.put("tormozit.moduleCheckOrder.prepare", (Consumer<Object>) ModuleCheckOrder::prepare);
         properties.put("tormozit.moduleCheckOrder.iterator", (Function<Object[], Object>) ModuleCheckOrder::iterator);
-        properties.put("tormozit.moduleCheckOrder.cancel", (BiConsumer<String, Object>) ModuleCheckOrder::logCancellation);
+        properties.put("tormozit.moduleCheckOrder.cancel", (Consumer<Object>) ModuleCheckOrder::onCancellation);
         properties.put("tormozit.moduleCheckOrder.capacityLog",
             (Consumer<String>) message -> Global.tempLog("bsl-check-capacity-cancel", message));
         properties.put("tormozit.navigatorValidation.begin",
@@ -221,6 +221,8 @@ public final class ComfortCheckRecompute
             (BiConsumer<Object, Object>) (task, monitor) -> navigatorWorker(task, null, monitor, false));
         properties.put("tormozit.navigatorValidation.protectedFromIdleCancel",
             (Predicate<Object>) NavigatorModuleChecks::protectFromIdleCancel);
+        properties.put("tormozit.navigatorValidation.keepLongestOnIdleExit",
+            (Function<Collection<?>, Object>) ModuleCheckOrder::longestRunningModuleWorker);
         properties.put("tormozit.navigatorValidation.workerFinished", (Consumer<Object>) monitor ->
         {
             if (monitor instanceof IProgressMonitor progressMonitor)
@@ -307,14 +309,16 @@ public final class ComfortCheckRecompute
 
         static boolean protectFromIdleCancel(Object worker)
         {
+            if (worker == null
+                || !"com._1c.g5.v8.internal.derived.WorkerManager$TaskProcessor".equals(worker.getClass().getName()))
+                return false;
             boolean projectCheck = !ACTIVE_PROJECT_CHECKS.isEmpty();
             boolean navigatorCheck;
             synchronized (QUEUED)
             {
                 navigatorCheck = !QUEUED.isEmpty();
             }
-            if ((!projectCheck && !navigatorCheck) || worker == null
-                || !"com._1c.g5.v8.internal.derived.WorkerManager$TaskProcessor".equals(worker.getClass().getName()))
+            if (!projectCheck && !navigatorCheck)
                 return false;
             Object task = Global.getField(worker, "task"); //$NON-NLS-1$
             if (task == null
@@ -402,15 +406,21 @@ public final class ComfortCheckRecompute
         }
 
         private static final Map<String, Size> SIZES = new ConcurrentHashMap<>();
-        private static final Set<Size> HEAVY = new ConcurrentSkipListSet<>(
-            Comparator.comparingInt(Size::lines).reversed().thenComparing(Size::path));
+        private static final Comparator<Size> HEAVIEST_FIRST =
+            Comparator.comparingInt(Size::lines).reversed().thenComparing(Size::path);
+        private static final Set<Size> HEAVY = new ConcurrentSkipListSet<>(HEAVIEST_FIRST);
+
+        private static boolean heavierThan(Size size, Size other)
+        {
+            return size != null && (other == null || HEAVIEST_FIRST.compare(size, other) < 0);
+        }
 
         private static boolean languageSegment(Object segment)
         {
             return L_CHECKS_SEGMENT.equals(segment) || CL_CHECKS_SEGMENT.equals(segment);
         }
 
-        private static IFile longestHeavyModule(List<IFile> files)
+        private static IFile longestModule(List<IFile> files)
         {
             IFile longest = null;
             Size largest = null;
@@ -420,8 +430,7 @@ public final class ComfortCheckRecompute
                 try
                 {
                     Size size = SIZES.compute(path, ModuleCheckOrder::readSize);
-                    if (size != null && size.heavy() && (largest == null || size.lines() > largest.lines()
-                        || size.lines() == largest.lines() && size.path().compareTo(largest.path()) < 0))
+                    if (heavierThan(size, largest))
                     {
                         longest = file;
                         largest = size;
@@ -437,14 +446,35 @@ public final class ComfortCheckRecompute
             return longest;
         }
 
-        private static void logCancellation(String worker, Object processor)
+        private static Object longestRunningModuleWorker(Collection<?> candidates)
         {
-            String caller = StackWalker.getInstance().walk(frames -> frames.skip(1).limit(12)
-                .map(frame -> frame.getClassName() + "." + frame.getMethodName()).collect(Collectors.joining(" <- ")));
-            Global.tempLog("bsl-check-task-cancel", "worker=" + worker + " requester=" + Thread.currentThread().getName()
-                + " stack=" + caller);
-            if ((caller.contains("DerivedDataExecutorPool.cancelNonPriorityTasks")
-                || caller.contains("DerivedDataExecutorPool.dropTasksBeyondCapacity"))
+            Map<IProgressMonitor, Object> workers = new HashMap<>();
+            for (Object worker : candidates)
+                if (Global.getField(worker, "progressMonitor") instanceof IProgressMonitor monitor && !monitor.isCanceled())
+                    workers.put(monitor, worker);
+            var running = BackgroundJobsStatusLineHook.runningNativeModulePaths(workers.keySet());
+            Object longest = null;
+            Size largest = null;
+            for (var entry : running.entrySet())
+            {
+                // Размер заполняется при постановке проверки в очередь. Поток планировщика файлы не читает.
+                Size size = SIZES.get(entry.getValue());
+                if (heavierThan(size, largest))
+                {
+                    longest = workers.get(entry.getKey());
+                    largest = size;
+                }
+            }
+            return longest;
+        }
+
+        private static void onCancellation(Object processor)
+        {
+            boolean rescheduled = StackWalker.getInstance().walk(frames -> frames.skip(1).limit(12).anyMatch(frame ->
+                "com._1c.g5.v8.internal.derived.scheduler.DerivedDataExecutorPool".equals(frame.getClassName())
+                    && ("cancelNonPriorityTasks".equals(frame.getMethodName())
+                        || "dropTasksBeyondCapacity".equals(frame.getMethodName()))));
+            if (rescheduled
                 && Global.getField(processor, "progressMonitor") instanceof IProgressMonitor progressMonitor)
             {
                 BackgroundJobsStatusLineHook.nativeModuleRescheduled(progressMonitor);
@@ -476,12 +506,14 @@ public final class ComfortCheckRecompute
             long start = System.nanoTime();
             int modules = 0;
             var heavy = new LinkedHashSet<String>();
+            var paths = new LinkedHashSet<String>();
             for (Object element : contexts)
             {
                 if (!(element instanceof IObjectDerivedDataContext context) || !languageSegment(context.getSegmentId())
                     || !(context.getObjectId() instanceof String path))
                     continue;
                 modules++;
+                paths.add(path);
                 try
                 {
                     Size size = SIZES.compute(path, ModuleCheckOrder::readSize);
@@ -494,8 +526,13 @@ public final class ComfortCheckRecompute
                 }
             }
             if (modules != 0)
+            {
+                var origin = StackWalker.getInstance().walk(frames -> frames.skip(1).limit(24)
+                    .map(frame -> frame.getClassName() + "." + frame.getMethodName()).toList());
                 Global.tempLog(LOG, "prepare modules=" + modules + " heavy=" + heavy //$NON-NLS-1$ //$NON-NLS-2$
                     + " ms=" + (System.nanoTime() - start) / 1_000_000); //$NON-NLS-1$
+                Global.tempLog("bsl-module-check-enqueue", "paths=" + paths + " origin=" + origin);
+            }
         }
 
         private static Size readSize(String path, Size previous)
@@ -1420,7 +1457,7 @@ public final class ComfortCheckRecompute
         // Отмена Job передаётся непосредственно проверке. Отмена рабочего потока EDT означает повтор контекста.
         boolean runModulesInJob = fromNavigator && trackSingleModule && sources.size() == 1 && !languageCheckIds.isEmpty();
         IFile trackedModule = runModulesInJob
-            ? ModuleCheckOrder.longestHeavyModule(moduleFiles) : null;
+            ? ModuleCheckOrder.longestModule(moduleFiles) : null;
         NavigatorLanguageValidation languageValidation = runModulesInJob
             ? NavigatorLanguageValidation.create(languageCheckIds, moduleFiles, trackedModule) : null;
         if (runModulesInJob && languageValidation == null)

@@ -3,8 +3,10 @@ package tormozit;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -94,6 +96,13 @@ public class BackgroundJobsStatusLineHook implements IStartup
         scheduleRecheck(display);
     }
 
+    static void logEditorValidation(Job job, String phase, String detail)
+    {
+        Global.tempLog("bsl-editor-validation-progress", "phase=" + phase + " job="
+            + Integer.toHexString(System.identityHashCode(job)) + " nanoTime=" + System.nanoTime()
+            + " thread=" + Thread.currentThread().getName() + " " + detail);
+    }
+
     static void validationStarted(Job job, URI module)
     {
         if (module == null || module.lastSegment() == null)
@@ -103,6 +112,7 @@ public class BackgroundJobsStatusLineHook implements IStartup
         {
             VALIDATIONS.put(job, new ValidationProgress(moduleName, false));
         }
+        logEditorValidation(job, "progress-registered", "module=" + module + " system=" + job.isSystem());
         redrawValidation();
     }
 
@@ -133,6 +143,8 @@ public class BackgroundJobsStatusLineHook implements IStartup
             progress.context = new WeakReference<>(context);
             progress.total = progress.pending.size();
             progress.completed = 0;
+            if (!progress.navigator && !progress.nativeModule)
+                logEditorValidation(job, "method-plan", "methods=" + progress.total);
             nativeModule = progress.nativeModule;
             if (progress.navigator)
                 progress.module = new WeakReference<>(module);
@@ -453,6 +465,21 @@ public class BackgroundJobsStatusLineHook implements IStartup
             : NATIVE_MODULE_RUNS.get(DerivedDataComputerMonitorHolder.getCurrentMonitor());
     }
 
+    static Map<IProgressMonitor, String> runningNativeModulePaths(Collection<IProgressMonitor> monitors)
+    {
+        Map<IProgressMonitor, String> paths = new HashMap<>();
+        synchronized (VALIDATIONS)
+        {
+            for (IProgressMonitor monitor : monitors)
+            {
+                NativeModuleRun run = NATIVE_MODULE_RUNS.get(monitor);
+                if (run != null)
+                    paths.put(monitor, run.path());
+            }
+        }
+        return paths;
+    }
+
     static void nativeModuleStarted(String path, IBmModel model, IProgressMonitor monitor)
     {
         synchronized (VALIDATIONS)
@@ -677,9 +704,11 @@ public class BackgroundJobsStatusLineHook implements IStartup
             {
                 VALIDATION_REDRAW_PENDING.set(false);
                 Object viewer = findActiveProgressCanvasViewer();
-                if (Global.invoke(viewer, "getControl") instanceof Control control && !control.isDisposed())
+                Control control = Global.invoke(viewer, "getControl") instanceof Control found ? found : null;
+                boolean canRedraw = control != null && !control.isDisposed();
+                if (canRedraw)
                     control.redraw();
-                refreshValidationPanel();
+                refreshValidationPanel(canRedraw);
             }));
         }
         catch (SWTException ignored)
@@ -690,14 +719,37 @@ public class BackgroundJobsStatusLineHook implements IStartup
 
     private static void refreshValidationPanel()
     {
+        refreshValidationPanel(null);
+    }
+
+    private static void refreshValidationPanel(Boolean canRedraw)
+    {
         Object manager = progressManager();
         Object[] infos = activeJobInfos(manager);
+        Set<Job> editorJobs = new HashSet<>();
+        if (canRedraw != null)
+        {
+            synchronized (VALIDATIONS)
+            {
+                VALIDATIONS.forEach((job, progress) ->
+                {
+                    if (job != null && !progress.navigator && !progress.nativeModule)
+                        editorJobs.add(job);
+                });
+            }
+        }
         if (infos == null)
+        {
+            editorJobs.forEach(job -> logEditorValidation(job, "ui-refresh",
+                "viewer=" + canRedraw + " jobInfos=unavailable"));
             return;
+        }
         for (Object info : infos)
         {
             if (!(Global.invoke(info, "getJob") instanceof Job job))
                 continue;
+            if (editorJobs.remove(job))
+                logEditorValidation(job, "ui-refresh", "viewer=" + canRedraw + " inJobInfos=true");
             boolean refresh;
             synchronized (VALIDATIONS)
             {
@@ -706,6 +758,8 @@ public class BackgroundJobsStatusLineHook implements IStartup
             if (refresh)
                 Global.invoke(manager, "refreshJobInfo", info); //$NON-NLS-1$
         }
+        editorJobs.forEach(job -> logEditorValidation(job, "ui-refresh",
+            "viewer=" + canRedraw + " inJobInfos=false"));
     }
 
     private static final class ValidationProgress
@@ -981,7 +1035,10 @@ public class BackgroundJobsStatusLineHook implements IStartup
             if (progress != null)
             {
                 String prefix = jobInfos.length > 1 ? jobInfos.length + ". Проверка." : "Проверка.";
-                return new String[] { prefix, progress.moduleName, progress.suffix() };
+                String suffix = progress.suffix();
+                if (!progress.navigator && !progress.nativeModule)
+                    logEditorValidation(mainJob, "status-label", "text=" + prefix + progress.moduleName + suffix);
+                return new String[] { prefix, progress.moduleName, suffix };
             }
         }
 

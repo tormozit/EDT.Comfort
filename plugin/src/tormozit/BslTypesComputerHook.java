@@ -1,9 +1,21 @@
 package tormozit;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInput;
+import java.io.DataInputStream;
+import java.io.DataOutput;
+import java.io.DataOutputStream;
+import java.io.IOException;
 import java.lang.instrument.ClassFileTransformer;
+import java.lang.reflect.Field;
 import java.security.ProtectionDomain;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -12,20 +24,32 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiFunction;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 
 import org.eclipse.emf.ecore.EObject;
+import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.util.EcoreUtil;
+import org.eclipse.core.runtime.IProgressMonitor;
+import org.eclipse.core.runtime.jobs.Job;
+import org.eclipse.xtext.util.CancelIndicator;
+import org.eclipse.xtext.util.Triple;
+import org.eclipse.xtext.util.Tuples;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 
+import com._1c.g5.v8.bm.core.IBmBlob;
 import com._1c.g5.v8.dt.bsl.model.BinaryExpression;
 import com._1c.g5.v8.dt.bsl.model.BinaryOperation;
+import com._1c.g5.v8.dt.bsl.model.BslContextDef;
 import com._1c.g5.v8.dt.bsl.model.BslContextDefMethod;
+import com._1c.g5.v8.dt.bsl.resource.BslResource;
 import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
+import com._1c.g5.v8.dt.bsl.typesystem.ExportMethodTypeProvider;
 import com._1c.g5.v8.dt.bsl.util.BslUtil;
 import com._1c.g5.v8.dt.mcore.DerivedProperty;
 import com._1c.g5.v8.dt.mcore.McoreFactory;
@@ -47,6 +71,9 @@ final class BslTypesComputerHook
     private static final String CALLBACK = "tormozit.expression.plusTypes"; //$NON-NLS-1$
     /** Подготавливает типы, прочитанные из экспортного индекса. */
     private static final String EXPORT_CALLBACK = "tormozit.export.methodTypes"; //$NON-NLS-1$
+    private static final String RETURN_INDEX_CALLBACK = "tormozit.export.returnIndexSignature"; //$NON-NLS-1$
+    private static final String EXPORT_INDEX_PUBLISHED = "tormozit.export.indexPublished";
+    private static final String EXPORT_INDEX_DELTA = "tormozit.export.indexDelta";
     private static final String DESCRIPTOR =
         "(Lcom/_1c/g5/v8/dt/bsl/model/BinaryExpression;Lcom/_1c/g5/v8/dt/mcore/util/Environments;)Ljava/util/List;"; //$NON-NLS-1$
     private static final String EXPORT_DESCRIPTOR =
@@ -64,6 +91,11 @@ final class BslTypesComputerHook
         BslInvocationTypeRules.installAttributesValues();
         System.getProperties().put(CALLBACK, (Function<Object[], Object>) BslTypesComputerHook::afterBinaryTypes);
         System.getProperties().put(EXPORT_CALLBACK, (Function<Object[], Object>) BslTypesComputerHook::afterExportMethodTypes);
+        System.getProperties().put(RETURN_INDEX_CALLBACK,
+            (BiFunction<String, Object, String>) BslDocCommentComputedTypes::withReturnIndexSignature);
+        System.getProperties().put(EXPORT_INDEX_PUBLISHED, (BiConsumer<Object, Object>) PublishedReturns::accept);
+        System.getProperties().put(EXPORT_INDEX_DELTA, (Function<Object[], Object>) PublishedReturns::indexDelta);
+        registerIndexPublicationHook();
         if (Boolean.TRUE.equals(System.getProperties().get("tormozit.typeComputation.early"))) //$NON-NLS-1$
         {
             return;
@@ -71,6 +103,381 @@ final class BslTypesComputerHook
         boolean ok = BslDocCommentDescriptionFix.registerExtraTransformer(new ComputerTransformer(), TARGET);
         if (!ok)
             installed.set(false);
+    }
+
+    private static void registerIndexPublicationHook()
+    {
+        String target = ExportMethodTypeProvider.class.getName();
+        String earlyStatus = "tormozit.typeComputation.early." + target;
+        if (Boolean.TRUE.equals(System.getProperties().get(earlyStatus)))
+            return;
+        boolean registered = BslDocCommentDescriptionFix.registerExtraTransformer(new ClassFileTransformer()
+        {
+            @Override
+            public byte[] transform(ClassLoader loader, String name, Class<?> redefinedClass,
+                ProtectionDomain domain, byte[] bytes)
+            {
+                if (redefinedClass != ExportMethodTypeProvider.class)
+                    return null;
+                byte[] woven = tormozit.early.Activator.weaveExportIndexPublication(bytes);
+                Global.tempLog(PublishedReturns.LOG, "publication-hook transformed=" + (woven != null));
+                return woven;
+            }
+        }, target);
+        Global.tempLog(PublishedReturns.LOG, "publication-hook registered=" + registered);
+    }
+
+    private static final class PublishedReturns
+    {
+        private static final String LOG = "bsl-export-index-editor-refresh";
+        private static final Map<URI, Map<URI, Export>> KNOWN = new HashMap<>();
+        private static final Map<URI, String> PENDING = new LinkedHashMap<>();
+        private static final Job REFRESH = Job.createSystem("Комфорт: обновление типов из экспортного индекса",
+            PublishedReturns::refresh);
+        private static boolean scheduled;
+
+        private record Export(String name, String type) {}
+
+        private record IndexDelta(Set<String> changedKeys) {}
+
+        /** Сравниваем в той же транзакции данные до записи и то, что EDT собирается записать. */
+        private static IndexDelta indexDelta(Object[] args)
+        {
+            if (!(args[0] instanceof ExportMethodTypeProvider provider) || !(args[1] instanceof IBmBlob blob)
+                || !(args[2] instanceof BslContextDef context) || !(args[3] instanceof ByteArrayInputStream stream)
+                || !(args[4] instanceof CancelIndicator monitor) || monitor.isCanceled()
+                || !ForeignModuleModel.isBslResource(context.getModuleUri()) || BslQueryResultTypes.openDocuments().isEmpty())
+                return null;
+            try
+            {
+                byte[] previous;
+                if (blob.getLength() == 0)
+                    previous = new byte[0];
+                else
+                    try (var input = blob.getContent())
+                    {
+                        previous = input.readAllBytes();
+                    }
+                byte[] current;
+                stream.mark(0);
+                try
+                {
+                    current = stream.readAllBytes();
+                }
+                finally
+                {
+                    stream.reset();
+                }
+                boolean traceMainNode = context.getModuleUri().trimFragment().toPlatformString(true)
+                    .endsWith("/CommonModules/ОбменДаннымиСервер/Module.bsl");
+                if (Arrays.equals(previous, current))
+                {
+                    if (traceMainNode)
+                        Global.tempLog("bsl-main-node-index", "module=" + context.getModuleUri()
+                            + " entireIndexUnchanged=true thread=" + Thread.currentThread().getName());
+                    return new IndexDelta(Set.of());
+                }
+
+                var deserialize = ExportMethodTypeProvider.class.getDeclaredMethod("deserializeInfos", DataInput.class, String.class);
+                deserialize.setAccessible(true);
+                String project = context.getModuleUri().segment(1);
+                var oldMethods = deserializeIndex(provider, deserialize, previous, project);
+                var newMethods = deserializeIndex(provider, deserialize, current, project);
+                if (traceMainNode)
+                {
+                    for (Object variant : java.util.stream.Stream.concat(oldMethods.keySet().stream(),
+                        newMethods.keySet().stream()).distinct().toList())
+                    {
+                        if (variant instanceof String key && key.startsWith("ГлавныйУзел$"))
+                        {
+                            Object old = oldMethods.get(key);
+                            Object next = newMethods.get(key);
+                            var hex = java.util.HexFormat.of();
+                            Global.tempLog("bsl-main-node-index", "module=" + context.getModuleUri() + " method="
+                                + key + " before=" + (old == null ? "missing" : hex.formatHex(serializedReturn(old)))
+                                + " after=" + (next == null ? "missing" : hex.formatHex(serializedReturn(next)))
+                                + " thread=" + Thread.currentThread().getName());
+                        }
+                    }
+                }
+                Set<String> changed = new HashSet<>();
+                Set<String> sameReturnType = new TreeSet<>();
+                ReturnIndexShape shape = null;
+                for (var entry : newMethods.entrySet())
+                {
+                    if (monitor.isCanceled())
+                        return null;
+                    String key = (String)entry.getKey();
+                    Object old = oldMethods.get(key);
+                    Object next = entry.getValue();
+                    if (old == null)
+                        changed.add(key);
+                    else if (!Arrays.equals(serializedReturn(old), serializedReturn(next)))
+                    {
+                        if (shape == null)
+                            shape = new ReturnIndexShape(old.getClass());
+                        if (Arrays.equals(shape.normalizedReturn(old), shape.normalizedReturn(next)))
+                            sameReturnType.add(key);
+                        else
+                            changed.add(key);
+                    }
+                }
+                Global.tempLog(LOG, "index-delta module=" + context.getModuleUri() + " sameReturnType=" + sameReturnType
+                    + " returnChanged=" + changed.size());
+                return new IndexDelta(changed);
+            }
+            catch (IOException | ReflectiveOperationException | RuntimeException | LinkageError failure)
+            {
+                Global.tempLogException(LOG, "previous-index module=" + context.getModuleUri(), failure);
+                return null;
+            }
+        }
+
+        private static Map<?, ?> deserializeIndex(ExportMethodTypeProvider provider, java.lang.reflect.Method deserialize,
+            byte[] data, String project) throws ReflectiveOperationException
+        {
+            return data.length == 0 ? Map.of()
+                : (Map<?, ?>)deserialize.invoke(provider, new DataInputStream(new ByteArrayInputStream(data)), project);
+        }
+
+        private static byte[] serializedReturn(Object method) throws IOException, ReflectiveOperationException
+        {
+            var serialize = method.getClass().getDeclaredMethod("serializeReturnTypes", DataOutput.class);
+            serialize.setAccessible(true);
+            var buffer = new ByteArrayOutputStream();
+            try (var out = new DataOutputStream(buffer))
+            {
+                serialize.invoke(method, out);
+            }
+            return buffer.toByteArray();
+        }
+
+        /**
+         * Сравнивает копии, прочитанные десериализатором EDT. Координаты перехода и порядок вариантов
+         * типа не влияют на результат, порядок и имена полей структуры сохраняются.
+         */
+        private static final class ReturnIndexShape
+        {
+            private final Field simpleTypeUri = field(indexClass("SimpleTypeContainer"), "uri");
+            private final Field properties = field(indexClass("StructureTypeContainer"), "derivedProperties");
+            private final Field extendedElements = field(indexClass("ExtendedCollectionTypeContainer"), "collectionTypes");
+            private final Field valueListElements = field(indexClass("ValueListTypeContainer"), "collectionTypes");
+            private final Field mapKeys = field(indexClass("MapTypeContainer"), "keyTypes");
+            private final Field mapValues = field(mapKeys.getDeclaringClass(), "valueTypes");
+            private final Field returns;
+            private final Field serializer;
+            private final java.lang.reflect.Method serializeType;
+
+            private record EncodedType(Object type, byte[] bytes) {}
+
+            ReturnIndexShape(Class<?> methodTypes) throws ReflectiveOperationException
+            {
+                returns = field(methodTypes, "returnTypes");
+                serializer = field(methodTypes, "serializer");
+                serializeType = serializer.getType().getDeclaredMethod("serialize", indexClass("ITypeContainer"),
+                    int.class, DataOutput.class);
+                serializeType.setAccessible(true);
+            }
+
+            byte[] normalizedReturn(Object method) throws IOException, ReflectiveOperationException
+            {
+                normalize((Collection<?>)returns.get(method), serializer.get(method));
+                return serializedReturn(method);
+            }
+
+            @SuppressWarnings("unchecked")
+            private void normalize(Collection<?> types, Object typeSerializer) throws IOException, ReflectiveOperationException
+            {
+                if (types == null)
+                    return;
+                for (Object type : types)
+                {
+                    if (simpleTypeUri.getDeclaringClass().isInstance(type))
+                    {
+                        URI uri = (URI)simpleTypeUri.get(type);
+                        simpleTypeUri.set(type, BslDocCommentComputedTypes.canonicalPlatformTypeUri(uri));
+                    }
+                    else if (properties.getDeclaringClass().isInstance(type))
+                    {
+                        var fields = (List<Triple<String, Collection<?>, Object>>)properties.get(type);
+                        for (var it = fields.listIterator(); it.hasNext();)
+                        {
+                            var field = it.next();
+                            normalize(field.getSecond(), typeSerializer);
+                            if (field.getThird() != null)
+                                it.set(Tuples.create(field.getFirst(), field.getSecond(), null));
+                        }
+                    }
+                    else if (mapKeys.getDeclaringClass().isInstance(type))
+                    {
+                        normalize((Collection<?>)mapKeys.get(type), typeSerializer);
+                        normalize((Collection<?>)mapValues.get(type), typeSerializer);
+                    }
+                    else if (extendedElements.getDeclaringClass().isInstance(type))
+                        normalize((Collection<?>)extendedElements.get(type), typeSerializer);
+                    else if (valueListElements.getDeclaringClass().isInstance(type))
+                        normalize((Collection<?>)valueListElements.get(type), typeSerializer);
+                }
+                if (types.size() > 1)
+                    normalizeAlternatives((Collection<Object>)types, typeSerializer);
+            }
+
+            private void normalizeAlternatives(Collection<Object> types, Object typeSerializer)
+                throws IOException, ReflectiveOperationException
+            {
+                var ordered = new ArrayList<EncodedType>(types.size());
+                var buffer = new ByteArrayOutputStream();
+                try (var out = new DataOutputStream(buffer))
+                {
+                    for (Object type : types)
+                    {
+                        serializeType.invoke(typeSerializer, type, 0, out);
+                        ordered.add(new EncodedType(type, buffer.toByteArray()));
+                        buffer.reset();
+                    }
+                }
+                ordered.sort((first, second) -> Arrays.compareUnsigned(first.bytes(), second.bytes()));
+                types.clear();
+                byte[] previous = null;
+                for (EncodedType type : ordered)
+                {
+                    if (!Arrays.equals(previous, type.bytes()))
+                        types.add(type.type());
+                    previous = type.bytes();
+                }
+            }
+
+            private static Class<?> indexClass(String name) throws ClassNotFoundException
+            {
+                Class<?> provider = ExportMethodTypeProvider.class;
+                return Class.forName(provider.getName() + "$" + name, false, provider.getClassLoader());
+            }
+
+            private static Field field(Class<?> owner, String name) throws NoSuchFieldException
+            {
+                var field = owner.getDeclaredField(name);
+                field.setAccessible(true);
+                return field;
+            }
+        }
+
+        private static void accept(Object context, Object publication)
+        {
+            if (!(context instanceof BslContextDef exported) || !(publication instanceof Object[] values)
+                || !(values[0] instanceof CancelIndicator monitor)
+                || monitor.isCanceled() || !ForeignModuleModel.isBslResource(exported.getModuleUri())
+                || BslQueryResultTypes.openDocuments().isEmpty())
+                return;
+            URI module = exported.getModuleUri().trimFragment();
+            try
+            {
+                Map<URI, Export> current = new HashMap<>();
+                IndexDelta delta = values[1] instanceof IndexDelta compared ? compared : null;
+                Set<URI> indexedChanges = delta == null ? null : new HashSet<>();
+                for (var entry : exported.getMethods())
+                    if (entry instanceof BslContextDefMethod method && method.isRetVal()
+                        && method.getSourceUri() != null && method.getName() != null)
+                    {
+                        current.put(method.getSourceUri(), new Export(method.getName().toLowerCase(Locale.ROOT),
+                            BslDocCommentComputedTypes.exportReturnFingerprint(method.getRetValType())));
+                        if (delta != null && delta.changedKeys().contains(method.getName() + "$" + method.environments()))
+                            indexedChanges.add(method.getSourceUri());
+                    }
+                if (!monitor.isCanceled())
+                    published(module, current, indexedChanges);
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                Global.tempLogException(LOG, "publication module=" + module, failure);
+            }
+        }
+
+        private static synchronized void published(URI module, Map<URI, Export> current, Set<URI> indexedChanges)
+        {
+            Map<URI, Export> previous = KNOWN.put(module, current);
+            Map<URI, String> changed = new LinkedHashMap<>();
+            current.forEach((uri, entry) -> {
+                if (indexedChanges != null ? indexedChanges.contains(uri) : previous == null || !entry.equals(previous.get(uri)))
+                    changed.put(uri, entry.name());
+            });
+            if (previous != null)
+                previous.forEach((uri, entry) -> {
+                    if (!current.containsKey(uri))
+                        changed.put(uri, entry.name());
+                });
+            Global.tempLog(LOG, "publication module=" + module + " exports=" + current.size()
+                + " source=" + (indexedChanges == null ? "snapshot" : "index") + " changed=" + changed.keySet());
+            PENDING.putAll(changed);
+            if (!scheduled && !PENDING.isEmpty())
+            {
+                scheduled = true;
+                REFRESH.schedule();
+            }
+        }
+
+        private static void refresh(IProgressMonitor monitor)
+        {
+            Map<URI, String> changed;
+            synchronized (PublishedReturns.class)
+            {
+                changed = new LinkedHashMap<>(PENDING);
+                PENDING.clear();
+            }
+            try
+            {
+                Set<URI> exports = changed.keySet();
+                Set<String> names = new java.util.HashSet<>(changed.values());
+                Set<String> projects = new java.util.HashSet<>();
+                exports.forEach(uri -> projects.add(uri.segment(1)));
+                for (var document : BslQueryResultTypes.openDocuments())
+                {
+                    if (monitor.isCanceled())
+                        break;
+                    URI caller = document.getResourceURI();
+                    if (!ForeignModuleModel.isBslResource(caller) || !projects.contains(caller.segment(1)))
+                        continue;
+                    try
+                    {
+                        long started = System.nanoTime();
+                        Set<URI> used = ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
+                            resource instanceof BslResource bsl && caller.equals(bsl.getURI())
+                                ? BslStructureInsertCommentTypes.calledChangedExports(bsl, exports, names,
+                                    monitor::isCanceled) : Set.of());
+                        boolean matched = used != null && !used.isEmpty();
+                        if (matched)
+                            BslDocCommentComputedTypes.prepareLiveExportedCompositions(used, monitor::isCanceled);
+                        boolean modify = matched && !monitor.isCanceled();
+                        Set<URI> scope = modify ? document.internalModify(resource ->
+                        {
+                            if (!(resource instanceof BslResource bsl) || !caller.equals(bsl.getURI()))
+                                return Set.<URI>of();
+                            Set<URI> affected = BslStructureInsertCommentTypes.refreshCallsAfterExportIndex(bsl, exports,
+                                names, monitor::isCanceled);
+                            // EDT сама ставит проверку при выходе из internalModify.
+                            BslXtextDocumentHook.prepareTypeRefreshValidation(document, affected);
+                            return affected;
+                        }) : Set.of();
+                        Global.tempLog(LOG, "consumer module=" + caller + " updated=" + (scope != null && !scope.isEmpty())
+                            + " validationScope=" + scope + " matched=" + matched + " internalModify=" + modify
+                            + " refreshUs=" + (System.nanoTime() - started) / 1000);
+                    }
+                    catch (RuntimeException | LinkageError failure)
+                    {
+                        Global.tempLogException(LOG, "consumer module=" + caller, failure);
+                    }
+                }
+            }
+            finally
+            {
+                synchronized (PublishedReturns.class)
+                {
+                    if (PENDING.isEmpty())
+                        scheduled = false;
+                    else
+                        REFRESH.schedule();
+                }
+            }
+        }
     }
 
     /**
@@ -84,6 +491,8 @@ final class BslTypesComputerHook
         EXPORT_REENTRY.set(Boolean.TRUE);
         try
         {
+            if (BslDocCommentComputedTypes.traceExchangeReturn(exported.getName()))
+                logIndexedExchangeReturn(indexed, exported);
             refineExportedTypes(indexed, exported);
             return args[0];
         }
@@ -95,6 +504,21 @@ final class BslTypesComputerHook
         {
             EXPORT_REENTRY.remove();
         }
+    }
+
+    private static void logIndexedExchangeReturn(List<?> indexed, BslContextDefMethod exported)
+    {
+        List<List<String>> fieldTypes = new ArrayList<>();
+        for (Object item : indexed)
+        {
+            if (!(item instanceof Type type) || type.eIsProxy() || type.getContextDef() == null)
+                continue;
+            for (Property property : type.getContextDef().getProperties())
+                if ("ОбработкаТранспортаСообщенийОбмена".equalsIgnoreCase(property.getName()))
+                    fieldTypes.add(property.getTypes().stream().map(McoreUtil::getTypeName).toList());
+        }
+        Global.tempLog("bsl-exchange-return-refresh", "index module=" + exported.getSourceUri()
+            + " method=" + exported.getName() + " variants=" + indexed.size() + " fieldTypes=" + fieldTypes);
     }
 
     /**
@@ -195,11 +619,13 @@ final class BslTypesComputerHook
         Type row = ownedRow(copy);
         if (row == null || row.getContextDef() == null || row.getContextDef().eResource() != null)
             return null;
+        Type columns = columnCollection(copy);
+        BslQueryResultTypes.stripColumnNameTemplate(row);
+        BslQueryResultTypes.stripColumnNameTemplate(columns);
         Set<String> present = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         for (Property property : row.getContextDef().getProperties())
             if (property.getName() != null)
                 present.add(property.getName());
-        Type columns = columnCollection(copy);
         for (Type table : tables)
         {
             Type sourceRow = rowOf(table, context);
@@ -207,7 +633,7 @@ final class BslTypesComputerHook
                 continue;
             for (Property property : sourceRow.getContextDef().getProperties())
             {
-                if (property.getName() == null || "ColumnName".equals(property.getName()) //$NON-NLS-1$
+                if (property.getName() == null || BslLiteralValues.isPropertyNameTemplate(property)
                     || !present.add(property.getName()))
                     continue;
                 DerivedProperty added = copyColumn(property, context);
@@ -217,8 +643,6 @@ final class BslTypesComputerHook
                     columns.getContextDef().getProperties().add(columnMember(added, columns));
             }
         }
-        BslQueryResultTypes.stripColumnNameTemplate(row);
-        BslQueryResultTypes.stripColumnNameTemplate(columns);
         return copy;
     }
 

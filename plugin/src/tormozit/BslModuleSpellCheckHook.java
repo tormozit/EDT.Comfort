@@ -3470,13 +3470,13 @@ public final class BslModuleSpellCheckHook implements IStartup
             ICompletionProposal openReturn = OpenReturnProposal.from(createAnnotation, fallbackIcon);
             if (openReturn != null)
                 base = appendProposals(base, new ICompletionProposal[] {openReturn});
-            ICompletionProposal editExpected = BslExpectedTypeQuickFix.proposal(createAnnotation, fallbackIcon);
-            if (editExpected != null
-                && Arrays.stream(base).noneMatch(p -> p != null
-                    && BslExpectedTypeQuickFix.TITLE.equals(p.getDisplayString())))
+            for (var kind : BslExpectedTypeQuickFix.Kind.values())
             {
-                base = Arrays.copyOf(base, base.length + 1);
-                base[base.length - 1] = editExpected;
+                if (Arrays.stream(base).anyMatch(p -> p != null && kind.title.equals(p.getDisplayString())))
+                    continue;
+                var editType = BslExpectedTypeQuickFix.proposal(createAnnotation, fallbackIcon, kind);
+                if (editType != null)
+                    base = appendProposals(base, new ICompletionProposal[] {editType});
             }
         }
         if (existingSimilar.length > 0)
@@ -3983,7 +3983,7 @@ public final class BslModuleSpellCheckHook implements IStartup
             String replacement = null;
             if (access != null && leaf.getOffset() == offset && leaf.getLength() == length && leaf.getText().equals(original))
                 replacement = formMember ? BslFormDynamicNames.correction(access, original)
-                    : DynamicFeatureAccessComputerHook.structureKeyCorrection(access);
+                    : DynamicFeatureAccessComputerHook.dynamicPropertyCorrection(access);
             else if (formMember && leaf != null && NodeModelUtils.findActualSemanticObjectFor(leaf) instanceof StringLiteral literal)
                 replacement = BslFormDynamicNames.correction(literal, original);
             if (!isIdentifierLike(replacement))
@@ -4548,18 +4548,15 @@ public final class BslModuleSpellCheckHook implements IStartup
                     ? annotationHoverNav.nonSpellingProposals : new ICompletionProposal[0],
                 pageIndex);
         }
-        int offset = resolveHoverPointerOffset(viewer);
-        if (offset < 0)
-            offset = resolveAnnotationOffset(viewer, list);
-        boolean hasSyntax = viewer != null && offset >= 0
-            && hasIdentifierDocumentation(viewer, offset);
-        addAnnotationToolbarActions(manager, list, viewer, pageIndex, offset, hasSyntax);
+        addAnnotationToolbarActions(manager, list, viewer, pageIndex);
+        scheduleAnnotationSyntaxHelp(manager, viewer, resolveHoverPointerOffset(viewer),
+            resolveAnnotationOffset(viewer, list));
         manager.update(true);
         layoutNavToolbar(manager);
     }
 
     private static void addAnnotationToolbarActions(IToolBarManager manager, List<Annotation> list,
-        ISourceViewer viewer, int index, int docOffset, boolean showSyntaxHelp)
+        ISourceViewer viewer, int index)
     {
         if (manager == null)
             return;
@@ -4574,12 +4571,6 @@ public final class BslModuleSpellCheckHook implements IStartup
             manager.add(forceTextContribution(new AnnotationNavAction(false, list, viewer)));
             manager.add(forceTextContribution(newAnnotationNavPageAction(page, list.size())));
             manager.add(forceTextContribution(new AnnotationNavAction(true, list, viewer)));
-        }
-        if (showSyntaxHelp && viewer != null && docOffset >= 0)
-        {
-            // Без spacer: status-bar уже прижимает ToolBar вправо; spacer в ToolBar
-            // давал скачущую ширину при layout.
-            manager.add(newAnnotationSyntaxHelpAction(viewer, docOffset));
         }
         if (list != null && !list.isEmpty())
             manager.add(newAnnotationPreferencesAction(list, viewer, index));
@@ -4637,17 +4628,73 @@ public final class BslModuleSpellCheckHook implements IStartup
         return page;
     }
 
-    private static Action newAnnotationSyntaxHelpAction(ISourceViewer viewer, int offset)
+    private static final String ANNOTATION_SYNTAX_HELP = "tormozit.comfort.annSyntaxHelp"; //$NON-NLS-1$
+
+    private static void scheduleAnnotationSyntaxHelp(IToolBarManager manager, ISourceViewer viewer,
+        int pointerOffset, int annotationOffset)
+    {
+        StyledText widget = viewer != null ? viewer.getTextWidget() : null;
+        if (widget == null || widget.isDisposed() || (pointerOffset < 0 && annotationOffset < 0))
+            return;
+        Display display = widget.getDisplay();
+        IDocument document = viewer.getDocument();
+        long stamp = document instanceof IDocumentExtension4 versioned ? versioned.getModificationStamp()
+            : IDocumentExtension4.UNKNOWN_MODIFICATION_STAMP;
+        Action pendingAction = new Action() {};
+        pendingAction.setId(ANNOTATION_SYNTAX_HELP);
+        ActionContributionItem pending = new ActionContributionItem(pendingAction);
+        pending.setVisible(false);
+        manager.add(pending);
+        Job job = Job.create("Комфорт: описание для предупреждения", monitor -> { //$NON-NLS-1$
+            // Как при наведении, описание читается в фоне с уточнением типов получателя.
+            IdentifierDocHoverOpen result = prepareIdentifierDocHover(viewer, pointerOffset);
+            if (result == null && annotationOffset != pointerOffset)
+                result = prepareIdentifierDocHover(viewer, annotationOffset);
+            IdentifierDocHoverOpen prepared = result;
+            if (!monitor.isCanceled() && !display.isDisposed())
+                display.asyncExec(() -> {
+                    if (widget.isDisposed() || manager.find(ANNOTATION_SYNTAX_HELP) != pending)
+                        return;
+                    if (manager instanceof ToolBarManager toolbar
+                        && (toolbar.getControl() == null || toolbar.getControl().isDisposed()))
+                        return;
+                    manager.remove(pending);
+                    if (prepared == null || !isIdentifierDocCurrent(viewer, document, stamp))
+                        return;
+                    Action action = newAnnotationSyntaxHelpAction(viewer, document, stamp, prepared);
+                    String preferencesId = "tormozit.comfort.annPreferences"; //$NON-NLS-1$
+                    if (manager.find(preferencesId) != null)
+                        manager.insertBefore(preferencesId, action);
+                    else
+                        manager.add(action);
+                    manager.update(true);
+                    layoutNavToolbar(manager);
+                });
+            return Status.OK_STATUS;
+        });
+        job.setSystem(true);
+        job.schedule();
+    }
+
+    private static boolean isIdentifierDocCurrent(ISourceViewer viewer, IDocument document, long stamp)
+    {
+        return viewer.getDocument() == document && (!(document instanceof IDocumentExtension4 versioned)
+            || versioned.getModificationStamp() == stamp);
+    }
+
+    private static Action newAnnotationSyntaxHelpAction(ISourceViewer viewer, IDocument document, long stamp,
+        IdentifierDocHoverOpen prepared)
     {
         Action action = new Action()
         {
             @Override
             public void run()
             {
-                openIdentifierDocHover(viewer, offset);
+                if (isIdentifierDocCurrent(viewer, document, stamp))
+                    openIdentifierDocHover(viewer, prepared);
             }
         };
-        action.setId("tormozit.comfort.annSyntaxHelp"); //$NON-NLS-1$
+        action.setId(ANNOTATION_SYNTAX_HELP);
         ImageDescriptor icon = syntaxHelpImageDescriptor();
         if (icon != null)
             action.setImageDescriptor(icon);
@@ -4694,7 +4741,7 @@ public final class BslModuleSpellCheckHook implements IStartup
         IContributionItem next = manager.find("tormozit.comfort.annNavNext"); //$NON-NLS-1$
         if (next != null)
             manager.remove(next);
-        IContributionItem syntax = manager.find("tormozit.comfort.annSyntaxHelp"); //$NON-NLS-1$
+        IContributionItem syntax = manager.find(ANNOTATION_SYNTAX_HELP);
         if (syntax != null)
             manager.remove(syntax);
         IContributionItem preferences = manager.find("tormozit.comfort.annPreferences"); //$NON-NLS-1$
@@ -4716,12 +4763,6 @@ public final class BslModuleSpellCheckHook implements IStartup
                 return p.getOffset();
         }
         return -1;
-    }
-
-    /** Есть ли штатное описание идентификатора на offset (для кнопки с иконкой). */
-    private static boolean hasIdentifierDocumentation(ISourceViewer viewer, int offset)
-    {
-        return prepareIdentifierDocHover(viewer, offset) != null;
     }
 
     private static final class IdentifierDocHoverOpen
@@ -4786,13 +4827,12 @@ public final class BslModuleSpellCheckHook implements IStartup
      * Отдельный presenter: constraints копируются с {@code fTextHoverManager}, без
      * mouse-{@code computeInformation} (иначе контент прыгает под указатель).
      */
-    private static void openIdentifierDocHover(ISourceViewer viewer, int offset)
+    private static void openIdentifierDocHover(ISourceViewer viewer, IdentifierDocHoverOpen prepared)
     {
         StyledText widget = viewer != null ? viewer.getTextWidget() : null;
         if (widget == null || widget.isDisposed())
             return;
         int request = ++identifierDocRequest;
-        IdentifierDocHoverOpen prepared = resolveIdentifierDocHover(viewer, offset);
         IDocument document = viewer.getDocument();
         BslXtextEditor editor = null;
         for (EditorSession session : SESSIONS.values())
@@ -4806,7 +4846,7 @@ public final class BslModuleSpellCheckHook implements IStartup
             ContentAssistSessionReloader reloader = ContentAssistSessionReloader.forDocument(document);
             editor = reloader != null ? reloader.getBslEditor() : null;
         }
-        if (editor == null || prepared == null)
+        if (editor == null)
             return;
 
         BslXtextEditor targetEditor = editor;
@@ -4820,6 +4860,7 @@ public final class BslModuleSpellCheckHook implements IStartup
             Object info;
             try
             {
+                BslExpressionDetails.request(prepared.info, null, viewer, prepared.region.getOffset());
                 info = BslEditorHoverHook.decorateIdentifierDocumentation(targetEditor, viewer, prepared.region,
                     prepared.info, availabilityColor);
             }
@@ -4865,35 +4906,6 @@ public final class BslModuleSpellCheckHook implements IStartup
         {
             return -1;
         }
-    }
-
-    /** Описание под указателем, иначе по позиции аннотации или кнопки. */
-    private static IdentifierDocHoverOpen resolveIdentifierDocHover(ISourceViewer viewer, int fallbackOffset)
-    {
-        int pointer = resolveHoverPointerOffset(viewer);
-        IdentifierDocHoverOpen prepared = prepareIdentifierDocHover(viewer, pointer);
-        if (prepared != null)
-            return prepared;
-        try
-        {
-            HoverControlRef hover = findHoverControlRef(viewer, false);
-            if (hover != null)
-            {
-                Object info = Global.getField(hover.control, "fInput"); //$NON-NLS-1$
-                if (info == null && hover.manager != null)
-                    info = Global.getField(hover.manager, "fInformation"); //$NON-NLS-1$
-                if (isAnnotationInfo(info))
-                {
-                    Object pos = Global.getField(info, "position"); //$NON-NLS-1$
-                    if (pos instanceof Position p && !p.isDeleted)
-                        fallbackOffset = p.getOffset();
-                }
-            }
-        }
-        catch (Exception ignored)
-        {
-        }
-        return pointer == fallbackOffset ? null : prepareIdentifierDocHover(viewer, fallbackOffset);
     }
 
     private static void showPreparedIdentifierDocHover(ISourceViewer viewer,
@@ -6078,16 +6090,14 @@ public final class BslModuleSpellCheckHook implements IStartup
                 AnnotationHoverNavState state = annotationHoverNav;
                 idx = state != null ? state.index : 0;
             }
-            int offset = resolveAnnotationOffset(viewer, list);
-            boolean hasSyntax = viewer != null && offset >= 0
-                && hasIdentifierDocumentation(viewer, offset);
-            if (list.isEmpty() && !hasSyntax)
+            if (list.isEmpty())
             {
                 removeAnnotationToolbarActions(manager);
                 manager.update(true);
                 return;
             }
-            addAnnotationToolbarActions(manager, list, viewer, idx, offset, hasSyntax);
+            addAnnotationToolbarActions(manager, list, viewer, idx);
+            scheduleAnnotationSyntaxHelp(manager, viewer, -1, resolveAnnotationOffset(viewer, list));
             manager.update(true);
             layoutNavToolbar(manager);
         }

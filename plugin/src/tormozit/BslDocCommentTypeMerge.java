@@ -40,10 +40,13 @@ import org.osgi.framework.hooks.weaving.WovenClass;
 import com._1c.g5.v8.dt.bsl.model.BslDerivedPropertySource;
 import com._1c.g5.v8.dt.bsl.model.BslContextDefMethod;
 import com._1c.g5.v8.dt.bsl.model.BslFactory;
+import com._1c.g5.v8.dt.bsl.documentation.comment.BslCommentUtils;
 import com._1c.g5.v8.dt.bsl.documentation.comment.BslDocumentationComment;
 import com._1c.g5.v8.dt.bsl.documentation.comment.TextPart;
 import com._1c.g5.v8.dt.bsl.documentation.comment.TypeSection;
 import com._1c.g5.v8.dt.bsl.model.ExtendedType;
+import com._1c.g5.v8.dt.core.platform.IV8ProjectManager;
+import com._1c.g5.v8.dt.form.model.FormAttribute;
 import com._1c.g5.v8.dt.mcore.ContextDef;
 import com._1c.g5.v8.dt.mcore.ContextDefWithRefItem;
 import com._1c.g5.v8.dt.mcore.DerivedProperty;
@@ -52,6 +55,7 @@ import com._1c.g5.v8.dt.mcore.McorePackage;
 import com._1c.g5.v8.dt.mcore.Method;
 import com._1c.g5.v8.dt.mcore.Property;
 import com._1c.g5.v8.dt.mcore.Type;
+import com._1c.g5.v8.dt.mcore.TypeContainer;
 import com._1c.g5.v8.dt.mcore.TypeContainerDef;
 import com._1c.g5.v8.dt.mcore.TypeContainerRef;
 import com._1c.g5.v8.dt.mcore.TypeItem;
@@ -62,6 +66,7 @@ import com._1c.g5.v8.dt.platform.core.uconverter.IUObjectConverterServiceProvide
 import com._1c.g5.v8.dt.platform.version.IRuntimeVersionSupport;
 import com._1c.g5.v8.dt.platform.version.Version;
 import com._1c.g5.wiring.ServiceAccess;
+import com.e1c.g5.dt.core.api.platform.BmOperationContext;
 
 /**
  * Несколько типов через запятую на одной строке комментария:
@@ -126,6 +131,13 @@ public final class BslDocCommentTypeMerge
         System.getProperties().put("tormozit.formData.valueTableRowAvailable", //$NON-NLS-1$
             (java.util.function.BiPredicate<Object, Object>) (source, scope) ->
                 canComputeDocumentedValueTable((EObject)source, (IScope)scope));
+        System.getProperties().put("tormozit.formData.linkedCollectionType", //$NON-NLS-1$
+            (java.util.function.Function<Object[], Object>) args -> afterLinkedTreeItem((TypeItem)args[0],
+                (TypeSection.TypeDefinition)args[1], (IScopeProvider)args[2], (IV8ProjectManager)args[3],
+                (EObject)args[4], (BmOperationContext)args[5]));
+        System.getProperties().put("tormozit.formData.linkedExportComment", //$NON-NLS-1$
+            (java.util.function.Function<Object[], Object>) args ->
+                BslDocCommentComputedTypes.afterParseContextDefMethodComment(args[0], args[1]));
         BslMethodParameterTypes.installReturnTypesMemo();
 
         Object prev = System.getProperties().get(BslDocCommentDescriptionFix.PROP_AFTER_PARSE);
@@ -167,6 +179,129 @@ public final class BslDocCommentTypeMerge
         catch (Throwable ignored)
         {
         }
+    }
+
+    /** Тип элемента дерева и результат его ПолучитьЭлементы() используют колонки одного реквизита формы. */
+    public static TypeItem afterLinkedTreeItem(TypeItem item, TypeSection.TypeDefinition definition,
+        IScopeProvider scopes, IV8ProjectManager projects, EObject context, BmOperationContext operation)
+    {
+        var link = definition.getLinkToExtensionFields();
+        if (link == null || item == null || !"FormDataTreeItem".equals(McoreUtil.getTypeName(item)) //$NON-NLS-1$
+            || context == null || context.eResource() == null)
+            return item;
+
+        String trace = "link=" + link.getLinkText() + " module=" + context.eResource().getURI(); //$NON-NLS-1$ //$NON-NLS-2$
+        try
+        {
+            Type row = resolvedType(item, context);
+            if (row == null || row.getContextDef() == null)
+                return item;
+            EObject target = BslCommentUtils.getObjectByLinkPart(link, scopes, context, projects, operation);
+            trace += " target=" + (target == null ? null : target.eClass().getName()); //$NON-NLS-1$
+            Type result = target instanceof Property property ? withFormTreeChildren(row, property, context) : row;
+            trace += " getItemsSpecialized=" + (result != row) + " complete=" + isDocumentedCollectionElement(result) //$NON-NLS-1$ //$NON-NLS-2$
+                + " columns=" + linkedColumnNames(result); //$NON-NLS-1$
+            return result == row ? item : result;
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+            trace += " failure=" + failure; //$NON-NLS-1$
+            return item;
+        }
+        finally
+        {
+            Global.tempLog("bsl-linked-collection-columns", trace); //$NON-NLS-1$
+        }
+    }
+
+    private static Type withFormTreeChildren(Type row, Property property, EObject context)
+    {
+        Method getItems = formTreeGetItems(row);
+        if (getItems == null)
+            return row;
+        for (TypeItem candidate : property.getTypes())
+        {
+            Type tree = resolvedType(candidate, context);
+            if (tree == null || !"FormDataTree".equals(tree.getName())) //$NON-NLS-1$
+                continue;
+            Method children = formTreeGetItems(tree);
+            if (children == null || children.getRetValType().size() != 1)
+                continue;
+            Type collection = resolvedType(children.getRetValType().get(0), context);
+            TypeContainer elements = collection == null ? null : collection.getCollectionElementTypes();
+            if (elements == null || elements.allTypes().size() != 1)
+                continue;
+            Type child = resolvedType(elements.allTypes().get(0), context);
+            if (child == null || !"FormDataTreeItem".equals(child.getName())) //$NON-NLS-1$
+                continue;
+            List<Property> columns = linkedColumns(child);
+            if (columns.isEmpty())
+                continue;
+
+            Type result = copyWithRefContext(row, null, false);
+            ContextDefWithRefItem copyContext = (ContextDefWithRefItem)result.getContextDef();
+            Set<String> names = new java.util.TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            for (Property existing : row.getContextDef().allProperties())
+                if (existing.getName() != null)
+                    names.add(existing.getName());
+            for (Property column : columns)
+                if (names.add(column.getName()))
+                    copyContext.getProperties().add(EcoreUtil2.cloneWithProxies(column));
+            Method specialized = EcoreUtil2.cloneWithProxies(getItems);
+            specialized.getRetValType().clear();
+            Type linkedCollection = completeLinkedTreeCollection(property, collection, child, columns);
+            if (linkedCollection != collection)
+                result.eAdapters().add(new DocumentedCollectionElement());
+            specialized.getRetValType().add(linkedCollection);
+            copyContext.getRefMethods().remove(getItems);
+            copyContext.getMethods().add(specialized);
+            return result;
+        }
+        return row;
+    }
+
+    /** Переносит подтверждённый состав на копию элемента вместе со ссылками методов коллекции на него. */
+    private static Type completeLinkedTreeCollection(Property property, Type collection, Type child, List<Property> columns)
+    {
+        if (!(property instanceof DerivedProperty derived) || !(derived.getSource() instanceof FormAttribute attribute)
+            || attribute.eIsProxy() || property.getTypes().size() != 1 || attribute.getColumns().isEmpty()
+            || !(collection.getCollectionElementTypes() instanceof TypeContainerDef elements)
+            || elements.getTypes().size() != 1 || elements.getTypes().get(0) != child)
+            return collection;
+        Set<String> names = new java.util.TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        for (Property column : columns)
+            if (!column.eIsProxy())
+                names.add(column.getName());
+        if (!attribute.getColumns().stream().allMatch(column -> !column.eIsProxy() && column.getName() != null
+            && names.contains(column.getName())))
+            return collection;
+
+        Type copy = EcoreUtil2.cloneWithProxies(collection);
+        copy.getCollectionElementTypes().allTypes().get(0).eAdapters().add(new DocumentedCollectionElement());
+        return copy;
+    }
+
+    private static Method formTreeGetItems(Type tree)
+    {
+        return tree.getContextDef() == null ? null : tree.getContextDef().allMethods().stream()
+            .filter(method -> "GetItems".equals(method.getName())).findFirst().orElse(null); //$NON-NLS-1$
+    }
+
+    private static Type resolvedType(TypeItem value, EObject context)
+    {
+        return EcoreUtil.resolve(value, context) instanceof Type type && !type.eIsProxy() ? type : null;
+    }
+
+    private static List<Property> linkedColumns(Type row)
+    {
+        return row.getContextDef() == null ? List.of() : row.getContextDef().allProperties().stream()
+            .filter(DerivedProperty.class::isInstance).filter(property -> !BslLiteralValues.isPropertyNameTemplate(property))
+            .filter(property -> property.getName() != null).toList();
+    }
+
+    private static List<String> linkedColumnNames(Type row)
+    {
+        return linkedColumns(row).stream().map(Property::getName).toList();
     }
 
     static void afterParse(Object comment)
@@ -319,10 +454,10 @@ public final class BslDocCommentTypeMerge
 
     static boolean isDocumentedCollectionElement(TypeItem item)
     {
-        if (!(item instanceof Type element) || element.eIsProxy()
-            || !"FormDataCollectionItem".equals(element.getName())) //$NON-NLS-1$
+        if (!(item instanceof Type element) || element.eIsProxy())
             return false;
-        if (element.eContainer() instanceof TypeContainerDef container && container.eContainer() instanceof Type collection)
+        if (element.eContainer() instanceof TypeContainerDef container && container.eContainer() instanceof Type collection
+            && FormAttributeTypes.isDocumentedCollection(collection))
             return hasDocumentedCollectionColumns(collection, element);
         return element.eAdapters().stream().anyMatch(DocumentedCollectionElement.class::isInstance);
     }
@@ -1349,20 +1484,11 @@ public final class BslDocCommentTypeMerge
         {
             if (property == null)
                 continue;
-            if (skipStructureKeyPlaceholder && isStructureKeyPlaceholder(property))
+            if (skipStructureKeyPlaceholder && (property.getName() == null || property.getName().isEmpty()
+                || BslStructureInsertCommentTypes.hasStructureKeys(type) && BslLiteralValues.isPropertyNameTemplate(property)))
                 continue;
             properties.add(property);
         }
-    }
-
-    /** Плейсхолдер ключа структуры в EDT — не член значения. */
-    static boolean isStructureKeyPlaceholder(Property property)
-    {
-        String name = property.getName();
-        if (name == null || name.isEmpty())
-            return true;
-        return "KeyName".equalsIgnoreCase(name) //$NON-NLS-1$
-            || "ИмяКлюча".equalsIgnoreCase(name); //$NON-NLS-1$
     }
 
     private static DerivedProperty copyDerivedProperty(Property sourceProp)
@@ -1373,6 +1499,7 @@ public final class BslDocCommentTypeMerge
         derived.setNameRu(nameRu != null && !nameRu.isBlank() ? nameRu : sourceProp.getName());
         derived.setReadable(true);
         derived.setWritable(true);
+        derived.setDependsOnMetadata(BslLiteralValues.isPropertyNameTemplate(sourceProp));
         derived.setEnvironments(Environments.ALL);
         TypeContainerRef propTypes = McoreFactory.eINSTANCE.createTypeContainerRef();
         Collection<TypeItem> sourceTypes = sourceProp.getTypeContainer() instanceof TypeContainerRef ref
@@ -1450,6 +1577,37 @@ public final class BslDocCommentTypeMerge
                 MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
                 if (mv == null)
                     return null;
+                if ("computeType".equals(name) && descriptor.equals( //$NON-NLS-1$
+                    "(Lcom/_1c/g5/v8/dt/bsl/documentation/comment/TypeSection$TypeDefinition;Lorg/eclipse/xtext/scoping/IScope;" //$NON-NLS-1$
+                        + "Lorg/eclipse/xtext/scoping/IScopeProvider;Lorg/eclipse/xtext/naming/IQualifiedNameConverter;" //$NON-NLS-1$
+                        + "Lcom/_1c/g5/v8/dt/bsl/documentation/comment/BslMultiLineCommentDocumentationProvider;" //$NON-NLS-1$
+                        + "Lcom/_1c/g5/v8/dt/core/platform/IV8ProjectManager;ZLorg/eclipse/emf/ecore/EObject;Ljava/util/Set;" //$NON-NLS-1$
+                        + "Lcom/e1c/g5/dt/core/api/platform/BmOperationContext;)Lcom/_1c/g5/v8/dt/mcore/TypeItem;")) //$NON-NLS-1$
+                {
+                    return new MethodVisitor(Opcodes.ASM9, mv)
+                    {
+                        @Override
+                        public void visitInsn(int opcode)
+                        {
+                            if (opcode == Opcodes.ARETURN)
+                            {
+                                visitVarInsn(Opcodes.ALOAD, 1);
+                                visitVarInsn(Opcodes.ALOAD, 3);
+                                visitVarInsn(Opcodes.ALOAD, 6);
+                                visitVarInsn(Opcodes.ALOAD, 8);
+                                visitVarInsn(Opcodes.ALOAD, 10);
+                                visitMethodInsn(Opcodes.INVOKESTATIC, SELF_INTERNAL, "afterLinkedTreeItem", //$NON-NLS-1$
+                                    "(Lcom/_1c/g5/v8/dt/mcore/TypeItem;" //$NON-NLS-1$
+                                        + "Lcom/_1c/g5/v8/dt/bsl/documentation/comment/TypeSection$TypeDefinition;" //$NON-NLS-1$
+                                        + "Lorg/eclipse/xtext/scoping/IScopeProvider;Lcom/_1c/g5/v8/dt/core/platform/IV8ProjectManager;" //$NON-NLS-1$
+                                        + "Lorg/eclipse/emf/ecore/EObject;Lcom/e1c/g5/dt/core/api/platform/BmOperationContext;)" //$NON-NLS-1$
+                                        + "Lcom/_1c/g5/v8/dt/mcore/TypeItem;", false); //$NON-NLS-1$
+                                touched.set(true);
+                            }
+                            super.visitInsn(opcode);
+                        }
+                    };
+                }
                 if ("processValueTableType".equals(name) && descriptor.equals( //$NON-NLS-1$
                     "(Lcom/_1c/g5/v8/dt/mcore/Type;Lorg/eclipse/emf/ecore/EObject;" //$NON-NLS-1$
                         + "Lorg/eclipse/xtext/scoping/IScope;)Lcom/_1c/g5/v8/dt/mcore/Type;")) //$NON-NLS-1$
@@ -1474,7 +1632,8 @@ public final class BslDocCommentTypeMerge
                         }
                     };
                 }
-                if ("computeTypesByLinkPart".equals(name)) //$NON-NLS-1$
+                boolean extensionFields = "getDerivedPropertiesByLinkPartToExtensionFields".equals(name); //$NON-NLS-1$
+                if ("computeTypesByLinkPart".equals(name) || extensionFields) //$NON-NLS-1$
                 {
                     final int visitedSlot = singleSetArgumentSlot(descriptor, (access & Opcodes.ACC_STATIC) != 0);
                     return new MethodVisitor(Opcodes.ASM9, mv)
@@ -1485,9 +1644,20 @@ public final class BslDocCommentTypeMerge
                         {
                             super.visitMethodInsn(opcode, owner, called, desc, isInterface);
                             if (opcode == Opcodes.INVOKESTATIC
-                                && "com/_1c/g5/v8/dt/bsl/documentation/comment/BslCommentUtils".equals(owner) //$NON-NLS-1$
-                                && "getObjectByLinkPart".equals(called)) //$NON-NLS-1$
+                                && "com/_1c/g5/v8/dt/bsl/documentation/comment/BslCommentUtils".equals(owner)) //$NON-NLS-1$
                             {
+                                if (extensionFields && "parseTemplateComment".equals(called) //$NON-NLS-1$
+                                    && desc.startsWith("(Lcom/_1c/g5/v8/dt/bsl/model/Method;Z")) //$NON-NLS-1$
+                                {
+                                    visitVarInsn(Opcodes.ALOAD, 12);
+                                    visitMethodInsn(Opcodes.INVOKESTATIC, "tormozit/BslDocCommentComputedTypes", //$NON-NLS-1$
+                                        "afterParseContextDefMethodComment", //$NON-NLS-1$
+                                        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", false); //$NON-NLS-1$
+                                    visitTypeInsn(Opcodes.CHECKCAST, TARGET_COMMENT_INTERNAL);
+                                    touched.set(true);
+                                }
+                                if (!"getObjectByLinkPart".equals(called)) //$NON-NLS-1$
+                                    return;
                                 visitInsn(Opcodes.DUP);
                                 visitVarInsn(Opcodes.ALOAD, 0);
                                 visitMethodInsn(Opcodes.INVOKESTATIC, "tormozit/BslDocCommentComputedTypes", //$NON-NLS-1$

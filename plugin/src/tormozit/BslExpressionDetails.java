@@ -710,6 +710,9 @@ final class BslExpressionDetails
         for (TypeItem item : describedTypes)
             resolvedTypes.add(ForeignModuleModel.resolveForHint(item, resource) instanceof TypeItem resolved ? resolved : item);
         String typeHtml = BslExpectedTypePremiums.typeItemsHtml(resource, resolvedTypes);
+        // Фоновый тип подставляется после оформления исходной страницы подсказки.
+        typeHtml = MetadataTypeMenu.decorateForms(typeHtml, resource,
+            SmartContentAssistProcessor.resolveEditorForLiteralAudit(request.viewer.get()));
         String type = typeHtml == null || typeHtml.isBlank() ? "" : typeHtml;
         String properties = dynamicValues == 0 ? "" //$NON-NLS-1$
             : propertyComposition(dynamicProperties.values(), completeProperties && dynamicValues == members.size());
@@ -758,6 +761,8 @@ final class BslExpressionDetails
                 source = access;
             Expression proposalOwner = source == null && object instanceof Property property
                 && (DynamicFeatureAccessComputerHook.isRowsPropertyName(property.getName())
+                    || BslFormDynamicNames.collectionName(property.getName()) != null
+                    || BslFormDynamicNames.collectionName(property.getNameRu()) != null
                     || types.stream().map(McoreUtil::getTypeName)
                         .anyMatch(DynamicFeatureAccessComputerHook::isExtensibleFormData))
                     ? proposedPropertyOwner(resource, request) : null;

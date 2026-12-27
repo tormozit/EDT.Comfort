@@ -19,6 +19,7 @@ import org.eclipse.jface.internal.text.html.BrowserInformationControl;
 import org.eclipse.jface.internal.text.html.HTMLPrinter;
 import org.eclipse.jface.resource.JFaceResources;
 import org.eclipse.jface.text.AbstractInformationControlManager;
+import org.eclipse.jface.text.IDocumentExtension4;
 import org.eclipse.jface.text.IInformationControl;
 import org.eclipse.jface.text.ITextHover;
 import org.eclipse.jface.text.Position;
@@ -65,6 +66,7 @@ import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.parser.IParseResult;
 import org.eclipse.xtext.resource.EObjectAtOffsetHelper;
 import org.eclipse.xtext.resource.XtextResource;
+import org.eclipse.xtext.resource.XtextResourceSet;
 import org.eclipse.xtext.ui.editor.hover.AbstractCompositeHover;
 import org.eclipse.xtext.ui.editor.contentassist.ConfigurableCompletionProposal;
 import org.eclipse.xtext.ui.editor.hover.IEObjectHover;
@@ -73,6 +75,7 @@ import org.eclipse.xtext.ui.editor.hover.AnnotationWithQuickFixesHover;
 import org.eclipse.xtext.ui.editor.hover.html.IXtextBrowserInformationControl;
 import org.eclipse.xtext.ui.editor.hover.html.XtextBrowserInformationControlInput;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
+import org.eclipse.xtext.util.CancelIndicator;
 import org.eclipse.xtext.util.concurrent.IUnitOfWork;
 import com._1c.g5.v8.dt.bsl.model.BslPackage;
 import com._1c.g5.v8.dt.bsl.model.Expression;
@@ -830,6 +833,117 @@ public final class BslEditorHoverHook implements IStartup
 
     private record NativeDocumentation(Object info, EObject member, boolean commonFormProperty) {}
 
+    private record HoverResourceState(XtextResource resource, XtextResourceSet resourceSet,
+        int modificationStamp, Integer outdatedStamp, boolean outdated)
+    {
+        boolean isCurrent()
+        {
+            return outdatedStamp != null && outdatedStamp == modificationStamp && !outdated;
+        }
+
+        @Override
+        public String toString()
+        {
+            return "resource=" + resource.getURI()
+                + " set=" + Integer.toHexString(System.identityHashCode(resourceSet))
+                + " modificationStamp=" + modificationStamp
+                + " outdatedStamp=" + outdatedStamp + " outdated=" + outdated;
+        }
+    }
+
+    private static HoverResourceState hoverCancellationResourceState(IXtextDocument document)
+    {
+        Object value = Global.getField(document, "resource");
+        if (!(value instanceof XtextResource resource)
+            || !(resource.getResourceSet() instanceof XtextResourceSet resourceSet))
+            return null;
+        Object outdatedStamp = Global.getField(resourceSet, "outdatedStamp");
+        return new HoverResourceState(resource, resourceSet, resourceSet.getModificationStamp(),
+            outdatedStamp instanceof AtomicInteger stamp ? stamp.get() : null, resourceSet.isOutdated());
+    }
+
+    private static final class HoverCancellation implements BooleanSupplier
+    {
+        private final IXtextDocument document;
+        private final String context;
+        private final HoverResourceState beforeCapture;
+        private final HoverResourceState afterCapture;
+        private final CancelIndicator indicator;
+        private boolean canceled;
+
+        HoverCancellation(IXtextDocument document, String context)
+        {
+            this.document = document;
+            this.context = context;
+            beforeCapture = hoverCancellationResourceState(document);
+            indicator = Global.invoke(document, "getCancelIndicator") instanceof CancelIndicator nativeIndicator
+                ? nativeIndicator : CancelIndicator.NullImpl;
+            afterCapture = hoverCancellationResourceState(document);
+            Global.tempLog("bsl-hover-cancellation", context + " indicator=" + indicator.getClass().getName()
+                + " captureBefore={" + beforeCapture + "} captureAfter={" + afterCapture + "}");
+        }
+
+        @Override
+        public boolean getAsBoolean()
+        {
+            boolean result = indicator.isCanceled();
+            canceled |= result;
+            String message = context + " canceled=" + result
+                + " check={" + hoverCancellationResourceState(document) + "}";
+            if (result)
+                Global.tempLogException("bsl-hover-cancellation", message, new Throwable("Проверка отмены подсказки"));
+            else
+                Global.tempLog("bsl-hover-cancellation", message);
+            return result;
+        }
+    }
+
+    private static long hoverDocumentStamp(IXtextDocument document)
+    {
+        return document instanceof IDocumentExtension4 stamped ? stamped.getModificationStamp()
+            : IDocumentExtension4.UNKNOWN_MODIFICATION_STAMP;
+    }
+
+    private static boolean canContinueHover(ITextViewer viewer, IXtextDocument document, long textStamp)
+    {
+        return !Thread.currentThread().isInterrupted() && viewer.getDocument() == document
+            && textStamp != IDocumentExtension4.UNKNOWN_MODIFICATION_STAMP
+            && textStamp == hoverDocumentStamp(document)
+            && Boolean.FALSE.equals(Global.invoke(document, "needsReconciling"));
+    }
+
+    /** Повторяем только чтение в рамках исходного запроса JFace, пока готовая модель актуальна. */
+    private static NativeDocumentation retryNativeHover(BslDispatchingEObjectTextHover hover,
+        ITextViewer viewer, IRegion region, IXtextDocument document, long textStamp, HoverCancellation first)
+    {
+        HoverResourceState previous = first.afterCapture;
+        HoverResourceState current = hoverCancellationResourceState(document);
+        boolean eligible = Display.getCurrent() == null && canContinueHover(viewer, document, textStamp)
+            && previous != null && previous.equals(first.beforeCapture) && current != null
+            && current.resource() == previous.resource() && current.resourceSet() == previous.resourceSet()
+            && current.modificationStamp() != previous.modificationStamp() && current.isCurrent();
+        String context = first.context + " retry";
+        Global.tempLog("bsl-hover-cancellation", context + " eligible=" + eligible + " textStamp=" + textStamp
+            + " original={" + previous + "} current={" + current + "}");
+        if (!eligible)
+            return null;
+
+        HoverCancellation retry = new HoverCancellation(document, context);
+        boolean ready = retry.indicator != CancelIndicator.NullImpl
+            && current.equals(retry.beforeCapture) && current.equals(retry.afterCapture)
+            && canContinueHover(viewer, document, textStamp) && !retry.getAsBoolean();
+        Global.tempLog("bsl-hover-cancellation", context + " ready=" + ready);
+        if (!ready)
+            return null;
+
+        NativeDocumentation info = readNativeDocumentation(hover, viewer, region, document, retry);
+        boolean accepted = info != null && !retry.canceled && !retry.getAsBoolean()
+            && canContinueHover(viewer, document, textStamp)
+            && current.equals(hoverCancellationResourceState(document));
+        Global.tempLog("bsl-hover-cancellation", context + " accepted=" + accepted);
+        return accepted ? info : null;
+    }
+
     /** Штатное описание для позиции в готовом AST. Используется и при наведении. */
     private static NativeDocumentation readNativeDocumentation(BslDispatchingEObjectTextHover hover,
         ITextViewer viewer, IRegion region, IXtextDocument document, BooleanSupplier canceled)
@@ -1387,11 +1501,14 @@ public final class BslEditorHoverHook implements IStartup
             hoverDiagnostic(viewer, "native.needsReconciling=" + reconciling);
             if (region == null || reconciling)
                 return null;
-            org.eclipse.xtext.util.CancelIndicator cancellation =
-                Global.invoke(document, "getCancelIndicator") instanceof org.eclipse.xtext.util.CancelIndicator indicator
-                    ? indicator : org.eclipse.xtext.util.CancelIndicator.NullImpl;
-            NativeDocumentation nativeInfo = readNativeDocumentation(hover, viewer, region, document,
-                cancellation::isCanceled);
+            long textStamp = hoverDocumentStamp(document);
+            String traceContext = "viewer=" + Integer.toHexString(System.identityHashCode(viewer))
+                + " thread=" + Thread.currentThread().getName() + " offset=" + region.getOffset()
+                + " needsReconciling=" + reconciling;
+            HoverCancellation cancellation = new HoverCancellation(document, traceContext);
+            NativeDocumentation nativeInfo = readNativeDocumentation(hover, viewer, region, document, cancellation);
+            if (nativeInfo == null && cancellation.canceled)
+                nativeInfo = retryNativeHover(hover, viewer, region, document, textStamp, cancellation);
             lastCommonFormProperty = nativeInfo != null && nativeInfo.commonFormProperty();
             return nativeInfo;
         }

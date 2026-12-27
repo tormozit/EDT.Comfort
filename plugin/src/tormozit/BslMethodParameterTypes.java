@@ -60,6 +60,7 @@ public final class BslMethodParameterTypes
         private final boolean oldFormat;
         private final Version version;
         private final IEObjectProvider provider;
+        private final SavedBslInputChecks.EditorPass editorPass;
 
         public IndexedTypes(XtextResource resource)
         {
@@ -67,6 +68,7 @@ public final class BslMethodParameterTypes
             oldFormat = oldCommentFormat(resource);
             version = runtimeVersion(resource.getContents().get(0), resource);
             provider = typeProvider(version);
+            editorPass = SavedBslInputChecks.editorPass();
         }
 
         public boolean accepts(URI source)
@@ -79,6 +81,13 @@ public final class BslMethodParameterTypes
         public record InputLookup(String status, int parameter, List<List<TypeItem>> types) {}
 
         public InputLookup inputs(URI source, String name, int count)
+        {
+            if (editorPass == null)
+                return indexedInputs(source, name, count);
+            return editorPass.inputs(source, name, count, () -> indexedInputs(source, name, count));
+        }
+
+        private InputLookup indexedInputs(URI source, String name, int count)
         {
             IndexedSignature signature = BslLiteralValues.indexedMethodTypes(source, name);
             if (signature == null)
@@ -95,14 +104,9 @@ public final class BslMethodParameterTypes
                 List<String> names = signature.inputs().get(i);
                 if (names == null)
                     return new InputLookup("missing-parameter-type", i + 1, null);
-                List<TypeItem> types = new ArrayList<>(names.size());
-                for (String typeName : names)
-                {
-                    List<TypeItem> found = BslUtil.getTypeByName(typeName, provider);
-                    if (found.size() != 1)
-                        return new InputLookup("unresolved-type", i + 1, null);
-                    types.add(found.get(0));
-                }
+                List<TypeItem> types = materializeInputNames(names, provider);
+                if (types == null)
+                    return new InputLookup("unresolved-type", i + 1, null);
                 result.add(types);
             }
             return new InputLookup("hit", 0, result);
@@ -147,6 +151,24 @@ public final class BslMethodParameterTypes
     {
         IRuntimeVersionSupport support = resource.getResourceServiceProvider().get(IRuntimeVersionSupport.class);
         return support.getRuntimeVersionOrDefault(context, Version.LATEST);
+    }
+
+    static List<TypeItem> materializeSavedInputNames(Method method, XtextResource resource, List<String> names)
+    {
+        return materializeInputNames(names, typeProvider(runtimeVersion(method, resource)));
+    }
+
+    private static List<TypeItem> materializeInputNames(List<String> names, IEObjectProvider provider)
+    {
+        List<TypeItem> types = new ArrayList<>(names.size());
+        for (String name : names)
+        {
+            List<TypeItem> found = BslUtil.getTypeByName(name, provider);
+            if (found.size() != 1)
+                return null;
+            types.add(found.get(0));
+        }
+        return types;
     }
 
     private static IEObjectProvider typeProvider(Version version)
@@ -210,6 +232,9 @@ public final class BslMethodParameterTypes
                 return null;
             try
             {
+                List<TypeItem> saved = SavedBslInputChecks.documentedTypes(method, parameter);
+                if (saved != null)
+                    return saved;
                 MethodComment source;
                 long started = System.nanoTime();
                 try

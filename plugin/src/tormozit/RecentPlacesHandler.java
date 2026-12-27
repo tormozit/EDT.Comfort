@@ -78,11 +78,17 @@ public class RecentPlacesHandler extends AbstractHandler
     public static void jumpToEntry(RecentPlaces.Entry entry, Shell shell, IWorkbenchPage page)
     {
         if (entry == null || page == null)
+        {
+            Global.tempLog(GoToDefinition.RECENT_PLACES_JUMP_LOG,
+                "jumpToEntry skipped: entryPresent=" + (entry != null) + " pagePresent=" + (page != null));
             return;
+        }
 
         IProject project = resolveProject(entry, page);
         if (project == null)
         {
+            Global.tempLog(GoToDefinition.RECENT_PLACES_JUMP_LOG,
+                "resolveProject failed: savedProject=" + entry.projectName + " ref=" + entry.navRef);
             if (entry.projectName != null && !entry.projectName.isBlank())
                 ToastNotification.show("Последние места",
                     "Проект «" + entry.projectName + "» не найден в рабочей области"); //$NON-NLS-1$ //$NON-NLS-2$
@@ -96,12 +102,14 @@ public class RecentPlacesHandler extends AbstractHandler
         IV8Project v8Project = projectManager.getProject(project);
         if (v8Project == null)
         {
+            Global.tempLog(GoToDefinition.RECENT_PLACES_JUMP_LOG,
+                "getProject failed: project=" + project.getName() + " ref=" + entry.navRef);
             ToastNotification.show("Последние места",
                 "Проект " + project.getName() + " не открыт"); //$NON-NLS-1$ //$NON-NLS-2$
             return;
         }
 
-        if (!GoToDefinition.jump(entry.navRef, shell, page, project, false)
+        if (!GoToDefinition.jumpFromRecentPlaces(entry.navRef, shell, page, project)
                 && !GoToDefinition.consumeJumpCancelled())
         {
             ToastNotification.show("Последние места",

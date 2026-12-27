@@ -701,22 +701,16 @@ public final class BslTemplateTypes
         if (elementName != null && element == null)
             return;
         boolean spreadsheetParameters = "Parameters".equals(propertyName) && "Arbitrary".equals(elementName); //$NON-NLS-1$ //$NON-NLS-2$
-        String placeholder = switch (propertyName)
-        {
-            case "Parameters" -> "ParameterName"; //$NON-NLS-1$ //$NON-NLS-2$
-            case "Drawings" -> "DrawingName"; //$NON-NLS-1$ //$NON-NLS-2$
-            default -> ""; //$NON-NLS-1$
-        };
         List<TypeItem> types = new ArrayList<>();
         for (TypeItem original : property.getTypes())
             if (EcoreUtil.resolve(original, invocation) instanceof Type base && !base.eIsProxy())
             {
                 Type collection = copy(base);
                 // Убираем шаблон имени платформы и члены предыдущей области до добавления конкретных имён.
-                collection.getContextDef().getProperties().removeIf(field -> placeholder.equals(field.getName())
+                collection.getContextDef().getProperties().removeIf(field -> BslLiteralValues.isPropertyNameTemplate(field)
                     || field instanceof DerivedProperty derived && isSpreadsheetSource(derived.getSource()));
                 if (collection.getContextDef() instanceof ContextDefWithRefItem context)
-                    context.getRefProperties().removeIf(field -> placeholder.equals(field.getName())
+                    context.getRefProperties().removeIf(field -> BslLiteralValues.isPropertyNameTemplate(field)
                         || field instanceof DerivedProperty derived && isSpreadsheetSource(derived.getSource()));
                 for (var entry : names.entrySet())
                 {

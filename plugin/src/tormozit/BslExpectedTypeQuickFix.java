@@ -49,23 +49,37 @@ import com._1c.g5.v8.dt.mcore.Environmental;
 import com._1c.g5.v8.dt.mcore.Property;
 import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.util.Environments;
+import com._1c.g5.v8.dt.mcore.util.McoreUtil;
 import com._1c.g5.v8.dt.ui.util.OpenHelper;
 import com.e1c.g5.v8.dt.check.settings.CheckUid;
 import com.e1c.g5.v8.dt.check.settings.ICheckRepository;
 
 /**
- * Быстрое исправление «Редактировать ожидаемый тип» для несовместимости типов из проверки Комфорта:
- * Открывает объявление ожидаемого типа. Для динамического свойства при необходимости создаёт боковой комментарий.
+ * Быстрые исправления для несовместимости типов из проверки Комфорта.
  * Используется и предложением редактора, и framework-исправлением маркера проверки.
  */
 public final class BslExpectedTypeQuickFix
 {
-    public static final String TITLE = "Редактировать ожидаемый тип";
-    public static final String DESCRIPTION =
-        "Открыть объявление ожидаемого типа и выделить его. Для ключа структуры или колонки таблицы или дерева значений "
-            + "при необходимости создаётся боковой комментарий.";
+    public enum Kind
+    {
+        EXPECTED("Редактировать ожидаемый тип",
+            "Открыть объявление ожидаемого типа и выделить его. Для ключа структуры или колонки таблицы или дерева значений "
+                + "при необходимости создаётся боковой комментарий."),
+        RECEIVED("Редактировать полученный тип",
+            "Выделить документирующий тип переданного параметра. При необходимости добавить описание и тип.");
+
+        public final String title;
+        public final String description;
+
+        Kind(String title, String description)
+        {
+            this.title = title;
+            this.description = description;
+        }
+    }
 
     private static final String CHECK_ID = ComfortCheckIds.BSL_VALUE_TYPE;
+    static final String LOG_TOPIC = "expected-type-quick-fix"; //$NON-NLS-1$
     private static final String CHECK_BUNDLE = "tormozit.comfort.checks"; //$NON-NLS-1$
     private static final String FIX_MODEL_BUNDLE = "com.e1c.g5.v8.dt.bsl.check"; //$NON-NLS-1$
     private static final String FIX_MODEL_API =
@@ -75,12 +89,13 @@ public final class BslExpectedTypeQuickFix
     {
     }
 
-    /** Место ожидаемого типа и, при необходимости, правка бокового комментария. */
-    public record Target(URI uri, int offset, int length, String typeText, SideComment sideComment)
+    /** Место объявленного типа или данные для его добавления. */
+    public record Target(URI uri, int offset, int length, String typeText, SideComment sideComment,
+        ParameterEdit parameterEdit)
     {
         public Target(URI uri, int offset, int length, String typeText)
         {
-            this(uri, offset, length, typeText, null);
+            this(uri, offset, length, typeText, null, null);
         }
 
         boolean selectsExistingType()
@@ -92,19 +107,21 @@ public final class BslExpectedTypeQuickFix
 
     private record SideComment(String statementText, DeclareExpressionTypeHandler.Edit edit) {}
 
+    private record ParameterEdit(URI parameterUri, String argumentText) {}
+
     /** Предложение Ctrl+1 для аннотации редактора модуля. */
-    public static ICompletionProposal proposal(XtextAnnotation annotation, Image icon)
+    public static ICompletionProposal proposal(XtextAnnotation annotation, Image icon, Kind kind)
     {
         Issue issue = annotation == null ? null : annotation.getIssue();
         IXtextDocument document = annotation == null ? null : annotation.getDocument();
         if (issue == null || document == null || issue.getCode() == null)
             return null;
-        Target target = locate(issue, document);
-        return target == null ? null : new Proposal(target, icon);
+        Target target = locate(issue, document, kind);
+        return target == null ? null : new Proposal(target, icon, kind);
     }
 
     /** Поиск явного типа по документу проверки, в том числе из модели framework-исправления. */
-    public static Target locate(Issue issue, IDocument document)
+    private static Target locate(Issue issue, IDocument document, Kind kind)
     {
         if (!(document instanceof IXtextDocument xtext) || issue == null)
             return null;
@@ -112,12 +129,21 @@ public final class BslExpectedTypeQuickFix
             + " offset=" + issue.getOffset(); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         try
         {
-            Target target = ContentAssistSessionReloader.readOnlyPeekAst(xtext,
-                resource -> resource != null && isThisCheck(issue, resource) ? locate(issue, resource) : null);
-            return target;
+            return ContentAssistSessionReloader.readOnlyPeekAst(xtext, resource ->
+            {
+                if (resource == null || !isThisCheck(issue, resource))
+                    return null;
+                Target target = locate(issue, resource, kind);
+                if (kind == Kind.EXPECTED)
+                    Global.tempLog(LOG_TOPIC, context + " target=" + (target == null ? null //$NON-NLS-1$
+                        : target.uri() + "@" + target.offset() + "+" + target.length())); //$NON-NLS-1$ //$NON-NLS-2$
+                return target;
+            });
         }
         catch (RuntimeException e)
         {
+            if (kind == Kind.EXPECTED)
+                Global.tempLog(LOG_TOPIC, context + " error=" + e); //$NON-NLS-1$
             return null;
         }
     }
@@ -126,7 +152,7 @@ public final class BslExpectedTypeQuickFix
      * Получение issue и документа из модели {@code SingleVariantXtextBslModuleFixContext} без зависимости
      * бандла проверок от внутренних API EDT: модель приходит сюда уже из бандла проверок.
      */
-    public static Target locateFromFixModel(Object model)
+    public static Target locateFromFixModel(Object model, Kind kind)
     {
         if (model == null)
             return null;
@@ -138,7 +164,7 @@ public final class BslExpectedTypeQuickFix
             Class<?> api = bundle.loadClass(FIX_MODEL_API);
             Object issue = api.getMethod("getIssue").invoke(model); //$NON-NLS-1$
             Object document = api.getMethod("getDocument").invoke(model); //$NON-NLS-1$
-            return issue instanceof Issue xtextIssue ? locate(xtextIssue, (IDocument)document) : null;
+            return issue instanceof Issue xtextIssue ? locate(xtextIssue, (IDocument)document, kind) : null;
         }
         catch (ReflectiveOperationException | ClassCastException e)
         {
@@ -149,6 +175,11 @@ public final class BslExpectedTypeQuickFix
 
     /** Открывает объявление типа для редактирования, сохраняя позицию в истории переходов. */
     public static void reveal(Target target)
+    {
+        reveal(target, Kind.EXPECTED);
+    }
+
+    public static void reveal(Target target, Kind kind)
     {
         if (target == null)
             return;
@@ -161,18 +192,32 @@ public final class BslExpectedTypeQuickFix
         IEditorPart source = part == null ? null : GetRef.getActiveBslEditor(part);
         if (source == null)
         {
-            open(page, target);
+            open(page, target, kind);
             return;
         }
         try (NavigationHistoryScope history = new NavigationHistoryScope(page, source))
         {
-            open(page, target);
+            open(page, target, kind);
             history.markOpened();
         }
     }
 
-    private static void open(IWorkbenchPage page, Target target)
+    private static void open(IWorkbenchPage page, Target target, Kind kind)
     {
+        if (kind == Kind.RECEIVED)
+        {
+            var file = ResourcesPlugin.getWorkspace().getRoot()
+                .getFile(new Path(target.uri().toPlatformString(true)));
+            GoToDefinition.openBslModuleGranularEditor(file, editor ->
+            {
+                if (target.parameterEdit() == null)
+                    editor.selectAndReveal(target.offset(), target.length());
+                else
+                    declareReceivedType(editor, target);
+                return true;
+            });
+            return;
+        }
         IEditorPart part = new OpenHelper(page).openEditor(target.uri(),
             new TextSelection(target.offset(), Math.max(target.length(), 0)));
         if (target.sideComment() == null)
@@ -199,6 +244,39 @@ public final class BslExpectedTypeQuickFix
         }
     }
 
+    private static void declareReceivedType(IEditorPart part, Target target)
+    {
+        var editor = GetRef.getActiveBslEditor(part);
+        if (editor == null || editor.getDocument() == null || !editor.isEditable())
+            return;
+        var document = editor.getDocument();
+        ParameterEdit pending = target.parameterEdit();
+        try
+        {
+            DeclareExpressionTypeHandler.Edit edit = document.readOnly(resource ->
+            {
+                EObject argument = resource == null ? null : resource.getEObject(target.uri().fragment());
+                FormalParam parameter = receivedParameter(argument);
+                ICompositeNode node = argument == null ? null : NodeModelUtils.findActualNodeFor(argument);
+                if (parameter == null || !pending.parameterUri().equals(EcoreUtil.getURI(parameter))
+                    || node == null || node.getOffset() != target.offset()
+                    || !pending.argumentText().equals(document.get(node.getOffset(), node.getLength())))
+                    return null;
+                Method method = (Method)parameter.eContainer();
+                Target existing = commentTarget(method, parameter);
+                if (existing != null)
+                    return new DeclareExpressionTypeHandler.Edit(0, "", existing.offset(), existing.length()); //$NON-NLS-1$
+                return DeclareExpressionTypeHandler.planParameterType(resource, document, method, parameter, argument);
+            });
+            if (edit != null)
+                DeclareExpressionTypeHandler.applyEdit(editor, edit);
+        }
+        catch (RuntimeException | BadLocationException ignored)
+        {
+            // Объявление или диапазон правки уже недоступны в документе.
+        }
+    }
+
     private static boolean isThisCheck(Issue issue, XtextResource resource)
     {
         if (issue.getCode() == null)
@@ -215,7 +293,7 @@ public final class BslExpectedTypeQuickFix
         return uid != null && CHECK_ID.equals(uid.getCheckId());
     }
 
-    private static Target locate(Issue issue, XtextResource resource)
+    private static Target locate(Issue issue, XtextResource resource, Kind kind)
     {
         URI problem = issue.getUriToProblem();
         if (problem == null || problem.fragment() == null)
@@ -223,6 +301,8 @@ public final class BslExpectedTypeQuickFix
         EObject element = resource.getEObject(problem.fragment());
         if (element == null)
             return null;
+        if (kind == Kind.RECEIVED)
+            return receivedTarget(element, resource);
         if (element.eContainer() instanceof SimpleStatement assignment
             && assignment.getRight() == element && assignment.getLeft() instanceof DynamicFeatureAccess access)
             return assignmentTarget(access, assignment, resource, false);
@@ -253,12 +333,51 @@ public final class BslExpectedTypeQuickFix
         return null;
     }
 
+    private static Target receivedTarget(EObject argument, XtextResource resource)
+    {
+        FormalParam parameter = receivedParameter(argument);
+        if (parameter == null || resource.getURI() == null || !resource.getURI().isPlatformResource())
+            return null;
+        Target existing = commentTarget((Method)parameter.eContainer(), parameter);
+        if (existing != null)
+            return existing;
+        ICompositeNode node = NodeModelUtils.findActualNodeFor(argument);
+        if (node == null)
+            return null;
+        int startInNode = node.getOffset() - node.getTotalOffset();
+        String argumentText = node.getText().substring(startInNode, startInNode + node.getLength());
+        return new Target(EcoreUtil.getURI(argument), node.getOffset(), 0, null,
+            null, new ParameterEdit(EcoreUtil.getURI(parameter), argumentText));
+    }
+
+    /** Полученный тип берётся у параметра текущего метода, переданного отдельным аргументом. */
+    private static FormalParam receivedParameter(EObject argument)
+    {
+        if (!(argument instanceof StaticFeatureAccess access)
+            || !(access.eContainer() instanceof Invocation call) || !call.getParams().contains(access))
+            return null;
+        Method caller = EcoreUtil2.getContainerOfType(access, Method.class);
+        if (caller == null)
+            return null;
+        FormalParam result = null;
+        for (FeatureEntry entry : access.getFeatureEntries())
+        {
+            if (!(entry.getFeature() instanceof FormalParam parameter) || parameter.eIsProxy()
+                || parameter.eContainer() != caller || (result != null && result != parameter))
+                return null;
+            result = parameter;
+        }
+        return result;
+    }
+
     static Target assignmentTarget(DynamicFeatureAccess access, SimpleStatement assignment,
         XtextResource resource, boolean columnsOnly)
     {
         IBslPreferences preferences = resource.getResourceServiceProvider().get(IBslPreferences.class);
         Environments envs = preferences == null ? Environments.EMPTY : environments(assignment, preferences);
         List<FeatureEntry> members = entries(access, assignment, resource);
+        Global.tempLog(LOG_TOPIC, "assignment=" + EcoreUtil.getURI(assignment) + " member=" + access.getName() //$NON-NLS-1$ //$NON-NLS-2$
+            + " environments=" + envs + " entries=" + members.size()); //$NON-NLS-1$ //$NON-NLS-2$
         Target result = null;
         for (FeatureEntry entry : members)
         {
@@ -266,6 +385,14 @@ public final class BslExpectedTypeQuickFix
                 continue;
             if (!(entry.getFeature() instanceof Property property) || property.eIsProxy())
                 return null;
+            // Инициализация ключа «Неопределено» может прийти отдельным свойством вместе с объявлением из
+            // комментария. Такой вариант не ограничивает тип значения в проверке совместимости.
+            List<String> types = property.getTypes().stream().map(McoreUtil::getTypeName).toList();
+            boolean undefinedOnly = !types.isEmpty() && types.stream().allMatch("Undefined"::equals); //$NON-NLS-1$
+            Global.tempLog(LOG_TOPIC, "member=" + property.getName() + " environments=" + entry.getEnvironments() //$NON-NLS-1$ //$NON-NLS-2$
+                + " types=" + types + " ignored=" + (!columnsOnly && undefinedOnly)); //$NON-NLS-1$ //$NON-NLS-2$
+            if (!columnsOnly && undefinedOnly)
+                continue;
             Target target = BslStructureInsertCommentTypes.expectedPropertyTypeTarget(property, assignment, columnsOnly);
             if (target == null || (result != null && !result.equals(target)))
                 return null;
@@ -291,7 +418,7 @@ public final class BslExpectedTypeQuickFix
         if (edit == null)
             return null;
         return new Target(EcoreUtil.getURI(statement), start, 0, null,
-            new SideComment(source.substring(start, lineEnd), edit));
+            new SideComment(source.substring(start, lineEnd), edit), null);
     }
 
     /** Разрешение обращения так же, как в самой проверке. */
@@ -346,15 +473,22 @@ public final class BslExpectedTypeQuickFix
     private static Target commentTarget(Method method, FormalParam parameter)
     {
         Module module = EcoreUtil2.getContainerOfType(method, Module.class);
-        ICompositeNode methodNode = NodeModelUtils.findActualNodeFor(method);
-        if (module == null || methodNode == null)
+        if (module == null)
             return null;
         BslDocumentationComment comment = BslStructureInsertCommentTypes.parseMethodComment(method, module);
         if (comment == null || comment.getParametersSection() == null)
             return null;
         TypeSection.FieldDefinition definition =
             comment.getParametersSection().getParameterByName(parameter.getName());
-        if (definition == null)
+        return commentFieldTarget(method, comment, definition);
+    }
+
+    /** Диапазон типа поля или параметра, найденного в документирующем комментарии. */
+    static Target commentFieldTarget(Method method, BslDocumentationComment comment,
+        TypeSection.FieldDefinition definition)
+    {
+        ICompositeNode methodNode = NodeModelUtils.findActualNodeFor(method);
+        if (definition == null || methodNode == null)
             return null;
         int[] lines = comment.getLineGlobalOffsets();
         int start = Integer.MAX_VALUE;
@@ -407,29 +541,31 @@ public final class BslExpectedTypeQuickFix
     {
         private final Target target;
         private final Image icon;
+        private final Kind kind;
 
-        Proposal(Target target, Image icon)
+        Proposal(Target target, Image icon, Kind kind)
         {
             this.target = target;
             this.icon = icon;
+            this.kind = kind;
         }
 
         @Override
         public void apply(IDocument document)
         {
-            reveal(target);
+            reveal(target, kind);
         }
 
         @Override
         public String getDisplayString()
         {
-            return TITLE;
+            return kind.title;
         }
 
         @Override
         public String getAdditionalProposalInfo()
         {
-            return DESCRIPTION + Global.pluginSignForTooltip();
+            return kind.description + Global.pluginSignForTooltip();
         }
 
         @Override

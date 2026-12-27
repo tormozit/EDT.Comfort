@@ -35,6 +35,8 @@ import org.eclipse.swt.custom.CaretListener;
 import org.eclipse.swt.custom.StyleRange;
 import org.eclipse.swt.custom.StyledText;
 import org.eclipse.swt.graphics.Color;
+import org.eclipse.swt.graphics.Font;
+import org.eclipse.swt.graphics.FontData;
 import org.eclipse.swt.graphics.RGB;
 import org.eclipse.swt.widgets.Display;
 import org.eclipse.ui.IEditorPart;
@@ -56,7 +58,9 @@ import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import org.eclipse.xtext.ui.editor.syntaxcoloring.AttributedPosition;
 import org.eclipse.xtext.ui.editor.syntaxcoloring.HighlightingPresenter;
 import org.eclipse.xtext.ui.editor.syntaxcoloring.HighlightingReconciler;
+import org.eclipse.xtext.ui.editor.syntaxcoloring.PreferenceStoreAccessor;
 import org.eclipse.xtext.ui.editor.syntaxcoloring.TextAttributeProvider;
+import org.eclipse.xtext.ui.editor.utils.EditorUtils;
 import org.eclipse.xtext.util.CancelIndicator;
 
 import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
@@ -72,6 +76,7 @@ import com._1c.g5.v8.dt.md.ui.editor.base.DtGranularEditorXtextEditorPage;
 public final class BslEditorHighlightingHook implements IStartup
 {
     private static final String TAG = "ServerCallHL"; //$NON-NLS-1$
+    private static final String COMMENT_STYLE_ID = "Comment"; //$NON-NLS-1$
     private static final AtomicBoolean installed = new AtomicBoolean();
     private static final List<Object> patchedReconcilers = new ArrayList<>();
     private static final Map<DtGranularEditor<?>, IPageChangedListener> pageListeners = new HashMap<>();
@@ -130,6 +135,13 @@ public final class BslEditorHighlightingHook implements IStartup
                 SmartMatchHighlight.clearColorCache();
                 refreshAllEditors();
             });
+        });
+
+        // Xtext пересоздаёт таблицу стилей при любом изменении настроек подсветки BSL.
+        String tokenStyles = PreferenceStoreAccessor.tokenTypeTag("com._1c.g5.v8.dt.bsl.Bsl") + "."; //$NON-NLS-1$ //$NON-NLS-2$
+        InstanceScope.INSTANCE.getNode("com._1c.g5.v8.dt.bsl.ui").addPreferenceChangeListener(event -> { //$NON-NLS-1$
+            if (event.getKey().startsWith(tokenStyles))
+                PlatformUI.getWorkbench().getDisplay().asyncExec(BslEditorHighlightingHook::refreshAllEditors);
         });
     }
 
@@ -602,7 +614,7 @@ public final class BslEditorHighlightingHook implements IStartup
         }
     }
 
-    /** Регистрирует/обновляет стили серверных вызовов в attributeProvider реконсилера. */
+    /** Регистрирует стили Комфорта в attributeProvider реконсилера. */
     @SuppressWarnings("unchecked")
     private static void registerServerCallStyle(Object reconciler)
     {
@@ -633,14 +645,33 @@ public final class BslEditorHighlightingHook implements IStartup
             putTextAttribute(attributes,
                 BslServerCallHighlightingConfiguration.KEYWORD_MEMBER_NAME_ID,
                 new TextAttribute(null, null, org.eclipse.swt.SWT.NONE, null));
-            if (attributeProvider instanceof TextAttributeProvider provider
-                && reconciler instanceof HighlightingReconciler hr)
-                registerQueryStyles(provider, attributes, resolveSourceViewer(hr));
+            if (attributeProvider instanceof TextAttributeProvider provider)
+            {
+                TextAttribute comment = provider.getAttribute(COMMENT_STYLE_ID);
+                if (comment != null)
+                    putTextAttribute(attributes, BslEditorHighlighting.METHOD_COMMENT_HEADING_ID, boldCommentStyle(comment));
+                if (reconciler instanceof HighlightingReconciler hr)
+                    registerQueryStyles(provider, attributes, resolveSourceViewer(hr));
+            }
         }
         catch (Exception e)
         {
             Global.log(TAG, "registerStyle failed: " + e.getMessage()); //$NON-NLS-1$
         }
+    }
+
+    private static TextAttribute boldCommentStyle(TextAttribute comment)
+    {
+        int style = comment.getStyle() | SWT.BOLD;
+        Font font = comment.getFont();
+        if (font != null)
+        {
+            FontData[] data = font.getFontData();
+            for (FontData entry : data)
+                entry.setStyle(entry.getStyle() | (style & (SWT.BOLD | SWT.ITALIC)));
+            font = EditorUtils.fontFromFontData(data);
+        }
+        return new TextAttribute(comment.getForeground(), comment.getBackground(), style, font);
     }
 
     /**

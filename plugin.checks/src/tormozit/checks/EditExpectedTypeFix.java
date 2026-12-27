@@ -1,5 +1,6 @@
 package tormozit.checks;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 
@@ -18,17 +19,16 @@ import com.e1c.g5.v8.dt.check.qfix.IFixVariant;
 import com.e1c.g5.v8.dt.check.settings.CheckUid;
 
 import tormozit.BslExpectedTypeQuickFix;
+import tormozit.BslExpectedTypeQuickFix.Kind;
 import tormozit.BslExpectedTypeQuickFix.Target;
 import tormozit.ComfortCheckIds;
 import tormozit.Global;
 
 /**
- * Быстрое исправление проверки «Несовместимость типа значения»: перейти к явному ожидаемому типу
- * в модуле и выделить его для редактирования. Сами тексты и поиск места живут в основном бандле.
+ * Быстрые исправления проверки «Несовместимость типа значения» для ожидаемого и полученного типов.
  */
 public final class EditExpectedTypeFix extends AbstractExternalQuickfixProvider
-    implements IFix<IFixContext>, IFixVariant<IFixContext>,
-        IFixChangeProcessor<IFixChange, IFixContext>
+    implements IFix<IFixContext>, IFixChangeProcessor<IFixChange, IFixContext>
 {
     private static final String BUNDLE = "com.e1c.g5.v8.dt.bsl.check"; //$NON-NLS-1$
     private static final String API = BUNDLE + ".qfix."; //$NON-NLS-1$
@@ -64,21 +64,14 @@ public final class EditExpectedTypeFix extends AbstractExternalQuickfixProvider
     @Override
     public Collection<IFixVariant<IFixContext>> getVariants(IFixContext context, IFixSession session)
     {
-        return locate(context, session) == null ? List.of() : List.of(this);
-    }
-
-    @Override
-    public FixVariantDescriptor describeChanges(IFixContext context, IFixSession session)
-    {
-        return new FixVariantDescriptor(BslExpectedTypeQuickFix.TITLE,
-            BslExpectedTypeQuickFix.DESCRIPTION + Global.pluginSignForTooltip());
-    }
-
-    @Override
-    public Collection<IFixChange> prepareChanges(IFixContext context, IFixSession session)
-    {
-        Target target = locate(context, session);
-        return target == null ? List.of() : List.of(new Change(target));
+        Object model = getModel(context, session, false);
+        if (model == null)
+            return List.of();
+        List<IFixVariant<IFixContext>> variants = new ArrayList<>();
+        for (Kind kind : Kind.values())
+            if (BslExpectedTypeQuickFix.locateFromFixModel(model, kind) != null)
+                variants.add(new Variant(kind));
+        return variants;
     }
 
     @Override
@@ -92,12 +85,7 @@ public final class EditExpectedTypeFix extends AbstractExternalQuickfixProvider
     public void applyFix(IFixChange fixChange, IFixContext context, IFixSession session)
     {
         if (fixChange instanceof Change change)
-            BslExpectedTypeQuickFix.reveal(change.target);
-    }
-
-    private static Target locate(IFixContext context, IFixSession session)
-    {
-        return BslExpectedTypeQuickFix.locateFromFixModel(getModel(context, session, false));
+            BslExpectedTypeQuickFix.reveal(change.target(), change.kind());
     }
 
     private static Class<?> loadApi(String name) throws ClassNotFoundException
@@ -124,13 +112,21 @@ public final class EditExpectedTypeFix extends AbstractExternalQuickfixProvider
         }
     }
 
-    private static final class Change implements IFixChange
+    private record Variant(Kind kind) implements IFixVariant<IFixContext>
     {
-        final Target target;
-
-        Change(Target target)
+        @Override
+        public FixVariantDescriptor describeChanges(IFixContext context, IFixSession session)
         {
-            this.target = target;
+            return new FixVariantDescriptor(kind.title, kind.description + Global.pluginSignForTooltip());
+        }
+
+        @Override
+        public Collection<IFixChange> prepareChanges(IFixContext context, IFixSession session)
+        {
+            Target target = BslExpectedTypeQuickFix.locateFromFixModel(getModel(context, session, false), kind);
+            return target == null ? List.of() : List.of(new Change(target, kind));
         }
     }
+
+    private record Change(Target target, Kind kind) implements IFixChange {}
 }

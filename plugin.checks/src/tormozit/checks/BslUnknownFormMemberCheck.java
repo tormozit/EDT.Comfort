@@ -41,6 +41,7 @@ import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
 import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
 import com._1c.g5.v8.dt.form.model.Form;
 import com._1c.g5.v8.dt.mcore.Environmental;
+import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.util.Environments;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
 import com.e1c.g5.v8.dt.check.BslDirectLocationIssue;
@@ -56,6 +57,7 @@ import tormozit.BslFormDynamicNames;
 import tormozit.BslFormDynamicNames.FormMembers;
 import tormozit.BslFormDynamicNames.Reference;
 import tormozit.BslLiteralValues;
+import tormozit.BslLiteralValues.ExternalFormAttribute;
 import tormozit.BslStructureInsertCommentTypes;
 import tormozit.ComfortCheckIds;
 import tormozit.ComfortCheckIds.FormMemberCollection;
@@ -130,11 +132,12 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
         IBslPreferences preferences, DynamicFeatureAccessComputer computer, TypesComputer types,
         ResultAcceptor acceptor, IProgressMonitor monitor)
     {
-        boolean suppressed = BslFormDynamicNames.isFormMemberCheckSuppressed(module, parsed.getRootNode(), monitor::isCanceled);
+        var members = new FormMembers(form);
+        boolean suppressed = members.observeAttributeModule(module, monitor::isCanceled);
+        BslFormDynamicNames.rememberSavedFormStrictness(module, members.isComplete(FormMemberCollection.ATTRIBUTES));
         if (monitor.isCanceled())
             return;
 
-        var members = new FormMembers(form);
         var literalPass = new BslLiteralValues.Pass();
         List<Reference> candidates = new ArrayList<>();
         List<DynamicFeatureAccess> childAccesses = new ArrayList<>();
@@ -240,7 +243,7 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
         private record CheckedForm(FormMembers members, URI moduleUri) {}
 
         private record Candidate(Target target, Expression access, String name, StringLiteral literal,
-            Environments environments) {}
+            Environments environments, ExternalFormAttribute child, List<TypeItem> receiverTypes) {}
 
         private final Form localForm;
         private final IBslPreferences preferences;
@@ -295,10 +298,17 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
                     continue;
                 FormMembers members = checked.members();
                 String name = candidate.name();
+                Expression access = candidate.access();
+                if (candidate.child() != null && access instanceof DynamicFeatureAccess member)
+                {
+                    if (BslLiteralValues.missingExternalFormDataProperty(member, candidate.child(), members, computer,
+                        candidate.receiverTypes(), candidate.environments(), literalPass, monitor::isCanceled))
+                        reportMember(acceptor, member, collection.problem(name), checked.moduleUri());
+                    continue;
+                }
                 if (!members.isComplete(collection) || members.isDeclared(collection, name)
                     || BslFormDynamicNames.isCommonMember(project, collection, name))
                     continue;
-                Expression access = candidate.access();
                 StringLiteral literal = candidate.literal();
                 if (access instanceof DynamicFeatureAccess member
                     && !knownProperty(computer.getLastObject(member, candidate.environments(), true), name))
@@ -346,9 +356,21 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
                 return null;
             Environments environments = environments(access);
             Target target = target(receiver, environments);
+            if (target == null && access instanceof DynamicFeatureAccess && !environments.isEmpty()
+                && (receiver instanceof DynamicFeatureAccess || receiver instanceof IndexAccess))
+            {
+                List<TypeItem> receiverTypes = types.computeTypes(receiver, environments);
+                if (receiverTypes == null || receiverTypes.isEmpty())
+                    return null;
+                var child = BslLiteralValues.externalFormAttribute(receiver,
+                    owner -> types.computeTypes(owner, environments));
+                if (child != null && child.form() != localForm)
+                    return new Candidate(new Target(child.form(), FormMemberCollection.ATTRIBUTES), access, name,
+                        null, environments, child, receiverTypes);
+            }
             if (target == null || target.collection() == FormMemberCollection.ATTRIBUTES && collectionName(name) != null)
                 return null;
-            return new Candidate(target, access, name, literal, environments);
+            return new Candidate(target, access, name, literal, environments, null, List.of());
         }
 
         private Environments environments(Expression access)
@@ -390,8 +412,7 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
             String name = call.getName();
             boolean adds = "Добавить".equalsIgnoreCase(name) || "Вставить".equalsIgnoreCase(name) //$NON-NLS-1$ //$NON-NLS-2$
                 || "Add".equalsIgnoreCase(name) || "Insert".equalsIgnoreCase(name); //$NON-NLS-1$ //$NON-NLS-2$
-            boolean changesAttributes = "ИзменитьРеквизиты".equalsIgnoreCase(name) //$NON-NLS-1$
-                || "ChangeAttributes".equalsIgnoreCase(name); //$NON-NLS-1$
+            boolean changesAttributes = BslFormDynamicNames.changesAttributes(call);
             if (!adds && !changesAttributes)
                 return;
             Target target = target(call.getSource(), environments(call));
@@ -418,8 +439,10 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
                 var parsed = resource.getParseResult();
                 if (parsed == null || BslSyntaxErrors.hasErrors(parsed))
                     return null;
-                if (current == form && BslFormDynamicNames.isFormMemberCheckSuppressed(owner,
-                    parsed.getRootNode(), monitor::isCanceled))
+                boolean suppressed = members.observeAttributeModule(owner, monitor::isCanceled);
+                if (current == form)
+                    BslFormDynamicNames.rememberSavedFormStrictness(owner, members.isComplete(FormMemberCollection.ATTRIBUTES));
+                if (current == form && suppressed)
                     return null;
                 var contents = owner.eAllContents();
                 while (contents.hasNext() && !monitor.isCanceled())

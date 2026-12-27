@@ -19,6 +19,7 @@ import org.eclipse.xtext.util.CancelIndicator;
 import org.osgi.framework.Bundle;
 
 import com._1c.g5.v8.dt.bsl.common.Symbols;
+import com._1c.g5.v8.dt.bsl.documentation.comment.BslMultiLineCommentDocumentationProvider;
 import com._1c.g5.v8.dt.bsl.model.Block;
 import com._1c.g5.v8.dt.bsl.model.BslPackage;
 import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
@@ -61,6 +62,12 @@ import com._1c.g5.v8.dt.mcore.util.Environments;
 public final class BslEditorHighlighting
     implements ISemanticHighlightingCalculator
 {
+    static final String METHOD_COMMENT_HEADING_ID = "Comfort_MethodCommentHeading"; //$NON-NLS-1$
+    // Названия разделов из лексера комментариев EDT (BslDocLexer).
+    private static final List<String> METHOD_COMMENT_HEADINGS = List.of(
+        "Параметры:", "Варианты вызова:", "Возвращаемое значение:", "Пример:",
+        "Parameters:", "Call options:", "Returns:", "Example:");
+
     /** Штатный калькулятор EDT: из него берётся лексер запроса в BSL-строке. */
     private final Object nativeCalculator;
 
@@ -94,6 +101,43 @@ public final class BslEditorHighlighting
             highlightImplicitVariableCreations(root, acceptor, cancelIndicator);
         if (ComfortSettings.isQueryLiteralHighlightingEnabled() && !isCanceled(cancelIndicator))
             QueryLiterals.highlight(nativeCalculator, root, acceptor, cancelIndicator);
+        if (module != null && !isCanceled(cancelIndicator))
+            highlightMethodCommentHeadings(resource, module, acceptor, cancelIndicator);
+    }
+
+    private static void highlightMethodCommentHeadings(XtextResource resource, Module module,
+        IHighlightedPositionAcceptor acceptor, CancelIndicator cancelIndicator)
+    {
+        var provider = resource.getResourceServiceProvider().get(BslMultiLineCommentDocumentationProvider.class);
+        for (Method method : module.allMethods())
+        {
+            if (isCanceled(cancelIndicator))
+                return;
+            for (INode node : provider.getDocumentationNodes(method))
+            {
+                String line = node.getText();
+                int start = 2; // Узлы комментария, которые возвращает EDT, начинаются с //.
+                while (start < line.length() && Character.isWhitespace(line.charAt(start)))
+                    start++;
+                int length = methodCommentHeadingLength(line, start);
+                if (length > 0)
+                    acceptor.addPosition(node.getOffset() + start, length, METHOD_COMMENT_HEADING_ID);
+            }
+        }
+    }
+
+    private static int methodCommentHeadingLength(String line, int start)
+    {
+        for (String heading : METHOD_COMMENT_HEADINGS)
+        {
+            if (line.regionMatches(true, start, heading, 0, heading.length()))
+                return heading.length();
+        }
+        String callers = BslCallingModules.TITLE;
+        int end = start + callers.length();
+        if (line.regionMatches(true, start, callers, 0, callers.length()) && line.substring(end).isBlank())
+            return callers.length();
+        return 0;
     }
 
     /**

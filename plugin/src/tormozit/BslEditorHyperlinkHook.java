@@ -774,7 +774,7 @@ public final class BslEditorHyperlinkHook implements IStartup
         }
     }
 
-    private static IHyperlink deferredPropertyDefinition(BslXtextEditor editor, IWorkbenchPage page,
+    private static DeferredPropertyHyperlink deferredPropertyDefinition(BslXtextEditor editor, IWorkbenchPage page,
         ITextViewer viewer, int offset)
     {
         if (!(viewer.getDocument() instanceof IXtextDocument document))
@@ -836,10 +836,7 @@ public final class BslEditorHyperlinkHook implements IStartup
                                 return null;
                             BslStructureInsertCommentTypes.refreshTypesForAssist(resource, offset, status -> {});
                             return BslStructureInsertCommentTypes.propertySourceUriAt(resource, offset);
-                        }) : ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
-                            BslNodeLookup.read(parsed -> monitor.isCanceled() || !unchanged(stamp) ? null
-                                : BslStructureInsertCommentTypes.resolvePropertySourceAt(parsed, offset,
-                                    () -> monitor.isCanceled() || !unchanged(stamp)), resource));
+                        }) : resolveSource(() -> monitor.isCanceled() || !unchanged(stamp));
                         if (target != null && !monitor.isCanceled())
                             Display.getDefault().asyncExec(() ->
                             {
@@ -858,6 +855,33 @@ public final class BslEditorHyperlinkHook implements IStartup
                 });
             job.setSystem(true);
             job.schedule();
+        }
+
+        private BslStructureInsertCommentTypes.PropertySourceTarget resolveSource(
+            java.util.function.BooleanSupplier canceled)
+        {
+            try (var external = new BslStructureInsertCommentTypes.ExportedMemberTypesPreparation(new HashSet<>()))
+            {
+                var target = readSource(canceled);
+                if (target != null || !external.hasSources() || canceled.getAsBoolean())
+                    return target;
+                external.prepare(canceled);
+                return readSource(canceled);
+            }
+        }
+
+        private IHyperlink resolveLink(java.util.function.BooleanSupplier canceled)
+        {
+            var target = resolveSource(canceled);
+            return target == null || canceled.getAsBoolean() ? null : new PropertyHyperlink(region, target, editor, page);
+        }
+
+        private BslStructureInsertCommentTypes.PropertySourceTarget readSource(
+            java.util.function.BooleanSupplier canceled)
+        {
+            return ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
+                BslNodeLookup.read(parsed -> canceled.getAsBoolean() ? null
+                    : BslStructureInsertCommentTypes.resolvePropertySourceAt(parsed, offset, canceled), resource));
         }
 
         private boolean unchanged(long stamp)
@@ -2579,6 +2603,20 @@ public final class BslEditorHyperlinkHook implements IStartup
                     links = BslNodeLookup.compute(monitor, () -> assignmentMenu
                         ? withAssignmentLinks((IXtextDocument)document, region.getOffset(), null, source, page)
                         : detect(viewer, region, multiple, () -> stock));
+                    if (monitor.isCanceled() || document.getModificationStamp() != stamp)
+                        return;
+                    if (!assignmentMenu && (links == null || links.length == 0))
+                    {
+                        DeferredPropertyHyperlink property =
+                            deferredPropertyDefinition(source, page, viewer, region.getOffset());
+                        if (property != null)
+                        {
+                            IHyperlink resolved = property.resolveLink(
+                                () -> monitor.isCanceled() || document.getModificationStamp() != stamp);
+                            if (resolved != null)
+                                links = new IHyperlink[] { resolved };
+                        }
+                    }
                     if (monitor.isCanceled() || document.getModificationStamp() != stamp)
                         return;
                     if (context != null && links != null && links.length > 0)

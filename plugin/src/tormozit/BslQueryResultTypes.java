@@ -555,16 +555,14 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         return result;
     }
 
-    /** Снимает шаблон «ИмяКолонки» с копии строки или коллекции колонок. Платформенный тип не меняет. */
+    /** Снимает шаблоны динамических имён с копии строки или коллекции колонок. */
     public static void stripColumnNameTemplate(Type type)
     {
         if (type == null || type.eIsProxy() || type.getContextDef() == null || type.eResource() != null)
             return;
-        type.getContextDef().getProperties()
-            .removeIf(property -> property != null && "ColumnName".equals(property.getName())); //$NON-NLS-1$
+        type.getContextDef().getProperties().removeIf(BslLiteralValues::isPropertyNameTemplate);
         if (type.getContextDef() instanceof ContextDefWithRefItem ref)
-            ref.getRefProperties()
-                .removeIf(property -> property != null && "ColumnName".equals(property.getName())); //$NON-NLS-1$
+            ref.getRefProperties().removeIf(BslLiteralValues::isPropertyNameTemplate);
     }
 
     /**
@@ -2022,6 +2020,15 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
     }
 
     /** Документы BSL с живым виджетом редактора, в том числе вложенного. */
+    static List<XtextDocument> openDocuments()
+    {
+        synchronized (WATCHED_DOCUMENTS)
+        {
+            return WATCHED_DOCUMENTS.keySet().stream().filter(XtextDocument.class::isInstance)
+                .map(XtextDocument.class::cast).toList();
+        }
+    }
+
     static List<XtextDocument> openDocuments(URI uri)
     {
         List<XtextDocument> documents = new ArrayList<>();
@@ -4296,7 +4303,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             type.eAdapters().add(new QueryColumnSchema(result));
             // При неполной схеме сохраняем платформенное «ИмяПоля» для доступа к остальным полям.
             if (completeSelectionFields(result) && !result.fields.isEmpty() && type.getContextDef() instanceof ContextDefWithRefItem ref)
-                ref.getRefProperties().removeIf(property -> "FieldName".equals(property.getName())); //$NON-NLS-1$
+                ref.getRefProperties().removeIf(BslLiteralValues::isPropertyNameTemplate);
         }
 
         private Type queryParametersType(List<String> names)
@@ -4306,7 +4313,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             type.setIndexAccessible(platform.isIndexAccessible());
             type.setCollectionElementTypes(EcoreUtil.copy(platform.getCollectionElementTypes()));
             ContextDefWithRefItem context = (ContextDefWithRefItem)type.getContextDef();
-            context.getRefProperties().removeIf(property -> "ParameterName".equals(property.getName())); //$NON-NLS-1$
+            context.getRefProperties().removeIf(BslLiteralValues::isPropertyNameTemplate);
             for (String name : names)
             {
                 Property property = McoreFactory.eINSTANCE.createProperty();

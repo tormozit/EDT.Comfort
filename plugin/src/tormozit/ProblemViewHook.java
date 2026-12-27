@@ -17,15 +17,19 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.DoublePredicate;
 import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.index.LeafReaderContext;
@@ -2869,7 +2873,7 @@ public final class ProblemViewHook implements IStartup
             if (group == null && Global.invoke(element, "getProject") == null) //$NON-NLS-1$
                 return false;
             // «Ещё N…» при ограничении числа строк — не группа проблем.
-            if (group != null && group.getClass().getName().endsWith("$LimitPlaceholderGroup")) //$NON-NLS-1$
+            if (SelectionKeeper.isLimitPlaceholder(group))
                 return false;
             return Global.invoke(element, "getSubtreeMarkers") instanceof Integer count && count > 0; //$NON-NLS-1$
         }
@@ -3545,16 +3549,16 @@ public final class ProblemViewHook implements IStartup
                     Display.getDefault().timerExec(100, () -> reveal(view, marker, attempt + 1));
                 return;
             }
-            tryReveal(view, viewer, target, marker, found ->
+            tryReveal(view, viewer, target, marker, (found, node) ->
             {
-                if (!found)
+                if (!found && !offerFullGroup(view, viewer, target, marker, node))
                     offerResetFilters(view, viewer, target, marker);
             });
             viewer.getTree().setFocus();
         }
 
         private static void tryReveal(IViewPart view, TreeViewer viewer, Target target, Object marker,
-            java.util.function.Consumer<Boolean> result)
+            BiConsumer<Boolean, Object> result)
         {
             target.markers = List.of(marker);
             target.paths = List.of();
@@ -3576,12 +3580,134 @@ public final class ProblemViewHook implements IStartup
                 Target target = targetOf(viewer);
                 if (target == null || viewer.getInput() == null)
                     return;
-                tryReveal(view, viewer, target, marker, found ->
+                tryReveal(view, viewer, target, marker, (found, node) ->
                 {
                     if (!found && left > 0)
                         retryReveal(view, marker, left - 1);
+                    else if (!found && marker instanceof Marker problem)
+                        offerFullGroup(view, viewer, target, problem, node);
                 });
             });
+        }
+
+        static boolean isLimitPlaceholder(Object group)
+        {
+            return group != null && group.getClass().getName().endsWith("$LimitPlaceholderGroup"); //$NON-NLS-1$
+        }
+
+        /** Проверяем, действительно ли строка попала за пределы лимита EDT в этой ветви. */
+        private static boolean offerFullGroup(IViewPart view, TreeViewer viewer, Target target, Marker marker, Object node)
+        {
+            if (!(Global.invoke(node, "getChildrenWithoutLoading") instanceof List<?> visible) || visible.isEmpty() //$NON-NLS-1$
+                || !isLimitPlaceholder(Global.invoke(visible.get(visible.size() - 1), "getGroup"))) //$NON-NLS-1$
+                return false;
+            Object root = viewer.getInput();
+            Display display = viewer.getTree().getDisplay();
+            ClassLoader loader = view.getClass().getClassLoader();
+            Job job = Job.create("Поиск проблемы за пределами ограничения строк", monitor ->
+            {
+                List<?> all = fullGroup(loader, node, marker, visible.size() - 1);
+                if (monitor.isCanceled() || display.isDisposed())
+                    return;
+                display.asyncExec(() ->
+                {
+                    if (viewer.getTree().isDisposed() || viewer.getInput() != root
+                        || !target.markers.equals(List.of(marker))
+                        || Global.invoke(node, "getChildrenWithoutLoading") != visible) //$NON-NLS-1$
+                        return;
+                    if (all.isEmpty())
+                    {
+                        offerResetFilters(view, viewer, target, marker);
+                        return;
+                    }
+                    ToastNotification.show("Найти в панели",
+                        "Из-за ограничения вывода в группе показано строк: " + (visible.size() - 1)
+                            + ". Искомая проблема находится за пределами этого списка.",
+                        10_000, () -> showFullGroup(view, viewer, root, node, visible, all, marker),
+                        "Показать все строки группы (" + all.size() + ")");
+                });
+            });
+            job.schedule();
+            return true;
+        }
+
+        /**
+         * Как LazyTreeNode.loadAndGetChildren, с его сортировкой и отборами.
+         * Берём весь результат loadedChildren до применения лимита и помечаем дубликаты штатным методом.
+         */
+        private static List<?> fullGroup(ClassLoader loader, Object node, Marker marker, int limit)
+        {
+            String trace = "marker=" + marker.getMarkerId() + " limit=" + limit;
+            try
+            {
+                Object manager = loader.loadClass(PLUGIN_CLASS).getMethod("getMarkerManager").invoke(null); //$NON-NLS-1$
+                Object project = Global.invoke(node, "getSubtreeProject"); //$NON-NLS-1$
+                if (!(manager instanceof IMarkerManagerV2 markers)
+                    || !(Global.invoke(node, "getTreeFilter") instanceof MarkerFilter treeFilter) //$NON-NLS-1$
+                    || !(Global.invoke(node, "buildGroupFilter") instanceof MarkerFilter groupFilter)) //$NON-NLS-1$
+                    throw new IllegalStateException("Tree marker reader or filters are unavailable");
+                IMarkerReader reader = markers.createReader(project instanceof IProject p ? p : null);
+                if (!(Global.invoke(node, "loadedChildren", reader) instanceof Stream<?> children)) //$NON-NLS-1$
+                    throw new IllegalStateException("Group rows are unavailable");
+                List<?> rows;
+                try (children)
+                {
+                    rows = children.filter(Objects::nonNull).collect(Collectors.toCollection(java.util.ArrayList::new));
+                }
+                int index = matchingChild(rows, marker, markerGroups(loader, marker));
+                Global.tempLog("find-problem-in-view", trace + " rows=" + rows.size() + " index=" + index);
+                if (index < limit)
+                    return List.of();
+                if (!marker.equals(Global.invoke(rows.get(index), "getMarker"))) //$NON-NLS-1$
+                {
+                    try (Stream<Marker> group = reader.markers(treeFilter, groupFilter))
+                    {
+                        boolean present = group.anyMatch(marker::equals);
+                        Global.tempLog("find-problem-in-view", trace + " inGroup=" + present);
+                        if (!present)
+                            return List.of();
+                    }
+                }
+                Object tagged = Global.invoke(loader.loadClass(GroupCreationDate.NODE_CLASS), "tagDuplicates", rows); //$NON-NLS-1$
+                if (tagged instanceof List<?> full)
+                    return full;
+                throw new IllegalStateException("Cannot tag duplicate group rows");
+            }
+            catch (Exception | LinkageError e)
+            {
+                Global.tempLog("find-problem-in-view", trace + " loadFailed=" + e);
+                return List.of();
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        private static void showFullGroup(IViewPart view, TreeViewer viewer, Object root, Object node,
+            List<?> visible, List<?> all, Marker marker)
+        {
+            if (viewer.getTree().isDisposed())
+                return;
+            if (viewer.getInput() != root || Global.invoke(node, "getChildrenWithoutLoading") != visible) //$NON-NLS-1$
+            {
+                reveal(view, marker, 0);
+                return;
+            }
+            Object cache = Global.getField(node, "children"); //$NON-NLS-1$
+            boolean installed = cache instanceof AtomicReference<?> children
+                && ((AtomicReference<List<?>>)children).compareAndSet(visible, all);
+            Global.tempLog("find-problem-in-view", "marker=" + marker.getMarkerId() + " showRows=" + all.size()
+                + " installed=" + installed);
+            if (!installed)
+            {
+                ToastNotification.show("Найти в панели", "Не удалось показать все строки группы", 8_000);
+                return;
+            }
+
+            Global.invoke(node, "hintExposedChildren", all.size()); //$NON-NLS-1$
+            viewer.setChildCount(node, 0);
+            viewer.setChildCount(node, all.size());
+            if (node != root)
+                viewer.setExpandedState(node, true);
+            reveal(view, marker, 0);
         }
 
         /**
@@ -3598,7 +3724,7 @@ public final class ProblemViewHook implements IStartup
             if (!check && !text)
             {
                 ToastNotification.show("Найти в панели", //$NON-NLS-1$
-                    "Проблема скрыта другими отборами панели «Проблемы»", 8_000); //$NON-NLS-1$
+                    "Проблема не найдена в хранимом списке. Возможно он устарел, т.к. частичные проверки редактора не сохраняют в него.", 8_000); //$NON-NLS-1$
                 return;
             }
             ToastNotification.show("Найти в панели", //$NON-NLS-1$
@@ -3698,7 +3824,7 @@ public final class ProblemViewHook implements IStartup
 
         /** {@code result} получает {@code true}, если все проблемы найдены в дереве, а не заменены группой. */
         private static void restoreMarkers(IViewPart view, TreeViewer viewer, Target target,
-            java.util.function.Consumer<Boolean> result)
+            BiConsumer<Boolean, Object> result)
         {
             Object provider = Global.getField(view, "contentProvider"); //$NON-NLS-1$
             Object root = viewer.getInput();
@@ -3732,7 +3858,7 @@ public final class ProblemViewHook implements IStartup
                     }
                     selectNodes(viewer, target, nodes, hidden[0]);
                     if (result != null)
-                        result.accept(!hidden[0]);
+                        result.accept(!hidden[0], found[0]);
                 });
             }
         }
