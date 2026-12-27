@@ -2,11 +2,13 @@ import java.io.StringReader;
 import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 
 import org.eclipse.core.resources.IResourceDelta;
 import org.eclipse.core.runtime.NullProgressMonitor;
@@ -14,6 +16,7 @@ import org.eclipse.core.runtime.IPath;
 import org.eclipse.core.runtime.RegistryFactory;
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
+import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.jface.text.Document;
 import org.eclipse.jface.text.IDocument;
 import org.eclipse.swt.graphics.Image;
@@ -21,17 +24,24 @@ import org.eclipse.ui.internal.editors.text.EditorsPlugin;
 import org.eclipse.xtext.parser.IParser;
 import org.eclipse.xtext.resource.IResourceServiceProvider;
 import org.eclipse.xtext.resource.XtextResource;
+import org.eclipse.xtext.util.Pair;
+import org.eclipse.xtext.util.Tuples;
 
 import com._1c.g5.v8.dt.bsl.common.IBslPreferences;
+import com._1c.g5.v8.dt.bsl.model.BslFactory;
 import com._1c.g5.v8.dt.bsl.model.BslPackage;
 import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
+import com._1c.g5.v8.dt.bsl.model.Expression;
+import com._1c.g5.v8.dt.bsl.model.FeatureEntry;
 import com._1c.g5.v8.dt.bsl.model.Module;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
 import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
+import com._1c.g5.v8.dt.form.model.Form;
 import com._1c.g5.v8.dt.form.model.FormFactory;
 import com._1c.g5.v8.dt.internal.bsl.BslRuntimeModule;
 import com._1c.g5.v8.dt.mcore.McoreFactory;
+import com._1c.g5.v8.dt.mcore.Property;
 import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.util.Environment;
 import com._1c.g5.v8.dt.mcore.util.Environments;
@@ -43,6 +53,8 @@ import com.e1c.g5.v8.dt.check.Issue;
 import com.e1c.g5.v8.dt.check.settings.ISuppressSettingsManager;
 import com.google.inject.Guice;
 
+import tormozit.BslFormDynamicNames.FormMembers;
+import tormozit.ComfortCheckIds.FormMemberCollection;
 import tormozit.Global;
 import tormozit.checks.BslUnknownFormMemberCheck;
 
@@ -157,6 +169,215 @@ public final class BslExternalFormMemberCheckTest
         if (!check(murzik, check).equals(problems))
             throw new AssertionError("Подавление ФормаКнт не должно действовать для другого объекта формы");
         System.out.println("Проверка Мурзика и оба способа подавления прошли.");
+        verifyExternalFormData(parser);
+        verifyFormSaveReferences();
+    }
+
+    private static void verifyExternalFormData(IParser parser) throws ReflectiveOperationException
+    {
+        String path = "platform:/resource/Конфигурация/src/Catalogs/Справочник1/Forms/ФормаЭлемента/Module.bsl";
+        String source = """
+            Процедура ЛитералыСтруктуры()
+                Форма = ПолучитьФорму("Справочник.Справочник1.Форма.ФормаЭлемента");
+                Форма.Объект.ТабличнаяЧасть921.Выгрузить(Новый Структура("Реквизит1"));
+                Форма.Объект.ТабличнаяЧасть92.Выгрузить(Новый Структура("Реквизит1"));
+            КонецПроцедуры
+            """;
+        var form = FormFactory.eINSTANCE.createForm();
+        var attribute = FormFactory.eINSTANCE.createFormAttribute();
+        attribute.setName("Объект");
+        form.getAttributes().add(attribute);
+        var nativeModule = module(parser, "", path);
+        nativeModule.setOwner(form);
+        form.setModule(nativeModule);
+        var model = McoreFactory.eINSTANCE;
+        form.setFormContext(model.createContextDef());
+        var formType = model.createType();
+        formType.setName("ClientApplicationForm");
+        formType.setContextDef(model.createContextDef());
+        formType.getContextDef().getRefContextDefs().add(form.getFormContext());
+        var objectType = model.createType();
+        objectType.setName("FormDataStructure");
+        objectType.setContextDef(model.createContextDef());
+        var object = model.createDerivedProperty();
+        object.setName("Объект");
+        object.setSource(attribute);
+        form.getFormContext().getProperties().add(object);
+        var self = model.createDerivedProperty();
+        self.setName("ThisForm");
+        self.setNameRu("ЭтаФорма");
+        self.setSource(attribute);
+        form.getFormContext().getProperties().add(self);
+        var table = model.createProperty();
+        table.setName("ТабличнаяЧасть92");
+        objectType.getContextDef().getProperties().add(table);
+        var receiverTypes = new TypesComputer()
+        {
+            @Override
+            public List<TypeItem> computeTypes(EObject expression, Environments environments)
+            {
+                if (expression instanceof StaticFeatureAccess access && "Форма".equalsIgnoreCase(access.getName()))
+                    return List.of(formType);
+                if (expression instanceof DynamicFeatureAccess access && "Объект".equalsIgnoreCase(access.getName()))
+                    return List.of(objectType);
+                return List.of();
+            }
+        };
+        var computer = new DynamicFeatureAccessComputer()
+        {
+            @Override
+            public List<FeatureEntry> getLastObject(DynamicFeatureAccess access, Environments environments, boolean resolve)
+            {
+                if ("Объект".equals(access.getName()))
+                {
+                    var entry = BslFactory.eINSTANCE.createFeatureEntry();
+                    entry.setFeature(object);
+                    return List.of(entry);
+                }
+                return List.of();
+            }
+
+            @Override
+            public Collection<Pair<Collection<Property>, TypeItem>> getAllProperties(Collection<TypeItem> owners,
+                Resource context)
+            {
+                if (owners.contains(formType))
+                    return List.of(Tuples.create(form.getFormContext().allProperties(), formType));
+                return owners.contains(objectType)
+                    ? List.of(Tuples.create(objectType.getContextDef().allProperties(), objectType)) : List.of();
+            }
+        };
+        Map<Class<?>, Object> services = Map.of(TypesComputer.class, receiverTypes,
+            IBslPreferences.class, proxy(IBslPreferences.class, Map.of("getLoadEnvs", CLIENT)),
+            DynamicFeatureAccessComputer.class, computer);
+        var caller = module(parser, source, "platform:/resource/Конфигурация/src/CommonModules/Мурзик/Module.bsl");
+        ((XtextResource)caller.eResource()).setResourceServiceProvider((IResourceServiceProvider)Proxy.newProxyInstance(
+            IResourceServiceProvider.class.getClassLoader(), new Class<?>[] { IResourceServiceProvider.class },
+            (unused, method, args) -> method.getName().equals("get") ? services.get(args[0]) : null));
+
+        var expected = List.of("Неизвестный реквизит формы «ТабличнаяЧасть921»");
+        if (!strictFormAttributes(form) || !formDataProblems(caller, source, path).equals(expected))
+            throw new AssertionError("Первый проход должен отметить только ТабличнаяЧасть921");
+        verifyDirectFormComposition(caller, formType, true);
+
+        replaceFormSource(form, parser, "//@skip-check comfort-bsl-unknown-form-member\n");
+        if (strictFormAttributes(form) || !formDataProblems(caller, source, path).isEmpty())
+            throw new AssertionError("Директива должна сделать экспорт нестрогим и снять диагностику");
+        verifyDirectFormComposition(caller, formType, false);
+
+        replaceFormSource(form, parser, "");
+        if (!strictFormAttributes(form) || !formDataProblems(caller, source, path).equals(expected))
+            throw new AssertionError("Удаление директивы должно восстановить строгий экспорт и диагностику");
+        verifyDirectFormComposition(caller, formType, true);
+
+        replaceFormSource(form, parser, "Процедура Настроить()\n"
+            + "    ИзменитьРеквизиты(Добавляемые);\nКонецПроцедуры\n");
+        if (strictFormAttributes(form) || !formDataProblems(caller, source, path).isEmpty())
+            throw new AssertionError("После ИзменитьРеквизиты старый флаг строгости не должен использоваться");
+        verifyDirectFormComposition(caller, formType, false);
+        System.out.println("Дочерние реквизиты: первый проход, добавление и удаление директивы, ИзменитьРеквизиты прошли.");
+    }
+
+    private static void verifyDirectFormComposition(Module caller, TypeItem type, boolean strict)
+        throws ReflectiveOperationException
+    {
+        var hook = Class.forName("tormozit.DynamicFeatureAccessComputerHook");
+        var describe = hook.getDeclaredMethod("describeDynamicProperties", EObject.class, Expression.class,
+            Expression.class, List.class, XtextResource.class, Environments.class);
+        describe.setAccessible(true);
+        Expression receiver = null;
+        var contents = caller.eAllContents();
+        while (contents.hasNext())
+            if (contents.next() instanceof DynamicFeatureAccess property && "Объект".equals(property.getName()))
+            {
+                receiver = property.getSource();
+                break;
+            }
+        for (Expression expression : java.util.Arrays.asList(receiver, null))
+        {
+            Object composition = describe.invoke(null, receiver, expression, null, List.of(type), caller.eResource(), CLIENT);
+            var complete = composition.getClass().getDeclaredMethod("complete");
+            var names = composition.getClass().getDeclaredMethod("names");
+            complete.setAccessible(true);
+            names.setAccessible(true);
+            if (!Boolean.valueOf(strict).equals(complete.invoke(composition))
+                || !List.of("Объект").equals(names.invoke(composition)))
+                throw new AssertionError("Состав самой формы должен содержать только Объект: " + composition);
+        }
+    }
+
+    private static void verifyFormSaveReferences() throws ReflectiveOperationException
+    {
+        var type = Class.forName("tormozit.BslFormDynamicNames");
+        var pattern = type.getDeclaredMethod("formReferencePattern", String.class);
+        pattern.setAccessible(true);
+        var child = (Pattern)pattern.invoke(null, "Справочник.Справочник1.Форма.ФормаЭлемента");
+        if (!child.matcher("ПолучитьФорму(\"Справочник.Справочник1.ФормаСписка\")").find()
+            || !child.matcher("// см. справочник.справочник1.форма.ФормаЭлемента").find()
+            || child.matcher("ПолучитьФорму(\"Справочник.Справочник10.ФормаСписка\")").find())
+            throw new AssertionError("Ролевые и явные ссылки должны совпадать только для нужного владельца");
+        var common = (Pattern)pattern.invoke(null, "ОбщаяФорма.Настройки");
+        if (!common.matcher("// см. ОбщаяФорма.Настройки.Параметры").find()
+            || common.matcher("// см. ОбщаяФорма.НастройкиПользователя").find())
+            throw new AssertionError("Общие формы должны совпадать по полному имени");
+
+        var state = Class.forName("tormozit.BslFormDynamicNames$SavedFormStrictness");
+        var constructor = state.getDeclaredConstructor(String.class, boolean.class, String.class);
+        constructor.setAccessible(true);
+        var changed = state.getDeclaredMethod("differsFrom", state);
+        changed.setAccessible(true);
+        Object strict = constructor.newInstance("f1", true, null);
+        Object stillStrict = constructor.newInstance("f2", true, null);
+        Object open = constructor.newInstance("f3", false, null);
+        Object restored = constructor.newInstance("f4", true, null);
+        if ((Boolean)changed.invoke(strict, (Object)null) || (Boolean)changed.invoke(stillStrict, strict)
+            || !(Boolean)changed.invoke(open, stillStrict) || !(Boolean)changed.invoke(restored, open))
+            throw new AssertionError("Перепроверка нужна только при смене строгости сохранённого модуля");
+        System.out.println("Запись формы: смена строгости, ролевые ссылки и точное имя общей формы прошли.");
+    }
+
+    private static boolean strictFormAttributes(Form form)
+    {
+        var members = new FormMembers(form);
+        members.observeAttributeModule(form.getModule(), () -> false);
+        return members.isComplete(FormMemberCollection.ATTRIBUTES);
+    }
+
+    private static void replaceFormSource(Form form, IParser parser, String source)
+    {
+        var resource = (XtextResource)form.getModule().eResource();
+        var parsed = parser.parse(new StringReader(source));
+        var updated = (Module)parsed.getRootASTElement();
+        resource.getContents().set(0, updated);
+        resource.setParseResult(parsed);
+        updated.setOwner(form);
+        form.setModule(updated);
+    }
+
+    private static List<String> formDataProblems(Module caller, String source, String formPath)
+    {
+        List<String> problems = new ArrayList<>();
+        new BslUnknownFormMemberCheck().check(caller, new ICheckResultAcceptor()
+        {
+            @Override
+            public void addIssue(Object target, Issue issue)
+            {
+                String name = "ТабличнаяЧасть921";
+                if (!(issue instanceof BslDirectLocationIssue located)
+                    || !List.of(located.getIssueData()).equals(List.of("comfort-form-suppression-module", formPath))
+                    || located.getDirectLocation().getOffset() != source.indexOf(name)
+                    || located.getDirectLocation().getLength() != name.length())
+                    throw new AssertionError("Диагностика вне имени " + name + ": " + issue.getMessage());
+                problems.add(issue.getMessage());
+            }
+
+            @Override
+            public void delegateChecks(Iterable<?> objects)
+            {
+                throw new AssertionError("Неожиданный запуск дополнительной проверки");
+            }
+        }, proxy(ICheckParameters.class, Map.of()), null, new NullProgressMonitor());
+        return problems;
     }
 
     private static List<String> check(Module murzik)

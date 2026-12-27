@@ -110,7 +110,36 @@ public final class BslValueTypeCheckTest
         if (typeReads.getOrDefault(wrongArgument, 0) != 1 || typeReads.getOrDefault(wrongAssignment, 0) != 1)
             throw new AssertionError("Ограниченные значения должны быть проверены однократно.");
         verifyStructurePredicate();
+        verifyReferenceTypes();
         System.out.println("Диагностики совпали, лишних запросов типов и сигнатуры нет.");
+    }
+
+    private void verifyReferenceTypes() throws ReflectiveOperationException
+    {
+        var session = Class.forName(BslValueTypeCheck.class.getName() + "$Session");
+        var conversions = Class.forName(session.getName() + "$ImplicitConversions");
+        var disallowed = conversions.getDeclaredField("DISALLOWED");
+        disallowed.setAccessible(true);
+        var compare = session.getDeclaredMethod("compatibleTypes", List.class, List.class, EObject.class,
+            conversions, Map.class);
+        compare.setAccessible(true);
+
+        var catalogRef = MCORE.createTypeSet();
+        catalogRef.setName("CatalogRef");
+        var partners = type("CatalogRef.Партнеры");
+        var users = type("CatalogRef.Пользователи");
+        var document = type("DocumentRef.Заказ");
+        var catalogObject = type("CatalogObject.Партнеры");
+        var allowed = List.of(partners, users);
+        var strict = disallowed.get(null);
+        if (!(boolean)compare.invoke(null, allowed, List.of(catalogRef), module, strict, new IdentityHashMap<>())
+            || !(boolean)compare.invoke(null, List.of(catalogRef), allowed, module, strict, new IdentityHashMap<>()))
+            throw new AssertionError("Общий и конкретный типы ссылок справочников совместимы в обе стороны.");
+        if ((boolean)compare.invoke(null, List.of(partners), List.of(users), module, strict, new IdentityHashMap<>())
+            || (boolean)compare.invoke(null, List.of(document), List.of(catalogRef), module, strict, new IdentityHashMap<>())
+            || (boolean)compare.invoke(null, List.of(catalogObject), List.of(catalogRef), module, strict,
+                new IdentityHashMap<>()))
+            throw new AssertionError("Разные конкретные ссылки, ссылки другой категории и объекты несовместимы.");
     }
 
     private void verifyStructurePredicate() throws ReflectiveOperationException
