@@ -24,6 +24,7 @@ import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongConsumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -37,6 +38,7 @@ import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.IStatus;
 import org.eclipse.core.runtime.OperationCanceledException;
 import org.eclipse.core.runtime.Path;
+import org.eclipse.core.runtime.Platform;
 import org.eclipse.core.runtime.Status;
 import org.eclipse.core.runtime.jobs.IJobChangeEvent;
 import org.eclipse.core.runtime.jobs.Job;
@@ -59,6 +61,7 @@ import com._1c.g5.v8.derived.computer.DerivedDataComputerMonitorHolder;
 import com._1c.g5.v8.derived.context.IContextCollectingSession;
 import com._1c.g5.v8.derived.context.IObjectDerivedDataContext;
 import com._1c.g5.v8.dt.bsl.model.BslPackage;
+import com._1c.g5.v8.dt.bsl.resource.BslResource;
 import com._1c.g5.v8.dt.bsl.validation.IBslDeepAnalisysService;
 import com._1c.g5.v8.dt.core.platform.IBmModelManager;
 import com._1c.g5.v8.dt.core.platform.IDerivedDataManagerProvider;
@@ -77,8 +80,10 @@ import com._1c.g5.v8.dt.validation.marker.MarkerException;
 import com._1c.g5.v8.dt.validation.marker.MarkerFilter;
 import com._1c.g5.v8.dt.validation.marker.MarkerIndex;
 import com._1c.g5.v8.dt.validation.marker.MarkerSeverity;
+import com._1c.g5.v8.dt.validation.marker.MarkerUpdateBatch;
 import com._1c.g5.v8.dt.validation.marker.StandardExtraInfo;
 import com._1c.g5.v8.dt.validation.marker.v2.IMarkerManagerV2;
+import com.e1c.g5.v8.dt.check.CheckComplexity;
 import com.e1c.g5.v8.dt.check.ICheck;
 import com.e1c.g5.v8.dt.check.ICheckScheduler;
 import com.e1c.g5.v8.dt.check.settings.CheckUid;
@@ -210,6 +215,7 @@ public final class ComfortCheckRecompute
     static void installModuleCheckOrder()
     {
         var properties = System.getProperties();
+        properties.put(SelectedLanguageMarkers.WRITE, (Predicate<Object[]>) SelectedLanguageMarkers::write);
         properties.put("tormozit.moduleCheckOrder.prepare", (Consumer<Object>) ModuleCheckOrder::prepare);
         properties.put("tormozit.moduleCheckOrder.iterator", (Function<Object[], Object>) ModuleCheckOrder::iterator);
         properties.put("tormozit.moduleCheckOrder.cancel", (Consumer<Object>) ModuleCheckOrder::onCancellation);
@@ -821,6 +827,180 @@ public final class ComfortCheckRecompute
         scheduler.scheduleValidation(project, checkIds, List.of(), monitor);
     }
 
+    /** Команда в списке проверок передаёт в каждый сегмент только выбранные проверки. */
+    static void scheduleSelectedProjectChecks(IProject project, Set<CheckUid> selected, ICheckRepository repository,
+        ICheckScheduler scheduler, IDerivedDataManager manager, IProgressMonitor monitor) throws CoreException
+    {
+        Set<String> modelChecks = new LinkedHashSet<>();
+        Set<String> languageChecks = new LinkedHashSet<>();
+        Set<String> complexLanguageChecks = new LinkedHashSet<>();
+        Set<String> languageMarkers = new LinkedHashSet<>();
+        Set<String> complexLanguageMarkers = new LinkedHashSet<>();
+        Set<CheckUid> language = repository.getLanguageChecks();
+        var complexities = repository.getCheckComplexities();
+        for (CheckUid uid : selected)
+        {
+            String id = uid.getCheckId();
+            if (!language.contains(uid))
+                modelChecks.add(id);
+            else
+            {
+                boolean complex = complexities.get(uid) == CheckComplexity.COMPLEX;
+                (complex ? complexLanguageChecks : languageChecks).add(id);
+                String shortUid = repository.getShortUid(uid, project);
+                if (shortUid == null || shortUid.isBlank())
+                    throw new IllegalStateException("Не удалось определить код маркера проверки " + id);
+                (complex ? complexLanguageMarkers : languageMarkers).add(shortUid);
+            }
+        }
+        Global.tempLog("selected-project-checks", "project=" + project.getName() + " model=" + modelChecks
+            + " language=" + languageChecks + " complexLanguage=" + complexLanguageChecks);
+
+        if (!languageChecks.isEmpty() || !complexLanguageChecks.isEmpty())
+        {
+            SelectedLanguageMarkers.requireWriter();
+            Set<String> normalScope = SelectedLanguageMarkers.withMarkerIds(languageChecks, languageMarkers);
+            Set<String> complexScope = SelectedLanguageMarkers.withMarkerIds(complexLanguageChecks, complexLanguageMarkers);
+            List<IFile> files = new ArrayList<>();
+            project.accept(resource ->
+            {
+                if (monitor.isCanceled())
+                    throw new OperationCanceledException();
+                if (resource instanceof IFile file && BSL_EXTENSION.equalsIgnoreCase(file.getFileExtension()))
+                    files.add(file);
+                return true;
+            });
+            if (!files.isEmpty())
+            {
+                int[] marked = { 0 };
+                int expected = files.size() * (languageChecks.isEmpty() || complexLanguageChecks.isEmpty() ? 1 : 2);
+                boolean scheduled = manager.updateDerivedData((session, model) ->
+                {
+                    for (IFile file : files)
+                    {
+                        if (!normalScope.isEmpty() && markLanguageSelectedChecks(session, file, L_CHECKS_SEGMENT, normalScope))
+                            marked[0]++;
+                        if (!complexScope.isEmpty()
+                            && markLanguageSelectedChecks(session, file, CL_CHECKS_SEGMENT, complexScope))
+                            marked[0]++;
+                    }
+                }, 0L, "comfort-selected-project-checks");
+                Global.tempLog("selected-project-checks", "project=" + project.getName() + " modules=" + files.size()
+                    + " scheduled=" + scheduled + " marked=" + marked[0] + " expected=" + expected);
+                if (!scheduled || marked[0] != expected)
+                    throw new IllegalStateException("Не удалось запланировать выбранные проверки модулей");
+            }
+        }
+
+        if (!modelChecks.isEmpty())
+        {
+            var models = Global.getOsgiService(IBmModelManager.class);
+            IBmModel model = models == null ? null : models.getModel(project);
+            if (model == null)
+                throw new IllegalStateException("Модель проекта недоступна");
+            model.executeReadonlyTask(new AbstractBmTask<Void>("comfort.scheduleSelectedModelChecks")
+            {
+                @Override
+                public Void execute(IBmTransaction transaction, IProgressMonitor taskMonitor)
+                {
+                    List<Object> objects = new ArrayList<>();
+                    var classes = transaction.getTopObjectEClasses();
+                    while (classes.hasNext())
+                    {
+                        var ids = transaction.getTopObjectIdsByEClass(classes.next());
+                        while (ids.hasNext())
+                        {
+                            if (monitor.isCanceled() || taskMonitor.isCanceled())
+                                throw new OperationCanceledException();
+                            objects.add(ids.next());
+                        }
+                    }
+                    Global.tempLog("selected-project-checks", "project=" + project.getName() + " objects=" + objects.size()
+                        + " model=" + modelChecks);
+                    // При пустом списке объектов EDT запускает полный пересчёт зависимых модулей.
+                    if (!objects.isEmpty())
+                        scheduler.scheduleValidation(project, modelChecks, objects, false, transaction, monitor);
+                    return null;
+                }
+            }, true);
+        }
+    }
+
+    private static final class SelectedLanguageMarkers
+    {
+        private static final String CONTEXT = "tormozit.selectedCheckMarkers.context";
+        private static final String WRITE = "tormozit.selectedCheckMarkers.write";
+        private static final String PREFIX = "tormozit.comfort.selected-marker:";
+        private static final String LANGUAGE_COMPUTER =
+            "com.e1c.g5.v8.dt.internal.check.derived.LanguageCheckDerivedDataComputer";
+        private static final String MARKER_LISTENER =
+            "com._1c.g5.v8.dt.bm.xtext.validation.BmAwareResourceValidatorListener";
+
+        static void requireWriter()
+        {
+            try
+            {
+                ICheckRepository.class.getClassLoader().loadClass(LANGUAGE_COMPUTER);
+                var bundle = Platform.getBundle("com._1c.g5.v8.dt.bm.xtext");
+                if (bundle != null)
+                    bundle.loadClass(MARKER_LISTENER);
+            }
+            catch (ClassNotFoundException failure)
+            {
+                throw new IllegalStateException("Пакетная запись проблем языковых проверок недоступна", failure);
+            }
+            if (!"woven".equals(System.getProperty(CONTEXT + ".status"))
+                || !"woven".equals(System.getProperty(WRITE + ".status")))
+                throw new IllegalStateException("Пакетная запись проблем языковых проверок недоступна");
+        }
+
+        // Языковой контекст сохраняет набор строк при повторной постановке задачи.
+        // Служебные записи извлекаются из копии набора до запуска CheckExecutor.
+        static Set<String> withMarkerIds(Set<String> checks, Set<String> markerIds)
+        {
+            Set<String> scope = new LinkedHashSet<>(checks);
+            for (String id : markerIds)
+                scope.add(PREFIX + id);
+            return scope;
+        }
+
+        static boolean write(Object[] arguments)
+        {
+            if (!(arguments[4] instanceof BslResource resource))
+                return false;
+            var holder = resource.getContextHolder();
+            if (holder == null || !(holder.getContext().get(WRITE) instanceof Set<?> ids))
+                return false;
+            var monitor = DerivedDataComputerMonitorHolder.getCurrentMonitor();
+            if (monitor != null && monitor.isCanceled())
+                return true;
+
+            var manager = (IMarkerManager)arguments[0];
+            var project = (IProject)arguments[1];
+            Object objectId = arguments[2];
+            var markers = (Marker[])arguments[3];
+            Map<String, List<Marker>> byCheck = new HashMap<>();
+            for (Object id : ids)
+                byCheck.put((String)id, new ArrayList<>());
+            int written = 0;
+            for (Marker marker : markers)
+            {
+                List<Marker> group = byCheck.get(marker.getCheckId());
+                if (group != null)
+                {
+                    group.add(marker);
+                    written++;
+                }
+            }
+            var batch = new MarkerUpdateBatch(byCheck.size());
+            byCheck.forEach((id, group) -> batch.addNewMarkers(null, objectId, id, group.toArray(Marker[]::new)));
+            manager.setMarkers(project, batch);
+            Global.tempLog("selected-project-check-markers", "module=" + resource.getURI() + " checks=" + ids
+                + " replacements=" + written + " empty=" + byCheck.values().stream().filter(List::isEmpty).count());
+            return true;
+        }
+    }
+
     /**
      * Пересчёт контекстов, отложенных шлюзом раннего бандла (большая пачка без ручного запуска).
      * Элемент — {@code {идентификатор объекта, EClass, сегмент, класс контекста}}; контекст заводится
@@ -1168,14 +1348,32 @@ public final class ComfortCheckRecompute
         int[] counts = countProjectProblems(project, checkIds);
         if (monitor.isCanceled() || canceled != null && canceled.get())
             return false;
-        toastWithAction("Запустить проверки", "Завершен пересчет " + checkCount(checkIds) + " проверок проекта " //$NON-NLS-1$ //$NON-NLS-2$
+        showProjectCheckCompletion(project, "Завершен пересчет " + checkCount(checkIds) + " проверок проекта " //$NON-NLS-1$
             + project.getName() + " за " + LongOperationNotifyHook.formatDuration(endMs - startMs) //$NON-NLS-1$
-            + (resets == null ? "" : resets.suffix())
+            + (resets == null ? "" : resets.suffix()), counts, startMs, endMs, durationsBefore, Set.of());
+        return true;
+    }
+
+    static LongConsumer selectedProjectCompletion(IProject project, Set<CheckUid> selected)
+    {
+        long startMs = System.currentTimeMillis();
+        Map<Object, Long> durationsBefore = CheckDurations.snapshot();
+        Set<String> checkIds = selected.stream().map(CheckUid::getCheckId).collect(Collectors.toUnmodifiableSet());
+        int selectedCount = selected.size();
+        return endMs -> showProjectCheckCompletion(project,
+            "Завершена выборочная проверка проекта " + project.getName() + " за "
+                + LongOperationNotifyHook.formatDuration(endMs - startMs) + ". Выбрано проверок — " + selectedCount,
+            countProjectProblems(project, checkIds), startMs, endMs, durationsBefore, checkIds);
+    }
+
+    private static void showProjectCheckCompletion(IProject project, String message, int[] counts,
+        long startMs, long endMs, Map<Object, Long> durationsBefore, Set<String> durationCheckIds)
+    {
+        toastWithAction("Запустить проверки", message //$NON-NLS-1$
             + ". Ошибок: " + counts[0] + ", Предупреждений: " + counts[1] //$NON-NLS-1$ //$NON-NLS-2$
             + DynamicFeatureAccessComputerHook.unpreparedCommonModuleSummary(startMs)
-            + CheckDurations.top(durationsBefore, project, endMs - startMs),
+            + CheckDurations.top(durationsBefore, project, endMs - startMs, durationCheckIds),
             () -> ProblemViewMarkers.showChecked(project, List.of(), Set.of()), "Показать результаты"); //$NON-NLS-1$
-        return true;
     }
 
     /**
@@ -2258,6 +2456,11 @@ public final class ComfortCheckRecompute
          */
         static String top(Map<Object, Long> before, IProject project, long wallMs)
         {
+            return top(before, project, wallMs, Set.of());
+        }
+
+        static String top(Map<Object, Long> before, IProject project, long wallMs, Set<String> checkIds)
+        {
             if (wallMs <= MIN_WALL_MS)
                 return ""; //$NON-NLS-1$
             ICheckRepository repository = Global.getOsgiService(ICheckRepository.class);
@@ -2266,7 +2469,8 @@ public final class ComfortCheckRecompute
             for (var entry : snapshot().entrySet())
             {
                 long nanos = entry.getValue().longValue() - before.getOrDefault(entry.getKey(), Long.valueOf(0)).longValue();
-                if (nanos > 0 && entry.getKey() instanceof ICheck<?> check)
+                if (nanos > 0 && entry.getKey() instanceof ICheck<?> check
+                    && (checkIds.isEmpty() || checkIds.contains(check.getCheckId())))
                 {
                     byTitle.merge(title(repository, check, project), Long.valueOf(nanos), Long::sum);
                     total += nanos;

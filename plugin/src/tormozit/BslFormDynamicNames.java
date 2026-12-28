@@ -81,6 +81,7 @@ import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
 
 import tormozit.ComfortCheckIds.FormMemberCollection;
+import tormozit.DynamicFeatureAccessComputerHook.CompositionSource;
 import tormozit.early.BslSyntaxErrors;
 
 /** Накопительный индекс неизвестных имён по проекту и коллекции формы. */
@@ -91,7 +92,7 @@ public final class BslFormDynamicNames
     private static final Pattern IDENTIFIER = Pattern.compile("[\\p{L}_][\\p{L}\\p{N}_]*"); //$NON-NLS-1$
     private static final int HINT_MODULE_LIMIT = 256;
     private static final Map<URI, ModuleHints> HINT_MODULES = new LinkedHashMap<>(16, 0.75f, true);
-    private static final Map<Expression, MemberCorrection> CORRECTIONS =
+    private static final Map<Expression, ConfirmedFormNames> CONFIRMED_NAMES =
         Collections.synchronizedMap(new WeakHashMap<>());
     private static final IResourceChangeListener BUILD_LISTENER = BslFormDynamicNames::beforeBuild;
     private static final IResourceChangeListener SUPPRESSION_SAVE_LISTENER = BslFormDynamicNames::afterSuppressionSave;
@@ -128,7 +129,7 @@ public final class BslFormDynamicNames
             PENDING_SUPPRESSION_REFRESH.clear();
         }
         PROJECTS.clear();
-        CORRECTIONS.clear();
+        CONFIRMED_NAMES.clear();
         synchronized (HINT_MODULES)
         {
             HINT_MODULES.clear();
@@ -181,46 +182,57 @@ public final class BslFormDynamicNames
     /** Единая директива действует во всём модуле формы. */
     public static boolean isFormMemberCheckSuppressed(Module module, INode root, BooleanSupplier canceled)
     {
+        return formMemberSuppression(module, root, canceled) != null;
+    }
+
+    private static INode formMemberSuppression(Module module, INode root, BooleanSupplier canceled)
+    {
         if (module == null || !(module.getOwner() instanceof Form) || root == null)
-            return false;
+            return null;
         for (var leaf : root.getLeafNodes())
         {
             if (canceled.getAsBoolean())
-                return false;
+                return null;
             if (!leaf.isHidden())
                 continue;
             String comment = leaf.getText();
             if (comment.startsWith("//") && ComfortCheckIds.isFormMemberSuppression(comment)) //$NON-NLS-1$
-                return true;
+                return leaf;
         }
-        return false;
+        return null;
     }
 
-    private record FormAttributeExport(boolean strict, boolean suppressed, boolean hasAttributeChange) {}
+    record FormAttributeExport(boolean strict, boolean suppressed, boolean hasAttributeChange,
+        CompositionSource suppression, CompositionSource ownChange, CompositionSource attributeChange) {}
 
     private static final BslSourceModelCache FORM_ATTRIBUTE_EXPORTS = new BslSourceModelCache(true);
 
-    private static FormAttributeExport formAttributeExport(Module module, BooleanSupplier canceled)
+    static FormAttributeExport formAttributeExport(Module module, BooleanSupplier canceled)
     {
         if (!(module.eResource() instanceof XtextResource resource) || resource.getParseResult() == null)
-            return new FormAttributeExport(false, false, false);
+            return new FormAttributeExport(false, false, false, null, null, null);
         return FORM_ATTRIBUTE_EXPORTS.get(FormAttributeExport.class, resource, () ->
         {
-            boolean suppressed = isFormMemberCheckSuppressed(module, resource.getParseResult().getRootNode(), canceled);
-            boolean changesOwn = false;
-            boolean hasAttributeChange = false;
+            var suppression = formMemberSuppression(module, resource.getParseResult().getRootNode(), canceled);
+            Invocation ownChange = null;
+            Invocation attributeChange = null;
             var contents = module.eAllContents();
             while (contents.hasNext())
             {
                 checkAttributeScanCanceled(canceled);
                 if (contents.next() instanceof Invocation call && changesAttributes(call.getMethodAccess()))
                 {
-                    hasAttributeChange = true;
-                    changesOwn |= FormMembers.modifiedCollection(call, null) == FormMemberCollection.ATTRIBUTES;
+                    if (attributeChange == null)
+                        attributeChange = call;
+                    if (ownChange == null && FormMembers.modifiedCollection(call, null) == FormMemberCollection.ATTRIBUTES)
+                        ownChange = call;
                 }
             }
             checkAttributeScanCanceled(canceled);
-            return new FormAttributeExport(!suppressed && !changesOwn, suppressed, hasAttributeChange);
+            return new FormAttributeExport(suppression == null && ownChange == null, suppression != null,
+                attributeChange != null, CompositionSource.at(resource.getURI(), suppression),
+                ownChange == null ? null : CompositionSource.at(ownChange),
+                attributeChange == null ? null : CompositionSource.at(attributeChange));
         });
     }
 
@@ -233,11 +245,6 @@ public final class BslFormDynamicNames
     static boolean formAttributesStrict(Module module, BooleanSupplier canceled)
     {
         return formAttributeExport(module, canceled).strict();
-    }
-
-    static boolean hasAttributeChange(Module module, BooleanSupplier canceled)
-    {
-        return formAttributeExport(module, canceled).hasAttributeChange();
     }
 
     public static void rememberSavedFormStrictness(Module module, boolean strict)
@@ -421,8 +428,11 @@ public final class BslFormDynamicNames
         private final Map<FormMemberCollection, Map<String, String>> declared = new EnumMap<>(FormMemberCollection.class);
         private final Set<FormAttribute> attributes = Collections.newSetFromMap(new IdentityHashMap<>());
         private final Set<FormMemberCollection> modified = EnumSet.noneOf(FormMemberCollection.class);
+        private final Map<FormMemberCollection, CompositionSource> modifications = new EnumMap<>(FormMemberCollection.class);
         private final boolean hierarchyComplete;
         private final boolean unresolvedAttributes;
+        private boolean suppressed;
+        private CompositionSource suppression;
 
         public FormMembers(Form form)
         {
@@ -432,7 +442,11 @@ public final class BslFormDynamicNames
             Form current = form;
             for (; current != null && !current.eIsProxy() && visited.add(current); current = current.getBaseForm())
             {
-                addItems(current, declared.get(FormMemberCollection.ELEMENTS));
+                var elements = declared.get(FormMemberCollection.ELEMENTS);
+                addItems(current, elements);
+                var autoCommandBar = current.getAutoCommandBar();
+                if (autoCommandBar != null)
+                    addItems(autoCommandBar, elements);
                 for (var command : current.getFormCommands())
                     addName(declared.get(FormMemberCollection.COMMANDS), command.getName());
                 for (FormAttribute attribute : current.getAttributes())
@@ -468,7 +482,7 @@ public final class BslFormDynamicNames
 
         public void prepareCorrection(Expression target, FormMemberCollection collection, String name)
         {
-            rememberCorrection(target, name, declared.get(collection).values());
+            rememberConfirmedNames(target, name, declared.get(collection).values());
         }
 
         boolean hasDeclaredAttributeRoot(EObject receiver, DynamicFeatureAccessComputer computer)
@@ -518,9 +532,22 @@ public final class BslFormDynamicNames
         public boolean observeAttributeModule(Module module, BooleanSupplier canceled)
         {
             var export = formAttributeExport(module, canceled);
+            suppressed |= export.suppressed();
+            if (suppression == null)
+                suppression = export.suppression();
             if (!export.strict())
-                modified.add(FormMemberCollection.ATTRIBUTES);
+                markModified(FormMemberCollection.ATTRIBUTES, export.ownChange());
             return export.suppressed();
+        }
+
+        boolean suppressed()
+        {
+            return suppressed;
+        }
+
+        CompositionSource incompleteSource(FormMemberCollection collection)
+        {
+            return suppression == null ? modifications.get(collection) : suppression;
         }
 
         public void observe(Invocation call, DynamicFeatureAccessComputer computer)
@@ -529,7 +556,14 @@ public final class BslFormDynamicNames
                 return;
             FormMemberCollection collection = modifiedCollection(call, computer);
             if (collection != null)
-                modified.add(collection);
+                markModified(collection, CompositionSource.at(call));
+        }
+
+        private void markModified(FormMemberCollection collection, CompositionSource source)
+        {
+            modified.add(collection);
+            if (source != null)
+                modifications.putIfAbsent(collection, source);
         }
 
         private static FormMemberCollection modifiedCollection(Invocation call, DynamicFeatureAccessComputer computer)
@@ -995,25 +1029,23 @@ public final class BslFormDynamicNames
 
     public static void clearObservation(Expression access)
     {
-        CORRECTIONS.remove(access);
+        CONFIRMED_NAMES.remove(access);
         var old = EcoreUtil.getExistingAdapter(access, ObservedName.class);
         if (old != null)
             access.eAdapters().remove(old);
     }
 
-    private record MemberCorrection(String original, String replacement) {}
+    private record ConfirmedFormNames(String original, Iterable<String> names) {}
 
-    static void rememberCorrection(Expression access, String name, Iterable<String> candidates)
+    static void rememberConfirmedNames(Expression access, String name, Iterable<String> names)
     {
-        String replacement = BslModuleSpellCheckHook.similarNameCorrection(candidates, name);
-        if (replacement != null)
-            CORRECTIONS.put(access, new MemberCorrection(name, replacement));
+        CONFIRMED_NAMES.put(access, new ConfirmedFormNames(name, names));
     }
 
-    static String correction(Expression access, String original)
+    static Iterable<String> confirmedNames(Expression access, String original)
     {
-        MemberCorrection correction = CORRECTIONS.get(access);
-        return correction != null && correction.original().equals(original) ? correction.replacement() : null;
+        ConfirmedFormNames composition = CONFIRMED_NAMES.get(access);
+        return composition != null && composition.original().equals(original) ? composition.names() : List.of();
     }
 
     /** Только готовый результат проверки, без загрузки индекса и расчёта типов для подсказки. */

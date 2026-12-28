@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.core.resources.IContainer;
@@ -100,8 +101,9 @@ public class MassiveChecksExemptionHook
     {
         if (project == null)
             return;
-        manualProjects.put(project.getName(), Long.valueOf(deadline()));
-        Debug.log("ручной запуск: окно для проекта " + project.getName()); //$NON-NLS-1$
+        String projectName = project.getName();
+        manualProjects.put(projectName, Long.valueOf(deadline()));
+        Debug.logManualWindow(projectName);
     }
 
     /** Слушатели рабочего стола: список открытых модулей и перехват команды «Запустить проверку». */
@@ -523,9 +525,25 @@ public class MassiveChecksExemptionHook
     private static final class Debug
     {
         private static final String TAG = "MassiveChecksExemptionHook"; //$NON-NLS-1$
+        private static final long MANUAL_WINDOW_LOG_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(10);
+        private static final Map<String, Long> lastManualWindowLog = new ConcurrentHashMap<>();
 
         private Debug()
         {
+        }
+
+        static void logManualWindow(String projectName)
+        {
+            if (!Global.isLogEnabled())
+                return;
+            lastManualWindowLog.compute(projectName, (name, previous) ->
+            {
+                long now = System.nanoTime();
+                if (previous != null && now - previous.longValue() < MANUAL_WINDOW_LOG_INTERVAL_NANOS)
+                    return previous;
+                Global.log(TAG, "ручной запуск: окно для проекта " + name); //$NON-NLS-1$
+                return Long.valueOf(now);
+            });
         }
 
         static void log(String msg)

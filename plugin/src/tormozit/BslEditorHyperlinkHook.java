@@ -80,9 +80,7 @@ import org.eclipse.xtext.ui.editor.hyperlinking.XtextHyperlink;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import org.eclipse.xtext.util.concurrent.IUnitOfWork;
 
-import com._1c.g5.v8.dt.bsl.documentation.comment.BslCommentUtils;
 import com._1c.g5.v8.dt.bsl.documentation.comment.BslDocumentationComment;
-import com._1c.g5.v8.dt.bsl.documentation.comment.BslMultiLineCommentDocumentationProvider;
 import com._1c.g5.v8.dt.bsl.documentation.comment.LinkPart;
 import com._1c.g5.v8.dt.bsl.model.BslContextDefMethod;
 import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
@@ -145,7 +143,7 @@ public final class BslEditorHyperlinkHook implements IStartup
             Display display = Display.getDefault();
             display.addFilter(SWT.MouseMove, BslEditorHyperlinkHook::attach);
             display.addFilter(SWT.MouseDown, BslEditorHyperlinkHook::attach);
-            display.addFilter(SWT.MouseDown, BslEditorHyperlinkHook::armParameterClick);
+            display.addFilter(SWT.MouseDown, BslEditorHyperlinkHook::armCtrlClick);
             display.addFilter(SWT.MouseUp, event -> CTRL_CLICK.set(Boolean.FALSE));
             display.addFilter(SWT.Show, BslEditorHyperlinkHook::hidePrimaryLink);
             display.addFilter(SWT.Show, BslEditorHyperlinkHook::showVariableLinks);
@@ -170,7 +168,7 @@ public final class BslEditorHyperlinkHook implements IStartup
      */
     private static final ThreadLocal<Boolean> CTRL_CLICK = ThreadLocal.withInitial(() -> Boolean.FALSE);
 
-    private static void armParameterClick(Event event)
+    private static void armCtrlClick(Event event)
     {
         CTRL_CLICK.set(Boolean.valueOf(event.button == 1 && (event.stateMask & SWT.MOD1) != 0));
     }
@@ -209,6 +207,8 @@ public final class BslEditorHyperlinkHook implements IStartup
                         property = chooseFormParameterLink(editor, parameters);
                 }
                 StockLinks stock = stockLinks(viewer, offset);
+                if (property == null && stock.commentParameter() != null)
+                    property = new HistoryHyperlink(stock.commentParameter(), editor, page);
                 // Объявление параметра штатно никуда не ведёт (это и есть определение)
                 // либо ссылается само на себя. Команда открывает описание в комментарии.
                 if (property == null && (!stock.any() || stock.formalParam()))
@@ -223,6 +223,9 @@ public final class BslEditorHyperlinkHook implements IStartup
                     if (pending == null)
                         property = deferredPropertyDefinition(editor, page, viewer, offset);
                 }
+                Global.tempLog("bsl-property-definition", "command offset=" + offset + " stock=" + stock
+                    + " link=" + (property == null ? null : property.getClass().getSimpleName())
+                    + " textLink=" + (pending == null ? null : pending.getClass().getSimpleName()));
                 if (property != null)
                 {
                     Command command = event.getCommand();
@@ -235,6 +238,7 @@ public final class BslEditorHyperlinkHook implements IStartup
             }
             catch (RuntimeException | LinkageError e)
             {
+                Global.tempLogException("bsl-property-definition", "command", e);
                 pending = null;
                 restorePropertyHandler(commandId);
             }
@@ -294,19 +298,27 @@ public final class BslEditorHyperlinkHook implements IStartup
                 return StockLinks.NONE;
             boolean any = false;
             boolean formalParam = false;
+            CommentParameterHyperlink commentParameter = null;
+            IRegion region = new Region(offset, 0);
             for (IHyperlinkDetector detector : detectors)
             {
                 IHyperlinkDetector stock = detector instanceof HistoryDetector history ? history.delegate : detector;
                 if (stock == null)
                     continue;
-                IHyperlink[] links = stock.detectHyperlinks(viewer, new Region(offset, 0), false);
+                IHyperlink[] links = HistoryDetector.coveringOnly(stock.detectHyperlinks(viewer, region, false), region);
                 if (links == null || links.length == 0)
                     continue;
                 any = true;
                 if (linksFormalParam(links))
                     formalParam = true;
+                if (commentParameter == null && links[0] instanceof XtextHyperlink link)
+                {
+                    CommentParameterHyperlink candidate = commentParameterLink(link, stock, viewer, offset);
+                    if (candidate != null && candidate.methodUri() != null)
+                        commentParameter = candidate;
+                }
             }
-            return new StockLinks(any, formalParam);
+            return new StockLinks(any, formalParam, commentParameter);
         }
     }
 
@@ -459,15 +471,15 @@ public final class BslEditorHyperlinkHook implements IStartup
 
     private record DocumentedMethod(URI uri, String name) {}
 
-    /** Отрицательное смещение означает ссылку на следующий метод в цепочке «См.». */
+    /** Для унаследованного описания смещение вычисляется в целевом редакторе при переходе. */
     private record ParameterDocumentation(DocumentedMethod method, int offset) {}
 
     private record ParameterDocumentationAt(IRegion region, String name, boolean declaration,
         ParameterDocumentation documentation) {}
 
-    private record StockLinks(boolean any, boolean formalParam)
+    private record StockLinks(boolean any, boolean formalParam, CommentParameterHyperlink commentParameter)
     {
-        static final StockLinks NONE = new StockLinks(false, false);
+        static final StockLinks NONE = new StockLinks(false, false, null);
     }
 
     /** Штатная ссылка ведёт на формальный параметр (объявление или обращение). */
@@ -480,14 +492,16 @@ public final class BslEditorHyperlinkHook implements IStartup
             IHyperlink current = link;
             if (current instanceof HistoryHyperlink history)
                 current = history.delegate;
-            if (current instanceof XtextHyperlink xtext && xtext.getURI() != null)
-            {
-                String fragment = xtext.getURI().fragment();
-                if (fragment != null && fragment.toLowerCase(Locale.ROOT).contains("formalparam")) //$NON-NLS-1$
-                    return true;
-            }
+            if (current instanceof XtextHyperlink xtext && isFormalParamUri(xtext.getURI()))
+                return true;
         }
         return false;
+    }
+
+    private static boolean isFormalParamUri(URI uri)
+    {
+        String fragment = uri == null ? null : uri.fragment();
+        return fragment != null && fragment.toLowerCase(Locale.ROOT).contains("formalparam"); //$NON-NLS-1$
     }
 
     /** На объявлении описания становится единственной или первой ссылкой — её открывает Ctrl+клик. */
@@ -611,15 +625,9 @@ public final class BslEditorHyperlinkHook implements IStartup
                 return new ParameterDescriptionLink(
                     new PropertyHyperlink(at.region(), place, editor, page, "Описание"), at.declaration());
             }
-            // Сначала отпускаем модель исходного модуля, затем читаем модули цепочки.
-            var visited = new HashSet<URI>();
-            while (documentation != null && documentation.offset() < 0 && visited.add(documentation.method().uri()))
-            {
-                BslNodeLookup.checkCanceled();
-                documentation = readParameterDocumentation(document, documentation.method(), at.name());
-            }
-            return documentation == null || documentation.offset() < 0 ? null : new ParameterDescriptionLink(
-                new InheritedParameterHyperlink(at.region(), documentation.method(), at.name(), editor, page), true);
+            return new ParameterDescriptionLink(
+                new InheritedParameterHyperlink(at.region(), documentation.method(), at.name(), editor, page),
+                at.declaration());
         }
         catch (OperationCanceledException canceled)
         {
@@ -650,7 +658,7 @@ public final class BslEditorHyperlinkHook implements IStartup
         boolean declaration = paramNode != null && leaf.getOffset() >= paramNode.getOffset()
             && leaf.getOffset() < paramNode.getOffset() + paramNode.getLength();
         String name = parameter.getName();
-        ParameterDocumentation description = parameterDocumentation(method, name, allowInherited && declaration);
+        ParameterDocumentation description = parameterDocumentation(method, name, allowInherited);
         return description == null ? null : new ParameterDocumentationAt(
             new Region(leaf.getOffset(), leaf.getLength()), name, declaration, description);
     }
@@ -658,65 +666,32 @@ public final class BslEditorHyperlinkHook implements IStartup
     private static ParameterDocumentation parameterDocumentation(Method method, String name, boolean allowInherited)
     {
         Module module = EcoreUtil2.getContainerOfType(method, Module.class);
-        var comment = module == null ? null : BslStructureInsertCommentTypes.parseMethodComment(method, module);
+        if (module == null)
+            return null;
+        boolean oldFormat = BslStructureInsertCommentTypes.oldCommentFormat(module);
+        var comment = BslStructureInsertCommentTypes.parseMethodComment(method, module, oldFormat);
         int offset = parameterDescriptionOffset(method, name, comment);
         if (offset >= 0)
             return new ParameterDocumentation(new DocumentedMethod(EcoreUtil.getURI(method), method.getName()), offset);
         if (!allowInherited || comment == null || comment.getParametersSection() != null
             || comment.getReturnSection() != null || comment.getDescription() == null)
             return null;
-        URI source = method.eResource().getURI();
-        var services = IResourceServiceProvider.Registry.INSTANCE.getResourceServiceProvider(source);
-        LinkPart link = inheritedDocumentationLink(comment);
-        if (link == null && comment.getDescription().getParts().isEmpty() && services != null)
-        {
-            // Новый разборщик EDT может оставить однострочное «См. Модуль.Метод.» пустым.
-            var provider = services.get(BslMultiLineCommentDocumentationProvider.class);
-            var oldFormat = provider == null ? null : BslCommentUtils.parseTemplateComment(method, true, provider);
-            link = inheritedDocumentationLink(oldFormat);
-        }
-        if (link == null)
+        DocumentedMethod target = inheritedParameterTarget(method, module, name, oldFormat);
+        if (target == null && !oldFormat)
+            target = inheritedParameterTarget(method, module, name, true);
+        return target == null ? null : new ParameterDocumentation(target, -1);
+    }
+
+    private static DocumentedMethod inheritedParameterTarget(Method method, Module module, String name, boolean oldFormat)
+    {
+        var documentation = BslStructureInsertCommentTypes.parameterDocumentation(method, module, oldFormat);
+        URI uri = documentation.methodUri();
+        if (!ForeignModuleModel.isBslResource(uri) || !uri.hasFragment() || uri.equals(EcoreUtil.getURI(method)))
             return null;
-        EObject target = ParamHintHtmlModifier.ParameterSeeLinks.resolveIndexedTarget(link, method, services);
-        DocumentedMethod referenced = target instanceof Method local
-            ? new DocumentedMethod(EcoreUtil.getURI(local), local.getName())
-            : target instanceof BslContextDefMethod exported && exported.getSourceUri() != null
-                ? new DocumentedMethod(exported.getSourceUri().resolve(source), exported.getName()) : null;
-        return referenced == null || !ForeignModuleModel.isBslResource(referenced.uri()) || !referenced.uri().hasFragment()
-            ? null : new ParameterDocumentation(referenced, -1);
-    }
-
-    private static LinkPart inheritedDocumentationLink(BslDocumentationComment comment)
-    {
-        if (comment == null || comment.getParametersSection() != null || comment.getReturnSection() != null
-            || comment.getDescription() == null)
-            return null;
-        // Штатный computeParameterTypes берёт последнюю ссылку общего описания метода.
-        var parts = comment.getDescription().getParts();
-        return !parts.isEmpty() && parts.get(parts.size() - 1) instanceof LinkPart link ? link : null;
-    }
-
-    private static ParameterDocumentation readParameterDocumentation(IXtextDocument origin, DocumentedMethod target,
-        String name)
-    {
-        URI moduleUri = target.uri().trimFragment();
-        if (moduleUri.equals(origin.getResourceURI()))
-            return ContentAssistSessionReloader.readOnlyPeekAst(origin,
-                resource -> parameterDocumentationAt(resource, target, name));
-        var documents = BslQueryResultTypes.openDocuments(moduleUri);
-        if (!documents.isEmpty())
-            return ContentAssistSessionReloader.readOnlyPeekAst(documents.get(0),
-                resource -> parameterDocumentationAt(resource, target, name));
-        IFile file = ForeignModuleModel.fileOf(moduleUri);
-        return file == null ? null : ForeignModuleModel.read(moduleUri, file, null,
-            resource -> parameterDocumentationAt(resource, target, name)).value();
-    }
-
-    private static ParameterDocumentation parameterDocumentationAt(Resource resource, DocumentedMethod target,
-        String name)
-    {
-        Method method = documentedMethod(resource, target);
-        return method == null ? null : parameterDocumentation(method, name, true);
+        var comment = documentation.comment();
+        var parameters = comment == null ? null : comment.getParametersSection();
+        return parameters != null && parameters.getParameterByName(name) != null
+            ? new DocumentedMethod(uri, documentation.methodName()) : null;
     }
 
     private static Method documentedMethod(Resource resource, DocumentedMethod target)
@@ -727,8 +702,11 @@ public final class BslEditorHyperlinkHook implements IStartup
 
     static int parameterDescriptionOffset(Method method, Module module, String parameterName)
     {
-        return parameterDescriptionOffset(method, parameterName,
-            BslStructureInsertCommentTypes.parseMethodComment(method, module));
+        boolean oldFormat = BslStructureInsertCommentTypes.oldCommentFormat(module);
+        int offset = parameterDescriptionOffset(method, parameterName,
+            BslStructureInsertCommentTypes.parseMethodComment(method, module, oldFormat));
+        return offset >= 0 || oldFormat ? offset : parameterDescriptionOffset(method, parameterName,
+            BslStructureInsertCommentTypes.parseMethodComment(method, module, true));
     }
 
     private static int parameterDescriptionOffset(Method method, String parameterName, BslDocumentationComment comment)
@@ -745,6 +723,107 @@ public final class BslEditorHyperlinkHook implements IStartup
             ? offset : -1;
     }
 
+    private static CommentParameterHyperlink commentParameterLink(XtextHyperlink link, IHyperlinkDetector detector,
+        ITextViewer viewer, int offset)
+    {
+        URI target = link.getURI();
+        IRegion area = link.getHyperlinkRegion();
+        if (!ForeignModuleModel.isBslResource(target) || !target.hasFragment()
+            || area == null || !SmartContentAssistProcessor.isCommentAssistContext(viewer, offset))
+            return null;
+        try
+        {
+            String text = viewer.getDocument().get(area.getOffset(), area.getLength());
+            int dot = text.lastIndexOf('.');
+            int start = area.getOffset() + dot + 1;
+            if (dot <= 0 || offset < start || offset > area.getOffset() + area.getLength()
+                || dot == text.length() - 1)
+                return null;
+            String name = text.substring(dot + 1);
+            if (!name.codePoints().allMatch(c -> Character.isLetterOrDigit(c) || c == '_'))
+                return null;
+            return new CommentParameterHyperlink(link, detector, viewer, new Region(start, name.length()), name);
+        }
+        catch (org.eclipse.jface.text.BadLocationException e)
+        {
+            return null;
+        }
+    }
+
+    private record CommentParameterHyperlink(XtextHyperlink delegate, IHyperlinkDetector detector,
+        ITextViewer viewer, IRegion parameterRegion, String name) implements IHyperlink
+    {
+        @Override public IRegion getHyperlinkRegion() { return delegate.getHyperlinkRegion(); }
+        @Override public String getTypeLabel() { return delegate.getTypeLabel(); }
+        @Override public String getHyperlinkText() { return delegate.getHyperlinkText(); }
+
+        @Override
+        public void open()
+        {
+            URI target = delegate.getURI();
+            try
+            {
+                URI method = methodUri();
+                IFile file = method == null ? null : ForeignModuleModel.fileOf(method);
+                if (GoToDefinition.openBslModuleInBackground(Global.getActivePage(), file, editor ->
+                {
+                    if (!reveal(editor, method, target))
+                        openLinkWithBackgroundModule(delegate);
+                }))
+                    return;
+            }
+            catch (RuntimeException | LinkageError ignored)
+            {
+                // Если адрес описания недоступен, открываем штатную ссылку.
+            }
+            openLinkWithBackgroundModule(delegate);
+        }
+
+        private URI methodUri()
+        {
+            // EDT даёт ссылке область от начала пути до текущего сегмента. Для параметра
+            // экспортного метода оба последних сегмента ведут на один метод, для локального
+            // метода последний сегмент может вести на FormalParam.
+            URI target = delegate.getURI();
+            IRegion previous = new Region(parameterRegion.getOffset() - 1, 0);
+            IHyperlink[] links = HistoryDetector.coveringOnly(detector.detectHyperlinks(viewer, previous, false),
+                previous);
+            if (links != null)
+                for (IHyperlink link : links)
+                    if (link instanceof XtextHyperlink xtext && xtext.getURI() != null && xtext.getURI().hasFragment()
+                        && (target.equals(xtext.getURI()) || isFormalParamUri(target)
+                            && target.trimFragment().equals(xtext.getURI().trimFragment())))
+                        return xtext.getURI();
+            return null;
+        }
+
+        private boolean reveal(org.eclipse.xtext.ui.editor.XtextEditor editor, URI methodUri, URI target)
+        {
+            try
+            {
+                IXtextDocument document = editor.getDocument();
+                int offset = document == null ? -1 : document.readOnly(resource ->
+                {
+                    if (resource == null || !(resource.getEObject(methodUri.fragment()) instanceof Method method))
+                        return -1;
+                    if (!methodUri.equals(target)
+                        && (!(resource.getEObject(target.fragment()) instanceof com._1c.g5.v8.dt.bsl.model.FormalParam param)
+                            || param.eContainer() != method || !name.equalsIgnoreCase(param.getName())))
+                        return -1;
+                    Module module = EcoreUtil2.getContainerOfType(method, Module.class);
+                    return module == null ? -1 : parameterDescriptionOffset(method, module, name);
+                });
+                if (offset >= 0)
+                    editor.selectAndReveal(offset, name.length());
+                return offset >= 0;
+            }
+            catch (RuntimeException | LinkageError ignored)
+            {
+                return false;
+            }
+        }
+    }
+
     private record InheritedParameterHyperlink(IRegion region, DocumentedMethod target, String name,
         BslXtextEditor source, IWorkbenchPage page) implements IHyperlink
     {
@@ -755,21 +834,23 @@ public final class BslEditorHyperlinkHook implements IStartup
         @Override
         public void open()
         {
+            IFile file = ForeignModuleModel.fileOf(target.uri());
+            if (file == null)
+                return;
             try (HistoryScope scope = new HistoryScope(page, source))
             {
-                var editor = GoToDefinition.openBslModuleGranularEditor(ForeignModuleModel.fileOf(target.uri()));
-                if (editor == null || editor.getDocument() == null)
-                    return;
-                int offset = editor.getDocument().readOnly(resource -> {
-                    Method method = documentedMethod(resource, target);
-                    Module module = method == null ? null : EcoreUtil2.getContainerOfType(method, Module.class);
-                    return module == null ? -1 : parameterDescriptionOffset(method, module, name);
+                boolean opened = GoToDefinition.openBslModuleInBackground(page, file, editor -> {
+                    IXtextDocument document = editor.getDocument();
+                    int offset = document == null ? -1 : document.readOnly(resource -> {
+                        Method method = documentedMethod(resource, target);
+                        Module module = method == null ? null : EcoreUtil2.getContainerOfType(method, Module.class);
+                        return module == null ? -1 : parameterDescriptionOffset(method, module, name);
+                    });
+                    if (offset >= 0)
+                        editor.selectAndReveal(offset, name.length());
                 });
-                if (offset >= 0)
-                {
-                    editor.selectAndReveal(offset, name.length());
+                if (opened)
                     scope.markOpened();
-                }
             }
         }
     }
@@ -830,13 +911,10 @@ public final class BslEditorHyperlinkHook implements IStartup
                 {
                     try
                     {
-                        var target = queryField ? document.readOnly(resource ->
-                        {
-                            if (monitor.isCanceled() || !unchanged(stamp))
-                                return null;
-                            BslStructureInsertCommentTypes.refreshTypesForAssist(resource, offset, status -> {});
-                            return BslStructureInsertCommentTypes.propertySourceUriAt(resource, offset);
-                        }) : resolveSource(() -> monitor.isCanceled() || !unchanged(stamp));
+                        java.util.function.BooleanSupplier canceled = () -> monitor.isCanceled() || !unchanged(stamp);
+                        var resolved = resolveSource(canceled);
+                        var target = resolved == null && !queryField && !canceled.getAsBoolean()
+                            ? resolveQuerySource(canceled) : resolved;
                         if (target != null && !monitor.isCanceled())
                             Display.getDefault().asyncExec(() ->
                             {
@@ -849,8 +927,9 @@ public final class BslEditorHyperlinkHook implements IStartup
                     catch (org.eclipse.core.runtime.OperationCanceledException canceled)
                     {
                     }
-                    catch (RuntimeException | LinkageError ignored)
+                    catch (RuntimeException | LinkageError failure)
                     {
+                        Global.tempLogException("bsl-property-definition", "deferred offset=" + offset, failure);
                     }
                 });
             job.setSystem(true);
@@ -860,14 +939,36 @@ public final class BslEditorHyperlinkHook implements IStartup
         private BslStructureInsertCommentTypes.PropertySourceTarget resolveSource(
             java.util.function.BooleanSupplier canceled)
         {
+            if (queryField)
+                return resolveQuerySource(canceled);
             try (var external = new BslStructureInsertCommentTypes.ExportedMemberTypesPreparation(new HashSet<>()))
             {
                 var target = readSource(canceled);
-                if (target != null || !external.hasSources() || canceled.getAsBoolean())
-                    return target;
-                external.prepare(canceled);
-                return readSource(canceled);
+                boolean retry = target == null && external.hasSources() && !canceled.getAsBoolean();
+                if (retry)
+                {
+                    external.prepare(canceled);
+                    target = readSource(canceled);
+                }
+                Global.tempLog("bsl-property-definition", "deferred offset=" + offset + " retry=" + retry
+                    + " target=" + target + " canceled=" + canceled.getAsBoolean());
+                return target;
             }
+        }
+
+        private BslStructureInsertCommentTypes.PropertySourceTarget resolveQuerySource(
+            java.util.function.BooleanSupplier canceled)
+        {
+            var target = document.readOnly(resource ->
+            {
+                if (canceled.getAsBoolean() || resource == null
+                    || !queryField && !BslQueryResultTypes.isQueryFieldAt(resource, offset))
+                    return null;
+                BslStructureInsertCommentTypes.refreshTypesForAssist(resource, offset, status -> {});
+                return BslStructureInsertCommentTypes.propertySourceUriAt(resource, offset);
+            });
+            Global.tempLog("bsl-property-definition", "query offset=" + offset + " target=" + target);
+            return target;
         }
 
         private IHyperlink resolveLink(java.util.function.BooleanSupplier canceled)
@@ -923,7 +1024,7 @@ public final class BslEditorHyperlinkHook implements IStartup
         {
             try (HistoryScope scope = new HistoryScope(page, source))
             {
-                BslStructureInsertCommentTypes.openPropertySource(target);
+                BslStructureInsertCommentTypes.openPropertySource(target, page);
                 scope.markOpened();
             }
         }
@@ -1819,7 +1920,7 @@ public final class BslEditorHyperlinkHook implements IStartup
             IEditorPart origin = source != null ? source : page == null ? null : page.getActiveEditor();
             try (HistoryScope scope = new HistoryScope(page, origin))
             {
-                opened = GoToDefinition.openBslModuleGranularEditor(file) != null;
+                opened = GoToDefinition.openBslModuleInBackground(page, file, null);
                 if (opened)
                     scope.markOpened();
             }
@@ -2136,7 +2237,7 @@ public final class BslEditorHyperlinkHook implements IStartup
         {
             try (HistoryScope scope = new HistoryScope(page, source))
             {
-                if (GoToDefinition.openBslModuleGranularEditor(file) != null)
+                if (GoToDefinition.openBslModuleInBackground(page, file, null))
                     scope.markOpened();
             }
         }
@@ -2317,15 +2418,22 @@ public final class BslEditorHyperlinkHook implements IStartup
             try (HistoryScope history = new HistoryScope(page, source))
             {
                 IFile file = ForeignModuleModel.fileOf(target.trimFragment());
-                var editor = GoToDefinition.openBslModuleGranularEditor(file);
-                if (editor == null)
-                    return;
-                history.markOpened();
+                if (GoToDefinition.editBslModule(page, file, this::addCallingModule))
+                    history.markOpened();
+            }
+            catch (RuntimeException error)
+            {
+                ToastNotification.show("Вызывающие модули", "Не удалось изменить комментарий: " + error.getMessage(), 5000);
+            }
+        }
+
+        private void addCallingModule(BslXtextEditor editor)
+        {
+            try
+            {
                 if (!editor.isEditable())
                     return;
                 IXtextDocument document = editor.getDocument();
-                if (document == null)
-                    return;
                 BslCallingModules.Edit edit = document.readOnly(resource -> {
                     if (resource == null || resource.getContents().isEmpty()
                         || !(resource.getContents().get(0) instanceof com._1c.g5.v8.dt.bsl.model.Module module))
@@ -2379,7 +2487,8 @@ public final class BslEditorHyperlinkHook implements IStartup
         {
             try (HistoryScope scope = new HistoryScope(page, source))
             {
-                if (GoToDefinition.jump(name, source.getSite().getShell(), page, project, false))
+                if (DtGranularEditorHook.openModuleInBackground(() ->
+                    GoToDefinition.jump(name, source.getSite().getShell(), page, project, false)))
                     scope.markOpened();
             }
         }
@@ -2423,7 +2532,10 @@ public final class BslEditorHyperlinkHook implements IStartup
                 // (подтверждено в .tmp/bundles/dt-ui/OpenHelper.bytecode.javap.txt).
                 if (moduleFeature != null)
                 {
-                    if (new OpenHelper(page).openEditor(target, moduleFeature) != null)
+                    OpenHelper helper = new OpenHelper(page);
+                    IEditorPart editor = DtGranularEditorHook.openModuleInBackground(() ->
+                        helper.openEditor(target, moduleFeature));
+                    if (editor != null)
                         scope.markOpened();
                 }
                 else
@@ -2514,9 +2626,11 @@ public final class BslEditorHyperlinkHook implements IStartup
                 return detect(viewer, region, multiple,
                     () -> coveringOnly(delegate.detectHyperlinks(viewer, region, multiple), region));
             long stamp = document.getModificationStamp();
+            boolean click = Boolean.TRUE.equals(CTRL_CLICK.get());
             DetectedLinks ready = detected;
             if (ready != null && ready.stamp() == stamp && ready.multiple() == multiple
-                && ready.covers(region.getOffset()) && (ready.context() == null || ready.context().isCurrent()))
+                && ready.covers(region.getOffset()) && (ready.context() == null || ready.context().isCurrent())
+                && (!click || ready.links() != null && ready.links().length > 0))
                 return ready.links() == null ? null : ready.links().clone();
             IHyperlink[] stock = coveringOnly(delegate.detectHyperlinks(viewer, region, multiple), region);
             DeferredFormMemberHyperlink deferred = deferredFormMemberLink(source, page, viewer, region);
@@ -2525,18 +2639,26 @@ public final class BslEditorHyperlinkHook implements IStartup
             if (deferred == null && result != null)
                 for (int i = 0; i < result.length; i++)
                     if (result[i] instanceof XtextHyperlink link)
-                        result[i] = new HistoryHyperlink(link, source, page);
+                        result[i] = withHistory(link, viewer, region);
             sortQualifiedMethodLinks(result);
             // Наведение не читает модель: ссылку дописывает фон. Ctrl+клик (mouseDown)
             // запрашивает ссылки один раз и сразу открывает первую — здесь описание нужно сразу.
             // Готовая модель читается без ожидания; если её нет, остаётся штатный переход.
-            boolean parameterClick = Boolean.TRUE.equals(CTRL_CLICK.get());
-            if (region != null && (linksFormalParam(stock)
-                || parameterClick && (stock == null || stock.length == 0)))
+            if (linksFormalParam(stock) || click && (stock == null || stock.length == 0))
             {
                 ParameterDescriptionLink described = parameterDescriptionAt(viewer, stamp, region.getOffset());
                 if (described != null && described.declaration())
                     result = descriptionFirst(result, described.link(), multiple);
+            }
+            // MouseDown сразу открывает полученную ссылку. Результат фонового наведения
+            // может появиться уже после клика, поэтому возвращаем ссылку с отложенным открытием.
+            if (click && (result == null || result.length == 0))
+            {
+                DeferredPropertyHyperlink property = deferredPropertyDefinition(source, page, viewer, region.getOffset());
+                Global.tempLog("bsl-property-definition", "ctrl-click offset=" + region.getOffset()
+                    + " deferred=" + (property != null));
+                if (property != null)
+                    return new IHyperlink[] { property };
             }
             // Список переходов к присваиваниям показываем только после формирования подписей и сортировки.
             boolean assignmentMenu = multiple && result != null && result.length > 1
@@ -2554,6 +2676,12 @@ public final class BslEditorHyperlinkHook implements IStartup
             describedOffset = offset;
             describedLink = parameterDescriptionLink(source, page, viewer, offset);
             return describedLink;
+        }
+
+        private IHyperlink withHistory(XtextHyperlink link, ITextViewer viewer, IRegion region)
+        {
+            IHyperlink parameter = region == null ? null : commentParameterLink(link, delegate, viewer, region.getOffset());
+            return new HistoryHyperlink(parameter == null ? link : parameter, source, page);
         }
 
         /**
@@ -2773,7 +2901,7 @@ public final class BslEditorHyperlinkHook implements IStartup
                 // Исходную позицию сохраняем и для BSL: при открытии другого модуля
                 // selectAndReveal отмечает уже его, а не редактор, из которого ушли.
                 if (result[i] instanceof XtextHyperlink link)
-                    result[i] = new HistoryHyperlink(link, source, page);
+                    result[i] = withHistory(link, viewer, region);
                 else if (result[i] instanceof VariableHyperlink variable)
                     result[i] = new VariableHyperlink(
                         new HistoryHyperlink(variable.delegate, source, page), variable.text);
@@ -2815,7 +2943,9 @@ public final class BslEditorHyperlinkHook implements IStartup
                 return false;
             for (IHyperlink link : links)
             {
-                IRegion area = link == null ? null : link.getHyperlinkRegion();
+                IRegion area = link instanceof HistoryHyperlink history
+                    && history.delegate instanceof CommentParameterHyperlink parameter ? parameter.parameterRegion()
+                        : link == null ? null : link.getHyperlinkRegion();
                 if (area == null || at < area.getOffset() || at > area.getOffset() + area.getLength())
                     return false;
             }
@@ -3474,7 +3604,7 @@ public final class BslEditorHyperlinkHook implements IStartup
             boolean formTarget = isFormTargetLink(delegate);
             try (HistoryScope scope = new HistoryScope(page, source))
             {
-                delegate.open();
+                openLinkWithBackgroundModule(delegate);
                 scope.markOpened();
                 // Как двойной клик по реквизиту в навигаторе: EDT уже выделил строку в списке
                 // формы, остаётся только активировать панель «Свойства» после события UI.
@@ -3499,6 +3629,17 @@ public final class BslEditorHyperlinkHook implements IStartup
                 || fragment.startsWith("/items:") //$NON-NLS-1$
                 || fragment.startsWith("/attributes:")); //$NON-NLS-1$
         }
+    }
+
+    private static void openLinkWithBackgroundModule(IHyperlink link)
+    {
+        Global.tempLog("bsl-module-navigation", "open hyperlink=" + link.getClass().getName() //$NON-NLS-1$ //$NON-NLS-2$
+            + (link instanceof XtextHyperlink xtext ? " uri=" + xtext.getURI() : "")); //$NON-NLS-1$ //$NON-NLS-2$
+        DtGranularEditorHook.openModuleInBackground(() ->
+        {
+            link.open();
+            return null;
+        });
     }
 
     /** История переходов плюс гашение popup и фоновой детекции ссылок BSL-редактора. */

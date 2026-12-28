@@ -5,6 +5,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiPredicate;
+import java.util.function.Supplier;
 
 import org.eclipse.core.runtime.ICoreRunnable;
 import org.eclipse.core.runtime.jobs.Job;
@@ -59,11 +60,22 @@ final class DtGranularEditorHook
     static final String PROP_KEEP_PAGE = "tormozit.dtGranularEditor.keepPage"; //$NON-NLS-1$
     private static final String TARGET = "com._1c.g5.v8.dt.md.ui.editor.base.DtGranularEditor"; //$NON-NLS-1$
     private static final String INPUT_INTERNAL = "com/_1c/g5/v8/dt/ui/editor/input/IDtEditorInput"; //$NON-NLS-1$
+    private static final String PROXY_INPUT = "com/_1c/g5/v8/dt/ui/editor/input/DtEditorProxyInput"; //$NON-NLS-1$
     private static final String SHOW_DESC = "(L" + INPUT_INTERNAL + ";)V"; //$NON-NLS-1$ //$NON-NLS-2$
 
     private static final String PROP_QUEUE_INITIALIZATION = "tormozit.dtGranularEditor.queueInitialization"; //$NON-NLS-1$
     private static final String PROP_INITIALIZED_CONTEXT = "tormozit.dtGranularEditor.initializedContext"; //$NON-NLS-1$
+    private static final String PROP_BACKGROUND_MODULE = "tormozit.dtGranularEditor.backgroundModule"; //$NON-NLS-1$
+    private static final String INIT_LOG = "granular-editor-initialization"; //$NON-NLS-1$
     private static final String EDITING_CONTEXT = "com/_1c/g5/v8/dt/core/operations/model/IEditingContext"; //$NON-NLS-1$
+    private static final String PROJECT_API = "com/_1c/g5/v8/dt/core/operations/IProjectOperationApi"; //$NON-NLS-1$
+    private static final String OBJECT_TYPE = "Lorg/eclipse/emf/ecore/EObject;"; //$NON-NLS-1$
+    private static final String FEATURE_TYPE = "Lorg/eclipse/emf/ecore/EStructuralFeature;"; //$NON-NLS-1$
+    private static final String SUBMIT_TAIL = "Lorg/eclipse/core/runtime/IProgressMonitor;Ljava/util/function/Consumer;)V"; //$NON-NLS-1$
+    private static final String SUBMIT_CONTEXT_DESC = "(" + OBJECT_TYPE + SUBMIT_TAIL; //$NON-NLS-1$
+    private static final String SUBMIT_MODULE_HELPER = "tormozit$submitModuleContext"; //$NON-NLS-1$
+    private static final String SUBMIT_MODULE_DESC = "(L" + PROJECT_API + ";" + OBJECT_TYPE //$NON-NLS-1$ //$NON-NLS-2$
+        + "Lorg/eclipse/core/runtime/IProgressMonitor;Ljava/util/function/Consumer;L" + INPUT_INTERNAL + ";)V"; //$NON-NLS-1$ //$NON-NLS-2$
     private static final String INITIALIZE_DESC = "(Ljava/lang/String;)V"; //$NON-NLS-1$
     private static final String INIT_HELPER_DESC = "(L" + EDITING_CONTEXT + ";Ljava/lang/String;)V"; //$NON-NLS-1$
     private static final String INIT_HELPER = "tormozit$initializeEditingContext"; //$NON-NLS-1$
@@ -76,6 +88,28 @@ final class DtGranularEditorHook
 
     private DtGranularEditorHook()
     {
+    }
+
+    static <T> T openModuleInBackground(Supplier<T> open)
+    {
+        var properties = System.getProperties();
+        Object previous = properties.put(PROP_BACKGROUND_MODULE, Thread.currentThread());
+        try
+        {
+            return open.get();
+        }
+        finally
+        {
+            if (previous == null)
+                properties.remove(PROP_BACKGROUND_MODULE);
+            else
+                properties.put(PROP_BACKGROUND_MODULE, previous);
+        }
+    }
+
+    static boolean isModuleOpeningInBackground()
+    {
+        return System.getProperties().get(PROP_BACKGROUND_MODULE) == Thread.currentThread();
     }
 
     /** Регистрация {@link WeavingHook}; как можно раньше из {@code Activator.start}. */
@@ -167,6 +201,8 @@ final class DtGranularEditorHook
             return false;
         Composite container = (Composite)arguments[1];
         var input = editor.getEditorInput();
+        Global.tempLog(INIT_LOG, "queue context=" + (context == null ? null : context.getClass().getName()) //$NON-NLS-1$
+            + " input=" + (input == null ? null : input.getName()) + " hasContainer=" + (container != null)); //$NON-NLS-1$ //$NON-NLS-2$
         if (container != null && container.isDisposed())
             return true;
         if (container == null || context == null || !PROJECT_CONTEXT.equals(context.getClass().getName())
@@ -178,7 +214,10 @@ final class DtGranularEditorHook
         Object delegate = Global.getField(context, "modelEditingContext"); //$NON-NLS-1$
         boolean canDispose = registry instanceof Map<?, ?> && delegate instanceof IEditingContext;
         if (!canDispose)
+        {
+            Global.tempLog(INIT_LOG, "background context unavailable input=" + input.getName()); //$NON-NLS-1$
             return false;
+        }
         String owner = MessageFormat.format("EditingContext for editor: {0} with input {1}", arguments[2], //$NON-NLS-1$
             input.getName());
         Runnable dispose = () -> disposeAbandonedContext((Map<?, ?>)registry, key, context, (IEditingContext)delegate);
@@ -242,8 +281,9 @@ final class DtGranularEditorHook
             {
                 if (abandoned.get())
                     return;
-                long started = System.nanoTime();
+                Global.tempLog(INIT_LOG, "initialize started: " + owner); //$NON-NLS-1$
                 context.initialize(owner);
+                Global.tempLog(INIT_LOG, "initialize completed: " + owner); //$NON-NLS-1$
                 if (!abandoned.get() && !display.isDisposed())
                     display.asyncExec(this::continueOnUi);
                 else
@@ -251,6 +291,7 @@ final class DtGranularEditorHook
             }
             catch (RuntimeException | LinkageError failure)
             {
+                Global.tempLogException(INIT_LOG, "initialize failed: " + owner, failure); //$NON-NLS-1$
                 abandon();
                 if (!display.isDisposed())
                     display.asyncExec(this::closeIfCurrent);
@@ -320,9 +361,11 @@ final class DtGranularEditorHook
                 byte[] transformed = transform(wovenClass.getBytes(), asyncInitialization);
                 if (transformed != null)
                     wovenClass.setBytes(transformed);
+                Global.tempLog(INIT_LOG, "weave version=" + version + " background=" + asyncInitialization); //$NON-NLS-1$ //$NON-NLS-2$
             }
             catch (Throwable failure)
             {
+                Global.tempLogException(INIT_LOG, "weave failed", failure); //$NON-NLS-1$
             }
         }
     }
@@ -337,6 +380,8 @@ final class DtGranularEditorHook
             private String owner;
             private boolean guardedInitialization;
             private boolean redirectedInitialization;
+            private boolean deferredModuleCreation;
+            private boolean redirectedContextSubmission;
 
             @Override
             public void visit(int version, int access, String name, String signature, String superName,
@@ -353,6 +398,39 @@ final class DtGranularEditorHook
                 MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
                 if (mv == null)
                     return mv;
+                if (asyncInitialization && "init".equals(name) //$NON-NLS-1$
+                    && ("(Lorg/eclipse/ui/IEditorSite;L" + INPUT_INTERNAL + ";)V").equals(descriptor)) //$NON-NLS-1$ //$NON-NLS-2$
+                    return new MethodVisitor(Opcodes.ASM9, mv)
+                    {
+                        @Override
+                        public void visitTypeInsn(int opcode, String type)
+                        {
+                            super.visitTypeInsn(opcode, type);
+                            if (opcode == Opcodes.INSTANCEOF && PROXY_INPUT.equals(type))
+                            {
+                                // Для этого открытия используем ветку EDT с фоновой подготовкой контекста.
+                                emitIsBackgroundModule(this);
+                                super.visitInsn(Opcodes.IOR);
+                                deferredModuleCreation = true;
+                            }
+                        }
+
+                        @Override
+                        public void visitMethodInsn(int opcode, String target, String method, String type,
+                            boolean isInterface)
+                        {
+                            if (opcode == Opcodes.INVOKEINTERFACE && PROJECT_API.equals(target)
+                                && "submitContextCreation".equals(method) && SUBMIT_CONTEXT_DESC.equals(type)) //$NON-NLS-1$
+                            {
+                                super.visitVarInsn(Opcodes.ALOAD, 2);
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC, owner, SUBMIT_MODULE_HELPER,
+                                    SUBMIT_MODULE_DESC, false);
+                                redirectedContextSubmission = true;
+                            }
+                            else
+                                super.visitMethodInsn(opcode, target, method, type, isInterface);
+                        }
+                    };
                 if (asyncInitialization && "lambda$5".equals(name) && "()V".equals(descriptor)) //$NON-NLS-1$ //$NON-NLS-2$
                     return new MethodVisitor(Opcodes.ASM9, mv)
                     {
@@ -400,10 +478,13 @@ final class DtGranularEditorHook
             {
                 if (asyncInitialization)
                 {
-                    if (!guardedInitialization || !redirectedInitialization)
+                    if (!guardedInitialization || !redirectedInitialization || !deferredModuleCreation
+                        || !redirectedContextSubmission)
                         throw new IllegalStateException("DtGranularEditor initialization methods do not match");
                     emitInitializationHelper(super.visitMethod(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC
                         | Opcodes.ACC_SYNTHETIC, INIT_HELPER, INIT_HELPER_DESC, null, null));
+                    emitModuleContextSubmission(super.visitMethod(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC
+                        | Opcodes.ACC_SYNTHETIC, SUBMIT_MODULE_HELPER, SUBMIT_MODULE_DESC, null, null));
                     touched.set(true);
                 }
                 super.visitEnd();
@@ -419,6 +500,49 @@ final class DtGranularEditorHook
         mv.visitLdcInsn(key);
         mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/Properties", "get", //$NON-NLS-1$ //$NON-NLS-2$
             "(Ljava/lang/Object;)Ljava/lang/Object;", false); //$NON-NLS-1$
+    }
+
+    private static void emitIsBackgroundModule(MethodVisitor mv)
+    {
+        emitGetProperty(mv, PROP_BACKGROUND_MODULE);
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Thread", "currentThread", "()Ljava/lang/Thread;", false); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/Objects", "equals", //$NON-NLS-1$ //$NON-NLS-2$
+            "(Ljava/lang/Object;Ljava/lang/Object;)Z", false); //$NON-NLS-1$
+    }
+
+    private static void emitModuleContextSubmission(MethodVisitor mv)
+    {
+        mv.visitCode();
+        mv.visitInsn(Opcodes.ACONST_NULL);
+        mv.visitVarInsn(Opcodes.ASTORE, 5);
+        emitIsBackgroundModule(mv);
+        Label submit = new Label();
+        mv.visitJumpInsn(Opcodes.IFEQ, submit);
+        mv.visitVarInsn(Opcodes.ALOAD, 4);
+        mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, INPUT_INTERNAL, "getFeature", "()" + FEATURE_TYPE, true); //$NON-NLS-1$ //$NON-NLS-2$
+        mv.visitVarInsn(Opcodes.ASTORE, 6);
+        mv.visitVarInsn(Opcodes.ALOAD, 6);
+        mv.visitJumpInsn(Opcodes.IFNULL, submit);
+        mv.visitVarInsn(Opcodes.ALOAD, 6);
+        mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "org/eclipse/emf/ecore/EStructuralFeature", "getEType", //$NON-NLS-1$ //$NON-NLS-2$
+            "()Lorg/eclipse/emf/ecore/EClassifier;", true); //$NON-NLS-1$
+        mv.visitFieldInsn(Opcodes.GETSTATIC, "com/_1c/g5/v8/dt/bsl/model/BslPackage$Literals", "MODULE", //$NON-NLS-1$ //$NON-NLS-2$
+            "Lorg/eclipse/emf/ecore/EClass;"); //$NON-NLS-1$
+        mv.visitJumpInsn(Opcodes.IF_ACMPNE, submit);
+        mv.visitVarInsn(Opcodes.ALOAD, 6);
+        mv.visitVarInsn(Opcodes.ASTORE, 5);
+        mv.visitLabel(submit);
+        mv.visitFrame(Opcodes.F_APPEND, 1, new Object[] { "org/eclipse/emf/ecore/EStructuralFeature" }, 0, null); //$NON-NLS-1$
+        mv.visitVarInsn(Opcodes.ALOAD, 0);
+        mv.visitVarInsn(Opcodes.ALOAD, 1);
+        mv.visitVarInsn(Opcodes.ALOAD, 5);
+        mv.visitVarInsn(Opcodes.ALOAD, 2);
+        mv.visitVarInsn(Opcodes.ALOAD, 3);
+        mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, PROJECT_API, "submitContextCreation", //$NON-NLS-1$
+            "(" + OBJECT_TYPE + FEATURE_TYPE + SUBMIT_TAIL, true); //$NON-NLS-1$
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
     }
 
     /**

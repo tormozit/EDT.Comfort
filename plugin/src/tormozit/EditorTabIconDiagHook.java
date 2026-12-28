@@ -41,6 +41,7 @@ import org.eclipse.ui.IWorkbenchPartReference;
 import org.eclipse.ui.IWorkbenchWindow;
 import org.eclipse.ui.PlatformUI;
 import org.eclipse.ui.forms.editor.FormEditor;
+import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import org.osgi.framework.Bundle;
 
 import com._1c.g5.v8.dt.md.ui.aef.providers.AdoptedMdObjectDecorator;
@@ -136,6 +137,35 @@ public final class EditorTabIconDiagHook implements IStartup
             else
                 STALE.add(editor);
         }
+    }
+
+    static void editorProblemsChanged(IXtextDocument document)
+    {
+        if (!PlatformUI.isWorkbenchRunning())
+            return;
+        Display display = PlatformUI.getWorkbench().getDisplay();
+        if (display.isDisposed())
+            return;
+        display.asyncExec(() ->
+        {
+            if (PlatformUI.getWorkbench().isClosing())
+                return;
+            for (IWorkbenchPart part : new ArrayList<>(TITLE_LISTENERS.keySet()))
+            {
+                if (!(part instanceof IEditorPart editor))
+                    continue;
+                var bsl = GetRef.getActiveBslEditor(editor);
+                if (bsl == null || bsl.getDocument() != document)
+                    continue;
+                if (isTabShowing(editor))
+                {
+                    STALE.remove(editor);
+                    applyTitleImage(editor, titleImageOf(editor));
+                }
+                else
+                    STALE.add(editor);
+            }
+        });
     }
 
     private static final AtomicBoolean STALE_PASS_PENDING = new AtomicBoolean();
@@ -528,19 +558,17 @@ public final class EditorTabIconDiagHook implements IStartup
             {
                 if (!(granular.getModel() instanceof MdObject model))
                     return NONE;
-                return new TabModel(granular, model, maxSeverity(model));
+                var bsl = GetRef.getActiveBslEditor(editor);
+                var document = bsl == null ? null : bsl.getDocument();
+                MarkerSeverity live = BslXtextDocumentHook.editorProblemSeverity(document);
+                return new TabModel(granular, model,
+                    ProblemIndicatorSupport.severity(model, live == null ? null : document.getResourceURI(), live));
             }
             catch (RuntimeException ex)
             {
                 return NONE;
             }
         }
-    }
-
-    /** Максимум по маркерам объекта и вложенных в него — как у штатной иконки вкладки. */
-    private static MarkerSeverity maxSeverity(MdObject model)
-    {
-        return PlatformUI.getWorkbench().isClosing() ? null : ProblemIndicatorSupport.severity(model);
     }
 
     /** {@code FormEditor.getTitleImage()} без декораторов {@code DtGranularEditor}. */

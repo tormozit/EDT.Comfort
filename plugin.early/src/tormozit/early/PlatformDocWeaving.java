@@ -44,6 +44,13 @@ public final class PlatformDocWeaving implements WeavingHook
     private static final String BRIDGE = "tormozit/early/PlatformDocWeaving";
     private static final String STREAM = "Ljava/io/InputStream;";
     private static final String PLATFORM_MODEL_PREFIX = "platform:/plugin/com._1c.g5.v8.dt.platform_";
+    // Специализированный массив используется только в результате FindMarkedForDeletion.
+    private static final String MARKED_FOR_DELETION_ARRAY = "$Array__String_MetadataObject$Array.type";
+    private static final String MARKED_FOR_DELETION_PAGE =
+        "/Global_context/methods/catalog570/FindMarkedForDeletion571.html";
+    private static final Pattern MARKED_FOR_DELETION_DOC_TYPE = Pattern.compile(
+        "(<a [^>]*\\bid=\"type-0\">(Массив|Array)</a>)\\.");
+    private static final String DYNAMIC_LIST_ROW_PAIR = "$Arbitrary_DynamicListRow$KeyAndValue.type";
     private static final Map<String, String> COLLECTION_NODE_TYPES = Map.of(
         "HTMLCollection.type", "HTMLNode",
         "DOMElementList.type", "DOMNode");
@@ -434,27 +441,34 @@ public final class PlatformDocWeaving implements WeavingHook
         boolean pointInTimeModel = resource.endsWith("/PointInTime.type");
         int fileStart = resource.lastIndexOf('/') + 1;
         String file = resource.substring(fileStart);
+        boolean markedForDeletionArray = file.equals(MARKED_FOR_DELETION_ARRAY);
         String nodeType = COLLECTION_NODE_TYPES.get(file);
         boolean choiceParameterLink = resource.endsWith(CHOICE_PARAMETER_LINK_MODEL);
         boolean usersSeparation = file.equals("CommonAttributeUsersSeparation.type")
             || file.equals("$Enum$CommonAttributeUsersSeparation.type");
         boolean domModel = file.endsWith(".type") && (file.startsWith("DOM") || file.startsWith("XPath"));
         boolean xdtoFactory = file.equals("XDTOFactory.type");
+        boolean valueTree = file.equals("ValueTree.type");
+        boolean cellAppearances = file.equals("DynamicListCellAppearances.type");
+        boolean dynamicListRowPair = file.equals(DYNAMIC_LIST_ROW_PAIR);
         boolean formattedDocument = file.equals("FormattedDocument.type");
         List<String> clientEnvironments = formattedDocument ? SET_HTML_CLIENTS : CLIENT_ENVIRONMENTS.get(file);
-        boolean model = (nodeType != null || pointInTimeModel || selection || choiceParameterLink || usersSeparation
-            || domModel || xdtoFactory || clientEnvironments != null || resource.endsWith("/ExchangePlansManager.type"))
+        boolean model = (nodeType != null || pointInTimeModel || markedForDeletionArray || selection || choiceParameterLink || usersSeparation
+            || domModel || xdtoFactory || valueTree || cellAppearances || dynamicListRowPair || clientEnvironments != null
+            || resource.endsWith("/ExchangePlansManager.type"))
             && resource.startsWith(PLATFORM_MODEL_PREFIX + "v");
         boolean russian = resource.startsWith("nl/ru/html/");
         String code = null;
         VirtualTypeDocumentation collectionNode = null;
         boolean pointInTime = pointInTimeModel && model;
+        boolean markedForDeletion = markedForDeletionArray && model;
         boolean domMemberPage = false;
         if (!model)
         {
             if (!russian && !resource.startsWith("nl/en/html/"))
                 return stream;
             pointInTime = resource.endsWith(POINT_IN_TIME_REF_PAGE);
+            markedForDeletion = resource.endsWith(MARKED_FOR_DELETION_PAGE);
             collectionNode = switch (resource.substring("nl/ru/html/".length()))
             {
                 case "SyntaxHelperContext/objects/catalog63/catalog1781/HTMLCollection.html" ->
@@ -469,7 +483,7 @@ public final class PlatformDocWeaving implements WeavingHook
                 clientEnvironments = SET_HTML_CLIENTS;
             else
                 clientEnvironments = clientPage.matches() ? CLIENT_ENVIRONMENTS.get(clientPage.group(1) + ".type") : null;
-            if (!pointInTime && collectionNode == null && !domMemberPage && clientEnvironments == null)
+            if (!pointInTime && !markedForDeletion && collectionNode == null && !domMemberPage && clientEnvironments == null)
             {
                 code = DATA_PARAMETERS.get(file);
                 if (code == null || !resource.endsWith("/ExchangePlansManager/methods/" + file))
@@ -500,6 +514,12 @@ public final class PlatformDocWeaving implements WeavingHook
             corrected = correctPointInTimeRef(content, resource, model, russian);
             logPlatformCorrection("platform-type-corrections.log", resource, !content.equals(corrected));
         }
+        else if (markedForDeletion)
+        {
+            corrected = correctMarkedForDeletion(content, resource, model, fileStart);
+            writePlatformCorrectionLog("temp-logs/find-marked-for-deletion.log",
+                "resource=" + resource + " changed=" + !content.equals(corrected));
+        }
         else if (model && (choiceParameterLink || usersSeparation))
         {
             // В Метаданные.СвойстваОбъектов перечисление доступно на сервере, но в его типах SERVER пропущен.
@@ -516,6 +536,15 @@ public final class PlatformDocWeaving implements WeavingHook
         else if (model && xdtoFactory)
             corrected = appendModelTypeReference(XDTO_CREATE_RESULT, content, resource.substring(0, fileStart),
                 "XDTODataObject");
+        else if (model && valueTree)
+            // Обход поддерживает только коллекция ДеревоЗначений.Строки.
+            corrected = content.replace(" iterable=\"true\"", " iterable=\"false\"");
+        else if (model && (cellAppearances || dynamicListRowPair))
+        {
+            String typeDirectory = resource.substring(0, fileStart);
+            corrected = cellAppearances ? correctDynamicListCellAppearances(content, typeDirectory)
+                : correctDynamicListRowPair(content, typeDirectory);
+        }
         else if (model && (domModel || nodeType != null))
         {
             corrected = domModel ? DOM_MEMBER_ENVIRONMENTS.matcher(content).replaceAll("$1THIN_CLIENT,") : content;
@@ -824,6 +853,21 @@ public final class PlatformDocWeaving implements WeavingHook
             + "</span>.$2");
     }
 
+    private static String correctMarkedForDeletion(String content, String resource, boolean model, int fileStart)
+    {
+        if (model)
+        {
+            int versionStart = PLATFORM_MODEL_PREFIX.length();
+            String version = resource.substring(versionStart, resource.indexOf('/', versionStart));
+            String original = "core:Type " + resource.substring(0, fileStart) + "$String_MetadataObject$Array.type#/0";
+            return content.replace(original, "core:TypeSet v8:/TypeSets/AnyRef/" + version + "#/AnyRef");
+        }
+        return MARKED_FOR_DELETION_DOC_TYPE.matcher(content).replaceFirst(match ->
+            Matcher.quoteReplacement(match.group(1) + ("Массив".equals(match.group(2)) ? " из " : " of ")
+                + "<a href=\"../../../../../" + VirtualTypeDocumentation.DIRECTORY + "AnyRef.html\">"
+                + ("Массив".equals(match.group(2)) ? "ЛюбаяСсылка" : "AnyRef") + "</a>."));
+    }
+
     private static String correctDomMemberAvailability(String content, boolean russian)
     {
         return DOM_MEMBER_AVAILABILITY.matcher(content).replaceFirst(match ->
@@ -947,6 +991,40 @@ public final class PlatformDocWeaving implements WeavingHook
             }
             return Matcher.quoteReplacement(match.group(1) + String.join(",", environments) + match.group(3));
         });
+    }
+
+    private static String correctDynamicListRowPair(String content, String typeDirectory)
+    {
+        // Ссылочный контекст добавляет вторые определения Ключ и Значение с типом Произвольный.
+        String contextRef = " refContextDefs=\"" + typeDirectory + "KeyAndValue.type#//@contextDef\"";
+        if (!content.contains(contextRef))
+            return content;
+        return content.replace(contextRef, "")
+            .replace("<properties name=\"Key\"", "<properties code=\"1387\" name=\"Key\"")
+            .replace("<properties name=\"Value\"", "<properties code=\"1386\" name=\"Value\"");
+    }
+
+    private static String correctDynamicListCellAppearances(String content, String typeDirectory)
+    {
+        // Состав пары задаётся внутри коллекции, как у специализации КлючИЗначение для строк списка.
+        String element = "core:Type " + typeDirectory + "DynamicListCellAppearance.type#/0";
+        String original = "<collectionElementTypes xsi:type=\"core:TypeContainerRef\" types=\"" + element + "\"/>";
+        String specializedPair = """
+            <collectionElementTypes xsi:type="core:TypeContainerDef">
+              <types xsi:type="core:Type" name="KeyAndValue" nameRu="КлючИЗначение" environments="[SERVER,MOBILE_SERVER]"
+                     createdByNewOperator="false" parentType="core:Type %1$sKeyAndValue.type#/0">
+                <contextDef environments="[SERVER,MOBILE_SERVER]">
+                  <properties name="Key" nameRu="Ключ" environments="[SERVER,MOBILE_SERVER]" code="1387" readable="true">
+                    <typeContainer xsi:type="core:TypeContainerRef" types="core:Type %1$sArbitrary.type#/0"/>
+                  </properties>
+                  <properties name="Value" nameRu="Значение" environments="[SERVER,MOBILE_SERVER]" code="1386"
+                              readable="true" writable="true">
+                    <typeContainer xsi:type="core:TypeContainerRef" types="%2$s"/>
+                  </properties>
+                </contextDef>
+              </types>
+            </collectionElementTypes>""".formatted(typeDirectory, element);
+        return content.replace(original, specializedPair);
     }
 
     private static String appendModelTypeReference(Pattern attribute, String content, String typeDirectory, String type)

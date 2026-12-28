@@ -21,9 +21,10 @@ public final class BslLanguagePreferenceHook implements IStartup
     private static final String REPLACE_TYPES_LABEL = "Перезаписывать типы документирующим комментарием";
     private static final String REPLACE_TYPES_LABEL_EN = "Replace types by documentation comment"; //$NON-NLS-1$
     private static final String REPLACE_TYPES_TOOLTIP =
-        "При включённом флажке тип из комментария в конце строки присваивания заменяет тип, "
-        + "рассчитанный по коду. При выключенном флажке учитываются оба типа.\n"
-        + "Знак % в комментарии явно задаёт замещение, а знак ^ — объединение типов.";
+        "При включённом флажке Комфорт сужает рассчитанный тип присваивания по боковому комментарию. "
+        + "Свойства и колонки подходящего типа сохраняются.\n"
+        + "Знак % в начале комментария полностью заменяет рассчитанный тип указанным. "
+        + "Знак ^ объединяет указанные и рассчитанные типы.";
     private static final String CONTENT_TYPES_LABEL = "Включить расчет типов контента для строковых литералов";
     private static final String CONTENT_TYPES_LABEL_EN = "Enable computing of content types of string literal"; //$NON-NLS-1$
     private static final String CONTENT_TYPES_TOOLTIP =

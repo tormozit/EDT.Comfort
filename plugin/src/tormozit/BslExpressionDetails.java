@@ -95,12 +95,37 @@ final class BslExpressionDetails
         return !REQUESTS.isEmpty();
     }
 
-    private record Details(String type, String footer, String subscriptions, String properties, String propertyHtml)
+    private record Details(String type, String footer, String subscriptions, String properties, String propertyHtml,
+        String unknownProperty, DeferredCompositionLink deferredLink)
     {
+        Details(String type, String footer, String subscriptions, String properties, String propertyHtml,
+            String unknownProperty)
+        {
+            this(type, footer, subscriptions, properties, propertyHtml, unknownProperty, null);
+        }
+
         boolean isEmpty()
         {
             return type.isEmpty() && footer.isEmpty() && subscriptions.isEmpty()
-                && (properties == null || properties.isEmpty()) && propertyHtml.isEmpty();
+                && (properties == null || properties.isEmpty()) && propertyHtml.isEmpty() && unknownProperty.isEmpty();
+        }
+    }
+
+    private record DeferredCompositionLink(List<DynamicFeatureAccessComputerHook.StructureSourceLookup> lookups,
+        DynamicFeatureAccessComputerHook.CompositionSource fallback)
+    {
+        DynamicFeatureAccessComputerHook.CompositionSource find(XtextResource resource,
+            java.util.function.BooleanSupplier canceled)
+        {
+            for (var lookup : lookups)
+            {
+                if (canceled.getAsBoolean())
+                    return null;
+                var source = lookup.find(resource, canceled);
+                if (source != null)
+                    return source;
+            }
+            return fallback;
         }
     }
 
@@ -116,7 +141,7 @@ final class BslExpressionDetails
         final int offset;
         final int proposalOffset;
         final Set<org.eclipse.emf.common.util.URI> callingTargets = java.util.concurrent.ConcurrentHashMap.newKeySet();
-        volatile Details details = new Details("", "", "", null, ""); //$NON-NLS-1$
+        volatile Details details = new Details("", "", "", null, "", ""); //$NON-NLS-1$
         volatile boolean reserveProperties;
         boolean restorePropertyPage;
         volatile String preview = ""; //$NON-NLS-1$
@@ -198,12 +223,14 @@ final class BslExpressionDetails
                     if (!isCurrent(monitor))
                         return Status.CANCEL_STATUS;
                     if (details == null)
-                        details = new Details("", "", "", "", ""); //$NON-NLS-1$
+                        details = new Details("", "", "", "", "", ""); //$NON-NLS-1$
                     Details previous = request.details;
                     request.details = new Details(details.type(), details.footer(), previous.subscriptions(),
-                        details.properties(), details.propertyHtml());
+                        details.properties(), details.propertyHtml(), details.unknownProperty());
                     if (!request.details.isEmpty() || request.reserveProperties)
                         refresh();
+                    if (details.deferredLink() != null && isCurrent(monitor))
+                        resolveCompositionLink(details.deferredLink(), monitor);
                 }
                 catch (BslStructureInsertCommentTypes.ExpressionTypesPending busy)
                 {
@@ -215,8 +242,11 @@ final class BslExpressionDetails
                 {
                     return Status.CANCEL_STATUS;
                 }
-                catch (RuntimeException | LinkageError ignored)
+                catch (RuntimeException | LinkageError failure)
                 {
+                    Global.tempLogException("bsl-hover-expression-types", "module=" + document.getResourceURI() //$NON-NLS-1$ //$NON-NLS-2$
+                        + " offset=" + request.offset + " proposalOffset=" + request.proposalOffset, failure); //$NON-NLS-1$ //$NON-NLS-2$
+                    BslEditorHoverHook.recoverStaleDocumentation(document, failure);
                     // При ошибке описания образец может быть доступен.
                 }
 
@@ -253,7 +283,7 @@ final class BslExpressionDetails
                     if (isCurrent(monitor) && !subscriptions.equals(current.subscriptions()))
                     {
                         request.details = new Details(current.type(), current.footer(), subscriptions,
-                            current.properties(), current.propertyHtml());
+                            current.properties(), current.propertyHtml(), current.unknownProperty());
                         refresh();
                     }
                 }
@@ -276,6 +306,43 @@ final class BslExpressionDetails
                         BslNodeLookup.read(parsed -> isCurrent(monitor)
                             ? describe(parsed, member, offset, request, targets, input) : null, resource));
                 }
+            }
+
+            private void resolveCompositionLink(DeferredCompositionLink link, IProgressMonitor monitor)
+            {
+                long started = System.nanoTime();
+                DynamicFeatureAccessComputerHook.CompositionSource source;
+                try (var scope = BslStructureInsertCommentTypes.interactiveDetailsTypes(() -> !isCurrent(monitor)))
+                {
+                    source = ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
+                        BslNodeLookup.read(parsed -> isCurrent(monitor)
+                            ? link.find(parsed, () -> !isCurrent(monitor)) : null, resource));
+                }
+                catch (org.eclipse.core.runtime.OperationCanceledException | java.util.concurrent.CancellationException canceled)
+                {
+                    throw canceled;
+                }
+                catch (RuntimeException | LinkageError failure)
+                {
+                    Global.tempLogException("bsl-composition-source", "event=resolve-failed offset=" + request.offset
+                        + " proposalOffset=" + request.proposalOffset, failure);
+                    source = link.fallback();
+                }
+                boolean current = isCurrent(monitor);
+                Global.tempLog("bsl-composition-source", "event=resolve offset=" + request.offset
+                    + " proposalOffset=" + request.proposalOffset + " lookups=" + link.lookups().size()
+                    + " source=" + source + " current=" + current + " us=" + (System.nanoTime() - started) / 1_000);
+                if (source == null || !current)
+                    return;
+                Details details = request.details;
+                String plain = PROPERTIES_LABEL + " нестрого"; //$NON-NLS-1$
+                if (details.properties() == null || !details.properties().startsWith(plain))
+                    return;
+                String properties = PROPERTIES_LABEL + " " + nonStrictLink(source)
+                    + details.properties().substring(plain.length());
+                request.details = new Details(details.type(), details.footer(), details.subscriptions(), properties,
+                    details.propertyHtml(), details.unknownProperty());
+                refresh();
             }
 
             private boolean isCurrent(IProgressMonitor monitor)
@@ -477,6 +544,8 @@ final class BslExpressionDetails
             return html;
         if (!details.propertyHtml().isEmpty())
             html = withPropertyDocumentation(html, details.propertyHtml());
+        if (!details.unknownProperty().isEmpty())
+            html = withUnknownPropertyHeading(input, html, details.unknownProperty());
         html = BslValuePreview.insert(html, request.preview);
         if (!details.subscriptions().isEmpty() && !html.contains(SUBSCRIPTION_MARK))
             html = MetadataTypeMenu.style(insertAttributeBlock(html,
@@ -493,6 +562,19 @@ final class BslExpressionDetails
         String block = "<div " + MARK + ">" + details.footer() + "</div>"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         int end = html.toLowerCase(java.util.Locale.ROOT).lastIndexOf("</body>"); //$NON-NLS-1$
         return end < 0 ? html + block : html.substring(0, end) + block + html.substring(end);
+    }
+
+    private static String withUnknownPropertyHeading(Object input, String html, String message)
+    {
+        var heading = HEADING.matcher(html);
+        Object nativeHeading = Global.invoke(input, "getHeadingContentHtml"); //$NON-NLS-1$
+        if (!(nativeHeading instanceof String original) || original.isEmpty() || !heading.find())
+            return html;
+        int start = html.indexOf(original, heading.end());
+        int end = html.indexOf("</div>", heading.end()); //$NON-NLS-1$
+        boolean found = start >= 0 && start + original.length() <= end;
+        return found ? html.substring(0, start) + HTMLPrinter.convertToHTMLContent(message)
+            + html.substring(start + original.length()) : html;
     }
 
     /** При восстановлении страницы сохраняем строки перед штатным заголовком, включая «Приемник». */
@@ -611,7 +693,7 @@ final class BslExpressionDetails
     {
         if (resource == null || resource.getContents().isEmpty())
             return null;
-                if (offset >= 0)
+        if (offset >= 0)
         {
             EObject object = BslNodeLookup.resolveContainedElementAt(resource, offset);
             member = object;
@@ -631,6 +713,8 @@ final class BslExpressionDetails
         Map<String, String> dynamicProperties = new LinkedHashMap<>();
         int dynamicValues = 0;
         boolean completeProperties = true;
+        DynamicFeatureAccessComputerHook.CompositionSource incompleteSource = null;
+        List<DynamicFeatureAccessComputerHook.StructureSourceLookup> sourceLookups = new ArrayList<>();
         for (EObject object : members)
         {
             collectHandlerTargets(object, resource, targets);
@@ -696,6 +780,11 @@ final class BslExpressionDetails
                 {
                     dynamicValues++;
                     completeProperties &= composition.complete();
+                    if (incompleteSource == null)
+                    {
+                        sourceLookups.addAll(composition.sourceLookups());
+                        incompleteSource = composition.incompleteSource();
+                    }
                     for (String name : composition.names())
                         dynamicProperties.putIfAbsent(name.toLowerCase(Locale.ROOT), name);
                 }
@@ -714,14 +803,40 @@ final class BslExpressionDetails
         typeHtml = MetadataTypeMenu.decorateForms(typeHtml, resource,
             SmartContentAssistProcessor.resolveEditorForLiteralAudit(request.viewer.get()));
         String type = typeHtml == null || typeHtml.isBlank() ? "" : typeHtml;
+        boolean strict = completeProperties && dynamicValues == members.size();
+        DeferredCompositionLink deferredLink = strict || sourceLookups.isEmpty() ? null
+            : new DeferredCompositionLink(List.copyOf(sourceLookups), incompleteSource);
         String properties = dynamicValues == 0 ? "" //$NON-NLS-1$
-            : propertyComposition(dynamicProperties.values(), completeProperties && dynamicValues == members.size());
+            : propertyComposition(dynamicProperties.values(), strict, deferredLink == null ? incompleteSource : null);
         if (!indexes.isEmpty())
             attribute(html, "Индексы", String.join(" ", indexes.stream().map(value -> "[" + value + "]").toList())); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
         if (!hints.isEmpty())
             attribute(html, "Подсказка", String.join("\n", hints)); //$NON-NLS-1$ //$NON-NLS-2$
         String propertyHtml = recoverResolvedPropertyPage(input, request, resolvedProperties, resource);
-        return new Details(type, html.toString(), "", properties, propertyHtml); //$NON-NLS-1$
+        String unknownProperty = propertyHtml.isEmpty() && members.size() == 1
+            && members.get(0) instanceof DynamicFeatureAccess access
+            ? unknownPropertyHeading(input, resource, access) : ""; //$NON-NLS-1$
+        return new Details(type, html.toString(), "", properties, propertyHtml, unknownProperty, deferredLink); //$NON-NLS-1$
+    }
+
+    private static String unknownPropertyHeading(Object input, XtextResource resource, DynamicFeatureAccess access)
+    {
+        String name = access.getName();
+        Expression receiver = access.getSource();
+        if (name == null || name.isBlank() || receiver == null || DynamicFeatureAccessComputerHook.isMethodAccess(access))
+            return ""; //$NON-NLS-1$
+        Object group = Global.getField(input, "pageGroup"); //$NON-NLS-1$
+        if (group == null || !BslSyntaxAssist.pagesOf(group).isEmpty())
+            return ""; //$NON-NLS-1$
+        // У пустой страницы EDT уточняем вид свойства по типу получателя.
+        List<TypeItem> types = BslStructureInsertCommentTypes.editorExpressionTypes(receiver).stream()
+            .map(item -> ForeignModuleModel.resolveForHint(item, resource) instanceof TypeItem resolved ? resolved : item)
+            .filter(item -> DynamicFeatureAccessComputerHook.hasKnownDynamicProperties(item)
+                || item instanceof Type type && !type.eIsProxy()
+                    && !DynamicFeatureAccessComputerHook.hasFixedMetadataProducer(type)
+                    && DynamicFeatureAccessComputerHook.isRuntimePropertyModelOwner(type, access))
+            .toList();
+        return types.isEmpty() ? "" : DynamicFeatureAccessComputerHook.formatUnknownDynamicProperty(access, types); //$NON-NLS-1$
     }
 
     private static String recoverResolvedPropertyPage(Object input, Request request, List<Property> properties,
@@ -736,9 +851,12 @@ final class BslExpressionDetails
         return recovered ? IrBslHoverHtml.readHtml(input) : ""; //$NON-NLS-1$
     }
 
-    private static String propertyComposition(java.util.Collection<String> properties, boolean complete)
+    private static String propertyComposition(java.util.Collection<String> properties, boolean complete,
+        DynamicFeatureAccessComputerHook.CompositionSource incompleteSource)
     {
         String completeness = complete ? "строго" : "нестрого"; //$NON-NLS-1$ //$NON-NLS-2$
+        if (!complete && incompleteSource != null)
+            completeness = nonStrictLink(incompleteSource);
         Collator alphabet = Collator.getInstance(Locale.forLanguageTag("ru")); //$NON-NLS-1$
         alphabet.setStrength(Collator.SECONDARY);
         String names = String.join(", ", properties.stream().sorted(alphabet).limit(MAX_DISPLAYED_PROPERTIES).toList()); //$NON-NLS-1$
@@ -746,6 +864,25 @@ final class BslExpressionDetails
             names += ", ..."; //$NON-NLS-1$
         return PROPERTIES_LABEL + " " + completeness + ": " //$NON-NLS-1$ //$NON-NLS-2$
             + (names.isEmpty() ? "." : HTMLPrinter.convertToHTMLContent(names)) + "</div>"; //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
+    private static String nonStrictLink(DynamicFeatureAccessComputerHook.CompositionSource source)
+    {
+        return BslEditorHoverHook.parameterHintLink("нестрого", () -> openCompositionSource(source)); //$NON-NLS-1$
+    }
+
+    private static void openCompositionSource(DynamicFeatureAccessComputerHook.CompositionSource source)
+    {
+        var file = ForeignModuleModel.fileOf(source.module());
+        boolean opened = file != null && GoToDefinition.openBslModuleGranularEditor(file, editor -> {
+            var document = editor.getDocument();
+            if (document == null || source.offset() + source.length() > document.getLength())
+                return false;
+            editor.setFocus();
+            editor.selectAndReveal(source.offset(), source.length());
+            return true;
+        });
+        Global.tempLog("bsl-composition-source", "source=" + source + " opened=" + opened);
     }
 
     private static DynamicFeatureAccessComputerHook.PropertyComposition dynamicProperties(EObject object,
@@ -766,8 +903,14 @@ final class BslExpressionDetails
                     || types.stream().map(McoreUtil::getTypeName)
                         .anyMatch(DynamicFeatureAccessComputerHook::isExtensibleFormData))
                     ? proposedPropertyOwner(resource, request) : null;
-            return DynamicFeatureAccessComputerHook.describeDynamicProperties(object, source, proposalOwner, types, resource,
-                source == null ? environments : BslLiteralValues.memberValidationEnvironments(source));
+            var composition = DynamicFeatureAccessComputerHook.describeDynamicProperties(object, source, proposalOwner,
+                types, resource, source == null ? environments : BslLiteralValues.memberValidationEnvironments(source), true);
+            Global.tempLog("bsl-hint-composition", "module=" + resource.getURI() + " offset=" + position
+                + " types=" + BslExpectedTypePremiums.displayTypeNames(types, resource)
+                + " complete=" + (composition == null ? null : composition.complete())
+                + " incompleteSource=" + (composition == null ? null : composition.incompleteSource())
+                + " names=" + (composition == null ? List.of() : composition.names()));
+            return composition;
         }
         catch (org.eclipse.core.runtime.OperationCanceledException | java.util.concurrent.CancellationException canceled)
         {

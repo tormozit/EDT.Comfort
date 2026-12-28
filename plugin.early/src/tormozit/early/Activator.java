@@ -98,6 +98,7 @@ public final class Activator
         TypeComputationWeaving.installExportPublication(context);
         context.registerService(WeavingHook.class, new NavigationHistoryWeaving(), null);
         context.registerService(WeavingHook.class, new DirtyStateDeltaWeaving(), null);
+        context.registerService(WeavingHook.class, new EditorOutdatedWeaving(), null);
         LocalModelNetworkGuard.install(context);
         PlatformModelUriWeaving.install(context);
         PlatformDocWeaving.install(context);
@@ -210,6 +211,278 @@ public final class Activator
             // Некорректный URI обработает штатный загрузчик ресурса.
         }
     }
+
+    // #region agent log
+    public static void traceEditorOutdated(Object target, Object detail, String event)
+    {
+        EditorOutdatedWeaving.trace(target, detail, event);
+    }
+
+    private static final class EditorOutdatedWeaving implements WeavingHook
+    {
+        private static final String SET = "org/eclipse/xtext/resource/XtextResourceSet";
+        private static final String EDITOR = "com/_1c/g5/v8/dt/bsl/ui/editor/BslXtextEditor";
+        private static final String JOB = "org/eclipse/handly/xtext/ui/editor/HandlyXtextReconciler$InternalReconciler";
+        private static final String DOCUMENT = "org/eclipse/handly/xtext/ui/editor/HandlyXtextDocument";
+        private static final String LOCKER =
+            "com/_1c/g5/v8/dt/bsl/ui/editor/BslXtextDocument$CustomXtextDocumentLocker";
+        private static final String ECLIPSE_JOB = "org/eclipse/core/runtime/jobs/Job";
+        private static final String ASSIST_CANCEL = "HandlyXtextReconciler$InternalReconciler.cancel.fromContentAssist";
+        private static final String MONITOR = "Lorg/eclipse/core/runtime/IProgressMonitor;";
+
+        @Override
+        public void weave(WovenClass woven)
+        {
+            String owner = woven.getClassName().replace('.', '/');
+            Set<String> expected = switch (owner)
+            {
+                case SET -> Set.of("markOutdated", "markSynced");
+                case JOB -> Set.of("forceReconcile", "run");
+                case EDITOR -> Set.of("forceReconcile");
+                case DOCUMENT -> Set.of("reconcile");
+                case LOCKER -> Set.of(ASSIST_CANCEL);
+                default -> Set.of();
+            };
+            if (woven.getState() != WovenClass.TRANSFORMING || expected.isEmpty())
+                return;
+            try
+            {
+                var reader = new ClassReader(woven.getBytes());
+                var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+                var matched = new HashSet<String>();
+                reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+                {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String descriptor,
+                        String signature, String[] exceptions)
+                    {
+                        MethodVisitor method = super.visitMethod(access, name, descriptor, signature, exceptions);
+                        if (!traced(owner, name, descriptor))
+                            return method;
+                        if (!LOCKER.equals(owner))
+                            matched.add(name);
+                        return diagnostics(method, owner, name, matched);
+                    }
+                }, 0);
+                if (!matched.isEmpty())
+                {
+                    woven.getDynamicImports().add("tormozit.early");
+                    woven.setBytes(writer.toByteArray());
+                }
+                if (!matched.equals(expected))
+                    WeavingFailures.unmatched(woven, getClass());
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                WeavingFailures.failed(woven, getClass(), failure);
+            }
+        }
+
+        private static boolean traced(String owner, String name, String descriptor)
+        {
+            return switch (owner)
+            {
+                case SET -> "()V".equals(descriptor) && ("markOutdated".equals(name) || "markSynced".equals(name));
+                case EDITOR -> "forceReconcile".equals(name) && "()V".equals(descriptor);
+                case JOB -> "forceReconcile".equals(name) && "()V".equals(descriptor)
+                    || "run".equals(name) && ("(" + MONITOR + ")Lorg/eclipse/core/runtime/IStatus;").equals(descriptor);
+                case LOCKER -> "readOnlyForContentAssist".equals(name)
+                    && "(Lorg/eclipse/xtext/util/concurrent/IUnitOfWork;)Ljava/lang/Object;".equals(descriptor);
+                default -> "reconcile".equals(name) && ("(Z" + MONITOR + ")V").equals(descriptor);
+            };
+        }
+
+        private static MethodVisitor diagnostics(MethodVisitor delegate, String owner, String method, Set<String> matched)
+        {
+            String event = owner.substring(owner.lastIndexOf('/') + 1) + "." + method;
+            return new MethodVisitor(Opcodes.ASM9, delegate)
+            {
+                @Override
+                public void visitCode()
+                {
+                    super.visitCode();
+                    if (SET.equals(owner) || LOCKER.equals(owner))
+                        return;
+                    mv.visitVarInsn(Opcodes.ALOAD, 0);
+                    if (DOCUMENT.equals(owner))
+                    {
+                        mv.visitVarInsn(Opcodes.ILOAD, 1);
+                        boxBoolean();
+                    }
+                    else if ("run".equals(method))
+                        mv.visitVarInsn(Opcodes.ALOAD, 1);
+                    else
+                        mv.visitInsn(Opcodes.ACONST_NULL);
+                    emit(event + ".enter");
+                }
+
+                @Override
+                public void visitMethodInsn(int opcode, String target, String name, String desc, boolean iface)
+                {
+                    if (LOCKER.equals(owner) && ECLIPSE_JOB.equals(target) && "cancel".equals(name) && "()Z".equals(desc))
+                    {
+                        matched.add(ASSIST_CANCEL);
+                        mv.visitInsn(Opcodes.DUP);
+                        mv.visitInsn(Opcodes.ACONST_NULL);
+                        emit(ASSIST_CANCEL);
+                    }
+                    super.visitMethodInsn(opcode, target, name, desc, iface);
+                    if (JOB.equals(owner) && "run".equals(method) && DOCUMENT.equals(target)
+                        && "needsReconciling".equals(name) && "()Z".equals(desc))
+                    {
+                        mv.visitInsn(Opcodes.DUP);
+                        boxBoolean();
+                        emitWithResult(event + ".needsReconciling");
+                    }
+                }
+
+                @Override
+                public void visitInsn(int opcode)
+                {
+                    if (!LOCKER.equals(owner) && opcode == Opcodes.RETURN)
+                    {
+                        mv.visitVarInsn(Opcodes.ALOAD, 0);
+                        mv.visitInsn(Opcodes.ACONST_NULL);
+                        emit(SET.equals(owner) ? event : event + ".return");
+                    }
+                    else if (!LOCKER.equals(owner) && (opcode == Opcodes.ARETURN || opcode == Opcodes.ATHROW))
+                    {
+                        mv.visitInsn(Opcodes.DUP);
+                        emitWithResult(event + (opcode == Opcodes.ARETURN ? ".return" : ".throw"));
+                    }
+                    super.visitInsn(opcode);
+                }
+
+                private void boxBoolean()
+                {
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;", false);
+                }
+
+                private void emitWithResult(String phase)
+                {
+                    mv.visitVarInsn(Opcodes.ALOAD, 0);
+                    mv.visitInsn(Opcodes.SWAP);
+                    emit(phase);
+                }
+
+                private void emit(String phase)
+                {
+                    mv.visitLdcInsn(phase);
+                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, "tormozit/early/Activator", "traceEditorOutdated",
+                        "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;)V", false);
+                }
+            };
+        }
+
+        private static void trace(Object target, Object detail, String event)
+        {
+            if (ASSIST_CANCEL.equals(event) && (target == null || !JOB.replace('/', '.').equals(target.getClass().getName())))
+                return;
+            StringBuilder line = new StringBuilder(java.time.Instant.now().toString()).append(" thread=")
+                .append(Thread.currentThread().getName()).append(" event=").append(event)
+                .append(" target=").append(identity(target));
+            try
+            {
+                Object document = null;
+                Object resourceSet = null;
+                if (event.startsWith("XtextResourceSet."))
+                    resourceSet = target;
+                else if (event.startsWith("BslXtextEditor."))
+                {
+                    line.append(" skipReconcile=").append(field(target, "skipReconcile"));
+                    document = invoke(target, "getDocument");
+                }
+                else if (event.startsWith("HandlyXtextReconciler$InternalReconciler."))
+                {
+                    line.append(" paused=").append(field(target, "paused")).append(" forced=").append(field(target, "forced"))
+                        .append(" initialForce=").append(field(target, "initialForce")).append(" jobState=")
+                        .append(invoke(target, "getState"));
+                    document = invoke(field(target, "viewer"), "getDocument");
+                }
+                else
+                    document = target;
+                if (document != null)
+                {
+                    line.append(" document=").append(identity(document)).append(" uri=").append(invoke(document, "getResourceURI"));
+                    resourceSet = invoke(field(document, "resource"), "getResourceSet");
+                }
+                if (resourceSet != null)
+                    line.append(" set=").append(identity(resourceSet)).append(" modificationStamp=")
+                        .append(field(resourceSet, "modificationStamp")).append(" outdatedStamp=")
+                        .append(field(resourceSet, "outdatedStamp"));
+                if (detail != null)
+                {
+                    if (event.endsWith(".run.enter"))
+                        line.append(" monitorCanceled=").append(invoke(detail, "isCanceled"));
+                    else if (event.endsWith(".reconcile.enter"))
+                        line.append(" force=").append(detail);
+                    else
+                        line.append(" result=").append(detail);
+                }
+            }
+            catch (ReflectiveOperationException | RuntimeException | LinkageError failure)
+            {
+                line.append(" traceReadFailure=").append(failure);
+            }
+            if (event.startsWith("XtextResourceSet.") || event.endsWith(".forceReconcile.enter") || ASSIST_CANCEL.equals(event))
+            {
+                List<String> stack = StackWalker.getInstance().walk(frames -> frames.skip(2)
+                    .limit(32).map(Object::toString).toList());
+                line.append(" stack=").append(stack);
+            }
+            write(line.toString());
+        }
+
+        private static Object invoke(Object target, String name) throws ReflectiveOperationException
+        {
+            if (target == null)
+                return null;
+            var method = target.getClass().getMethod(name);
+            method.setAccessible(true);
+            return method.invoke(target);
+        }
+
+        private static Object field(Object target, String name) throws ReflectiveOperationException
+        {
+            if (target == null)
+                return null;
+            for (Class<?> type = target.getClass(); type != null; type = type.getSuperclass())
+            {
+                try
+                {
+                    var field = type.getDeclaredField(name);
+                    field.setAccessible(true);
+                    return field.get(target);
+                }
+                catch (NoSuchFieldException absent)
+                {
+                    // Продолжаем поиск в базовом классе.
+                }
+            }
+            throw new NoSuchFieldException(name);
+        }
+
+        private static String identity(Object object)
+        {
+            return Integer.toHexString(System.identityHashCode(object));
+        }
+
+        private static synchronized void write(String line)
+        {
+            try
+            {
+                var path = diagnosticPath("temp-logs/bsl-editor-outdated.log");
+                java.nio.file.Files.createDirectories(path.getParent());
+                java.nio.file.Files.writeString(path, line + System.lineSeparator(),
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+            }
+            catch (IOException | RuntimeException failure)
+            {
+                // Ошибка временной диагностики не должна прерывать работу редактора.
+            }
+        }
+    }
+    // #endregion
 
     /** Xtext 2.33 откладывает события изменения, добавления и снятия dirty-состояния редактора. */
     private static final class DirtyStateDeltaWeaving implements WeavingHook
@@ -4595,6 +4868,8 @@ public final class Activator
         static final String RESET = "tormozit.markerCreatedAt.reset"; //$NON-NLS-1$
         static final String MARKER = "tormozit.markerCreatedAt.marker"; //$NON-NLS-1$
         static final String BATCH = "tormozit.markerCreatedAt.batch"; //$NON-NLS-1$
+        private static final String SELECTED_WRITE = "tormozit.selectedCheckMarkers.write"; //$NON-NLS-1$
+        private static final Predicate<Object[]> DEFAULT_SELECTED_WRITE = args -> false;
         private static final String TARGET = "com._1c.g5.v8.dt.bm.xtext.validation.BmAwareResourceValidatorListener"; //$NON-NLS-1$
         private static final String HUB = "com.e1c.g5.v8.dt.internal.form.check.ql.BaseQlDelegatingCheck"; //$NON-NLS-1$
         private static final String EXECUTOR = "com.e1c.g5.v8.dt.internal.check.CheckExecutor"; //$NON-NLS-1$
@@ -4602,6 +4877,8 @@ public final class Activator
         private static final String MANAGER = "com/_1c/g5/v8/dt/validation/marker/IMarkerManager"; //$NON-NLS-1$
         private static final String SET_MARKERS = "(Lorg/eclipse/core/resources/IProject;Ljava/lang/Object;" //$NON-NLS-1$
             + "[Lcom/_1c/g5/v8/dt/validation/marker/Marker;)V"; //$NON-NLS-1$
+        private static final String WRITE_MARKERS = "(L" + MANAGER + ";Lorg/eclipse/core/resources/IProject;"
+            + "Ljava/lang/Object;[Lcom/_1c/g5/v8/dt/validation/marker/Marker;Lorg/eclipse/emf/ecore/resource/Resource;)V";
         private static final String BI_CONSUMER = "java/util/function/BiConsumer"; //$NON-NLS-1$
         private static final String CONSUMER = "java/util/function/Consumer"; //$NON-NLS-1$
 
@@ -4612,6 +4889,7 @@ public final class Activator
             System.getProperties().put(RESET, (Consumer<Object>) object -> {});
             System.getProperties().put(MARKER, (Consumer<Object>) marker -> {});
             System.getProperties().put(BATCH, (java.util.function.BiConsumer<Object, Object>) (project, batch) -> {});
+            System.getProperties().put(SELECTED_WRITE, DEFAULT_SELECTED_WRITE);
             context.registerService(WeavingHook.class, new MarkerCreationDateWeaving(), null);
         }
 
@@ -4810,7 +5088,6 @@ public final class Activator
                         patched[0]++;
                         return new MethodVisitor(Opcodes.ASM9, mv)
                         {
-                            /** Стек {@code …, markers} → {@code callback.accept(resource, markers)} → {@code …, markers}; без ветвлений. */
                             @Override
                             public void visitMethodInsn(int opcode, String owner, String called, String desc,
                                 boolean isInterface)
@@ -4825,11 +5102,50 @@ public final class Activator
                                     mv.visitInsn(Opcodes.SWAP);
                                     mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, BI_CONSUMER, "accept", //$NON-NLS-1$
                                         "(Ljava/lang/Object;Ljava/lang/Object;)V", true); //$NON-NLS-1$
+                                    mv.visitVarInsn(Opcodes.ALOAD, 1);
+                                    mv.visitMethodInsn(Opcodes.INVOKESTATIC, TARGET.replace('.', '/'),
+                                        "comfortWriteMarkers", WRITE_MARKERS, false);
                                     patched[1]++;
+                                    return;
                                 }
                                 super.visitMethodInsn(opcode, owner, called, desc, isInterface);
                             }
                         };
+                    }
+
+                    @Override
+                    public void visitEnd()
+                    {
+                        if (patched[0] == 1 && patched[1] == 1)
+                        {
+                            MethodVisitor mv = super.visitMethod(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC,
+                                "comfortWriteMarkers", WRITE_MARKERS, null, null);
+                            mv.visitCode();
+                            EarlyWeaving.emitGetProperty(mv, SELECTED_WRITE, "java/util/function/Predicate");
+                            mv.visitInsn(Opcodes.ICONST_5);
+                            mv.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
+                            for (int index = 0; index < 5; index++)
+                            {
+                                mv.visitInsn(Opcodes.DUP);
+                                mv.visitLdcInsn(index);
+                                mv.visitVarInsn(Opcodes.ALOAD, index);
+                                mv.visitInsn(Opcodes.AASTORE);
+                            }
+                            mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Predicate", "test",
+                                "(Ljava/lang/Object;)Z", true);
+                            Label full = new Label();
+                            mv.visitJumpInsn(Opcodes.IFEQ, full);
+                            mv.visitInsn(Opcodes.RETURN);
+                            mv.visitLabel(full);
+                            mv.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+                            for (int index = 0; index < 4; index++)
+                                mv.visitVarInsn(Opcodes.ALOAD, index);
+                            mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, MANAGER, "setMarkers", SET_MARKERS, true);
+                            mv.visitInsn(Opcodes.RETURN);
+                            mv.visitMaxs(0, 0);
+                            mv.visitEnd();
+                        }
+                        super.visitEnd();
                     }
                 }, 0);
                 // Публикуем только правку известной формы класса.
@@ -4840,11 +5156,13 @@ public final class Activator
                     WeavingFailures.unmatched(woven, getClass());
                 System.setProperty(CALLBACK + ".status", ok //$NON-NLS-1$
                     ? "woven" : "skipped: method=" + patched[0] + " calls=" + patched[1]); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                System.setProperty(SELECTED_WRITE + ".status", ok ? "woven" : "skipped");
             }
             catch (Throwable failure)
             {
                 WeavingFailures.failed(woven, getClass(), failure);
                 System.setProperty(CALLBACK + ".status", "weave failed: " + failure); //$NON-NLS-1$ //$NON-NLS-2$
+                System.setProperty(SELECTED_WRITE + ".status", "failed");
             }
         }
     }
@@ -8695,6 +9013,8 @@ public final class Activator
         private static final String LANGUAGE_COMPUTER =
             "com.e1c.g5.v8.dt.internal.check.derived.LanguageCheckDerivedDataComputer"; //$NON-NLS-1$
         private static final String NAVIGATOR_PROGRESS = "tormozit.navigatorValidation."; //$NON-NLS-1$
+        private static final String SELECTED_CONTEXT = "tormozit.selectedCheckMarkers.context"; //$NON-NLS-1$
+        private static final String SELECTED_MARKER_PREFIX = "tormozit.comfort.selected-marker:"; //$NON-NLS-1$
         private static final List<String> COMPUTERS = List.of(
             LANGUAGE_COMPUTER,
             "com.e1c.g5.v8.dt.internal.check.derived.ModelCheckDerivedDataComputer"); //$NON-NLS-1$
@@ -8765,8 +9085,38 @@ public final class Activator
             System.getProperties().put(CALLBACK + ".resumeProject", (Consumer<Object>) hook::resumeProject);
             System.getProperties().put(NAVIGATOR_PROGRESS + "begin", (Consumer<Object[]>) args -> { });
             System.getProperties().put(NAVIGATOR_PROGRESS + "end", (BiConsumer<Object, Object>) (task, monitor) -> { });
+            System.getProperties().put(SELECTED_CONTEXT, (BiFunction<Object, Object, Object>)
+                DerivedCheckCancellation::selectedValidationContext);
             instance = hook;
             context.registerService(WeavingHook.class, hook, null);
+        }
+
+        private static Map<Object, Object> selectedValidationContext(Object key, Object context)
+        {
+            if (!"LANGUAGE_VALIDATION_CONTEXT".equals(key))
+                return java.util.Collections.singletonMap(key, context);
+            try
+            {
+                Set<?> ids = (Set<?>)context.getClass().getMethod("getCheckIds").invoke(context);
+                Set<String> markerIds = new LinkedHashSet<>();
+                ids.removeIf(value ->
+                {
+                    if (!(value instanceof String id) || !id.startsWith(SELECTED_MARKER_PREFIX))
+                        return false;
+                    markerIds.add(id.substring(SELECTED_MARKER_PREFIX.length()));
+                    return true;
+                });
+                if (markerIds.isEmpty())
+                    return Map.of(key, context);
+                if (System.getProperties().get(MarkerCreationDateWeaving.SELECTED_WRITE)
+                    == MarkerCreationDateWeaving.DEFAULT_SELECTED_WRITE)
+                    throw new IllegalStateException("Пакетная запись проблем языковых проверок недоступна");
+                return Map.of(key, context, MarkerCreationDateWeaving.SELECTED_WRITE, markerIds);
+            }
+            catch (ReflectiveOperationException failure)
+            {
+                throw new IllegalStateException("Не удалось прочитать область записи проблем", failure);
+            }
         }
 
         /** {индикатор, менеджер, сегмент}. */
@@ -9105,7 +9455,7 @@ public final class Activator
             {
                 var reader = new ClassReader(woven.getBytes());
                 var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
-                int[] points = {0};
+                int[] points = {0, 0};
                 reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
                 {
                     @Override
@@ -9229,6 +9579,26 @@ public final class Activator
                                 }
 
                                 @Override
+                                public void visitMethodInsn(int opcode, String owner, String called, String descriptor,
+                                    boolean isInterface)
+                                {
+                                    if (LANGUAGE_COMPUTER.equals(name) && opcode == Opcodes.INVOKESTATIC
+                                        && "java/util/Collections".equals(owner) && "singletonMap".equals(called)
+                                        && "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;".equals(descriptor))
+                                    {
+                                        EarlyWeaving.emitGetProperty(this, SELECTED_CONTEXT, "java/util/function/BiFunction");
+                                        super.visitInsn(Opcodes.DUP_X2);
+                                        super.visitInsn(Opcodes.POP);
+                                        super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiFunction",
+                                            "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", true);
+                                        super.visitTypeInsn(Opcodes.CHECKCAST, "java/util/Map");
+                                        points[1]++;
+                                        return;
+                                    }
+                                    super.visitMethodInsn(opcode, owner, called, descriptor, isInterface);
+                                }
+
+                                @Override
                                 public void visitInsn(int opcode)
                                 {
                                     if (opcode == Opcodes.RETURN && LANGUAGE_COMPUTER.equals(name))
@@ -9244,6 +9614,8 @@ public final class Activator
                     woven.setBytes(writer.toByteArray());
                 else
                     WeavingFailures.unmatched(woven, getClass());
+                if (LANGUAGE_COMPUTER.equals(name))
+                    System.setProperty(SELECTED_CONTEXT + ".status", points[0] == 1 && points[1] == 1 ? "woven" : "skipped");
             }
             catch (Throwable failure)
             {
@@ -12141,7 +12513,8 @@ public final class Activator
         private static final String RETURN_INDEX = "tormozit.export.returnIndexSignature"; //$NON-NLS-1$
         private static final String EXPORT_INDEX_PROVIDER = "com._1c.g5.v8.dt.bsl.typesystem.ExportMethodTypeProvider";
         private static final String EXPORT_INDEX_PUBLISHED = "tormozit.export.indexPublished";
-        private static final String EXPORT_INDEX_DELTA = "tormozit.export.indexDelta";
+        private static final String EXPORT_INDEX_STORE = "tormozit.export.indexStore";
+        private static final String EXPORT_INDEX_INPUT = "tormozit.export.indexInput";
         private static final String UNLOAD =
             "com._1c.g5.v8.dt.bsl.typesystem.UnloadRecordSetInvocationTypesComputer"; //$NON-NLS-1$
         private static final String TABULAR_UNLOAD = "tormozit.invocation.tabularUnload"; //$NON-NLS-1$
@@ -12165,7 +12538,24 @@ public final class Activator
         static void installExportPublication(BundleContext context)
         {
             System.getProperties().putIfAbsent(EXPORT_INDEX_PUBLISHED, (BiConsumer<Object, Object>) (contextDef, monitor) -> {});
-            System.getProperties().putIfAbsent(EXPORT_INDEX_DELTA, (Function<Object[], Object>) args -> null);
+            System.getProperties().putIfAbsent(EXPORT_INDEX_INPUT,
+                (BiConsumer<Object, Object>) (contextDef, phase) -> {});
+            System.getProperties().putIfAbsent(EXPORT_INDEX_STORE, (Function<Object[], Object>) args ->
+            {
+                try
+                {
+                    ((MethodHandle)args[6]).invoke(args[1], (String)args[5], (InputStream)args[3]);
+                    return null;
+                }
+                catch (RuntimeException | Error failure)
+                {
+                    throw failure;
+                }
+                catch (Throwable failure)
+                {
+                    throw new IllegalStateException(failure);
+                }
+            });
             context.registerService(WeavingHook.class, new TypeComputationWeaving(context, true), null);
         }
 
@@ -12428,6 +12818,19 @@ public final class Activator
                     String[] exceptions)
                 {
                     var method = super.visitMethod(access, name, descriptor, signature, exceptions);
+                    if ("saveContextDefMethodType".equals(name)
+                        && ("(Lcom/_1c/g5/v8/dt/bsl/model/BslContextDef;"
+                            + "Lorg/eclipse/xtext/util/CancelIndicator;)V").equals(descriptor))
+                    {
+                        return new MethodVisitor(Opcodes.ASM9, method)
+                        {
+                            @Override public void visitCode()
+                            {
+                                super.visitCode();
+                                traceExportIndexInput(this, 1, "queue");
+                            }
+                        };
+                    }
                     if (!"doSaveContextDefMethodType".equals(name)
                         || !("(Lcom/_1c/g5/v8/bm/core/IBmBlob;Lcom/_1c/g5/v8/dt/bsl/model/BslContextDef;Ljava/lang/String;"
                             + "Lcom/_1c/g5/v8/dt/bsl/typesystem/ExportMethodTypeProvider$ProjectInfo;"
@@ -12436,6 +12839,12 @@ public final class Activator
                         return method;
                     return new MethodVisitor(Opcodes.ASM9, method)
                     {
+                        @Override public void visitCode()
+                        {
+                            super.visitCode();
+                            traceExportIndexInput(this, 2, "collect");
+                        }
+
                         @Override
                         public void visitLdcInsn(Object value)
                         {
@@ -12455,21 +12864,25 @@ public final class Activator
                                 return;
                             }
                             // Временные слоты используются только вокруг setContent, внутри одного базового блока.
-                            super.visitVarInsn(Opcodes.ASTORE, 32);
-                            callback(EXPORT_INDEX_DELTA, "java/util/function/Function");
-                            super.visitInsn(Opcodes.ICONST_5);
+                            super.visitVarInsn(Opcodes.ASTORE, 32); // поток
+                            super.visitVarInsn(Opcodes.ASTORE, 34); // тип BLOB
+                            super.visitInsn(Opcodes.POP); // BLOB уже в слоте 1
+                            callback(EXPORT_INDEX_STORE, "java/util/function/Function");
+                            super.visitIntInsn(Opcodes.BIPUSH, 7);
                             super.visitTypeInsn(Opcodes.ANEWARRAY, "java/lang/Object");
                             argument(Opcodes.ICONST_0, 0); // провайдер EDT
                             argument(Opcodes.ICONST_1, 1); // индекс до записи
                             argument(Opcodes.ICONST_2, 2); // контекст модуля
                             argument(Opcodes.ICONST_3, 32); // поток для записи
                             argument(Opcodes.ICONST_4, 6); // отмена
+                            argument(Opcodes.ICONST_5, 34); // тип BLOB
+                            super.visitInsn(Opcodes.DUP);
+                            super.visitIntInsn(Opcodes.BIPUSH, 6);
+                            super.visitLdcInsn(new Handle(Opcodes.H_INVOKEINTERFACE, owner, name, descriptor, true));
+                            super.visitInsn(Opcodes.AASTORE);
                             super.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/Function", "apply",
                                 "(Ljava/lang/Object;)Ljava/lang/Object;", true);
                             super.visitVarInsn(Opcodes.ASTORE, 33);
-                            super.visitVarInsn(Opcodes.ALOAD, 32);
-                            super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
-
                             callback(EXPORT_INDEX_PUBLISHED, "java/util/function/BiConsumer");
                             super.visitVarInsn(Opcodes.ALOAD, 2);
                             super.visitInsn(Opcodes.ICONST_2);
@@ -12509,6 +12922,20 @@ public final class Activator
                 }
             }, 0);
             return sites[0] == 2 && spareLocals[0] && !alreadyWoven[0] ? writer.toByteArray() : null;
+        }
+
+        private static void traceExportIndexInput(MethodVisitor method, int contextLocal, String phase)
+        {
+            method.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System", "getProperties",
+                "()Ljava/util/Properties;", false);
+            method.visitLdcInsn(EXPORT_INDEX_INPUT);
+            method.visitMethodInsn(Opcodes.INVOKEVIRTUAL, "java/util/Properties", "get",
+                "(Ljava/lang/Object;)Ljava/lang/Object;", false);
+            method.visitTypeInsn(Opcodes.CHECKCAST, "java/util/function/BiConsumer");
+            method.visitVarInsn(Opcodes.ALOAD, contextLocal);
+            method.visitLdcInsn(phase);
+            method.visitMethodInsn(Opcodes.INVOKEINTERFACE, "java/util/function/BiConsumer", "accept",
+                "(Ljava/lang/Object;Ljava/lang/Object;)V", true);
         }
     }
 
@@ -13560,6 +13987,35 @@ public final class Activator
                     String signature, String[] exceptions)
                 {
                     MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                    if (mv != null && "getTypes".equals(name)
+                        && ("(Lcom/_1c/g5/v8/dt/bsl/model/DynamicFeatureAccess;"
+                            + "Lcom/_1c/g5/v8/dt/mcore/util/Environments;)Ljava/util/List;").equals(descriptor))
+                        return new MethodVisitor(Opcodes.ASM9, mv)
+                        {
+                            @Override
+                            public void visitMethodInsn(int opcode, String owner, String name, String descriptor,
+                                boolean isInterface)
+                            {
+                                if (opcode == Opcodes.INVOKESTATIC && "java/util/List".equals(owner)
+                                    && "of".equals(name) && "(Ljava/lang/Object;)Ljava/util/List;".equals(descriptor))
+                                {
+                                    // Кэш может быть очищен между проверками. Оставляем штатному
+                                    // пересчёту полную цепочку, в том числе предыдущее звено.
+                                    super.visitInsn(Opcodes.POP);
+                                    super.visitVarInsn(Opcodes.ALOAD, 0);
+                                    super.visitVarInsn(Opcodes.ALOAD, 1);
+                                    super.visitMethodInsn(Opcodes.INVOKEVIRTUAL, TARGET.replace('.', '/'),
+                                        "dividedIntoParts",
+                                        "(Lcom/_1c/g5/v8/dt/bsl/model/DynamicFeatureAccess;)Ljava/util/List;", false);
+                                    super.visitInsn(Opcodes.DUP);
+                                    super.visitMethodInsn(Opcodes.INVOKESTATIC, "java/util/Collections", "reverse",
+                                        "(Ljava/util/List;)V", false);
+                                    touched.set(true);
+                                    return;
+                                }
+                                super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                            }
+                        };
                     if (mv != null && "featuresAlreadyComputed".equals(name) //$NON-NLS-1$
                         && "(Lcom/_1c/g5/v8/dt/bsl/model/DynamicFeatureAccess;Z)Z".equals(descriptor)) //$NON-NLS-1$
                         return new MethodVisitor(Opcodes.ASM9, mv)

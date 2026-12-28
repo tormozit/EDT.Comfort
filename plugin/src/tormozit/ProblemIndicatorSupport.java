@@ -1,17 +1,21 @@
 package tormozit;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
 import org.eclipse.core.resources.IFile;
+import org.eclipse.core.resources.IProject;
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.swt.graphics.Image;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
+import org.eclipse.xtext.validation.Issue;
 
+import com.e1c.g5.v8.dt.check.settings.ICheckRepository;
 import com._1c.g5.v8.bm.core.IBmObject;
 import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.Module;
@@ -27,23 +31,75 @@ import com._1c.g5.v8.dt.validation.marker.v2.IMarkerManagerV2;
 /** Общий расчёт критичности и штатный уголок EDT для значков плагина. */
 final class ProblemIndicatorSupport
 {
+    static final String BSL_EDITOR_SOURCE = "BslEditor"; //$NON-NLS-1$
+
     private ProblemIndicatorSupport() {}
 
     static MarkerSeverity severity(EObject object)
+    {
+        return severity(object, null, null);
+    }
+
+    /** Для вкладки открытого модуля актуальные аннотации замещают сохранённые результаты проверки этого модуля. */
+    static MarkerSeverity severity(EObject object, URI module, MarkerSeverity live)
     {
         if (!(object instanceof IBmObject bm) || bm.bmGetId() == -1)
             return null;
         IResourceLookup lookup = Global.getOsgiService(IResourceLookup.class);
         IMarkerManagerV2 markers = Global.getOsgiService(IMarkerManagerV2.class);
         var project = lookup != null ? lookup.getProject(object) : null;
-        return project != null && markers != null
-            ? markers.createReader(project).getMaxSeverity(project, Long.valueOf(bm.bmGetId())) : null;
+        if (project == null || markers == null)
+            return null;
+        var reader = markers.createReader(project);
+        Long id = Long.valueOf(bm.bmGetId());
+        if (live == null || module == null)
+            return reader.getMaxSeverity(project, id);
+        try (var nested = reader.nestedMarkers(project, id))
+        {
+            return nested.filter(marker ->
+                !BSL_EDITOR_SOURCE.equals(marker.getSourceType()) || !inModule(marker, module))
+                .map(Marker::getSeverity).reduce(live, MarkerSeverity::moreSevere);
+        }
     }
 
     static Image decorate(Image base, MarkerSeverity severity)
     {
         return base != null && !base.isDisposed() && severity != null
             ? ProblemsDecorationHelper.decorateImage(base, severity) : base;
+    }
+
+    static MarkerSeverity bslSeverity(URI module, List<Issue> issues)
+    {
+        if (issues.isEmpty())
+            return MarkerSeverity.NONE;
+        IFile file = ForeignModuleModel.fileOf(module);
+        IProject project = file == null ? null : file.getProject();
+        var repository = Global.getOsgiService(ICheckRepository.class);
+        var configured = new HashMap<String, MarkerSeverity>();
+        MarkerSeverity result = MarkerSeverity.NONE;
+        for (Issue issue : issues)
+        {
+            if (issue.getUriToProblem() != null && !module.equals(issue.getUriToProblem().trimFragment()))
+                continue;
+            MarkerSeverity severity = repository == null || project == null || issue.getCode() == null ? null
+                : configured.computeIfAbsent(issue.getCode(), code ->
+                {
+                    var uid = repository.getUidForShortUid(code, project);
+                    var settings = uid == null ? null : repository.getSettings(uid, project);
+                    var level = settings == null ? null : settings.getSeverity();
+                    return level == null ? MarkerSeverity.NONE : MarkerSeverity.valueOf(level.name());
+                });
+            if (severity == null || severity == MarkerSeverity.NONE)
+                severity = issue.getSeverity() == null ? MarkerSeverity.NONE : switch (issue.getSeverity())
+                {
+                    case ERROR -> MarkerSeverity.ERRORS;
+                    case WARNING -> MarkerSeverity.MINOR;
+                    case INFO -> MarkerSeverity.TRIVIAL;
+                    default -> MarkerSeverity.NONE;
+                };
+            result = MarkerSeverity.moreSevere(result, severity);
+        }
+        return result;
     }
 
     /**

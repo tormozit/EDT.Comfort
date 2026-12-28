@@ -479,7 +479,13 @@ public class FormEditorHook implements IStartup
         WysiwygHeaderClick.install(display);
         Preview.install();
         trackFormEditors(editor -> {
-            if (!editor.isDirty())
+            if (editor.isDirty())
+                return;
+            IBmModel model = editor.getAdapter(IBmModel.class);
+            boolean modelDisposed = model != null && model.isDisposed();
+            Global.tempLog("form-editor-saved-parameters", "editor=" + System.identityHashCode(editor) //$NON-NLS-1$ //$NON-NLS-2$
+                + " modelPresent=" + (model != null) + " modelDisposed=" + modelDisposed); //$NON-NLS-1$ //$NON-NLS-2$
+            if (model != null && !modelDisposed)
                 BslFormDynamicNames.rememberSavedFormParameters(editor.getForm());
         });
         TabCounts.install();

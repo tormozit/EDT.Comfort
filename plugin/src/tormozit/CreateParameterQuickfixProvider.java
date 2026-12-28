@@ -12,6 +12,7 @@ import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.jface.text.BadLocationException;
 import org.eclipse.jface.text.IDocument;
+import org.eclipse.jface.text.IDocumentExtension4;
 import org.eclipse.jface.text.ITextViewer;
 import org.eclipse.jface.text.TextUtilities;
 import org.eclipse.jface.text.contentassist.ICompletionProposal;
@@ -19,6 +20,7 @@ import org.eclipse.jface.text.contentassist.IContextInformation;
 import org.eclipse.swt.custom.StyledText;
 import org.eclipse.swt.graphics.Image;
 import org.eclipse.swt.graphics.Point;
+import org.eclipse.swt.widgets.Display;
 import org.eclipse.text.edits.InsertEdit;
 import org.eclipse.xtext.EcoreUtil2;
 import org.eclipse.xtext.Keyword;
@@ -29,12 +31,12 @@ import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.resource.XtextResource;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import org.eclipse.xtext.ui.editor.model.edit.IModificationContext;
-import org.eclipse.xtext.ui.editor.model.edit.IssueModificationContext;
 import org.eclipse.xtext.ui.editor.quickfix.Fix;
 import org.eclipse.xtext.ui.editor.quickfix.IssueResolutionAcceptor;
 import org.eclipse.xtext.ui.editor.validation.XtextAnnotation;
 import org.eclipse.xtext.validation.Issue;
 
+import com._1c.g5.v8.dt.bsl.model.BslPackage;
 import com._1c.g5.v8.dt.bsl.model.DeclareStatement;
 import com._1c.g5.v8.dt.bsl.model.Expression;
 import com._1c.g5.v8.dt.bsl.model.FeatureEntry;
@@ -43,6 +45,7 @@ import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.Statement;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
+import com._1c.g5.v8.dt.bsl.resource.BslResource;
 import com._1c.g5.v8.dt.bsl.ui.quickfix.AbstractExternalQuickfixProvider;
 import com._1c.g5.v8.dt.bsl.ui.quickfix.BslQuickFixUtil;
 import com.e1c.g5.v8.dt.check.settings.CheckUid;
@@ -65,6 +68,7 @@ public final class CreateParameterQuickfixProvider extends AbstractExternalQuick
     /** Код той же проблемы в штатном валидаторе — на случай, когда реестр не подменил его коротким. */
     private static final String MANY_PARAMETERS_CODE = "many-actual-parameters"; //$NON-NLS-1$
     private static final String VARIABLE_QUICKFIX = "tormozit.quickFixPresentation.createVariable"; //$NON-NLS-1$
+    private static final String PARAMETER_PREPARATION_LOG = "bsl-parameter-quick-fix"; //$NON-NLS-1$
 
     static void installVariableQuickfix()
     {
@@ -170,26 +174,33 @@ public final class CreateParameterQuickfixProvider extends AbstractExternalQuick
     public void createParameter(Issue issue, IssueResolutionAcceptor acceptor)
     {
         URI uri = issue.getUriToProblem();
-        if (uri == null || uri.fragment() == null)
-            return;
+        Integer offset = issue.getOffset();
+        Integer length = issue.getLength();
+        String[] data = issue.getData();
+        String issueName = data == null || data.length < 2 ? null : data[1];
+        String detail = "invalid-issue"; //$NON-NLS-1$
         try
         {
-            // Тот же контекст документа, который Xtext использует для быстрых исправлений.
-            Object factory = BslSyntaxAssist.injected(IssueModificationContext.Factory.class.getName());
-            if (!(factory instanceof IssueModificationContext.Factory contextFactory))
+            if (uri == null || uri.fragment() == null || offset == null || offset < 0 || length == null || length <= 0
+                || issueName == null || issueName.isBlank())
                 return;
-            IModificationContext context = contextFactory.createModificationContext(issue);
-            IXtextDocument document = context.getXtextDocument();
-            if (document == null)
+            URI module = uri.trimFragment();
+            IXtextDocument document = openParameterDocument(module);
+            detail = "document-unavailable"; //$NON-NLS-1$
+            if (!(document instanceof IDocumentExtension4 stamped))
                 return;
-            String name = ContentAssistSessionReloader.readOnlyPeekAst(document, resource -> {
-                if (resource == null)
-                    return null;
-                StaticFeatureAccess access = access(resource.getEObject(uri.fragment()));
-                return insertion(access) == null ? null : access.getName();
-            });
-            if (name == null)
+            long stamp = stamped.getModificationStamp();
+            ParameterPreparation preparation = ContentAssistSessionReloader.readOnlyPeekAst(document,
+                resource -> prepareParameter(resource, module, document, stamped, stamp, offset, length, issueName));
+            detail = "stamp=" + stamp + " result=" + (preparation == null ? "model-unavailable" : preparation.detail());
+            if (preparation == null || preparation.name() == null)
                 return;
+            if (stamped.getModificationStamp() != stamp)
+            {
+                detail += " changed-before-publication=true"; //$NON-NLS-1$
+                return;
+            }
+            String name = preparation.name();
             acceptor.accept(issue, "Создать параметр метода",
                 "Добавить параметр со Знач в конец списка параметров текущей процедуры или функции."
                     + Global.pluginSignForTooltip(),
@@ -198,15 +209,86 @@ public final class CreateParameterQuickfixProvider extends AbstractExternalQuick
                         EObject.class, element -> {
                             // Аннотация могла устареть, пока список исправлений был открыт.
                             StaticFeatureAccess current = access(element);
-                            return current != null && name.equals(current.getName())
+                            return current != null && name.equals(current.getName()) && isUnresolved(current)
                                 ? insertion(current) : null;
                         }).apply(modificationContext);
                 }, -1); // Штатное создание переменной имеет приоритет 0 и идёт раньше.
         }
-        catch (RuntimeException e)
+        catch (RuntimeException | LinkageError failure)
         {
-            // Документ или аннотация уже недоступны — исправление не предлагается.
+            detail = "failure=" + failure.getClass().getSimpleName(); //$NON-NLS-1$
         }
+        finally
+        {
+            Global.tempLog(PARAMETER_PREPARATION_LOG, "module=" + (uri == null ? null : uri.trimFragment())
+                + " offset=" + offset + " length=" + length + " issueName=" + issueName
+                + " thread=" + Thread.currentThread().getName() + " " + detail);
+        }
+    }
+
+    private record ParameterPreparation(String name, String detail) {}
+
+    private static IXtextDocument openParameterDocument(URI module)
+    {
+        // IssueModificationContext открывает редактор по URI проблемы. Для показа исправления нужен уже открытый.
+        if (Display.getCurrent() != null)
+        {
+            var file = ForeignModuleModel.fileOf(module);
+            IXtextDocument document = file == null ? null : ForeignModuleModel.openDocument(file);
+            if (document != null)
+                return document;
+        }
+        var documents = BslQueryResultTypes.openDocuments(module);
+        return documents.size() == 1 ? documents.get(0) : null;
+    }
+
+    private static ParameterPreparation prepareParameter(XtextResource resource, URI module, IXtextDocument document,
+        IDocumentExtension4 stamped, long stamp, int offset, int length, String issueName) throws BadLocationException
+    {
+        if (!(resource instanceof BslResource bsl) || !module.equals(bsl.getURI()))
+            return new ParameterPreparation(null, "resource-mismatch"); //$NON-NLS-1$
+        var parse = bsl.getParseResult();
+        boolean pending = Boolean.TRUE.equals(Global.invoke(document, "needsReconciling")); //$NON-NLS-1$
+        boolean initialized = bsl.isFullyInitialized();
+        boolean resolved = bsl.isResolveCrossReference();
+        boolean linked = bsl.isLinkedBatch();
+        String model = " ast=" + Integer.toHexString(System.identityHashCode(parse)) + " modelStamp="
+            + bsl.getModificationStamp() + " pending=" + pending + " initialized=" + initialized
+            + " resolved=" + resolved + " linked=" + linked;
+        if (parse == null || parse.getRootNode() == null || pending || !initialized || !resolved || !linked)
+            return new ParameterPreparation(null, "model-not-ready" + model); //$NON-NLS-1$
+        if (offset > document.getLength() || length > document.getLength() - offset
+            || !issueName.equalsIgnoreCase(document.get(offset, length)))
+            return new ParameterPreparation(null, "stale-issue" + model); //$NON-NLS-1$
+        ILeafNode leaf = BslNodeLookup.leafAt(parse.getRootNode(), offset);
+        StaticFeatureAccess access = leaf == null || leaf.isHidden() || leaf.getOffset() != offset
+            || leaf.getLength() != length ? null : access(NodeModelUtils.findActualSemanticObjectFor(leaf));
+        if (access == null || !issueName.equalsIgnoreCase(access.getName()))
+            return new ParameterPreparation(null, "access-mismatch" + model); //$NON-NLS-1$
+
+        // Даже внутри readOnlyPeekAst обычный FeatureEntry.getFeature() разрешает прокси.
+        boolean implicit = access.eGet(BslPackage.Literals.STATIC_FEATURE_ACCESS__IMPLICIT_VARIABLE, false) != null;
+        int entries = 0;
+        int proxies = 0;
+        int missing = 0;
+        for (FeatureEntry entry : access.getFeatureEntries())
+        {
+            EObject feature = (EObject)entry.eGet(BslPackage.Literals.FEATURE_ENTRY__FEATURE, false);
+            entries++;
+            if (feature == null)
+                missing++;
+            else if (feature.eIsProxy())
+                proxies++;
+        }
+        String links = " entries=" + entries + " proxies=" + proxies + " missing=" + missing + " implicit=" + implicit;
+        if (implicit || entries > 0 && proxies == 0 && missing == 0)
+            return new ParameterPreparation(null, "bound" + model + links); //$NON-NLS-1$
+        boolean insertable = insertion(access) != null;
+        if (bsl.getParseResult() != parse || !bsl.isLinkedBatch() || !bsl.isResolveCrossReference()
+            || stamped.getModificationStamp() != stamp)
+            return new ParameterPreparation(null, "model-changed" + model + links); //$NON-NLS-1$
+        return new ParameterPreparation(insertable ? access.getName() : null,
+            (insertable ? "offered" : "no-insertion") + model + links);
     }
 
     /** «Добавить параметр» для аннотации «Слишком много параметров» в подсказке редактора модуля. */
@@ -270,8 +352,7 @@ public final class CreateParameterQuickfixProvider extends AbstractExternalQuick
     /** Смещения берутся из модели узлов: свёртки редактора на них не влияют. */
     private static InsertEdit insertion(StaticFeatureAccess access)
     {
-        if (access == null || access.getName() == null || access.getName().isBlank()
-            || !isUnresolved(access))
+        if (access == null || access.getName() == null || access.getName().isBlank())
             return null;
         Method method = EcoreUtil2.getContainerOfType(access, Method.class);
         if (method == null)

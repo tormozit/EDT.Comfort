@@ -10,6 +10,8 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -732,6 +734,8 @@ public class GoToDefinition extends AbstractHandler
             return false;
         }
 
+        if (DtGranularEditorHook.isModuleOpeningInBackground())
+            return openBslModuleInBackground(page, file, editor -> revealModuleRef(r, editor));
         return openBslModuleGranularEditor(file, editor -> revealModuleRef(r, editor));
     }
 
@@ -1350,6 +1354,9 @@ public class GoToDefinition extends AbstractHandler
     /** Открывает модуль и переходит к строке, если её номер положительный. */
     static boolean openBslModuleAtLine(IFile file, int line1Based, IWorkbenchPage page, Shell shell)
     {
+        if (DtGranularEditorHook.isModuleOpeningInBackground())
+            return openBslModuleInBackground(page, file, line1Based <= 0 ? null
+                : editor -> revealXtextLine(editor, editor.getDocument(), line1Based));
         XtextEditor xtextEditor = openBslModuleGranularEditor(file);
         if (xtextEditor == null)
             return false;
@@ -1392,6 +1399,86 @@ public class GoToDefinition extends AbstractHandler
     }
 
     private static final String LOADING_MODULE_PAGE_ID = "editors.pages.loading"; //$NON-NLS-1$
+    private static final String MODULE_EDIT_WAIT_LOG = "bsl-module-edit-wait"; //$NON-NLS-1$
+    private static final String MODULE_NAVIGATION_LOG = "bsl-module-navigation"; //$NON-NLS-1$
+    private static final long MODULE_WAIT_NANOS = TimeUnit.SECONDS.toNanos(5);
+    private static final int MODULE_POLL_MS = 50;
+
+    static boolean editBslModule(IWorkbenchPage page, IFile file, Consumer<BslXtextEditor> edit)
+    {
+        if (file == null)
+            return false;
+        return openBslModuleWhenReady(page, bslModuleUri(file), file, edit, MODULE_EDIT_WAIT_LOG);
+    }
+
+    /** Открывает модуль и выполняет правку, только если нужный редактор готов в пределах пяти секунд. */
+    static boolean editBslModule(IWorkbenchPage page, URI uri, Consumer<BslXtextEditor> edit)
+    {
+        return openBslModuleWhenReady(page, uri, ForeignModuleModel.fileOf(uri), edit, MODULE_EDIT_WAIT_LOG);
+    }
+
+    static boolean openBslModuleInBackground(IWorkbenchPage page, IFile file, Consumer<BslXtextEditor> reveal)
+    {
+        if (file == null)
+            return false;
+        return openBslModuleWhenReady(page, bslModuleUri(file), file, reveal, MODULE_NAVIGATION_LOG);
+    }
+
+    private static URI bslModuleUri(IFile file)
+    {
+        return URI.createPlatformResourceURI(file.getFullPath().toString(), true).appendFragment("/0"); //$NON-NLS-1$
+    }
+
+    private static boolean openBslModuleWhenReady(IWorkbenchPage page, URI uri, IFile file,
+        Consumer<BslXtextEditor> action, String logTopic)
+    {
+        if (page == null || file == null)
+            return false;
+        long deadline = System.nanoTime() + MODULE_WAIT_NANOS;
+        Global.tempLog(logTopic, "open uri=" + uri); //$NON-NLS-1$
+        // Выделение задаёт сама команда после готовности модуля и проверки срока ожидания.
+        IEditorPart part = DtGranularEditorHook.openModuleInBackground(() ->
+            new OpenHelper(page).openEditor(uri, StructuredSelection.EMPTY));
+        if (part == null)
+        {
+            Global.tempLog(logTopic, "open failed uri=" + uri); //$NON-NLS-1$
+            return false;
+        }
+        if (action != null)
+            new ModuleEditorWait(page, part, file, action, logTopic, deadline).run();
+        return true;
+    }
+
+    private record ModuleEditorWait(IWorkbenchPage page, IEditorPart part, IFile file, Consumer<BslXtextEditor> action,
+        String logTopic, long deadline) implements Runnable
+    {
+        @Override
+        public void run()
+        {
+            if (Global.getActivePage() != page || page.getActiveEditor() != part)
+            {
+                Global.tempLog(logTopic, "editor changed file=" + file.getFullPath()); //$NON-NLS-1$
+                return;
+            }
+            BslXtextEditor editor = GetRef.getActiveBslEditor(part);
+            IEditorInput input = editor == null ? null : editor.getEditorInput();
+            boolean ready = input != null && file.equals(input.getAdapter(IFile.class)) && editor.getDocument() != null;
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0)
+            {
+                Global.tempLog(logTopic, "timeout file=" + file.getFullPath()); //$NON-NLS-1$
+                return;
+            }
+            if (!ready)
+            {
+                int delay = (int)Math.min(MODULE_POLL_MS, Math.max(1, TimeUnit.NANOSECONDS.toMillis(remaining)));
+                Display.getCurrent().timerExec(delay, this);
+                return;
+            }
+            Global.tempLog(logTopic, "ready file=" + file.getFullPath()); //$NON-NLS-1$
+            action.accept(editor);
+        }
+    }
 
     /** Выполняет переход после открытия страницы модуля, в том числе при асинхронном открытии EDT. */
     static boolean openBslModuleGranularEditor(IFile file, Predicate<XtextEditor> reveal)
@@ -1465,8 +1552,7 @@ public class GoToDefinition extends AbstractHandler
             return null;
         try
         {
-            URI moduleUri = URI.createPlatformResourceURI(file.getFullPath().toString(), true)
-                               .appendFragment("/0"); //$NON-NLS-1$
+            URI moduleUri = bslModuleUri(file);
             traceRecentPlacesJump("OpenHelper.openEditor: uri=" + moduleUri);
             IEditorPart editorPart = new OpenHelper().openEditor(moduleUri, (ISelection) null);
             traceRecentPlacesJump("OpenHelper.openEditor: returned="

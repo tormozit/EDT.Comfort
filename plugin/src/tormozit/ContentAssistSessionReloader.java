@@ -3724,6 +3724,7 @@ boolean inLiteral = endCaret >= 0
         if (candidate instanceof org.eclipse.core.runtime.jobs.Job job)
         {
             CLOSED_EDITOR_VALIDATIONS.put(job, Boolean.TRUE);
+            BackgroundJobsStatusLineHook.editorValidationClosed(job);
             job.cancel();
         }
     }
@@ -5915,8 +5916,7 @@ if (!inLiteral)
         ContentAssistPopupUi.updateContextTypeLabel(reloader.viewer);
         if (!ContentAssistPopupSync.isPopupVisible(reloader.assistant))
             return;
-        ContentAssistPopupSync.invalidateSyncSnapshot();
-        boolean refreshed = ContentAssistPopupSync.recomputePopupList(reloader.assistant, reloader.viewer,
+        ContentAssistPopupSync.refreshContextPremiums(reloader.assistant, reloader.viewer,
             reloader.processor);
         ContentAssistPopupSync.refreshAdditionalInfo(reloader.assistant);
     }

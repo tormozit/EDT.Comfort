@@ -48,9 +48,11 @@ import com._1c.g5.v8.dt.bsl.typesystem.ValueTreeDynamicContextDefProvider;
 import com._1c.g5.v8.dt.bsl.util.BslUtil;
 import com._1c.g5.v8.dt.bsl.validation.BslJavaValidator.ErrorDescr;
 import com._1c.g5.v8.dt.bsl.validation.TypesChecker;
+import com._1c.g5.v8.dt.md.resource.MdTypeUtil;
 import com._1c.g5.v8.dt.mcore.Environmental;
 import com._1c.g5.v8.dt.mcore.Method;
 import com._1c.g5.v8.dt.mcore.ParamSet;
+import com._1c.g5.v8.dt.mcore.Parameter;
 import com._1c.g5.v8.dt.mcore.Property;
 import com._1c.g5.v8.dt.mcore.Type;
 import com._1c.g5.v8.dt.mcore.TypeItem;
@@ -58,6 +60,7 @@ import com._1c.g5.v8.dt.mcore.TypeSet;
 import com._1c.g5.v8.dt.mcore.util.Environment;
 import com._1c.g5.v8.dt.mcore.util.Environments;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
+import com._1c.g5.v8.dt.metadata.mdclass.Catalog;
 import com.e1c.g5.v8.dt.check.CheckComplexity;
 import com.e1c.g5.v8.dt.check.ICheckParameters;
 import com.e1c.g5.v8.dt.check.components.BasicCheck;
@@ -97,7 +100,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
     @Override
     protected void configureCheck(CheckConfigurer configurer)
     {
-        configurer.title("Несовместимость типа значения (тяжелая)")
+        configurer.title("Несовместимые типы (тяжелая)")
             .description("Проверяет типы выражений, аргументов вызова и значений, присваиваемых свойствам платформы. "
                 + "Единственный ожидаемый тип Неопределено допускает любое значение; "
                 + "вместе с конкретными типами он разрешает также значение Неопределено. "
@@ -861,7 +864,8 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                     for (int i = 0; i < Math.min(count, set.getParams().size()); i++)
                     {
                         var parameter = set.getParams().get(i);
-                        List<TypeItem> parameterTypes = resolveExpected(parameter.getType(), invocation,
+                        List<TypeItem> declaredTypes = catalogSearchParameterTypes(method, parameter, invocation);
+                        List<TypeItem> parameterTypes = resolveExpected(declaredTypes, invocation,
                             InvocationPhase.SIGNATURE_EXPECTED);
                         // В модели платформы out=true у всех параметров, включая входные,
                         // поэтому направление не учитываем: иначе аргументы платформы
@@ -869,7 +873,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                         unrestricted[i] |= parameterTypes == null || parameterTypes.isEmpty()
                             || parameterTypes.stream()
                                 .allMatch(item -> "Undefined".equals(McoreUtil.getTypeName(item))); //$NON-NLS-1$
-                        expected.get(i).addAll(parameter.getType());
+                        expected.get(i).addAll(declaredTypes);
                     }
                     for (int i = set.getParams().size(); i < count; i++)
                         unrestricted[i] = true;
@@ -889,6 +893,37 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 if (!unrestricted[i])
                     checkValue(invocation.getParams().get(i), expected.get(i), envs, ImplicitConversions.ALLOWED);
             }
+        }
+
+        /** Методы поиска менеджера возвращают ссылку на его справочник. Состав владельцев берём из этого справочника. */
+        private List<TypeItem> catalogSearchParameterTypes(Method method, Parameter parameter, Invocation invocation)
+        {
+            List<TypeItem> declared = parameter.getType();
+            // Коды методов НайтиПоКоду, НайтиПоНаименованию и НайтиПоРеквизиту менеджера справочника.
+            if (!"Owner".equals(parameter.getName())
+                || (method.getCode() != 250 && method.getCode() != 251 && method.getCode() != 252))
+                return declared;
+            List<TypeItem> results = resolveExpected(method.getRetValType(), invocation, InvocationPhase.SIGNATURE_EXPECTED);
+            Catalog catalog = null;
+            if (results != null)
+                for (TypeItem item : results)
+                    if (MdTypeUtil.getTypeProducer(item) instanceof Catalog producer)
+                    {
+                        catalog = producer;
+                        break;
+                    }
+            List<TypeItem> owners = new ArrayList<>();
+            boolean complete = catalog != null;
+            if (catalog != null)
+                for (var owner : catalog.getOwners())
+                {
+                    Type type = owner.eIsProxy() ? null : MdTypeUtil.getRefType(owner);
+                    if (type == null || type.eIsProxy())
+                        complete = false;
+                    else
+                        owners.add(type);
+                }
+            return complete && !owners.isEmpty() ? owners : declared;
         }
 
         /** Тип значения при установке параметра задаёт схема запроса. */
@@ -1105,7 +1140,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
 
         private static String mismatchMessage(String expected, String actual, Environments environments)
         {
-            return "Нет соответствия между типами [" + environmentsText(environments) + "]:" //$NON-NLS-1$ //$NON-NLS-2$
+            return "Несовместимые типы [" + environmentsText(environments) + "]:" //$NON-NLS-1$ //$NON-NLS-2$
                 + "\n- ожидаемыми: " + expected //$NON-NLS-1$
                 + "\n- полученными: " + actual; //$NON-NLS-1$
         }

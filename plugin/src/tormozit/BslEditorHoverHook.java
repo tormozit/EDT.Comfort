@@ -13,6 +13,11 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
+import org.eclipse.core.runtime.ILogListener;
+import org.eclipse.core.runtime.Platform;
+import org.eclipse.core.runtime.Status;
+import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.jface.dialogs.IPageChangedListener;
 import org.eclipse.jface.dialogs.PageChangedEvent;
 import org.eclipse.jface.internal.text.html.BrowserInformationControl;
@@ -75,6 +80,7 @@ import org.eclipse.xtext.ui.editor.hover.AnnotationWithQuickFixesHover;
 import org.eclipse.xtext.ui.editor.hover.html.IXtextBrowserInformationControl;
 import org.eclipse.xtext.ui.editor.hover.html.XtextBrowserInformationControlInput;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
+import org.eclipse.xtext.ui.editor.model.XtextDocument;
 import org.eclipse.xtext.util.CancelIndicator;
 import org.eclipse.xtext.util.concurrent.IUnitOfWork;
 import com._1c.g5.v8.dt.bsl.model.BslPackage;
@@ -85,6 +91,8 @@ import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.ProposalElement;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.StringLiteral;
+import com._1c.g5.v8.dt.bsl.resource.BslResource;
+import com._1c.g5.v8.bm.common.check.BmAssertionException;
 
 /**
  * Дополняет doc-hover BSL описанием из ИР при подключённой сессии.
@@ -112,6 +120,7 @@ public final class BslEditorHoverHook implements IStartup
         BslDocCommentTypeMerge.install();
         Display.getDefault().asyncExec(() ->
         {
+            StaleDocumentationRecovery.install(Display.getDefault());
             ParamHintHtmlModifier.install(Display.getDefault());
             MethodDefinitionLink.install(Display.getDefault());
             MetadataTypeMenu.install(Display.getDefault());
@@ -731,7 +740,9 @@ public final class BslEditorHoverHook implements IStartup
     {
         if (canceled.getAsBoolean() || !SmartCompletionProposal.isEdtDocumentationObjectReady(member))
             return null;
-        Object info = interactiveDocumentation(canceled,
+        IXtextDocument document = context != null && context.getDocument() instanceof IXtextDocument xtext
+            ? xtext : null;
+        Object info = StaleDocumentationRecovery.read(document, canceled,
             () -> hover.getHoverInfo(member, viewer, region));
         return canceled.getAsBoolean() ? null : completeSideHint(info, member, context, proposalOffset);
     }
@@ -760,7 +771,7 @@ public final class BslEditorHoverHook implements IStartup
                     break;
                 }
         }
-        if (proposalOffset > 0)
+        if (proposalOffset >= 0 || ParamHintHtmlModifier.needsMemberDocumentationRecovery(recovered))
             BslExpressionDetails.requestForProposal(recovered, member, viewer, proposalOffset);
         BslStructureInsertCommentTypes.completePropertyHover(recovered, member, viewer);
         Object decorated = PlatformTemplateTypes.withNote(decorateSideHint(recovered, member, viewer), member);
@@ -963,7 +974,7 @@ public final class BslEditorHoverHook implements IStartup
             EObject source = leaf == null ? null : NodeModelUtils.findActualSemanticObjectFor(leaf);
             hoverDiagnostic(viewer, "documentation.begin offset=" + region.getOffset() + " source="
                 + (source == null ? null : source.getClass().getSimpleName()));
-            Object info = interactiveDocumentation(canceled,
+            Object info = StaleDocumentationRecovery.read(document, canceled,
                 () -> hover.getHoverInfo(source, viewer, region));
             if (source instanceof Expression access && BslFormDynamicNames.isCommon(access))
                 return new NativeDocumentation(info == null ? renderCommonFormProperty(null, access) : info, access, true);
@@ -972,6 +983,111 @@ public final class BslEditorHoverHook implements IStartup
         hoverDiagnostic(viewer, "peek.end offset=" + region.getOffset() + " result="
             + (result == null || result.info() == null ? null : result.info().getClass().getSimpleName()));
         return result;
+    }
+
+    static void recoverStaleDocumentation(IXtextDocument document, Throwable failure)
+    {
+        StaleDocumentationRecovery.onFailure(document, failure);
+    }
+
+    static void recoverStaleDocumentation(org.eclipse.emf.ecore.resource.Resource resource, Throwable failure)
+    {
+        if (resource instanceof BslResource bsl && ForeignModuleModel.isBslResource(bsl.getURI()))
+            for (XtextDocument document : BslQueryResultTypes.openDocuments(bsl.getURI()))
+                StaleDocumentationRecovery.onFailure(document, failure);
+    }
+
+    private static final class StaleDocumentationRecovery
+    {
+        private static final String LOG = "bsl-hover-relink"; //$NON-NLS-1$
+        private static final ThreadLocal<IXtextDocument> READING = new ThreadLocal<>();
+        private static final Set<XtextDocument> ATTEMPTED =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+
+        static void install(Display display)
+        {
+            // BslEObjectHoverProvider пишет ExecutionException в журнал из потока, запросившего страницу.
+            ILogListener listener = (status, plugin) -> {
+                IXtextDocument document = READING.get();
+                if (document != null)
+                    onFailure(document, status.getException());
+            };
+            Platform.addLogListener(listener);
+            display.disposeExec(() -> Platform.removeLogListener(listener));
+        }
+
+        static Object read(IXtextDocument document, BooleanSupplier canceled, Supplier<Object> work)
+        {
+            IXtextDocument previous = READING.get();
+            READING.set(document);
+            try
+            {
+                return interactiveDocumentation(canceled, work);
+            }
+            catch (RuntimeException failure)
+            {
+                onFailure(document, failure);
+                throw failure;
+            }
+            finally
+            {
+                if (previous == null)
+                    READING.remove();
+                else
+                    READING.set(previous);
+            }
+        }
+
+        static void onFailure(IXtextDocument document, Throwable failure)
+        {
+            if (!(document instanceof XtextDocument xtext) || !isStaleReference(failure))
+                return;
+            var uri = document.getResourceURI();
+            if (!ForeignModuleModel.isBslResource(uri))
+                return;
+            long stamp = xtext.getModificationStamp();
+            boolean scheduled = ATTEMPTED.add(xtext);
+            Global.tempLogException(LOG, "detected module=" + uri + " stamp=" + stamp //$NON-NLS-1$ //$NON-NLS-2$
+                + " scheduled=" + scheduled, failure); //$NON-NLS-1$
+            if (!scheduled)
+                return;
+            Job.createSystem("Комфорт: обновление ссылок модуля", monitor -> { //$NON-NLS-1$
+                try
+                {
+                    boolean current = !monitor.isCanceled() && BslQueryResultTypes.openDocuments(uri).contains(xtext);
+                    Boolean updated = current ? xtext.internalModify(resource ->
+                    {
+                        if (!(resource instanceof BslResource bsl) || !uri.equals(bsl.getURI())
+                            || xtext.getModificationStamp() != stamp || monitor.isCanceled())
+                            return null;
+                        return BslStructureInsertCommentTypes.relinkModuleForChangedContexts(bsl);
+                    }) : null;
+                    if (updated == null)
+                        ATTEMPTED.remove(xtext);
+                    if (Boolean.TRUE.equals(updated))
+                        ContentAssistSessionReloader.restartEditorValidation(xtext);
+                    Global.tempLog(LOG, "finished module=" + uri + " updated=" + updated); //$NON-NLS-1$ //$NON-NLS-2$
+                }
+                catch (RuntimeException | LinkageError error)
+                {
+                    Global.tempLogException(LOG, "failed module=" + uri, error); //$NON-NLS-1$
+                }
+                return Status.OK_STATUS;
+            }).schedule();
+        }
+
+        private static boolean isStaleReference(Throwable failure)
+        {
+            for (Throwable cause = failure; cause != null; cause = cause.getCause())
+            {
+                String message = cause.getMessage();
+                if ((cause instanceof BmAssertionException && message != null
+                    && message.startsWith("Failed to resolve container by its ID=")) //$NON-NLS-1$
+                    || (cause instanceof IllegalStateException && "Object is removed".equals(message))) //$NON-NLS-1$
+                    return true;
+            }
+            return false;
+        }
     }
 
     /**

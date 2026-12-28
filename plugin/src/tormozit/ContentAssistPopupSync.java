@@ -583,6 +583,22 @@ public final class ContentAssistPopupSync
                                              SmartContentAssistProcessor processor,
                                              int caretOverride)
     {
+        return recomputePopupList(assistant, viewer, processor, caretOverride, false);
+    }
+
+    static void refreshContextPremiums(ContentAssistant assistant, SourceViewer viewer,
+        SmartContentAssistProcessor processor)
+    {
+        int caret = SmartContentAssistProcessor.resolveWidgetCaret(viewer);
+        boolean cachedMemberRefresh = isMemberAccessAtCaret(viewer.getDocument(), caret);
+        if (!cachedMemberRefresh)
+            invalidateSyncSnapshot();
+        recomputePopupList(assistant, viewer, processor, caret, cachedMemberRefresh);
+    }
+
+    private static boolean recomputePopupList(ContentAssistant assistant, SourceViewer viewer,
+        SmartContentAssistProcessor processor, int caretOverride, boolean cachedMemberRefresh)
+    {
         if (!ComfortSettings.isReplaceListFiltersEnabled())
         return false;
         if (Boolean.TRUE.equals(RECOMPUTE_GUARD.get()))
@@ -607,7 +623,7 @@ public final class ContentAssistPopupSync
         }
         hideStatusLine(assistant, popup);
 
-        SavedSelection pending = takePendingFilterToggleSelection();
+        SavedSelection pending = cachedMemberRefresh ? null : takePendingFilterToggleSelection();
         final boolean restoreAfterFilterToggle = pending != null;
         final SavedSelection saved = pending != null ? pending : saveSelection(popup);
 
@@ -673,6 +689,10 @@ return true;
         // #endregion
         ICompletionProposal[] proposals = processor.filterCachedProposalsForPopup(viewer, caret,
             filter);
+        // Уточнение ожидаемого типа пользуется готовым списком членов. Промах кэша
+        // здесь может вернуть пустой временный список до фоновой публикации EDT.
+        if (cachedMemberRefresh && (proposals == null || proposals.length == 0))
+            return true;
         if (proposals == null)
         {
 proposals = processor.computeForPopupRefresh(viewer, caret);
@@ -704,7 +724,7 @@ final int fullProposalCount = proposals.length;
             popupDisplayLimit = INITIAL_POPUP_DISPLAY_LIMIT;
         int displayCount = Math.min(proposals.length, popupDisplayLimit);
         int mergeGen = mergeReloader != null ? mergeReloader.getIrMergeGeneration() : -1;
-        if (filter.equals(lastSyncedFilter)
+        if (!cachedMemberRefresh && filter.equals(lastSyncedFilter)
             && proposals.length == lastSyncedCount
             && displayCount == lastSyncedDisplayCount
             && smartEnabled == lastSyncedSmartEnabled
@@ -776,7 +796,7 @@ if (resetToFirst)
                 {
                     applyPopupListSync(popup, assistant, viewer, processor, displayList,
                         fullProposalCount, saved, resetToFirst, restoreAfterFilterToggle, true,
-                        true);
+                        true, false);
                 }
                 catch (Exception e)
                 {
@@ -790,7 +810,7 @@ if (resetToFirst)
             {
                 applyPopupListSync(popup, assistant, viewer, processor, displayList,
                     fullProposalCount, saved, resetToFirst, restoreAfterFilterToggle,
-                    !smartEnabled, false);
+                    !smartEnabled, false, cachedMemberRefresh);
             }
             catch (Exception e)
             {
@@ -856,7 +876,7 @@ if (viewer != null && isPopupVisible(assistant))
                                            int fullCount, SavedSelection saved,
                                            boolean resetToFirst, boolean restoreAfterFilterToggle,
                                            boolean runStockFilterAfter,
-                                           boolean deferRestoreUntilStockFilter) throws Exception
+                                           boolean deferRestoreUntilStockFilter, boolean cachedMemberRefresh) throws Exception
     {
         long tApply = System.nanoTime();
         int displayN = displayList == null ? -1 : displayList.size();
@@ -869,6 +889,18 @@ if (viewer != null && isPopupVisible(assistant))
             listToApply = SmartContentAssistProcessor.stripEmptyPlaceholderList(displayList);
         // Со строкой Напарника сразу: ниже число строк таблицы сверяется с этим списком.
         listToApply = NaparnikAssistRow.withRow(listToApply);
+        if (cachedMemberRefresh)
+        {
+            @SuppressWarnings("unchecked")
+            List<ICompletionProposal> visible = (List<ICompletionProposal>)fFilteredProposalsField.get(popup);
+            if (sameProposalOrder(visible, listToApply))
+            {
+                Table table = getProposalTable(popup);
+                if (table != null && !table.isDisposed())
+                    table.redraw();
+                return;
+            }
+        }
         setProposalsAndRestoreSelection(popup, listToApply, false, saved, resetToFirst, restoreNow);
 
         List<ICompletionProposal> applied = (List<ICompletionProposal>)

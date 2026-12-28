@@ -1579,16 +1579,20 @@ public class Activator extends AbstractUIPlugin
     /** Фоновая подготовка членов: та же связанная модель, что у ссылок «см.». */
     static PreparedBslModule prepareBslModule(URI uri, org.eclipse.core.resources.IFile file, boolean loadMissing)
     {
-        uri = uri.trimFragment();
-        Resource nativeResource = DocCommentLinks.peekNativeResource(uri);
+        URI module = uri.trimFragment();
+        Resource nativeResource = BslStructureInsertCommentTypes.measureDependencyPhase(
+            BslStructureInsertCommentTypes.DynamicPropertyPhase.DEPENDENCY_MODEL_CACHE,
+            () -> DocCommentLinks.peekNativeResource(module));
         if (DocCommentLinks.ready(nativeResource))
             return new PreparedBslModule((XtextResource)nativeResource, "edt");
-        PreparedBslModule cached = DocCommentLinks.findCached(uri, file, nativeResource, false);
+        PreparedBslModule cached = BslStructureInsertCommentTypes.measureDependencyPhase(
+            BslStructureInsertCommentTypes.DynamicPropertyPhase.DEPENDENCY_MODEL_CACHE,
+            () -> DocCommentLinks.findCached(module, file, nativeResource, false));
         if (cached != null)
             return cached;
         if (!loadMissing || Display.getCurrent() != null || isPreparingBslModule())
             return new PreparedBslModule(null, "miss");
-        PreparedBslModule prepared = rebuildBslModule(uri, file);
+        PreparedBslModule prepared = rebuildBslModule(module, file);
         return prepared.resource() == null || DocCommentLinks.sameSource(nativeResource, prepared.resource())
             ? prepared : new PreparedBslModule(null, "source-changed");
     }
@@ -2064,9 +2068,7 @@ public class Activator extends AbstractUIPlugin
         private static void acceptCompletionProperty(Object provider, Property property,
             ContentAssistContext assist, ICompletionProposalAcceptor acceptor)
         {
-            String name = property.getName();
-            if (name == null || name.isBlank())
-                name = property.getNameRu();
+            String name = completionPropertyName(property);
             if (name == null || name.isBlank())
                 return;
             Object proposal = Global.invoke(provider, "createSimpleProposals", name, name, //$NON-NLS-1$
@@ -2075,6 +2077,12 @@ public class Activator extends AbstractUIPlugin
             {
                 acceptor.accept(completion);
             }
+        }
+
+        private static String completionPropertyName(Property property)
+        {
+            String name = property.getNameRu();
+            return name == null || name.isBlank() ? property.getName() : name;
         }
 
         /** Иконка реквизита метаданных; у реквизита формы её нет — как в штатной подсказке. */
@@ -2127,9 +2135,7 @@ public class Activator extends AbstractUIPlugin
                             // dependsOnMetadata — шаблон произвольного имени, а не реальный реквизит.
                             if (property == null || property.eIsProxy() || property.isDependsOnMetadata())
                                 continue;
-                            String name = property.getName();
-                            if (name == null || name.isBlank())
-                                name = property.getNameRu();
+                            String name = completionPropertyName(property);
                             if (name != null && !name.isBlank())
                                 out.putIfAbsent(name.toLowerCase(java.util.Locale.ROOT), property);
                         }
@@ -2518,9 +2524,10 @@ public class Activator extends AbstractUIPlugin
             long stamp = file.getModificationStamp();
             String savedVersion = BslModuleVersion.synchronizedFile(file);
             long revision = modelsRevision();
-            long started = System.nanoTime();
             var services = IResourceServiceProvider.Registry.INSTANCE.getResourceServiceProvider(resourceUri);
-            var set = services != null ? BslOccurrenceContextResolver.newLiveResourceSet(services, file.getProject()) : null;
+            var set = services == null ? null : BslStructureInsertCommentTypes.measureDependencyPhase(
+                BslStructureInsertCommentTypes.DynamicPropertyPhase.DEPENDENCY_RESOURCE_SET,
+                () -> BslOccurrenceContextResolver.newLiveResourceSet(services, file.getProject()));
             if (set == null)
                 return null;
             Boolean previous = PREPARING.get();
@@ -2533,8 +2540,12 @@ public class Activator extends AbstractUIPlugin
                 if (!ready(resource) || stamp != file.getModificationStamp() || activeProjectModel(file) != projectModel)
                     return null;
                 BslModuleVersion.rememberDiskLoad(resource, file, savedVersion);
-                long publishStarted = System.nanoTime();
-                publishReturnTypes(resource);
+                BslStructureInsertCommentTypes.measureDependencyPhase(
+                    BslStructureInsertCommentTypes.DynamicPropertyPhase.DEPENDENCY_PUBLISH, () ->
+                    {
+                        publishReturnTypes(resource);
+                        return null;
+                    });
                 Model model = new Model(stamp, revision, projectModel, resource, true);
                 boolean remembered = rememberModel(resourceUri, file, model);
                 return remembered ? model : null;

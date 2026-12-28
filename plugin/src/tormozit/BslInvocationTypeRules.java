@@ -1,6 +1,7 @@
 package tormozit;
 
 import java.lang.instrument.ClassFileTransformer;
+import java.lang.ref.WeakReference;
 import java.security.ProtectionDomain;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -67,6 +68,7 @@ import com._1c.g5.v8.dt.bsl.typesystem.IInvocationTypesComputerExtension;
 import com._1c.g5.v8.dt.bsl.typesystem.IInvocationTypesComputerParametersDependent;
 import com._1c.g5.v8.dt.bsl.typesystem.InvocationTypesComputerExtensionRegistry;
 import com._1c.g5.v8.dt.bsl.typesystem.ValueTableDynamicContextDefProvider;
+import com._1c.g5.v8.dt.bsl.typesystem.ValueTreeDynamicContextDefProvider;
 import com._1c.g5.v8.dt.bsl.typesystem.util.TypeSystemUtil;
 import com._1c.g5.v8.dt.core.platform.IConfigurationAware;
 import com._1c.g5.v8.dt.core.platform.IV8Project;
@@ -146,8 +148,8 @@ public class BslInvocationTypeRules
         ANY,
         /** «Глобальный» — вызов без получателя. */
         GLOBAL,
-        /** Получатель — таблица значений. */
-        VALUE_TABLE,
+        /** Получатель — таблица или дерево значений. */
+        VALUE_TABLE_OR_TREE,
         /** «ОбщийМодуль.ОбщегоНазначения». */
         COMMON,
         /** «ОбщийМодуль.УправлениеПечатью». */
@@ -182,7 +184,7 @@ public class BslInvocationTypeRules
             "МенеджерОбъектаПоСсылке", "ObjectManagerByRef"); //$NON-NLS-1$ //$NON-NLS-2$
         // Платформа
         rule(Rule.COLLECTION_ADD, Context.ANY, "Добавить", "Add", "Вставить", "Insert"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
-        rule(Rule.COPY_COLUMNS, Context.VALUE_TABLE, "Скопировать", "Copy", "СкопироватьКолонки", "CopyColumns"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+        rule(Rule.COPY_COLUMNS, Context.VALUE_TABLE_OR_TREE, "Скопировать", "Copy", "СкопироватьКолонки", "CopyColumns"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
         rule(Rule.COPY_COLUMNS, Context.ANY, "ВыгрузитьКолонки", "UnloadColumns", "Выгрузить", "Unload"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
         rule(Rule.UNLOAD_COLUMN, Context.ANY, "ВыгрузитьКолонку", "UnloadColumn"); //$NON-NLS-1$ //$NON-NLS-2$
         rule(Rule.FORM_DATA_TO_VALUE, Context.GLOBAL, "ДанныеФормыВЗначение", "FormDataToValue"); //$NON-NLS-1$ //$NON-NLS-2$
@@ -278,6 +280,11 @@ public class BslInvocationTypeRules
     {
     }
 
+    static boolean hasMetadataCollectionRow(TypeItem item)
+    {
+        return item instanceof Type type && unloadMetadataRow(type) != null;
+    }
+
     /** Произведённый тип строки или записи задаёт состав конкретного объекта метаданных. */
     private static Type unloadMetadataRow(Type receiver)
     {
@@ -311,18 +318,28 @@ public class BslInvocationTypeRules
             .anyMatch(adapter -> adapter instanceof UnloadComposition composition && composition.complete);
     }
 
+    static Expression columnProjectionBoundSource(Type type)
+    {
+        if (type != null)
+            for (var adapter : type.eAdapters())
+                if (adapter instanceof UnloadComposition composition && composition.boundSource != null)
+                    return composition.boundSource.get();
+        return null;
+    }
+
     /** Копирование типа с последующими изменениями колонок сохраняет полноту исходной выгрузки. */
     static void copyUnloadComposition(Type source, Type copy)
     {
         boolean complete = hasCompleteUnloadColumns(source);
-        copy.eAdapters().add(new UnloadComposition(complete));
+        Expression boundSource = columnProjectionBoundSource(source);
+        copy.eAdapters().add(new UnloadComposition(complete, boundSource));
         TypeContainer rows = copy.getCollectionElementTypes();
         TypeContainer columns = ValueTableDynamicContextDefProvider.getColumnCollectionType(copy);
         for (TypeContainer container : new TypeContainer[] {rows, columns})
             if (container != null)
                 for (TypeItem item : container.allTypes())
                     if (EcoreUtil.isAncestor(copy, item))
-                        item.eAdapters().add(new UnloadComposition(complete));
+                        item.eAdapters().add(new UnloadComposition(complete, boundSource));
     }
 
     /** Колонки всех возможных получателей. Свойства платформенной строки сами по себе не доказывают полноту. */
@@ -343,7 +360,8 @@ public class BslInvocationTypeRules
             }
             recognized = true;
             Type row = unloadMetadataRow(type);
-            if (row != null && !row.eIsProxy() && row.getContextDef() != null && !row.getContextDef().getProperties().isEmpty())
+            if (row != null && !row.eIsProxy() && row.getContextDef() != null && !row.getContextDef().eIsProxy()
+                && !row.getContextDef().getProperties().isEmpty())
             {
                 List<Property> properties = row.getContextDef().getProperties();
                 complete &= properties.stream().noneMatch(Property::isDependsOnMetadata);
@@ -417,6 +435,9 @@ public class BslInvocationTypeRules
         int argument = unloadColumnArgument(access.getName());
         if (argument >= 0)
             return new Call(invocation, access).collectionUnload(receivers, argument);
+        List<TypeItem> trees = copyValueTrees(invocation, access, receivers);
+        if (trees != null)
+            return trees;
         int copyArgument = valueTableCopyColumnArgument(access.getName());
         if (copyArgument >= 0 && receivers.stream().anyMatch(Call::isValueTable))
         {
@@ -426,6 +447,25 @@ public class BslInvocationTypeRules
                 return call.explicitTableCopy(receivers, names);
         }
         return null;
+    }
+
+    /** Копия дерева без списка колонок сохраняет типы его строк и коллекции колонок. */
+    private static List<TypeItem> copyValueTrees(Invocation invocation, FeatureAccess access, List<TypeItem> receivers)
+    {
+        if (valueTableCopyColumnArgument(access.getName()) != 1 || !invocation.getParams().isEmpty()
+            || receivers.isEmpty() || !receivers.stream().allMatch(item -> "ValueTree".equals(Call.typeName(item)))) //$NON-NLS-1$
+            return null;
+        List<TypeItem> copies = new ArrayList<>();
+        for (TypeItem item : receivers)
+        {
+            if (!(Call.resolveItem(item, invocation) instanceof Type tree) || tree.eIsProxy())
+                continue;
+            TypeContainer rows = ValueTreeDynamicContextDefProvider.getValueTreeCollectionElementType(tree);
+            if (rows == null || rows.allTypes().stream().noneMatch(row -> EcoreUtil.isAncestor(tree, row)))
+                continue;
+            copies.add(EcoreUtil2.cloneWithProxies(tree));
+        }
+        return copies.isEmpty() ? null : copies;
     }
 
     private static int valueTableCopyColumnArgument(String name)
@@ -447,10 +487,13 @@ public class BslInvocationTypeRules
     private static final class UnloadComposition extends AdapterImpl
     {
         private final boolean complete;
+        /** Операция может оставить любую из входных колонок, но сама колонки не создаёт. */
+        private final WeakReference<Expression> boundSource;
 
-        private UnloadComposition(boolean complete)
+        private UnloadComposition(boolean complete, Expression boundSource)
         {
             this.complete = complete;
+            this.boundSource = boundSource == null ? null : new WeakReference<>(boundSource);
         }
     }
 
@@ -1048,7 +1091,8 @@ public class BslInvocationTypeRules
             {
                 case ANY -> true;
                 case GLOBAL -> access instanceof StaticFeatureAccess;
-                case VALUE_TABLE -> receiverTypes().stream().anyMatch(type -> "ValueTable".equals(typeName(type))); //$NON-NLS-1$
+                case VALUE_TABLE_OR_TREE -> receiverTypes().stream().anyMatch(type -> isValueTable(type)
+                    || "ValueTree".equals(typeName(type))); //$NON-NLS-1$
                 case COMMON -> COMMON_MODULES.contains(lower(receiverModule()));
                 case PRINT_MANAGEMENT -> PRINT_MANAGEMENT_MODULES.contains(lower(receiverModule()));
             };
@@ -1590,12 +1634,17 @@ public class BslInvocationTypeRules
         List<TypeItem> copyColumns()
         {
             int copyArgument = valueTableCopyColumnArgument(name);
+            List<TypeItem> receivers = receiverTypes();
+            List<TypeItem> trees = copyValueTrees(invocation, access, receivers);
+            if (trees != null)
+                return trees;
+            if (copyArgument >= 0 && receivers.stream().noneMatch(Call::isValueTable))
+                return null;
             String names = columnArgument(copyArgument >= 0 ? copyArgument : unloadColumnArgument(name));
             if (copyArgument >= 0 && names != null && !names.isBlank())
-                return explicitTableCopy(receiverTypes(), names);
+                return explicitTableCopy(receivers, names);
             if (names == null)
                 return null;
-            List<TypeItem> receivers = receiverTypes();
             List<Property> all = concreteColumns(allRowProperties(receiverRows()));
             if (all.isEmpty() && names.isBlank())
                 return null;
@@ -1652,9 +1701,20 @@ public class BslInvocationTypeRules
                 mergeColumnNames(selected, part.columns());
                 complete &= part.complete();
             }
+            Expression boundSource = null;
+            boolean inputComplete = hasCompleteUnloadColumns(receiver);
             if (!complete)
-                mergeColumnNames(selected, source);
-            return projectedTable(new UnloadColumns(selected, complete));
+            {
+                selected = source;
+                complete = inputComplete;
+                if (!complete && access instanceof DynamicFeatureAccess grouping)
+                    boundSource = grouping.getSource();
+            }
+            Global.tempLog("bsl-column-grouping", "module=" + resource.getURI() + " offset=" + offsetOf(invocation)
+                + " keepOriginal=" + keepOriginal + " inputComplete=" + inputComplete
+                + " complete=" + complete + " deferred=" + (boundSource != null)
+                + " names=" + selected.stream().map(Property::getName).toList());
+            return projectedTable(new UnloadColumns(selected, complete), boundSource);
         }
 
         /**
@@ -1734,6 +1794,11 @@ public class BslInvocationTypeRules
 
         private Type projectedTable(UnloadColumns result)
         {
+            return projectedTable(result, null);
+        }
+
+        private Type projectedTable(UnloadColumns result, Expression boundSource)
+        {
             List<Property> columnsForResult = new ArrayList<>();
             mergeColumnNames(columnsForResult, result.columns());
             Type table = valueTableType(columnsForResult);
@@ -1741,9 +1806,9 @@ public class BslInvocationTypeRules
                 return null;
             TypeItem row = table.getCollectionElementTypes().allTypes().get(0);
             TypeItem columns = ValueTableDynamicContextDefProvider.getColumnCollectionType(table).allTypes().get(0);
-            table.eAdapters().add(new UnloadComposition(result.complete()));
-            row.eAdapters().add(new UnloadComposition(result.complete()));
-            columns.eAdapters().add(new UnloadComposition(result.complete()));
+            table.eAdapters().add(new UnloadComposition(result.complete(), boundSource));
+            row.eAdapters().add(new UnloadComposition(result.complete(), boundSource));
+            columns.eAdapters().add(new UnloadComposition(result.complete(), boundSource));
             return table;
         }
 

@@ -14,7 +14,6 @@ import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.jface.text.BadLocationException;
 import org.eclipse.jface.text.IDocument;
-import org.eclipse.jface.text.TextSelection;
 import org.eclipse.jface.text.contentassist.ICompletionProposal;
 import org.eclipse.jface.text.contentassist.IContextInformation;
 import org.eclipse.swt.graphics.Image;
@@ -45,12 +44,12 @@ import com._1c.g5.v8.dt.bsl.model.Module;
 import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
 import com._1c.g5.v8.dt.bsl.model.Statement;
 import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
+import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
 import com._1c.g5.v8.dt.mcore.Environmental;
 import com._1c.g5.v8.dt.mcore.Property;
 import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.util.Environments;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
-import com._1c.g5.v8.dt.ui.util.OpenHelper;
 import com.e1c.g5.v8.dt.check.settings.CheckUid;
 import com.e1c.g5.v8.dt.check.settings.ICheckRepository;
 
@@ -79,7 +78,6 @@ public final class BslExpectedTypeQuickFix
     }
 
     private static final String CHECK_ID = ComfortCheckIds.BSL_VALUE_TYPE;
-    static final String LOG_TOPIC = "expected-type-quick-fix"; //$NON-NLS-1$
     private static final String CHECK_BUNDLE = "tormozit.comfort.checks"; //$NON-NLS-1$
     private static final String FIX_MODEL_BUNDLE = "com.e1c.g5.v8.dt.bsl.check"; //$NON-NLS-1$
     private static final String FIX_MODEL_API =
@@ -125,25 +123,17 @@ public final class BslExpectedTypeQuickFix
     {
         if (!(document instanceof IXtextDocument xtext) || issue == null)
             return null;
-        String context = "code=" + issue.getCode() + " problem=" + issue.getUriToProblem()
-            + " offset=" + issue.getOffset(); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
         try
         {
             return ContentAssistSessionReloader.readOnlyPeekAst(xtext, resource ->
             {
                 if (resource == null || !isThisCheck(issue, resource))
                     return null;
-                Target target = locate(issue, resource, kind);
-                if (kind == Kind.EXPECTED)
-                    Global.tempLog(LOG_TOPIC, context + " target=" + (target == null ? null //$NON-NLS-1$
-                        : target.uri() + "@" + target.offset() + "+" + target.length())); //$NON-NLS-1$ //$NON-NLS-2$
-                return target;
+                return locate(issue, resource, kind);
             });
         }
         catch (RuntimeException e)
         {
-            if (kind == Kind.EXPECTED)
-                Global.tempLog(LOG_TOPIC, context + " error=" + e); //$NON-NLS-1$
             return null;
         }
     }
@@ -197,36 +187,36 @@ public final class BslExpectedTypeQuickFix
         }
         try (NavigationHistoryScope history = new NavigationHistoryScope(page, source))
         {
-            open(page, target, kind);
-            history.markOpened();
+            if (open(page, target, kind))
+                history.markOpened();
         }
     }
 
-    private static void open(IWorkbenchPage page, Target target, Kind kind)
+    private static boolean open(IWorkbenchPage page, Target target, Kind kind)
     {
         if (kind == Kind.RECEIVED)
         {
-            var file = ResourcesPlugin.getWorkspace().getRoot()
-                .getFile(new Path(target.uri().toPlatformString(true)));
-            GoToDefinition.openBslModuleGranularEditor(file, editor ->
+            return GoToDefinition.editBslModule(page, ForeignModuleModel.fileOf(target.uri()), editor ->
             {
                 if (target.parameterEdit() == null)
                     editor.selectAndReveal(target.offset(), target.length());
                 else
                     declareReceivedType(editor, target);
-                return true;
             });
-            return;
         }
-        IEditorPart part = new OpenHelper(page).openEditor(target.uri(),
-            new TextSelection(target.offset(), Math.max(target.length(), 0)));
-        if (target.sideComment() == null)
-            return;
-        var editor = GetRef.getActiveBslEditor(part);
-        if (editor == null || editor.getDocument() == null)
+        return GoToDefinition.editBslModule(page, target.uri(), editor ->
+        {
+            editor.selectAndReveal(target.offset(), Math.max(target.length(), 0));
+            applySideComment(editor, target);
+        });
+    }
+
+    private static void applySideComment(BslXtextEditor editor, Target target)
+    {
+        var sideComment = target.sideComment();
+        if (sideComment == null)
             return;
         var document = editor.getDocument();
-        var sideComment = target.sideComment();
         try
         {
             // Маркер мог устареть, пока исходный модуль был открыт или изменён.
@@ -244,10 +234,9 @@ public final class BslExpectedTypeQuickFix
         }
     }
 
-    private static void declareReceivedType(IEditorPart part, Target target)
+    private static void declareReceivedType(BslXtextEditor editor, Target target)
     {
-        var editor = GetRef.getActiveBslEditor(part);
-        if (editor == null || editor.getDocument() == null || !editor.isEditable())
+        if (!editor.isEditable())
             return;
         var document = editor.getDocument();
         ParameterEdit pending = target.parameterEdit();
@@ -376,8 +365,6 @@ public final class BslExpectedTypeQuickFix
         IBslPreferences preferences = resource.getResourceServiceProvider().get(IBslPreferences.class);
         Environments envs = preferences == null ? Environments.EMPTY : environments(assignment, preferences);
         List<FeatureEntry> members = entries(access, assignment, resource);
-        Global.tempLog(LOG_TOPIC, "assignment=" + EcoreUtil.getURI(assignment) + " member=" + access.getName() //$NON-NLS-1$ //$NON-NLS-2$
-            + " environments=" + envs + " entries=" + members.size()); //$NON-NLS-1$ //$NON-NLS-2$
         Target result = null;
         for (FeatureEntry entry : members)
         {
@@ -385,13 +372,10 @@ public final class BslExpectedTypeQuickFix
                 continue;
             if (!(entry.getFeature() instanceof Property property) || property.eIsProxy())
                 return null;
-            // Инициализация ключа «Неопределено» может прийти отдельным свойством вместе с объявлением из
-            // комментария. Такой вариант не ограничивает тип значения в проверке совместимости.
-            List<String> types = property.getTypes().stream().map(McoreUtil::getTypeName).toList();
-            boolean undefinedOnly = !types.isEmpty() && types.stream().allMatch("Undefined"::equals); //$NON-NLS-1$
-            Global.tempLog(LOG_TOPIC, "member=" + property.getName() + " environments=" + entry.getEnvironments() //$NON-NLS-1$ //$NON-NLS-2$
-                + " types=" + types + " ignored=" + (!columnsOnly && undefinedOnly)); //$NON-NLS-1$ //$NON-NLS-2$
-            if (!columnsOnly && undefinedOnly)
+            // Пустой список типов и инициализация ключа одним «Неопределено» не задают
+            // ограничение, для которого проверка сообщает о несовместимости.
+            if (!columnsOnly && property.getTypes().stream().map(McoreUtil::getTypeName)
+                .allMatch("Undefined"::equals)) //$NON-NLS-1$
                 continue;
             Target target = BslStructureInsertCommentTypes.expectedPropertyTypeTarget(property, assignment, columnsOnly);
             if (target == null || (result != null && !result.equals(target)))

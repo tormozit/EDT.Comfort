@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Collection;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -1082,7 +1083,12 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             if (plan == null || node == null || !node.getText().equals(plan.text)
                 || access.eContainer() instanceof Invocation invocation && invocation.getMethodAccess() == access)
                 return List.of();
-            names.addAll(plan.fieldCandidates.getOrDefault(access, List.of()));
+            var composition = selectionComposition(plan.selectionSchema(access.getSource()));
+            if (composition != null && composition.complete())
+            {
+                names.addAll(composition.names());
+                composition.aliases().stream().filter(name -> !names.contains(name)).forEach(names::add);
+            }
         }
         return names;
     }
@@ -1437,7 +1443,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 || !shape.results.get(0).ordinary)
                 return null;
             Result result = shape.results.get(0);
-            if (requireComplete && !result.columnsComplete)
+            if (requireComplete && !completeSelectionFields(result))
                 return null;
             Map<String, List<TypeItem>> columns = new java.util.LinkedHashMap<>();
             for (Field field : result.fields)
@@ -2622,6 +2628,28 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         return hasCompleteQueryParameters(item) || hasCompleteQueryColumns(item);
     }
 
+    static DynamicFeatureAccessComputerHook.PropertyComposition selectionComposition(TypeItem item)
+    {
+        return "QueryResultSelection".equals(McoreUtil.getTypeName(item)) //$NON-NLS-1$
+            ? selectionComposition(memberColumnSchema(item)) : null;
+    }
+
+    private static DynamicFeatureAccessComputerHook.PropertyComposition selectionComposition(Result schema)
+    {
+        if (schema == null)
+            return null;
+        Set<String> names = new LinkedHashSet<>();
+        Set<String> aliases = new LinkedHashSet<>();
+        for (Field field : schema.fields)
+            if (field.name != null && !field.name.isBlank())
+            {
+                names.add(field.nameRu == null || field.nameRu.isBlank() ? field.name : field.nameRu);
+                aliases.add(field.name);
+            }
+        return new DynamicFeatureAccessComputerHook.PropertyComposition(List.copyOf(names), completeSelectionFields(schema),
+            false, List.copyOf(aliases));
+    }
+
     static boolean isQueryMemberType(TypeItem item)
     {
         String name = McoreUtil.getTypeName(item);
@@ -2905,7 +2933,6 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         private Map<SimpleStatement, AssignmentRange> validationAssignmentRanges;
         List<StaticFeatureAccess> staticAccesses;
         final Map<String, Set<String>> nativeProperties = new java.util.HashMap<>();
-        final Map<DynamicFeatureAccess, List<String>> fieldCandidates = new IdentityHashMap<>();
         boolean complete;
         boolean originsOnly;
         CancelIndicator cancellation = CancelIndicator.NullImpl;
@@ -2992,7 +3019,6 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         List<DynamicFeatureAccess> unknownFields(CancelIndicator indicator)
         {
             List<DynamicFeatureAccess> problems = new ArrayList<>();
-            fieldCandidates.clear();
             for (DynamicFeatureAccess access : EcoreUtil2.getAllContentsOfType(method, DynamicFeatureAccess.class))
             {
                 if (indicator.isCanceled())
@@ -3000,19 +3026,11 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                 if (access.getName() == null || access.getName().isBlank()
                     || access.eContainer() instanceof Invocation invocation && invocation.getMethodAccess() == access)
                     continue;
-                Shape source = shape(access.getSource(), Collections.newSetFromMap(new IdentityHashMap<>()));
-                // Выборка неизменяема; у выгруженной таблицы колонки могут добавляться
-                // после запроса, поэтому одной его схемы для строгой проверки недостаточно.
-                if (source == null || !source.kind.equals("QueryResultSelection") //$NON-NLS-1$
-                    || source.results.size() != 1)
-                    continue;
-                Result result = source.results.get(0);
-                if (!completeSelectionFields(result))
+                var composition = selectionComposition(selectionSchema(access.getSource()));
+                if (composition == null || !composition.missing(access.getName()))
                     continue;
                 String name = lower(access.getName());
-                boolean found = result.fields.stream()
-                    .anyMatch(field -> name.equals(lower(field.name)) || name.equals(lower(field.nameRu)));
-                if (!found && !nativeProperties.computeIfAbsent(source.kind, kind ->
+                if (!nativeProperties.computeIfAbsent("QueryResultSelection", kind -> //$NON-NLS-1$
                     {
                         Set<String> names = new java.util.HashSet<>();
                         for (var property : baseType(kind).getContextDef().allProperties())
@@ -3022,20 +3040,18 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                         }
                         return names;
                     }).contains(name))
-                {
                     problems.add(access);
-                    Set<String> names = new java.util.LinkedHashSet<>();
-                    for (Field field : result.fields)
-                    {
-                        if (field.name != null && !field.name.isBlank())
-                            names.add(field.name);
-                        if (field.nameRu != null && !field.nameRu.isBlank())
-                            names.add(field.nameRu);
-                    }
-                    fieldCandidates.put(access, List.copyOf(names));
-                }
             }
             return problems;
+        }
+
+        private Result selectionSchema(Expression expression)
+        {
+            Shape source = shape(expression, Collections.newSetFromMap(new IdentityHashMap<>()));
+            // Выгруженная таблица может менять состав колонок, а выборка запроса неизменяема.
+            if (source == null || !"QueryResultSelection".equals(source.kind) || source.results.size() != 1) //$NON-NLS-1$
+                return null;
+            return source.results.get(0);
         }
 
         private Shape shape(Expression expression, Set<EObject> visiting)

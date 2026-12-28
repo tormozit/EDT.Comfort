@@ -6685,6 +6685,9 @@ public final class ParamHintHtmlModifier
             IV8ProjectManager projects, BmOperationContext context, boolean resolveSource)
         {
             EObject resolved = BslCommentUtils.getObjectByLinkPart(link, scope, contextObject, projects, context);
+            Function live = resolveSource ? BslDocCommentComputedTypes.liveExportedFunction(resolved) : null;
+            if (live != null)
+                return live;
             var source = resolveSource ? sourceMethod(resolved) : null;
             return source != null ? source : resolved;
         }

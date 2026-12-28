@@ -474,25 +474,43 @@ public final class MdTypeMapping
         return module != null ? module : russian;
     }
 
-    /** Имя первого типа для диагностики, с «Неопределено» в качестве запасного варианта. */
+    /** Первый тип, отличный от «Неопределено», и многоточие при наличии других имён типов. */
     public static String diagnosticTypeName(Iterable<?> types)
     {
-        String undefinedName = null;
+        String firstName = null;
+        String definedName = null;
+        boolean multiple = false;
         for (Object candidate : types)
         {
-            if (!(candidate instanceof TypeItem type))
+            String name;
+            String displayName;
+            if (candidate instanceof TypeItem type)
+            {
+                name = McoreUtil.getTypeName(type);
+                displayName = diagnosticTypeDisplayName(type);
+            }
+            else if (candidate instanceof String text)
+            {
+                name = text;
+                displayName = commonModuleTypeName(text);
+            }
+            else
                 continue;
-            String english = McoreUtil.getTypeName(type);
-            String displayName = diagnosticTypeDisplayName(type);
             if (commonModuleTypeName(displayName) == null)
-                displayName = translateDottedToRu(displayName == null || displayName.isBlank() ? english : displayName);
+                displayName = translateDottedToRu(displayName == null || displayName.isBlank() ? name : displayName);
             if (displayName == null || displayName.isBlank())
                 continue;
-            if (!"Undefined".equals(english)) //$NON-NLS-1$
-                return displayName;
-            undefinedName = displayName;
+            if (firstName == null)
+                firstName = displayName;
+            else if (!firstName.equalsIgnoreCase(displayName))
+                multiple = true;
+            if (definedName == null && !"Undefined".equalsIgnoreCase(name) && !"Неопределено".equalsIgnoreCase(name)) //$NON-NLS-1$ //$NON-NLS-2$
+                definedName = displayName;
+            if (definedName != null && multiple)
+                return definedName + "..."; //$NON-NLS-1$
         }
-        return undefinedName;
+        String selected = definedName != null ? definedName : firstName;
+        return multiple ? selected + "..." : selected; //$NON-NLS-1$
     }
 
     public static String anyToEnSing(String type)

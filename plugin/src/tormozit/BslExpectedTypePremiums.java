@@ -105,6 +105,7 @@ import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.Variable;
 import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
+import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
 import com._1c.g5.v8.dt.bsl.typesystem.util.TypeSystemUtil;
 import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
 import com._1c.g5.v8.dt.form.model.FormVisualEntity;
@@ -3696,6 +3697,75 @@ final class BslExpectedTypePremiums
         return MetadataTypeMenu.style(prependReceiverType(base, receiver.line));
     }
 
+    /** Ожидаемые типы для готового предложения замены свойства. Модель уже прочитана вызывающим кодом. */
+    static String expectedTypeForReplacement(XtextResource resource, IDocument document, int wordEnd)
+        throws Exception
+    {
+        Expectation expected = readyWordExpectation(resource, document, wordEnd);
+        if (expected == null)
+            return null;
+        List<TypeItem> items = expected.typeItems().stream()
+            .filter(type -> !"Arbitrary".equals(McoreUtil.getTypeName(type))).toList(); //$NON-NLS-1$
+        String type = MdTypeMapping.diagnosticTypeName(items);
+        return type != null ? type : MdTypeMapping.diagnosticTypeName(expected.types().stream()
+            .filter(name -> !Set.of("произвольный", "arbitrary", "?").contains(lower(name))).toList()); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+    }
+
+    static String propertyTypeForComment(XtextResource resource, IDocument document, int wordEnd,
+        DynamicFeatureAccess property, boolean calculateAssignment) throws Exception
+    {
+        if (property.eContainer() instanceof SimpleStatement statement && statement.getLeft() == property)
+        {
+            Expression value = statement.getRight();
+            if (value == null)
+                return null;
+            String type = firstCommentType(typeNames(readyExpressionTypes(value)));
+            if (type == null)
+                type = firstCommentType(typeNames(value.getTypes()));
+            if (type != null || !calculateAssignment || resource.getResourceServiceProvider() == null)
+                return type;
+            var computer = resource.getResourceServiceProvider().get(TypesComputer.class);
+            return computer == null ? null : firstCommentType(typeNames(
+                computer.computeTypes(value, BslLiteralValues.memberValidationEnvironments(value))));
+        }
+        Expectation expected = readyWordExpectation(resource, document, wordEnd);
+        return expected == null ? null : firstCommentType(expected.types());
+    }
+
+    private static String firstCommentType(List<String> types)
+    {
+        for (String type : types)
+            if (type != null && !type.isBlank()
+                && !Set.of("неопределено", "undefined", "произвольный", "arbitrary", "?").contains(lower(type)))
+                return MdTypeMapping.translateDottedToRu(type);
+        return null;
+    }
+
+    private static Expectation readyWordExpectation(XtextResource resource, IDocument document, int wordEnd)
+        throws Exception
+    {
+        Context context = contextAt(document, wordEnd, ""); //$NON-NLS-1$
+        var previousResource = READ_RESOURCE.get();
+        var previousReadyOnly = READY_TYPES_ONLY.get();
+        READ_RESOURCE.set(resource);
+        READY_TYPES_ONLY.set(Boolean.TRUE);
+        try
+        {
+            return expectation(resource, context, contextCallSite(resource, context), new ICompletionProposal[0]);
+        }
+        finally
+        {
+            if (previousReadyOnly == null)
+                READY_TYPES_ONLY.remove();
+            else
+                READY_TYPES_ONLY.set(previousReadyOnly);
+            if (previousResource == null)
+                READ_RESOURCE.remove();
+            else
+                READ_RESOURCE.set(previousResource);
+        }
+    }
+
     /**
      * Та же строка для подсказки при наведении: место — слово, кончающееся в {@code wordEnd}, как будто его
      * набирают. Читает модель — только вне UI-потока (подсказка считается в фоне); иначе {@code null}.
@@ -5875,7 +5945,8 @@ final class BslExpectedTypePremiums
         }
         if (item == null || item.eIsProxy())
             return ""; //$NON-NLS-1$
-        String name = item instanceof DuallyNamedElement dually && dually.getNameRu() != null
+        EObject object = item;
+        String name = object instanceof DuallyNamedElement dually && dually.getNameRu() != null
             && !dually.getNameRu().isEmpty() ? dually.getNameRu() : item.getName();
         return name != null ? SmartContentAssistProcessor.localizeAssistTypeSegment(name) : ""; //$NON-NLS-1$
     }

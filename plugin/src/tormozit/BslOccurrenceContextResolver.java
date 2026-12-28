@@ -966,38 +966,35 @@ public final class BslOccurrenceContextResolver
     /** То же для указанного набора ресурсов (например, нового из {@link #newLiveResourceSet}). */
     static XtextResource loadLinkedResource(URI uri, ResourceSet resourceSet)
     {
-        long started = System.nanoTime();
-        long loaded = 0L;
-        long linked = 0L;
-        String phase = "load"; //$NON-NLS-1$
-        boolean alreadyLinked = false;
-        try
+        Resource resource = BslStructureInsertCommentTypes.measureDependencyPhase(
+            BslStructureInsertCommentTypes.DynamicPropertyPhase.DEPENDENCY_LOAD,
+            () -> resourceSet.getResource(uri, true));
+        if (!(resource instanceof XtextResource xtextResource))
+            return null;
+        // Конвейер редактора/сборщика, без которого TypesComputer даёт пустоту: пакетное
+        // связывание и производное состояние ресурса (окружения операторов, контекст модуля
+        // его объектом-владельцем, установки обращений) — BslDerivedStateComputer.
+        if (resource instanceof BslResource bslResource)
         {
-            Resource resource = resourceSet.getResource(uri, true);
-            loaded = System.nanoTime();
-            if (!(resource instanceof XtextResource xtextResource))
-                return null;
-            // Конвейер редактора/сборщика, без которого TypesComputer даёт пустоту: пакетное
-            // связывание и производное состояние ресурса (окружения операторов, контекст модуля
-            // его объектом-владельцем, установки обращений) — BslDerivedStateComputer.
-            if (resource instanceof BslResource bslResource)
-            {
-                phase = "link"; //$NON-NLS-1$
-                bslResource.setDeepAnalysis(true);
-                alreadyLinked = bslResource.isLinkedBatch();
-                if (!alreadyLinked)
-                    bslResource.linkBatched(null);
-                linked = System.nanoTime();
-                phase = "derived"; //$NON-NLS-1$
-                bslResource.installDerivedState(false);
-            }
-            phase = "ready"; //$NON-NLS-1$
-            return xtextResource;
+            // Этот набор ресурсов готовится для чтения. Его расчёт типов не должен
+            // замещать экспортный индекс EDT, которым пользуются другие модули.
+            bslResource.setSaveContextDefMethodType(false);
+            bslResource.setDeepAnalysis(true);
+            if (!bslResource.isLinkedBatch())
+                BslStructureInsertCommentTypes.measureDependencyPhase(
+                    BslStructureInsertCommentTypes.DynamicPropertyPhase.DEPENDENCY_LINK, () ->
+                    {
+                        bslResource.linkBatched(null);
+                        return null;
+                    });
+            BslStructureInsertCommentTypes.measureDependencyPhase(
+                BslStructureInsertCommentTypes.DynamicPropertyPhase.DEPENDENCY_DERIVED_STATE, () ->
+                {
+                    bslResource.installDerivedState(false);
+                    return null;
+                });
         }
-        finally
-        {
-            long finished = System.nanoTime();
-        }
+        return xtextResource;
     }
 
     private static String resolveTypeFromModel(XtextResource xtextResource, IFile file, String content,

@@ -1576,6 +1576,9 @@
         </menu>
       </menuContribution>
       <menuContribution locationURI="popup:com._1c.g5.v8.dt.ui.problemView?after=additions">
+        <dynamic
+            class="tormozit.BslUnknownNameFix"
+            id="tormozit.problemView.unknownNameFix"/>
         <command
             commandId="tormozit.problemView.openCheckSettings"
             icon="platform:/plugin/com._1c.g5.v8.dt.ui/icons/etool16/show_properties.png"

@@ -2942,8 +2942,9 @@ public final class ProblemViewHook implements IStartup
      * (срабатывает по {@code SWT.DefaultSelection}, не по {@code MouseDoubleClick} —
      * поэтому фильтром {@code Display} его не перехватить). Снимаем этот listener
      * штатным {@code removeOpenListener} и ставим свой: для колонки «Код проверки» —
-     * настройка проверки, для остальных колонок — делегирование снятому listener'у,
-     * то есть прежнее поведение. «Связь с редактором» живёт в отдельном
+     * настройка проверки, для остальных колонок — делегирование снятому listener'у.
+     * При переходе к одному BSL-маркеру редактор готовит контекст в фоне, а позицию
+     * по-прежнему задаёт штатный обработчик. «Связь с редактором» живёт в отдельном
      * {@code selectionChanged} того же объекта и не затрагивается.
      */
     private static void installOpenOverride(IViewPart view)
@@ -2982,14 +2983,20 @@ public final class ProblemViewHook implements IStartup
             }
             if (marker != null && ProblemViewOpenTargetHook.openConfigurationMarker(marker))
                 return;
-            try
+            IStructuredSelection selection = viewer.getStructuredSelection();
+            Marker selected = selection.size() == 1 ? markerOf(selection.getFirstElement()) : null;
+            if (selected != null && ProblemIndicatorSupport.BSL_EDITOR_SOURCE.equals(selected.getSourceType()))
             {
-                stock.open(event);
+                Global.tempLog("problem-view-bsl-open", "open uri=" //$NON-NLS-1$ //$NON-NLS-2$
+                    + selected.getExtraInfo().get(StandardExtraInfo.TEXT_URI_TO_PROBLEM));
+                DtGranularEditorHook.openModuleInBackground(() ->
+                {
+                    stock.open(event);
+                    return null;
+                });
+                return;
             }
-            catch (RuntimeException e)
-            {
-                throw e;
-            }
+            stock.open(event);
         });
         tree.addDisposeListener(e -> tree.setData(OPEN_OVERRIDE_KEY, null));
         Debug.log("installOpenOverride: installed"); //$NON-NLS-1$

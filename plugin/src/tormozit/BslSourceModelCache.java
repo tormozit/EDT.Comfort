@@ -150,6 +150,16 @@ final class BslSourceModelCache
         return type.cast(snapshot.state.values.get(new Key(this, key)));
     }
 
+    /** Снимает готовый результат для текущего разбора, не меняя версию исходника. */
+    void invalidate(Object key, Resource resource)
+    {
+        SourceVersion snapshot = (SourceVersion)EcoreUtil.getAdapter(resource.eAdapters(), SourceVersion.class);
+        if (snapshot == null || !snapshot.matches(resource))
+            return;
+        State state = bindings ? snapshot.boundState : snapshot.state;
+        state.values.remove(new Key(this, key));
+    }
+
     private static SourceVersion version(Resource resource)
     {
         SourceVersion version = (SourceVersion)EcoreUtil.getAdapter(resource.eAdapters(), SourceVersion.class);

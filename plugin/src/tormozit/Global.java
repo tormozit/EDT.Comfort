@@ -1366,12 +1366,9 @@ public final class Global
     {
         StringWriter sw = new StringWriter();
         error.printStackTrace(new PrintWriter(sw));
-        for (String line : sw.toString().split("\n")) //$NON-NLS-1$
-        {
-            if (line.isBlank())
-                continue;
-            GlobalLog.append("    " + line); //$NON-NLS-1$
-        }
+        sw.toString().lines()
+            .filter(line -> !line.isBlank())
+            .forEach(line -> GlobalLog.append("    " + line)); //$NON-NLS-1$
     }
 
     private static String formatLogTag(String tag)

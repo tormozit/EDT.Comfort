@@ -25,7 +25,7 @@ import tormozit.ComfortCheckIds;
 import tormozit.Global;
 
 /**
- * Быстрые исправления проверки «Несовместимость типа значения» для ожидаемого и полученного типов.
+ * Быстрые исправления проверки «Несовместимые типы (тяжелая)» для ожидаемого и полученного типов.
  */
 public final class EditExpectedTypeFix extends AbstractExternalQuickfixProvider
     implements IFix<IFixContext>, IFixChangeProcessor<IFixChange, IFixContext>

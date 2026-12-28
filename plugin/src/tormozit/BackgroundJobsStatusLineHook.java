@@ -14,8 +14,11 @@ import java.util.WeakHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 
 import org.eclipse.core.runtime.IProgressMonitor;
+import org.eclipse.core.runtime.IStatus;
+import org.eclipse.core.runtime.Status;
 import org.eclipse.core.runtime.jobs.IJobChangeEvent;
 import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.core.runtime.jobs.JobChangeAdapter;
@@ -64,7 +67,10 @@ public class BackgroundJobsStatusLineHook implements IStartup
     private static final int LINE_SAMPLE_NODES = 32;
     private static final int METHOD_STAGE_TENTHS = 100;
     private static final int PERCENT_TENTHS = 1000;
+    private static final int DEPENDENCIES_READY_TENTHS = 900;
     private static final Map<Job, ValidationProgress> VALIDATIONS = new WeakHashMap<>();
+    private static final Map<Job, EditorContinuation> EDITOR_CONTINUATIONS = new WeakHashMap<>();
+    private static final Map<Job, EditorWaiting> EDITOR_WAITING = new WeakHashMap<>();
     private static final Map<String, NavigatorValidation> NAVIGATOR_VALIDATIONS = new HashMap<>();
     private static final Map<IProgressMonitor, NavigatorValidation> NAVIGATOR_WORKERS = new WeakHashMap<>();
     private static final Map<Job, NativeValidationJob> NATIVE_VALIDATION_JOBS = new WeakHashMap<>();
@@ -113,6 +119,149 @@ public class BackgroundJobsStatusLineHook implements IStartup
             VALIDATIONS.put(job, new ValidationProgress(moduleName, false));
         }
         logEditorValidation(job, "progress-registered", "module=" + module + " system=" + job.isSystem());
+        redrawValidation();
+    }
+
+    private enum EditorStage { FIRST, WAITING, FINAL, COMPLETE }
+
+    private record EditorContinuation(URI module, long documentStamp) {}
+
+    private static final class EditorWaiting
+    {
+        final Job indicator;
+        final EditorContinuation revision;
+        final Consumer<IStatus> finish;
+        int shownTenths = DEPENDENCIES_READY_TENTHS;
+
+        EditorWaiting(Job indicator, EditorContinuation revision, Consumer<IStatus> finish)
+        {
+            this.indicator = indicator;
+            this.revision = revision;
+            this.finish = finish;
+        }
+    }
+
+    static void editorValidationStarted(Job job, URI module, long documentStamp)
+    {
+        EditorStage stage;
+        EditorWaiting obsolete = null;
+        synchronized (VALIDATIONS)
+        {
+            var revision = new EditorContinuation(module, documentStamp);
+            var waiting = EDITOR_WAITING.get(job);
+            if (waiting != null && !waiting.revision.equals(revision))
+            {
+                obsolete = EDITOR_WAITING.remove(job);
+                waiting = null;
+            }
+            if (revision.equals(EDITOR_CONTINUATIONS.get(job)))
+                stage = EditorStage.FINAL;
+            else
+            {
+                EDITOR_CONTINUATIONS.remove(job);
+                stage = waiting == null ? EditorStage.FIRST : EditorStage.WAITING;
+            }
+            var progress = new ValidationProgress(shortModuleName(module), false);
+            progress.editorStage = stage;
+            progress.editorWaiting = waiting;
+            VALIDATIONS.put(job, progress);
+        }
+        if (obsolete != null)
+            obsolete.finish.accept(Status.CANCEL_STATUS);
+        logEditorValidation(job, "progress-registered", "module=" + module + " stage=" + stage);
+        redrawValidation();
+    }
+
+    static void editorValidationWaiting(Job indicator, Job editor, URI module, long documentStamp, Consumer<IStatus> finish)
+    {
+        var waiting = new EditorWaiting(indicator, new EditorContinuation(module, documentStamp), finish);
+        var editorRef = new WeakReference<>(editor);
+        EditorWaiting previous;
+        synchronized (VALIDATIONS)
+        {
+            var progress = new ValidationProgress(shortModuleName(module), false);
+            progress.editorStage = EditorStage.WAITING;
+            progress.editorJob = editorRef;
+            progress.editorWaiting = waiting;
+            VALIDATIONS.put(indicator, progress);
+            previous = editor == null ? null : EDITOR_WAITING.put(editor, waiting);
+            if (previous != null && previous.revision.equals(waiting.revision))
+                waiting.shownTenths = previous.shownTenths;
+            var active = VALIDATIONS.get(editor);
+            if (active != null)
+                active.editorWaiting = waiting;
+        }
+        if (previous != null)
+            previous.finish.accept(Status.CANCEL_STATUS);
+        indicator.addJobChangeListener(new JobChangeAdapter()
+        {
+            @Override public void done(IJobChangeEvent event)
+            {
+                indicator.removeJobChangeListener(this);
+                synchronized (VALIDATIONS)
+                {
+                    EDITOR_WAITING.remove(editorRef.get(), waiting);
+                }
+                validationFinished(indicator);
+            }
+        });
+        logEditorValidation(indicator, "progress-registered", "module=" + module + " stage=WAITING");
+        redrawValidation();
+    }
+
+    static void editorValidationReady(Job editor, URI module, long documentStamp)
+    {
+        if (editor == null)
+            return;
+        synchronized (VALIDATIONS)
+        {
+            EDITOR_CONTINUATIONS.put(editor, new EditorContinuation(module, documentStamp));
+        }
+    }
+
+    static void editorValidationCompleted(Job editor)
+    {
+        EditorWaiting waiting;
+        synchronized (VALIDATIONS)
+        {
+            var progress = VALIDATIONS.get(editor);
+            if (progress == null || progress.editorStage == null || progress.editorStage == EditorStage.WAITING)
+                return;
+            progress.editorStage = EditorStage.COMPLETE;
+            EDITOR_CONTINUATIONS.remove(editor);
+            waiting = EDITOR_WAITING.remove(editor);
+        }
+        if (waiting != null)
+            waiting.finish.accept(Status.OK_STATUS);
+        redrawValidation();
+    }
+
+    static void editorValidationClosed(Job editor)
+    {
+        EditorWaiting waiting;
+        synchronized (VALIDATIONS)
+        {
+            EDITOR_CONTINUATIONS.remove(editor);
+            waiting = EDITOR_WAITING.remove(editor);
+        }
+        if (waiting != null)
+            waiting.finish.accept(Status.CANCEL_STATUS);
+    }
+
+    static void editorValidationDeferred(Job editor)
+    {
+        setEditorStage(editor, EditorStage.WAITING);
+    }
+
+    private static void setEditorStage(Job editor, EditorStage stage)
+    {
+        synchronized (VALIDATIONS)
+        {
+            var progress = VALIDATIONS.get(editor);
+            if (progress == null || progress.editorStage == null)
+                return;
+            progress.editorStage = stage;
+        }
         redrawValidation();
     }
 
@@ -645,6 +794,8 @@ public class BackgroundJobsStatusLineHook implements IStartup
             String suffix = progress.suffix();
             String activeCheck = suffix.endsWith("%") && progress.checkTitle != null && !progress.checkTitle.isBlank()
                 ? " · " + progress.checkTitle : "";
+            if (progress.editorJob != null)
+                return "Проверка · " + progress.moduleName + suffix;
             return title + " · " + progress.moduleName + suffix + activeCheck;
         }
     }
@@ -781,6 +932,9 @@ public class BackgroundJobsStatusLineHook implements IStartup
         boolean checkingModule;
         boolean navigatorDone;
         boolean navigatorRetry;
+        EditorStage editorStage;
+        WeakReference<Job> editorJob;
+        EditorWaiting editorWaiting;
 
         ValidationProgress(String moduleName, boolean navigator)
         {
@@ -835,12 +989,31 @@ public class BackgroundJobsStatusLineHook implements IStartup
         {
             if (navigatorDone)
                 return " · готово";
-            int tenths = percentTenths();
+            int tenths = displayedPercentTenths();
             if (navigatorRetry && tenths < 10)
                 return " · " + RESTART_LABEL;
             if (tenths < 0)
                 return "";
             return " " + (tenths / 10) + "%";
+        }
+
+        private int displayedPercentTenths()
+        {
+            int tenths = percentTenths();
+            if (editorStage == null)
+                return tenths;
+            int displayed = switch (editorStage)
+            {
+                case FIRST -> Math.max(tenths, 0) * DEPENDENCIES_READY_TENTHS / PERCENT_TENTHS;
+                case WAITING -> DEPENDENCIES_READY_TENTHS;
+                case FINAL -> DEPENDENCIES_READY_TENTHS
+                    + Math.max(tenths, 0) * (PERCENT_TENTHS - DEPENDENCIES_READY_TENTHS) / PERCENT_TENTHS;
+                case COMPLETE -> PERCENT_TENTHS;
+            };
+            if (editorWaiting == null || editorStage == EditorStage.FIRST)
+                return displayed;
+            editorWaiting.shownTenths = Math.max(displayed, editorWaiting.shownTenths);
+            return editorWaiting.shownTenths;
         }
     }
 
@@ -1017,6 +1190,12 @@ public class BackgroundJobsStatusLineHook implements IStartup
         synchronized (VALIDATIONS)
         {
             ValidationProgress progress = VALIDATIONS.get(mainJob);
+            if (progress != null && progress.editorJob != null)
+            {
+                var editorProgress = VALIDATIONS.get(progress.editorJob.get());
+                if (editorProgress != null)
+                    progress = editorProgress;
+            }
             if (progress == null || !progress.navigator)
             {
                 for (Object info : jobInfos)
@@ -1034,7 +1213,8 @@ public class BackgroundJobsStatusLineHook implements IStartup
             }
             if (progress != null)
             {
-                String prefix = jobInfos.length > 1 ? jobInfos.length + ". Проверка." : "Проверка.";
+                int taskCount = logicalJobCount(jobInfos);
+                String prefix = taskCount > 1 ? taskCount + ". Проверка." : "Проверка.";
                 String suffix = progress.suffix();
                 if (!progress.navigator && !progress.nativeModule)
                     logEditorValidation(mainJob, "status-label", "text=" + prefix + progress.moduleName + suffix);
@@ -1070,6 +1250,20 @@ public class BackgroundJobsStatusLineHook implements IStartup
         int shownPercents = (mainPercent != null ? 1 : 0) + otherPercents.size();
         String prefix = Math.max(jobInfos.length, shownPercents) + ". "; //$NON-NLS-1$
         return new String[] { prefix, taskName, suffix.toString() };
+    }
+
+    /** Вызывается под блокировкой VALIDATIONS. */
+    private static int logicalJobCount(Object[] jobInfos)
+    {
+        Set<Object> tasks = new HashSet<>();
+        for (Object info : jobInfos)
+        {
+            Object job = Global.invoke(info, "getJob"); //$NON-NLS-1$
+            var progress = job instanceof Job ? VALIDATIONS.get(job) : null;
+            Job editor = progress == null || progress.editorJob == null ? null : progress.editorJob.get();
+            tasks.add(editor != null ? editor : job != null ? job : info);
+        }
+        return tasks.size();
     }
 
     /**

@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.WeakHashMap;
@@ -38,6 +39,7 @@ import org.osgi.framework.hooks.weaving.WeavingHook;
 import org.osgi.framework.hooks.weaving.WovenClass;
 
 import com._1c.g5.v8.dt.bsl.model.FormalParam;
+import com._1c.g5.v8.dt.bsl.model.IndexAccess;
 import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.Module;
@@ -205,7 +207,7 @@ public final class BslFormTypeContextEnrichment
     private static Object afterIndexAccessTypes(Object[] args)
     {
         if (!(args[0] instanceof List<?> result)
-            || !(args[1] instanceof com._1c.g5.v8.dt.bsl.model.IndexAccess access)
+            || !(args[1] instanceof IndexAccess access)
             || access.getSource() == null || access.getIndex() == null)
             return args[0];
         // Список после точки у [0] берёт этот результат, а не разбор цепочки.
@@ -215,13 +217,19 @@ public final class BslFormTypeContextEnrichment
             return BslQueryResultTypes.withRichRow(
                 result.stream().filter(TypeItem.class::isInstance).map(TypeItem.class::cast).toList(),
                 access.getSource());
+        boolean onlyPairs = result.stream().allMatch(item ->
+            item instanceof TypeItem type && "KeyAndValue".equals(McoreUtil.getTypeName(type)));
+        if (!onlyPairs && !result.stream().allMatch(item -> item instanceof TypeItem type && isArbitrary(type)))
+            return args[0];
+
+        Environments environments = (Environments)args[4];
+        List<TypeItem> source = ((TypesComputer)args[3]).computeTypes(access.getSource(), environments);
+        List<TypeItem> dynamicListValues = dynamicListIndexTypes(access, source, environments);
+        if (!dynamicListValues.isEmpty())
+            return dynamicListValues;
         if (!result.isEmpty())
         {
-            for (Object item : result)
-                if (!(item instanceof TypeItem type) || !"KeyAndValue".equals(McoreUtil.getTypeName(type))) //$NON-NLS-1$
-                    return args[0];
-            List<TypeItem> source = ((TypesComputer)args[3]).computeTypes(access.getSource(), (Environments)args[4]);
-            if (source.isEmpty())
+            if (!onlyPairs || source.isEmpty())
                 return args[0];
             for (TypeItem item : source)
             {
@@ -234,6 +242,25 @@ public final class BslFormTypeContextEnrichment
         Version version = versions.getRuntimeVersionOrDefault(access, Version.LATEST);
         IEObjectProvider provider = IEObjectProvider.Registry.INSTANCE.get(McorePackage.Literals.TYPE_ITEM, version);
         return List.of((TypeItem)provider.getProxy("Arbitrary")); //$NON-NLS-1$
+    }
+
+    /** Индексный доступ к коллекциям динамического списка возвращает результат метода Получить. */
+    static List<TypeItem> dynamicListIndexTypes(IndexAccess access, List<TypeItem> owners, Environments environments)
+    {
+        if (owners.isEmpty() || !owners.stream().map(McoreUtil::getTypeName).allMatch(name ->
+            "DynamicListRows".equals(name) || "DynamicListCellAppearances".equals(name)))
+            return List.of();
+
+        var resource = access.eResource();
+        Set<TypeItem> values = new LinkedHashSet<>();
+        for (TypeItem owner : owners)
+        {
+            if (ForeignModuleModel.resolveForHint(owner, resource) instanceof Type type && type.getContextDef() != null)
+                for (var method : type.getContextDef().allMethods())
+                    if ("Get".equals(method.getName()) && method.environments().containsAny(environments))
+                        values.addAll(method.getRetValType());
+        }
+        return List.copyOf(values);
     }
 
     /** Тип произвольного реквизита формы или обработки уточняется по присваиваниям в модуле. */

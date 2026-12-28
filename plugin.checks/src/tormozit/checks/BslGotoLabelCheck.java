@@ -24,7 +24,7 @@ import com.e1c.g5.v8.dt.check.settings.IssueType;
 import tormozit.ComfortCheckIds;
 
 /**
- * Проверка «Метка после «Перейти» не объявлена» (issue #1075).
+ * Проверка «Неизвестная метка для перехода» (issue #1075).
  *
  * <p>Штатный {@code BslJavaValidator.checkGotoStatement} из {@code com._1c.g5.v8.dt.bsl 28.1.0.v202610211527}
  * молчит, когда ссылка на метку не связалась: он сразу выходит при {@code label.eContainer() == null}.
@@ -34,12 +34,12 @@ import tormozit.ComfortCheckIds;
  */
 public final class BslGotoLabelCheck extends BasicCheck<Object>
 {
-    private static final String TITLE = "Метка после «Перейти» не объявлена"; //$NON-NLS-1$
+    private static final String TITLE = "Неизвестная метка для перехода"; //$NON-NLS-1$
 
     private static final String DESCRIPTION =
         "Оператор «Перейти» ссылается на метку, которой нет в этом модуле."; //$NON-NLS-1$
 
-    private static final String MESSAGE = "Метка после «Перейти» не объявлена"; //$NON-NLS-1$
+    private static final String MESSAGE = "Неизвестная метка для перехода"; //$NON-NLS-1$
 
     @Override
     public String getCheckId()

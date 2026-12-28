@@ -72,7 +72,9 @@ import com.google.inject.Guice;
 
 import tormozit.BslLiteralValues;
 import tormozit.DynamicFeatureAccessComputerHook;
+import tormozit.ComfortCheckIds;
 import tormozit.Global;
+import tormozit.MdTypeMapping;
 
 /** Проверяет диапазоны диагностических аннотаций после переименования колонки. */
 public final class BslColumnDiagnosticsTest
@@ -106,7 +108,6 @@ public final class BslColumnDiagnosticsTest
         if (args.length > 1 && "documented-form-collection-member".equals(args[1]))
         {
             verifyDocumentedFormCollectionMembers();
-            verifyColumnCorrection();
             return;
         }
         if (args.length > 1 && "name-collision".equals(args[1]))
@@ -157,7 +158,6 @@ public final class BslColumnDiagnosticsTest
         }
         verifyColumnParameterCompleteness();
         verifyDocumentedFormCollectionMembers();
-        verifyColumnCorrection();
         var parsed = parser().parse(new StringReader(BSL));
         if (parsed.hasSyntaxErrors())
             throw new AssertionError(parsed.getSyntaxErrors().iterator().next());
@@ -1217,26 +1217,44 @@ public final class BslColumnDiagnosticsTest
 
     private static void verifyDocumentedFormCollectionMembers() throws Exception
     {
-        verifyDocumentedFormCollectionMember("FormDataTreeItem", "ЗаписьФайла.ПолучитьЭлементы().Получить()");
-        verifyDocumentedFormCollectionMember("FormDataCollectionItem", "ЗаписиФайлов.Получить(0)");
+        Type undefined = type("Undefined");
+        undefined.setNameRu("Неопределено");
+        Type number = type("Number");
+        number.setNameRu("Число");
+        if (!"Число...".equals(MdTypeMapping.diagnosticTypeName(List.of(undefined, number)))
+            || !"Число...".equals(MdTypeMapping.diagnosticTypeName(List.of("Неопределено", "Число", "Строка")))
+            || !"Число".equals(MdTypeMapping.diagnosticTypeName(List.of(number, number))))
+            throw new AssertionError("Диагностика должна выбрать один тип и отметить остальные многоточием");
+        verifyDocumentedFormCollectionMember("FormDataTreeItem", "ЗаписьФайла.ПолучитьЭлементы().Получить()",
+            "Зашифрован1", "Зашифрован", "", null);
+        verifyDocumentedFormCollectionMember("FormDataCollectionItem", "ЗаписиФайлов.Получить(0)",
+            "Зашифрован1", "Зашифрован", "", null);
+        verifyDocumentedFormCollectionMember("FormDataTreeItem", "ЗаписьФайла.ПолучитьЭлементы().Получить()",
+            "Родитель1", "Родитель", "", "\"Родитель\" (СтрокаДерева)");
+        verifyDocumentedFormCollectionMember("FormDataTreeItem", "ЗаписьФайла.ПолучитьЭлементы().Получить()",
+            "Родитель1", "Родитель", "1 * ", "\"Родитель\" (СтрокаДерева->Число)");
     }
 
-    private static void verifyDocumentedFormCollectionMember(String typeName, String source) throws Exception
+    private static void verifyDocumentedFormCollectionMember(String typeName, String source, String typo,
+        String replacement, String expressionPrefix, String label) throws Exception
     {
         var parsed = parser().parse(new StringReader("""
             Процедура ПроверитьСтроку()
                 ЗаписьФайла = 0;
                 ЗаписиФайлов = 0;
-                Ф = %s.Зашифрован1;
+                Ф = %s%s.%s;
             КонецПроцедуры
-            """.formatted(source)));
+            """.formatted(expressionPrefix, source, typo)));
         var resource = new XtextResource();
         resource.setURI(URI.createURI("platform:/resource/ColumnDiagnostics/" + typeName + ".bsl"));
         resource.setParseResult(parsed);
-        resource.getContents().add(parsed.getRootASTElement());
+        var module = (Module)parsed.getRootASTElement();
+        module.setEnvironments(Environments.ALL);
+        module.allMethods().forEach(method -> method.setEnvironments(Environments.ALL));
+        resource.getContents().add(module);
         DynamicFeatureAccess member = null;
         for (var nodes = parsed.getRootASTElement().eAllContents(); nodes.hasNext();)
-            if (nodes.next() instanceof DynamicFeatureAccess access && "Зашифрован1".equals(access.getName()))
+            if (nodes.next() instanceof DynamicFeatureAccess access && typo.equals(access.getName()))
                 member = access;
         if (member == null)
             throw new AssertionError("Не разобрано обращение к колонке: " + source);
@@ -1249,6 +1267,19 @@ public final class BslColumnDiagnosticsTest
         column.setEnvironments(Environments.ALL);
         column.setSource(BslFactory.eINSTANCE.createBslDerivedPropertySource());
         child.getContextDef().getProperties().add(column);
+        var platform = new org.eclipse.emf.ecore.resource.impl.ResourceImpl(URI.createURI("platform:/plugin/Fixture/formTypes"));
+        platform.getContents().add(child);
+        var parent = McoreFactory.eINSTANCE.createProperty();
+        parent.setName("Parent");
+        parent.setNameRu("Родитель");
+        parent.setReadable(true);
+        parent.setEnvironments(Environments.ALL);
+        var parentTypes = McoreFactory.eINSTANCE.createTypeContainerRef();
+        Type parentType = type("ValueTreeRow");
+        parentType.setNameRu("СтрокаДерева");
+        parentTypes.getTypes().add(parentType);
+        parent.setTypeContainer(parentTypes);
+        child.getContextDef().getProperties().add(parent);
         installTypeServices(resource, type("FormDataCollection"), child);
         if (DynamicFeatureAccessComputerHook.unknownDynamicPropertyDiagnostic(member, Environments.ALL, List.of(child)) != null)
             throw new AssertionError("Состав элемента без подтверждения нельзя считать полным");
@@ -1259,42 +1290,55 @@ public final class BslColumnDiagnosticsTest
         child.eAdapters().add((org.eclipse.emf.common.notify.Adapter)marker.newInstance());
         if (DynamicFeatureAccessComputerHook.unknownDynamicPropertyDiagnostic(member, Environments.ALL, List.of(child)) == null)
             throw new AssertionError("Проверка пропустила отсутствующую колонку: " + typeName);
-        if (!"Зашифрован".equals(dynamicPropertyCorrection(member)))
-            throw new AssertionError("Нет замены для опечатки в колонке: " + typeName);
+        verifyRequestedEdit(resource, member, replacement, label);
         if (DynamicFeatureAccessComputerHook.unknownDynamicPropertyDiagnostic(member, Environments.ALL,
             List.of(child, type(typeName))) != null)
             throw new AssertionError("Проверка считает открытую альтернативу полной");
-        if (dynamicPropertyCorrection(member) != null)
+        if (confirmedDynamicProperty(member) != null)
             throw new AssertionError("После потери полноты осталась замена: " + typeName);
         member.setName("Зашифрован");
         if (DynamicFeatureAccessComputerHook.unknownDynamicPropertyDiagnostic(member, Environments.ALL, List.of(child)) != null)
             throw new AssertionError("Проверка выдала замечание для существующей колонки: " + typeName);
     }
 
-    private static void verifyColumnCorrection() throws Exception
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static void verifyRequestedEdit(XtextResource resource, DynamicFeatureAccess access, String expected, String label)
+        throws Exception
     {
-        var resource = new XtextResource();
-        resource.setURI(URI.createURI("platform:/resource/ColumnDiagnostics/ValueTable.bsl"));
-        DynamicFeatureAccess member = BslFactory.eINSTANCE.createDynamicFeatureAccess();
-        member.setName("Колонка11");
-        resource.getContents().add(member);
-        var compositionType = Class.forName("tormozit.BslLiteralValues$ColumnComposition");
-        var constructor = compositionType.getDeclaredConstructors()[0];
-        constructor.setAccessible(true);
-        Object composition = constructor.newInstance(List.of("Колонка1", "Колонка2"), true, false, null, null);
-        var diagnostic = DynamicFeatureAccessComputerHook.class.getDeclaredMethod("unknownColumnDiagnostic",
-            DynamicFeatureAccess.class, List.class, compositionType);
-        diagnostic.setAccessible(true);
-        if (diagnostic.invoke(null, member, List.of(type("ValueTableRow")), composition) == null
-            || !"Колонка1".equals(dynamicPropertyCorrection(member)))
-            throw new AssertionError("Проверка колонки таблицы не подготовила замену опечатки");
+        INode node = NodeModelUtils.findNodesForFeature(access, BslPackage.Literals.FEATURE_ACCESS__NAME).get(0);
+        var document = new org.eclipse.jface.text.Document(resource.getParseResult().getRootNode().getText());
+        var issue = issue("Неизвестное динамическое свойство", ComfortCheckIds.BSL_UNKNOWN_DYNAMIC_PROPERTY,
+            node.getOffset(), node.getLength());
+        var kind = (Class<? extends Enum>)Class.forName("tormozit.BslModuleSpellCheckHook$UnknownNameKind");
+        var type = Class.forName("tormozit.BslModuleSpellCheckHook");
+        var request = type.getDeclaredMethod("unknownNameEdit", kind, Issue.class,
+            org.eclipse.jface.text.IDocument.class, XtextResource.class);
+        request.setAccessible(true);
+        var edit = request.invoke(null, Enum.valueOf(kind, "DYNAMIC_PROPERTY"), issue, document, resource);
+        if (edit == null)
+            throw new AssertionError("Запрос исправлений не нашёл замену для " + access.getName());
+        if (label != null)
+        {
+            var title = edit.getClass().getDeclaredMethod("title");
+            title.setAccessible(true);
+            String expectedTitle = "Заменить на " + label;
+            Object actualTitle = title.invoke(edit);
+            if (!expectedTitle.equals(actualTitle))
+                throw new AssertionError("Ожидалось „" + expectedTitle + "“, получено „" + actualTitle + "“");
+        }
+        var apply = edit.getClass().getDeclaredMethod("applyTo", org.eclipse.jface.text.IDocument.class);
+        apply.setAccessible(true);
+        if (!Boolean.TRUE.equals(apply.invoke(edit, document))
+            || !expected.equals(document.get(node.getOffset(), expected.length()))
+            || !Boolean.FALSE.equals(apply.invoke(edit, document)))
+            throw new AssertionError("Замена должна изменить только исходное имя и отклонить повторное применение");
     }
 
-    private static String dynamicPropertyCorrection(DynamicFeatureAccess access) throws Exception
+    private static Object confirmedDynamicProperty(DynamicFeatureAccess access) throws Exception
     {
-        var read = DynamicFeatureAccessComputerHook.class.getDeclaredMethod("dynamicPropertyCorrection", DynamicFeatureAccess.class);
+        var read = DynamicFeatureAccessComputerHook.class.getDeclaredMethod("confirmedDynamicProperty", DynamicFeatureAccess.class);
         read.setAccessible(true);
-        return (String)read.invoke(null, access);
+        return read.invoke(null, access);
     }
 
     private static void installTypeServices(XtextResource resource, Type table, Type row)

@@ -3281,21 +3281,17 @@ public final class ValidationChecksFilterHook implements IStartup
                 return;
             }
             ICheckRepository repository = control.getChecksViewerProvider().getCheckRepository();
-            Set<String> checkIds = new java.util.LinkedHashSet<>();
             for (CheckUid uid : selected)
             {
                 String id = uid.getCheckId();
-                Set<CheckUid> resolved = repository.toUid(id, project);
-                // Планировщик принимает коды проверок, не SU. Проверяем точный состав:
-                // пустой resolved означал бы запуск ВСЕХ проверок, совпавший код — лишние проверки.
-                if (id == null || id.isBlank() || resolved.isEmpty() || !resolved.contains(uid)
-                    || !selected.containsAll(resolved))
+                Set<CheckUid> resolved = id == null || id.isBlank() ? Set.of() : repository.toUid(id, project);
+                // Контексты принимают коды, поэтому каждый код должен охватывать только выбранные SU.
+                if (!resolved.contains(uid) || !selected.containsAll(resolved))
                 {
                     org.eclipse.jface.dialogs.MessageDialog.openError(table.getShell(), "Запустить проверки",
                         "Не удалось определить код выбранной проверки: " + uid.getCheckId());
                     return;
                 }
-                checkIds.add(id);
             }
             for (CheckUid uid : selected)
             {
@@ -3320,19 +3316,22 @@ public final class ValidationChecksFilterHook implements IStartup
             MassiveChecksExemptionHook.openManualWindow(project);
             MassiveChecksExemptionHook.openAllModulesWindow(project);
             Display display = table.getDisplay();
+            var notifyCompletion = ComfortCheckRecompute.selectedProjectCompletion(project, selected);
             org.eclipse.core.runtime.jobs.Job.create("Перепроверка выбранных проверок: " + project.getName(), monitor ->
             {
                 try
                 {
-                    scheduler.scheduleValidation(project, checkIds, List.of(), monitor);
+                    ComfortCheckRecompute.scheduleSelectedProjectChecks(project, selected, repository, scheduler, manager, monitor);
                     long deadline = System.currentTimeMillis() + 60 * 60_000L;
                     boolean completed = false;
+                    long endMs = 0;
                     while (!monitor.isCanceled() && System.currentTimeMillis() < deadline)
                     {
                         MassiveChecksExemptionHook.openManualWindow(project);
                         MassiveChecksExemptionHook.openAllModulesWindow(project);
                         if (!manager.waitAllComputations(1000))
                             continue;
+                        endMs = System.currentTimeMillis();
                         Thread.sleep(3000);
                         if (manager.isIdle())
                         {
@@ -3345,7 +3344,13 @@ public final class ValidationChecksFilterHook implements IStartup
                         return org.eclipse.core.runtime.Status.CANCEL_STATUS;
                     }
                     filter.results.complete(tokens);
+                    if (!monitor.isCanceled())
+                        notifyCompletion.accept(endMs);
                     return org.eclipse.core.runtime.Status.OK_STATUS;
+                }
+                catch (org.eclipse.core.runtime.OperationCanceledException error)
+                {
+                    return org.eclipse.core.runtime.Status.CANCEL_STATUS;
                 }
                 catch (InterruptedException error)
                 {

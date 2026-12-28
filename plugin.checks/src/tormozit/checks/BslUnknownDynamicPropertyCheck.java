@@ -1,5 +1,6 @@
 package tormozit.checks;
 
+import java.util.ArrayList;
 import java.util.List;
 
 import org.eclipse.core.runtime.IProgressMonitor;
@@ -64,8 +65,12 @@ public final class BslUnknownDynamicPropertyCheck extends BasicCheck<Object>
         boolean complete = false;
         try
         {
-            complete = BslStructureInsertCommentTypes.withStructureSyntaxCheckPass(resource,
-                () -> checkModule(module, resource, acceptor, monitor, timings));
+            List<Problem> problems = BslStructureInsertCommentTypes.withStructureSyntaxCheckPass(resource,
+                monitor::isCanceled, () -> checkModule(module, resource, monitor, timings));
+            complete = problems != null && !monitor.isCanceled();
+            if (complete)
+                for (Problem problem : problems)
+                    acceptor.addIssue(problem.message(), problem.access(), BslPackage.Literals.FEATURE_ACCESS__NAME);
         }
         finally
         {
@@ -79,17 +84,20 @@ public final class BslUnknownDynamicPropertyCheck extends BasicCheck<Object>
         }
     }
 
-    private static boolean checkModule(Module module, XtextResource resource, ResultAcceptor acceptor,
+    private record Problem(DynamicFeatureAccess access, String message) {}
+
+    private static List<Problem> checkModule(Module module, XtextResource resource,
         IProgressMonitor monitor, Timings timings)
     {
         var services = resource.getResourceServiceProvider();
         if (services == null)
-            return false;
+            return null;
         IBslPreferences preferences = services.get(IBslPreferences.class);
         DynamicFeatureAccessComputer members = services.get(DynamicFeatureAccessComputer.class);
         if (preferences == null || members == null)
-            return false;
+            return null;
 
+        List<Problem> problems = new ArrayList<>();
         var contents = BslXtextDocumentHook.validationContents(module);
         while (contents.hasNext() && !monitor.isCanceled())
         {
@@ -152,10 +160,10 @@ public final class BslUnknownDynamicPropertyCheck extends BasicCheck<Object>
             {
                 timings.lastObjectNanos += System.nanoTime() - phaseStarted;
             }
-            acceptor.addIssue(message, access, BslPackage.Literals.FEATURE_ACCESS__NAME);
-            timings.issues++;
+            problems.add(new Problem(access, message));
         }
-        return true;
+        timings.issues = problems.size();
+        return problems;
     }
 
     private static final class Timings

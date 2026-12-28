@@ -8,7 +8,6 @@ import static tormozit.BslFormDynamicNames.knownProperty;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -33,7 +32,6 @@ import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.Expression;
 import com._1c.g5.v8.dt.bsl.model.FeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.IndexAccess;
-import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.Module;
 import com._1c.g5.v8.dt.bsl.model.StringLiteral;
 import com._1c.g5.v8.dt.bsl.model.util.BslUtil;
@@ -148,8 +146,6 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
             if (monitor.isCanceled())
                 return;
             EObject next = contents.next();
-            if (next instanceof Invocation call)
-                members.observe(call, computer);
             if (next instanceof StringLiteral literal)
                 BslFormDynamicNames.clearObservation(literal);
             if (next instanceof IndexAccess index && index.getIndex() != null)
@@ -203,7 +199,8 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
             if (monitor.isCanceled())
                 return;
             FormMemberCollection collection = candidate.collection();
-            if (!members.isComplete(collection) || common.contains(candidate))
+            if (common.contains(candidate) || !BslLiteralValues.missingFormMember(resource, form, collection, candidate.name(),
+                literalPass, monitor::isCanceled))
                 continue;
             String message = collection.problem(candidate.name());
             if (candidate.literal() != null)
@@ -230,7 +227,8 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
                 continue;
             var environments = preferences.getLoadEnvs(access).intersect(context.environments());
             if (!environments.isEmpty()
-                && BslLiteralValues.missingFormDataProperty(access, resource, members, computer, types, environments))
+                && BslLiteralValues.missingFormDataProperty(access, computer,
+                    BslStructureInsertCommentTypes.expressionTypes(access.getSource(), environments, monitor::isCanceled), environments))
                 reportMember(acceptor, access, FormMemberCollection.ATTRIBUTES.problem(access.getName()),
                     resource.getURI());
         }
@@ -252,7 +250,6 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
         private final ISuppressSettingsManager suppressions;
         private final IProgressMonitor monitor;
         private final Map<Form, Optional<CheckedForm>> checkedForms = new IdentityHashMap<>();
-        private final Map<Form, Set<FormMemberCollection>> modified = new IdentityHashMap<>();
         private final BslLiteralValues.Pass literalPass = new BslLiteralValues.Pass();
 
         ExternalFormAccesses(Form localForm, IBslPreferences preferences, DynamicFeatureAccessComputer computer,
@@ -273,8 +270,6 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
             while (contents.hasNext() && !monitor.isCanceled())
             {
                 EObject node = contents.next();
-                if (node instanceof Invocation invocation && invocation.getMethodAccess() instanceof DynamicFeatureAccess call)
-                    observe(call);
                 Candidate candidate = candidate(node);
                 if (candidate != null)
                     candidates.add(candidate);
@@ -290,8 +285,6 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
                     return;
                 Target target = candidate.target();
                 FormMemberCollection collection = target.collection();
-                if (modified.getOrDefault(target.form(), Set.of()).contains(collection))
-                    continue;
                 CheckedForm checked = checkedForms.computeIfAbsent(target.form(),
                     form -> Optional.ofNullable(completeMembers(form))).orElse(null);
                 if (checked == null)
@@ -301,12 +294,13 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
                 Expression access = candidate.access();
                 if (candidate.child() != null && access instanceof DynamicFeatureAccess member)
                 {
-                    if (BslLiteralValues.missingExternalFormDataProperty(member, candidate.child(), members, computer,
-                        candidate.receiverTypes(), candidate.environments(), literalPass, monitor::isCanceled))
+                    if (BslLiteralValues.missingFormDataProperty(member, computer, candidate.receiverTypes(),
+                        candidate.environments()))
                         reportMember(acceptor, member, collection.problem(name), checked.moduleUri());
                     continue;
                 }
-                if (!members.isComplete(collection) || members.isDeclared(collection, name)
+                if (!BslLiteralValues.missingFormMember((XtextResource)module.eResource(), target.form(), collection, name,
+                    literalPass, monitor::isCanceled)
                     || BslFormDynamicNames.isCommonMember(project, collection, name))
                     continue;
                 StringLiteral literal = candidate.literal();
@@ -359,7 +353,7 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
             if (target == null && access instanceof DynamicFeatureAccess && !environments.isEmpty()
                 && (receiver instanceof DynamicFeatureAccess || receiver instanceof IndexAccess))
             {
-                List<TypeItem> receiverTypes = types.computeTypes(receiver, environments);
+                List<TypeItem> receiverTypes = BslStructureInsertCommentTypes.expressionTypes(receiver, environments, monitor::isCanceled);
                 if (receiverTypes == null || receiverTypes.isEmpty())
                     return null;
                 var child = BslLiteralValues.externalFormAttribute(receiver,
@@ -407,20 +401,6 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
             return form == null || form == localForm ? null : new Target(form, FormMemberCollection.ATTRIBUTES);
         }
 
-        private void observe(DynamicFeatureAccess call)
-        {
-            String name = call.getName();
-            boolean adds = "Добавить".equalsIgnoreCase(name) || "Вставить".equalsIgnoreCase(name) //$NON-NLS-1$ //$NON-NLS-2$
-                || "Add".equalsIgnoreCase(name) || "Insert".equalsIgnoreCase(name); //$NON-NLS-1$ //$NON-NLS-2$
-            boolean changesAttributes = BslFormDynamicNames.changesAttributes(call);
-            if (!adds && !changesAttributes)
-                return;
-            Target target = target(call.getSource(), environments(call));
-            if (target != null && changesAttributes == (target.collection() == FormMemberCollection.ATTRIBUTES))
-                modified.computeIfAbsent(target.form(), form -> EnumSet.noneOf(FormMemberCollection.class))
-                    .add(target.collection());
-        }
-
         private CheckedForm completeMembers(Form form)
         {
             if (suppressedInMetadata(form))
@@ -444,10 +424,6 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
                     BslFormDynamicNames.rememberSavedFormStrictness(owner, members.isComplete(FormMemberCollection.ATTRIBUTES));
                 if (current == form && suppressed)
                     return null;
-                var contents = owner.eAllContents();
-                while (contents.hasNext() && !monitor.isCanceled())
-                    if (contents.next() instanceof Invocation call)
-                        members.observe(call, computer);
                 if (monitor.isCanceled())
                     return null;
             }

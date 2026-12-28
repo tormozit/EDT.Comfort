@@ -1,6 +1,7 @@
 // BslDocCommentComputedTypes.java
 package tormozit;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
@@ -12,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.eclipse.core.resources.IProject;
@@ -35,6 +37,7 @@ import org.eclipse.jface.text.IDocumentExtension4;
 import org.eclipse.xtext.nodemodel.ICompositeNode;
 import org.eclipse.xtext.nodemodel.INode;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
+import org.eclipse.xtext.parser.IParseResult;
 import org.eclipse.xtext.naming.IQualifiedNameConverter;
 import org.eclipse.xtext.scoping.IScope;
 import org.eclipse.xtext.scoping.IScopeProvider;
@@ -64,6 +67,8 @@ import com._1c.g5.v8.dt.bsl.documentation.comment.BslDocumentationComment.Return
 import com._1c.g5.v8.dt.bsl.documentation.comment.TypeSection;
 import com._1c.g5.v8.dt.bsl.common.DefaultStringLiteralTextProvider;
 import com._1c.g5.v8.dt.bsl.model.Method;
+import com._1c.g5.v8.dt.bsl.model.BslContextDefMethod;
+import com._1c.g5.v8.dt.bsl.model.Function;
 import com._1c.g5.v8.dt.bsl.model.Block;
 import com._1c.g5.v8.dt.bsl.model.BinaryExpression;
 import com._1c.g5.v8.dt.bsl.model.BinaryOperation;
@@ -108,6 +113,7 @@ import com._1c.g5.v8.dt.bsl.model.typesytem.VariableTypeState;
 import com._1c.g5.v8.dt.bsl.model.typesytem.VariableTypeStateProvider;
 import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
 import com._1c.g5.v8.dt.bsl.resource.BslResource;
+import com._1c.g5.v8.dt.bsl.util.BslUtil;
 import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
 import com._1c.g5.v8.dt.bsl.typesystem.InvocationTypesComputerExtensionRegistry;
 import com._1c.g5.v8.dt.bsl.typesystem.util.CreatorTreeState;
@@ -487,7 +493,9 @@ public final class BslDocCommentComputedTypes
         return function == null ? null : cachedReturnTypes(methodLabel(function), function);
     }
 
-    private record LiveReturnCompositions(long stamp, Map<URI, byte[]> compositions) {}
+    private record LiveReturn(WeakReference<Function> function, byte[] composition) {}
+
+    private record LiveReturnCompositions(long stamp, WeakReference<IParseResult> parse, Map<URI, LiveReturn> returns) {}
 
     private static final Map<IXtextDocument, LiveReturnCompositions> LIVE_RETURN_COMPOSITIONS =
         java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
@@ -504,8 +512,6 @@ public final class BslDocCommentComputedTypes
                 return;
             URI module = entry.getKey();
             var documents = BslQueryResultTypes.openDocuments(module);
-            if (documents.isEmpty() || BslModuleVersion.savedFile(module) != null)
-                continue;
             for (var document : documents)
             {
                 if (!(document instanceof IDocumentExtension4 stamped))
@@ -514,41 +520,49 @@ public final class BslDocCommentComputedTypes
                 if (version == IDocumentExtension4.UNKNOWN_MODIFICATION_STAMP)
                     continue;
                 var previous = LIVE_RETURN_COMPOSITIONS.get(document);
-                Map<URI, byte[]> requested = new LinkedHashMap<>();
-                if (previous != null && previous.stamp() == version)
-                    requested.putAll(previous.compositions());
-                if (requested.keySet().containsAll(entry.getValue()))
-                    continue;
                 ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
                 {
+                    var parse = resource == null ? null : resource.getParseResult();
                     if (canceled.isCanceled() || resource == null || !module.equals(resource.getURI())
-                        || resource.getParseResult() == null || resource.getParseResult().getRootNode() == null
+                        || parse == null || parse.getRootNode() == null
                         || version != stamped.getModificationStamp()
-                        || !document.get().equals(resource.getParseResult().getRootNode().getText())
                         || !(BslNodeLookup.rootAst(resource) instanceof com._1c.g5.v8.dt.bsl.model.Module root))
+                        return null;
+                    Map<URI, LiveReturn> requested = new LinkedHashMap<>();
+                    if (previous != null && previous.stamp() == version && previous.parse().get() == parse)
+                        requested.putAll(previous.returns());
+                    Set<URI> missing = new LinkedHashSet<>(entry.getValue());
+                    requested.forEach((source, ready) -> {
+                        if (ready.composition() != null)
+                            missing.remove(source);
+                    });
+                    if (missing.isEmpty() || !document.get().equals(parse.getRootNode().getText()))
                         return null;
                     for (Method method : root.allMethods())
                     {
                         if (canceled.isCanceled())
                             return null;
-                        if (!(method instanceof com._1c.g5.v8.dt.bsl.model.Function function) || !method.isExport())
+                        if (!(method instanceof Function function) || !method.isExport())
                             continue;
                         URI source = EcoreUtil.getURI(method);
-                        if (!entry.getValue().contains(source) || requested.containsKey(source))
+                        if (!missing.contains(source))
                             continue;
                         var normal = readyNormalReturnTypes(function);
-                        if (normal == null || normal.isEmpty())
-                            continue;
-                        requested.put(source, BslStructureInsertCommentTypes.exportedReturnData(function, normal));
+                        byte[] composition = normal == null || normal.isEmpty() ? null
+                            : BslStructureInsertCommentTypes.exportedReturnData(function, normal);
+                        if (normal != null && !normal.isEmpty())
+                            requested.put(source, new LiveReturn(new WeakReference<>(function), composition));
                     }
                     if (!canceled.isCanceled())
                         LIVE_RETURN_COMPOSITIONS.compute(document, (ignored, current) ->
                         {
-                            if (version != stamped.getModificationStamp())
+                            if (version != stamped.getModificationStamp() || resource.getParseResult() != parse)
                                 return current;
-                            if (current != null && current != previous && current.stamp() == version)
-                                current.compositions().forEach(requested::putIfAbsent);
-                            return new LiveReturnCompositions(version, java.util.Collections.unmodifiableMap(requested));
+                            if (current != null && current != previous && current.stamp() == version
+                                && current.parse().get() == parse)
+                                current.returns().forEach((source, ready) -> requested.merge(source, ready,
+                                    (prepared, concurrent) -> prepared.composition() != null ? prepared : concurrent));
+                            return new LiveReturnCompositions(version, new WeakReference<>(parse), Map.copyOf(requested));
                         });
                     return null;
                 });
@@ -556,7 +570,7 @@ public final class BslDocCommentComputedTypes
         }
     }
 
-    private static byte[] liveExportedReturnData(URI source)
+    private static LiveReturn liveExportedReturn(URI source)
     {
         if (LIVE_RETURN_COMPOSITIONS.isEmpty())
             return null;
@@ -566,20 +580,36 @@ public final class BslDocCommentComputedTypes
             if (snapshot == null || !(document instanceof IDocumentExtension4 stamped)
                 || snapshot.stamp() != stamped.getModificationStamp())
                 continue;
-            byte[] data = snapshot.compositions().get(source);
-            if (data != null && snapshot.stamp() == stamped.getModificationStamp())
-                return data;
+            var ready = snapshot.returns().get(source);
+            Function function = ready == null ? null : ready.function().get();
+            var parse = snapshot.parse().get();
+            if (parse != null && function != null && function.eResource() instanceof XtextResource resource
+                && resource.getParseResult() == parse && snapshot.stamp() == stamped.getModificationStamp())
+                return ready;
         }
         return null;
+    }
+
+    /** Источник «см.» и состав возврата берутся из одной готовой версии редактора. */
+    static Function liveExportedFunction(EObject target)
+    {
+        if (LIVE_RETURN_COMPOSITIONS.isEmpty() || isBuildThread() || isCheckThread())
+            return null;
+        URI source = target instanceof com._1c.g5.v8.dt.bsl.model.BslContextDefMethod exported ? exported.getSourceUri()
+            : target instanceof Function function && function.eResource() != null ? EcoreUtil.getURI(function) : null;
+        if (!ForeignModuleModel.isBslResource(source) || !source.hasFragment())
+            return null;
+        var ready = liveExportedReturn(source);
+        return ready == null ? null : ready.function().get();
     }
 
     static byte[] cachedExportedReturnData(URI source, String name)
     {
         if (!ForeignModuleModel.isBslResource(source) || !source.hasFragment() || name == null)
             return null;
-        byte[] current = liveExportedReturnData(source);
-        if (current != null)
-            return current;
+        var current = liveExportedReturn(source);
+        if (current != null && current.composition() != null)
+            return current.composition();
         if (!BslLiteralValues.hasCachedExportedReturnComposition(source, name))
             return null;
         String version = BslModuleVersion.readySavedFile(source.trimFragment());
@@ -589,17 +619,20 @@ public final class BslDocCommentComputedTypes
     static BslStructureInsertCommentTypes.StructureKeyComposition cachedExportedComposition(
         com._1c.g5.v8.dt.bsl.model.BslContextDefMethod method, Environments environments, EObject context)
     {
-        return cachedExportedComposition(method.getSourceUri(), method.getName(), environments, context);
+        URI source = method.getSourceUri();
+        if (source != null && source.isRelative() && context.eResource() != null)
+            source = source.resolve(context.eResource().getURI());
+        return cachedExportedComposition(source, method.getName(), environments, context, 32, method);
     }
 
     static BslStructureInsertCommentTypes.StructureKeyComposition cachedExportedComposition(
         URI source, String name, Environments environments, EObject context)
     {
-        return cachedExportedComposition(source, name, environments, context, 32);
+        return cachedExportedComposition(source, name, environments, context, 32, null);
     }
 
     private static BslStructureInsertCommentTypes.StructureKeyComposition cachedExportedComposition(
-        URI source, String name, Environments environments, EObject context, int remaining)
+        URI source, String name, Environments environments, EObject context, int remaining, BslContextDefMethod indexed)
     {
         if (remaining == 0)
             return null;
@@ -607,9 +640,18 @@ public final class BslDocCommentComputedTypes
         if (data == null)
             return null;
         var link = BslStructureInsertCommentTypes.ExportedReturnLink.read(data, environments);
-        return link == null
+        var composition = link == null
             ? BslStructureInsertCommentTypes.StructureKeyComposition.importComposition(data, context, environments)
-            : link.apply(cachedExportedComposition(link.source(), link.name(), environments, context, remaining - 1));
+            : link.apply(cachedExportedComposition(link.source(), link.name(), environments, context, remaining - 1, null));
+        if (composition == null)
+            return null;
+        var live = editorStructureReturn(source, context);
+        if (live != null)
+            return live.apply(composition);
+        return indexed != null && indexed.isSetCommentLines()
+            ? BslStructureInsertCommentTypes.DocumentedStructureReturn.from(BslCommentUtils.parseTemplateComment(indexed, true))
+                .apply(composition)
+            : composition;
     }
 
     /** Результаты именно тех источников, изменение которых вызвало текущий пересчёт потребителя. */
@@ -620,10 +662,11 @@ public final class BslDocCommentComputedTypes
         if (function == null)
             return null;
         java.util.Map<URI, List<?>> updates = DOC_RETURN_UPDATES.get();
-        if (updates == null)
-            return cachedTypesFor(function);
-        List<?> changed = updates.get(EcoreUtil.getURI(function));
-        return changed != null ? changed : cachedTypesFor(function);
+        List<?> changed = updates == null ? null : updates.get(EcoreUtil.getURI(function));
+        if (changed != null)
+            return changed;
+        Function live = liveExportedFunction(function);
+        return cachedTypesFor(live == null ? function : live);
     }
 
     /** EDT только что разрешил «см.»: сохраняем зависимость исходного метода, без второго поиска. */
@@ -651,12 +694,159 @@ public final class BslDocCommentComputedTypes
     static void rememberIndexedDocReturn(URI source, Method consumer)
     {
         if (source != null && consumer != null)
-            DocReturnDependencies.remember(source, consumer);
+            DocReturnDependencies.remember(source, consumer, false);
     }
 
     static Set<URI> indexedDocReturnConsumers(Resource resource, Set<URI> sources, Set<URI> used)
     {
         return DocReturnDependencies.indexedConsumers(resource, sources, used);
+    }
+
+    private record SignatureComment(List<String> lines, List<String> parameters, int[] offsets)
+    {
+        boolean sameContent(SignatureComment previous)
+        {
+            return previous != null && lines.equals(previous.lines) && parameters.equals(previous.parameters);
+        }
+
+        BslDocumentationComment parse(BslDocumentationComment comment, boolean oldFormat)
+        {
+            if (oldFormat)
+                comment.parseOldFormat(lines, parameters);
+            else
+                comment.parse(lines, parameters);
+            return comment;
+        }
+    }
+
+    private record EditorSignatures(long stamp, Map<URI, SignatureComment> comments,
+        Map<URI, BslStructureInsertCommentTypes.DocumentedStructureReturn> structureReturns) {}
+
+    private static final Map<IXtextDocument, EditorSignatures> EDITOR_SIGNATURES =
+        java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    static void publishEditorSignatures(IXtextDocument document, BslResource resource, Module module)
+    {
+        if (!(document instanceof IDocumentExtension4 stamped) || !isExtendedTypesEnabled(module))
+            return;
+        long stamp = stamped.getModificationStamp();
+        EditorSignatures previous = EDITOR_SIGNATURES.get(document);
+        if (stamp == IDocumentExtension4.UNKNOWN_MODIFICATION_STAMP || previous != null && previous.stamp() == stamp)
+            return;
+        var rootNode = resource.getParseResult().getRootNode();
+        if (rootNode == null || !document.get().equals(rootNode.getText()))
+        {
+            Global.tempLog("bsl-doc-signature-validation", "skip outdated parse module=" + resource.getURI()
+                + " stamp=" + stamp);
+            return;
+        }
+        var provider = resource.getResourceServiceProvider().get(BslMultiLineCommentDocumentationProvider.class);
+        if (provider == null)
+            return;
+        Map<URI, SignatureComment> comments = new LinkedHashMap<>();
+        for (Method method : module.allMethods())
+        {
+            if (!method.isExport())
+                continue;
+            var nodes = provider.getDocumentationNodes(method);
+            comments.put(EcoreUtil.getURI(method), new SignatureComment(
+                nodes.stream().map(node -> node.getText().trim()).toList(),
+                method.getFormalParams().stream().map(parameter -> java.util.Objects.toString(parameter.getName(), "")).toList(),
+                BslCommentUtils.getCommentLineLocalOffsets(nodes, method)));
+        }
+        if (stamp != stamped.getModificationStamp())
+            return;
+        EDITOR_SIGNATURES.put(document, new EditorSignatures(stamp, Map.copyOf(comments), new ConcurrentHashMap<>()));
+        Set<URI> changed = new LinkedHashSet<>();
+        if (previous != null)
+        {
+            previous.comments().keySet().stream().filter(uri -> !comments.containsKey(uri)).forEach(changed::add);
+            comments.forEach((uri, comment) -> {
+                if (!comment.sameContent(previous.comments().get(uri)))
+                    changed.add(uri);
+            });
+        }
+        else if (BslXtextDocumentHook.hasUnvalidatedEditorEdit(resource))
+            changed.addAll(comments.keySet());
+        Global.tempLog("bsl-doc-signature-validation", "publish module=" + resource.getURI()
+            + " stamp=" + stamp + " exports=" + comments.size() + " changed=" + changed);
+        if (!changed.isEmpty())
+            DocReturnDependencies.signaturesChanged(resource, changed);
+    }
+
+    private static BslStructureInsertCommentTypes.DocumentedStructureReturn editorStructureReturn(URI source, EObject context)
+    {
+        if (!(context.eResource() instanceof BslResource resource) || resource.getResourceSet() == null
+            || BslUtil.isBuildOperationResourceSet(resource.getResourceSet())
+            || resource.getTimeStamp() != 0 && resource.getTimeStamp() != -1)
+            return null;
+        Method consumer = org.eclipse.xtext.EcoreUtil2.getContainerOfType(context, Method.class);
+        if (consumer != null)
+            rememberSignatureLink(source, consumer);
+        for (var document : BslQueryResultTypes.openDocuments(source.trimFragment()))
+        {
+            EditorSignatures snapshot = EDITOR_SIGNATURES.get(document);
+            if (snapshot == null || !(document instanceof IDocumentExtension4 versioned)
+                || snapshot.stamp() != versioned.getModificationStamp())
+                continue;
+            SignatureComment signature = snapshot.comments().get(source);
+            if (signature != null)
+                return snapshot.structureReturns().computeIfAbsent(source,
+                    uri -> BslStructureInsertCommentTypes.DocumentedStructureReturn.from(
+                        signature.parse(new BslDocumentationComment(), true)));
+        }
+        return null;
+    }
+
+    private static SignatureComment liveSignature(URI source, Method consumer)
+    {
+        Resource resource = consumer == null ? null : consumer.eResource();
+        if (resource == null || source == null || !source.hasFragment() || !isExtendedTypesEnabled(consumer)
+            || isBuildThread() || isCheckThread())
+            return null;
+        URI origin = resource.getURI();
+        if (origin == null || origin.isRelative())
+            return null;
+        source = source.resolve(origin);
+        if (source.trimFragment().equals(origin))
+            return null;
+        DocReturnDependencies.remember(source, consumer, true);
+        for (var document : BslQueryResultTypes.openDocuments(source.trimFragment()))
+        {
+            var snapshot = EDITOR_SIGNATURES.get(document);
+            if (snapshot != null)
+            {
+                SignatureComment comment = snapshot.comments().get(source);
+                if (comment != null)
+                    return comment;
+            }
+        }
+        return null;
+    }
+
+    /** EDT уже разрешила ссылку и разобрала источник. Для открытого модуля берём текст редактора. */
+    public static BslDocumentationComment liveBaseDocumentation(BslDocumentationComment base,
+        BslDocumentationComment consumer, boolean oldFormat)
+    {
+        Method source = base == null ? null : base.getMethod();
+        if (source == null || source.eIsProxy() || source.eResource() == null)
+            return base;
+        var live = liveSignature(EcoreUtil.getURI(source), consumer.getMethod());
+        return live == null ? base : live.parse(
+            new BslDocumentationComment(base.getModule(), source, live.offsets()), oldFormat);
+    }
+
+    static BslDocumentationComment liveIndexedSignature(BslContextDefMethod source, Method consumer, boolean oldFormat)
+    {
+        var live = liveSignature(source.getSourceUri(), consumer);
+        return live == null ? null : live.parse(new BslDocumentationComment(source), oldFormat);
+    }
+
+    static void rememberSignatureLink(URI source, Method consumer)
+    {
+        if (source != null && source.hasFragment() && !source.trimFragment().equals(consumer.eResource().getURI())
+            && isExtendedTypesEnabled(consumer))
+            DocReturnDependencies.remember(source, consumer, true);
     }
 
     /** Зависимости типов по комментариям, которых нет в штатном графе вызовов EDT. */
@@ -671,25 +861,36 @@ public final class BslDocCommentComputedTypes
         /** Очередь изменяется под монитором реестра, результаты накапливает одно задание модуля. */
         private static final class PendingModule
         {
-            final Map<URI, Map<URI, List<?>>> consumers = new LinkedHashMap<>();
+            final Map<URI, Map<URI, SourceUpdate>> consumers = new LinkedHashMap<>();
             final Set<URI> refreshedConsumers = new LinkedHashSet<>();
             int refreshed;
             boolean validate;
         }
 
-        private record ConsumerUpdate(URI consumer, Map<URI, List<?>> sources) {}
+        private record SourceUpdate(List<?> returnTypes, boolean signatureChanged)
+        {
+            SourceUpdate merge(SourceUpdate next)
+            {
+                return new SourceUpdate(next.returnTypes != null ? next.returnTypes : returnTypes,
+                    signatureChanged || next.signatureChanged);
+            }
+        }
+
+        private record ConsumerUpdate(URI consumer, Map<URI, SourceUpdate> sources) {}
 
         private static final class ConsumerReference extends java.lang.ref.WeakReference<Resource>
         {
             final URI source;
             final URI consumer;
+            final boolean signature;
 
-            ConsumerReference(URI source, Method consumer)
+            ConsumerReference(URI source, Method consumer, boolean signature)
             {
                 // Метод EDT заменяет при частичном переразборе; ресурс документа живёт дальше.
                 super(consumer.eResource(), COLLECTED);
                 this.source = source;
                 this.consumer = org.eclipse.emf.ecore.util.EcoreUtil.getURI(consumer);
+                this.signature = signature;
             }
         }
 
@@ -709,7 +910,7 @@ public final class BslDocCommentComputedTypes
             }
         }
 
-        static synchronized void remember(URI source, Method consumer)
+        static synchronized void remember(URI source, Method consumer, boolean signature)
         {
             removeCollected();
             if (consumer.eResource() == null)
@@ -718,9 +919,12 @@ public final class BslDocCommentComputedTypes
             List<ConsumerReference> references =
                 CONSUMERS.computeIfAbsent(source, key -> new ArrayList<>());
             for (var reference : references)
-                if (reference.get() == consumer.eResource() && reference.consumer.equals(consumerUri))
+                if (reference.get() == consumer.eResource() && reference.consumer.equals(consumerUri)
+                    && reference.signature == signature)
                     return;
-            references.add(new ConsumerReference(source, consumer));
+            references.add(new ConsumerReference(source, consumer, signature));
+            if (signature)
+                Global.tempLog("bsl-doc-signature-validation", "link source=" + source + " consumer=" + consumerUri);
         }
 
         static synchronized Set<URI> indexedConsumers(Resource resource, Set<URI> sources, Set<URI> used)
@@ -749,6 +953,20 @@ public final class BslDocCommentComputedTypes
 
         static void changed(Resource sourceResource, java.util.Map<URI, List<?>> sources)
         {
+            Map<URI, SourceUpdate> updates = new LinkedHashMap<>();
+            sources.forEach((source, types) -> updates.put(source, new SourceUpdate(types, false)));
+            enqueue(sourceResource, updates);
+        }
+
+        static void signaturesChanged(Resource sourceResource, Set<URI> sources)
+        {
+            Map<URI, SourceUpdate> updates = new LinkedHashMap<>();
+            sources.forEach(source -> updates.put(source, new SourceUpdate(null, true)));
+            enqueue(sourceResource, updates);
+        }
+
+        private static void enqueue(Resource sourceResource, Map<URI, SourceUpdate> sources)
+        {
             URI sourceModule = sourceResource == null ? null : sourceResource.getURI();
             boolean pendingEdit = BslXtextDocumentHook.hasUnvalidatedEditorEdit(sourceResource);
             Map<URI, List<?>> incoming = DOC_RETURN_UPDATES.get();
@@ -760,15 +978,22 @@ public final class BslDocCommentComputedTypes
             synchronized (DocReturnDependencies.class)
             {
                 removeCollected();
-                for (URI source : sources.keySet())
+                Deque<URI> pendingSources = new java.util.ArrayDeque<>(sources.keySet());
+                Set<URI> visited = new LinkedHashSet<>();
+                while (!pendingSources.isEmpty())
                 {
+                    URI source = pendingSources.removeFirst();
+                    if (!visited.add(source))
+                        continue;
+                    SourceUpdate update = sources.getOrDefault(source, new SourceUpdate(null, true));
                     List<ConsumerReference> references = CONSUMERS.get(source);
                     if (references == null)
                         continue;
                     for (var reference : references)
                     {
                         Resource resource = reference.get();
-                        if (resource == null || source.equals(reference.consumer))
+                        if (resource == null || source.equals(reference.consumer)
+                            || reference.signature != update.signatureChanged())
                             continue;
                         if (source.trimFragment().equals(resource.getURI()) && (!localUpdate || resource != sourceResource))
                             continue;
@@ -779,7 +1004,13 @@ public final class BslDocCommentComputedTypes
                             return created;
                         });
                         pending.consumers.computeIfAbsent(reference.consumer, key -> new HashMap<>())
-                            .put(source, sources.get(source));
+                            .merge(source, update, SourceUpdate::merge);
+                        if (update.signatureChanged())
+                        {
+                            pendingSources.addLast(reference.consumer);
+                            Global.tempLog("bsl-doc-signature-validation", "queue source=" + source
+                                + " consumer=" + reference.consumer);
+                        }
                     }
                 }
             }
@@ -850,16 +1081,25 @@ public final class BslDocCommentComputedTypes
         private static void refresh(IXtextDocument document, URI moduleUri, PendingModule pending, ConsumerUpdate update)
         {
             Map<URI, List<?>> previous = DOC_RETURN_UPDATES.get();
-            DOC_RETURN_UPDATES.set(update.sources());
+            Map<URI, List<?>> returns = new HashMap<>();
+            update.sources().forEach((source, value) -> {
+                if (value.returnTypes() != null)
+                    returns.put(source, value.returnTypes());
+            });
+            boolean signatureChanged = update.sources().values().stream().anyMatch(SourceUpdate::signatureChanged);
+            DOC_RETURN_UPDATES.set(returns);
             try
             {
                 boolean refreshed = Boolean.TRUE.equals(document.readOnly(resource ->
                     BslStructureInsertCommentTypes.refreshDocReturnConsumer(resource, update.consumer())));
+                if (signatureChanged)
+                    Global.tempLog("bsl-doc-signature-validation", "refresh consumer=" + update.consumer()
+                        + " sources=" + update.sources().keySet() + " refreshed=" + refreshed);
                 if (refreshed)
                 {
                     pending.refreshed++;
                     pending.refreshedConsumers.add(update.consumer());
-                    pending.validate |= update.sources().keySet().stream()
+                    pending.validate |= signatureChanged || update.sources().keySet().stream()
                         .anyMatch(source -> source.trimFragment().equals(moduleUri));
                 }
             }
@@ -1138,6 +1378,8 @@ public final class BslDocCommentComputedTypes
         {
             if (comment == null || !(method instanceof EObject methodObject))
                 return comment;
+            if (comment instanceof BslDocumentationComment documentation)
+                normalizeReturnFieldOwners(documentation);
             ParamHintHtmlModifier.rememberNativeDocumentationComment(comment, methodObject);
             // Порядок проверок — от дешёвых к дорогим: разбор комментария идёт для каждого
             // метода каждого модуля, и всё, что здесь делается, множится на их число.
@@ -1171,16 +1413,94 @@ public final class BslDocCommentComputedTypes
             {
                 fillReturnSection(comment, computed, methodObject);
             }
-            if (EXTENSION_FIELDS_LINK.equals(docLink))
-                Global.tempLog("bsl-doc-extension-fields", "source=" + EcoreUtil.getURI(methodObject) //$NON-NLS-1$ //$NON-NLS-2$
-                    + " computed=" + (computed == null ? List.of() : computed.stream().filter(TypeItem.class::isInstance) //$NON-NLS-1$
-                        .map(TypeItem.class::cast).map(McoreUtil::getTypeName).toList())
-                    + " fields=" + lastReturnFields(comment).stream().map(TypeSection.FieldDefinition::getName).toList()); //$NON-NLS-1$
         }
         catch (Throwable ignored)
         {
         }
         return comment;
+    }
+
+    private static void normalizeReturnFieldOwners(BslDocumentationComment documentation)
+    {
+        ReturnSection returned = documentation.getReturnSection();
+        if (returned == null)
+            return;
+        for (TypeSection section : returned.getReturnTypes())
+        {
+            TypeSection.TypeDefinition owner = normalizeReturnFieldOwner(section);
+            if (owner != null)
+            {
+                Method method = documentation.getMethod();
+                Global.tempLog("bsl-property-definition", "documented fields method="
+                    + (method == null ? null : EcoreUtil.getURI(method)) + " type=" + owner.getTypeName()
+                    + " fields=" + owner.getFieldDefinitionExtension().size());
+            }
+        }
+    }
+
+    /**
+     * Старый парсер EDT привязывает блок полей к последнему типу в строке. Если ровно один
+     * вариант описывает именованные поля, а остальные скалярные, у блока один возможный владелец.
+     * Порядок типов и позиции токенов сохраняем. Поля остаются у своего объекта TypeDefinition.
+     */
+    private static TypeSection.TypeDefinition normalizeReturnFieldOwner(TypeSection section)
+    {
+        if (!section.isExtensionPart())
+            return null;
+        var definitions = section.getTypeDefinitions();
+        if (definitions.size() < 2)
+            return null;
+        int last = definitions.size() - 1;
+        var parsedOwner = definitions.get(last);
+        if (!scalarReturnType(parsedOwner.getTypeName()) || parsedOwner.getFieldDefinitionExtension().isEmpty())
+            return null;
+        int ownerIndex = -1;
+        for (int i = 0; i < definitions.size(); i++)
+        {
+            var definition = definitions.get(i);
+            if (definition.getLineNumber() != parsedOwner.getLineNumber()
+                || !definition.getContainTypes().isEmpty() || definition.getLinkToExtensionFields() != null
+                || definition != parsedOwner && !definition.getFieldDefinitionExtension().isEmpty())
+                return null;
+            String name = definition.getTypeName();
+            if (scalarReturnType(name))
+                continue;
+            if (!returnTypeWithNamedFields(name) || ownerIndex >= 0)
+                return null;
+            ownerIndex = i;
+        }
+        if (ownerIndex < 0)
+            return null;
+
+        var intendedOwner = definitions.get(ownerIndex);
+        String scalarName = parsedOwner.getTypeName();
+        int scalarOffset = parsedOwner.getNameOffset();
+        parsedOwner.setTypeName(intendedOwner.getTypeName());
+        parsedOwner.setNameOffset(intendedOwner.getNameOffset());
+        intendedOwner.setTypeName(scalarName);
+        intendedOwner.setNameOffset(scalarOffset);
+        java.util.Collections.swap(definitions, ownerIndex, last);
+        return parsedOwner;
+    }
+
+    private static boolean scalarReturnType(String name)
+    {
+        return name != null && switch (name.toLowerCase(java.util.Locale.ROOT))
+        {
+            case "boolean", "булево", "number", "число", "string", "строка", "date", "дата",
+                "undefined", "неопределено", "null" -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean returnTypeWithNamedFields(String name)
+    {
+        return name != null && switch (name.toLowerCase(java.util.Locale.ROOT))
+        {
+            case "valuetable", "таблицазначений", "valuetree", "деревозначений", "structure", "структура",
+                "fixedstructure", "фиксированнаяструктура" -> true;
+            default -> false;
+        };
     }
 
     /**
@@ -1343,6 +1663,7 @@ public final class BslDocCommentComputedTypes
                 return comment;
             Method parsedSource = documentation.getMethod();
             EObject source = parsedSource != null ? parsedSource : resolveContextDefSourceMethod(exported);
+            normalizeReturnFieldOwners(documentation);
             if (parsedSource == null && source != null)
                 afterParseTemplateComment(comment, source);
             String docLink = docLinkOperation();
@@ -1362,11 +1683,7 @@ public final class BslDocCommentComputedTypes
             com._1c.g5.v8.dt.bsl.typesystem.ExportMethodTypeProvider provider = rsp == null ? null
                 : rsp.get(com._1c.g5.v8.dt.bsl.typesystem.ExportMethodTypeProvider.class);
             if (provider == null)
-            {
-                if (extension)
-                    Global.tempLog("bsl-doc-extension-fields", "index source=" + uri + " provider=missing"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 return comment;
-            }
             List<TypeItem> types = new ArrayList<>();
             List<TypeItem> nativeTypes = provider.getMethodType(exported);
             if (nativeTypes != null)
@@ -1380,15 +1697,10 @@ public final class BslDocCommentComputedTypes
             {
                 fillReturnSection(comment, types, context);
             }
-            if (extension)
-                Global.tempLog("bsl-doc-extension-fields", "index source=" + uri //$NON-NLS-1$ //$NON-NLS-2$
-                    + " types=" + typeSignature(types) //$NON-NLS-1$
-                    + " fields=" + lastReturnFields(comment).stream().map(TypeSection.FieldDefinition::getName).toList()); //$NON-NLS-1$
             return comment;
         }
         catch (Throwable failure)
         {
-            Global.tempLogException("bsl-doc-extension-fields", "export return", failure); //$NON-NLS-1$ //$NON-NLS-2$
             return comment;
         }
     }
@@ -1499,7 +1811,7 @@ public final class BslDocCommentComputedTypes
                 && assignment.getLeft() == left)
             {
                 if (result && documented != null && !documented.isEmpty())
-                    REPLACED_ASSIGNMENTS.add(assignment);
+                    REPLACED_ASSIGNMENTS.put(assignment, Integer.valueOf(MARK_BAN).equals(mark));
                 else
                     REPLACED_ASSIGNMENTS.remove(assignment);
             }
@@ -1516,13 +1828,18 @@ public final class BslDocCommentComputedTypes
         return mark == MARK_BAN || (replace && mark != MARK_FORCE);
     }
 
-    /** Решение NORMAL для конкретного оператора. Ключи исчезают вместе с AST. */
-    private static final java.util.Set<SimpleStatement> REPLACED_ASSIGNMENTS =
-        java.util.Collections.synchronizedSet(java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>()));
+    /** Решение EDT в NORMAL и явный запрет вычисленного типа. Ключи исчезают вместе с AST. */
+    private static final Map<SimpleStatement, Boolean> REPLACED_ASSIGNMENTS =
+        java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
 
     static boolean replacesAssignmentType(SimpleStatement assignment)
     {
-        return REPLACED_ASSIGNMENTS.contains(assignment);
+        return REPLACED_ASSIGNMENTS.containsKey(assignment);
+    }
+
+    static boolean forcesAssignmentType(SimpleStatement assignment)
+    {
+        return Boolean.TRUE.equals(REPLACED_ASSIGNMENTS.get(assignment));
     }
 
     /** Операторы того же тела или той же ветки, что и данный оператор. */
@@ -1573,7 +1890,7 @@ public final class BslDocCommentComputedTypes
 
     /**
      * Тип значения, записанного оператором присваивания. Читает боковой комментарий теми же
-     * средствами EDT, что и CreatorTreeState, и применяет общее правило замещения.
+     * средствами EDT, что и CreatorTreeState, и сохраняет контекст типа при сужении.
      */
     static List<TypeItem> assignmentValueTypes(SimpleStatement assignment, Module module, TypesComputer computer,
         Environments environments)
@@ -1584,7 +1901,7 @@ public final class BslDocCommentComputedTypes
         ICompositeNode valueNode = NodeModelUtils.findActualNodeFor(value);
         Resource resource = module.eResource();
         Collection<TypeItem> documented = List.of();
-        boolean replace = false;
+        int mark = MARK_NONE;
         if (blockNode != null && valueNode != null && resource instanceof XtextResource xtext)
         {
             boolean oldFormat = BslStructureInsertCommentTypes.oldCommentFormat(module);
@@ -1602,9 +1919,7 @@ public final class BslDocCommentComputedTypes
                         services.get(IQualifiedNameConverter.class),
                         services.get(BslMultiLineCommentDocumentationProvider.class),
                         services.get(IV8ProjectManager.class), oldFormat, value, null);
-                    replace = !documented.isEmpty() && shouldReplaceSideComment(
-                        isReplaceTypesByDocumentationComment(resolveProject(assignment)),
-                        returnMark(comment));
+                    mark = returnMark(comment);
                 }
                 finally
                 {
@@ -1616,15 +1931,19 @@ public final class BslDocCommentComputedTypes
             }
         }
         List<TypeItem> types = new ArrayList<>(documented);
-        if (!replace)
+        if (documented.isEmpty() || mark != MARK_BAN)
         {
             try
             {
                 List<TypeItem> computed = computer.computeTypes(value, environments);
                 if (computed != null)
+                {
+                    if (!types.isEmpty() && mark != MARK_FORCE)
+                        return BslStructureInsertCommentTypes.narrowAssignmentTypes(computed, types);
                     for (TypeItem item : computed)
                         if (item != null)
                             types.add(item);
+                }
             }
             catch (NullPointerException ignored)
             {
@@ -2565,7 +2884,7 @@ public final class BslDocCommentComputedTypes
             documentation.setReturnSection(returnSection);
     }
 
-    /** Для {@code Тип: см. Функция} EDT читает последнее определение последней секции возврата. */
+    /** Поля последней секции возврата для {@code Тип: см. Функция}. */
     private static List<TypeSection.FieldDefinition> lastReturnFields(Object comment)
     {
         if (!(comment instanceof BslDocumentationComment documentation)
@@ -2576,8 +2895,13 @@ public final class BslDocCommentComputedTypes
         if (sections.isEmpty())
             return List.of();
         var definitions = sections.get(sections.size() - 1).getTypeDefinitions();
-        return definitions.isEmpty() ? List.of()
-            : definitions.get(definitions.size() - 1).getFieldDefinitionExtension();
+        for (int i = definitions.size() - 1; i >= 0; i--)
+        {
+            var fields = definitions.get(i).getFieldDefinitionExtension();
+            if (!fields.isEmpty())
+                return fields;
+        }
+        return List.of();
     }
 
     /**

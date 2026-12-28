@@ -190,27 +190,18 @@ public final class BslDocCommentTypeMerge
             || context == null || context.eResource() == null)
             return item;
 
-        String trace = "link=" + link.getLinkText() + " module=" + context.eResource().getURI(); //$NON-NLS-1$ //$NON-NLS-2$
         try
         {
             Type row = resolvedType(item, context);
             if (row == null || row.getContextDef() == null)
                 return item;
             EObject target = BslCommentUtils.getObjectByLinkPart(link, scopes, context, projects, operation);
-            trace += " target=" + (target == null ? null : target.eClass().getName()); //$NON-NLS-1$
             Type result = target instanceof Property property ? withFormTreeChildren(row, property, context) : row;
-            trace += " getItemsSpecialized=" + (result != row) + " complete=" + isDocumentedCollectionElement(result) //$NON-NLS-1$ //$NON-NLS-2$
-                + " columns=" + linkedColumnNames(result); //$NON-NLS-1$
             return result == row ? item : result;
         }
         catch (RuntimeException | LinkageError failure)
         {
-            trace += " failure=" + failure; //$NON-NLS-1$
             return item;
-        }
-        finally
-        {
-            Global.tempLog("bsl-linked-collection-columns", trace); //$NON-NLS-1$
         }
     }
 
@@ -297,11 +288,6 @@ public final class BslDocCommentTypeMerge
         return row.getContextDef() == null ? List.of() : row.getContextDef().allProperties().stream()
             .filter(DerivedProperty.class::isInstance).filter(property -> !BslLiteralValues.isPropertyNameTemplate(property))
             .filter(property -> property.getName() != null).toList();
-    }
-
-    private static List<String> linkedColumnNames(Type row)
-    {
-        return linkedColumns(row).stream().map(Property::getName).toList();
     }
 
     static void afterParse(Object comment)
@@ -1577,6 +1563,30 @@ public final class BslDocCommentTypeMerge
                 MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
                 if (mv == null)
                     return null;
+                if ("computeBaseDocumentationComment".equals(name) && descriptor.equals( //$NON-NLS-1$
+                    "(Lorg/eclipse/xtext/scoping/IScopeProvider;" //$NON-NLS-1$
+                        + "Lcom/_1c/g5/v8/dt/bsl/documentation/comment/BslMultiLineCommentDocumentationProvider;" //$NON-NLS-1$
+                        + "Lcom/_1c/g5/v8/dt/core/platform/IV8ProjectManager;ZLorg/eclipse/emf/ecore/EObject;" //$NON-NLS-1$
+                        + "Lcom/e1c/g5/dt/core/api/platform/BmOperationContext;)L" + TARGET_COMMENT_INTERNAL + ";")) //$NON-NLS-1$ //$NON-NLS-2$
+                {
+                    return new MethodVisitor(Opcodes.ASM9, mv)
+                    {
+                        @Override
+                        public void visitInsn(int opcode)
+                        {
+                            if (opcode == Opcodes.ARETURN)
+                            {
+                                visitVarInsn(Opcodes.ALOAD, 0);
+                                visitVarInsn(Opcodes.ILOAD, 4);
+                                visitMethodInsn(Opcodes.INVOKESTATIC, "tormozit/BslDocCommentComputedTypes", //$NON-NLS-1$
+                                    "liveBaseDocumentation", "(L" + TARGET_COMMENT_INTERNAL + ";L" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                                        + TARGET_COMMENT_INTERNAL + ";Z)L" + TARGET_COMMENT_INTERNAL + ";", false); //$NON-NLS-1$ //$NON-NLS-2$
+                                touched.set(true);
+                            }
+                            super.visitInsn(opcode);
+                        }
+                    };
+                }
                 if ("computeType".equals(name) && descriptor.equals( //$NON-NLS-1$
                     "(Lcom/_1c/g5/v8/dt/bsl/documentation/comment/TypeSection$TypeDefinition;Lorg/eclipse/xtext/scoping/IScope;" //$NON-NLS-1$
                         + "Lorg/eclipse/xtext/scoping/IScopeProvider;Lorg/eclipse/xtext/naming/IQualifiedNameConverter;" //$NON-NLS-1$

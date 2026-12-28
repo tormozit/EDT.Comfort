@@ -1,5 +1,6 @@
 package tormozit;
 
+import java.io.StringReader;
 import java.lang.reflect.Constructor;
 import java.net.URL;
 import java.util.ArrayList;
@@ -15,7 +16,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BiConsumer;
-import java.util.function.Function;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.WeakHashMap;
@@ -55,6 +56,7 @@ import org.eclipse.jface.dialogs.PageChangedEvent;
 import org.eclipse.jface.internal.text.InformationControlReplacer;
 import org.eclipse.jface.resource.ImageDescriptor;
 import org.eclipse.jface.text.AbstractInformationControlManager;
+import org.eclipse.jface.text.Document;
 import org.eclipse.jface.text.DocumentEvent;
 import org.eclipse.jface.text.IDocumentListener;
 import org.eclipse.jface.text.IInformationControl;
@@ -136,6 +138,7 @@ import org.eclipse.xtext.nodemodel.ILeafNode;
 import org.eclipse.xtext.nodemodel.INode;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.naming.QualifiedName;
+import org.eclipse.xtext.parser.IParser;
 import org.eclipse.xtext.resource.EObjectAtOffsetHelper;
 import org.eclipse.xtext.resource.IEObjectDescription;
 import org.eclipse.xtext.resource.IResourceServiceProvider;
@@ -623,7 +626,7 @@ public final class BslModuleSpellCheckHook implements IStartup
         {
             IQuickAssistAssistant assistant = extension.getQuickAssistAssistant();
             if (assistant != null && !(assistant.getQuickAssistProcessor() instanceof QueryResultQuickAssistProcessor))
-                assistant.setQuickAssistProcessor(new QueryResultQuickAssistProcessor(assistant.getQuickAssistProcessor()));
+                assistant.setQuickAssistProcessor(new QueryResultQuickAssistProcessor(assistant, assistant.getQuickAssistProcessor()));
         }
         if (SESSIONS.containsKey(editor))
         {
@@ -2564,7 +2567,8 @@ public final class BslModuleSpellCheckHook implements IStartup
         if (p instanceof WordFoundInfoProposal)
             return true;
         String display = p.getDisplayString();
-        return display != null && display.startsWith(ISSUE176_PROPOSAL_PREFIX);
+        return display != null && (display.startsWith(ISSUE176_PROPOSAL_PREFIX)
+            || display.startsWith("Заменить на \"")); //$NON-NLS-1$
     }
 
     /**
@@ -3009,9 +3013,7 @@ public final class BslModuleSpellCheckHook implements IStartup
                             file.create(new java.io.ByteArrayInputStream(new byte[0]), true, new org.eclipse.core.runtime.NullProgressMonitor());
                         }
                         // Тот же путь, что у «Перейти к определению»: редактор объекта со страницей модуля.
-                        XtextEditor editor = GoToDefinition.openBslModuleGranularEditor(file);
-                        if (editor != null)
-                            insert(editor);
+                        GoToDefinition.editBslModule(Global.getActivePage(), file, this::insert);
                     }
                     catch (Exception e)
                     {
@@ -3023,7 +3025,7 @@ public final class BslModuleSpellCheckHook implements IStartup
             private void insert(XtextEditor editor)
             {
                 IDocument document = editor.getDocument();
-                if (document == null)
+                if (!editor.isEditable() || document == null)
                     return;
                 String delimiter = org.eclipse.jface.text.TextUtilities.getDefaultLineDelimiter(document);
                 String keyword = target.function() ? "Функция" : "Процедура"; //$NON-NLS-1$ //$NON-NLS-2$
@@ -3467,9 +3469,7 @@ public final class BslModuleSpellCheckHook implements IStartup
                 base = Arrays.copyOf(base, base.length + 1);
                 base[base.length - 1] = addParameter;
             }
-            ICompletionProposal openReturn = OpenReturnProposal.from(createAnnotation, fallbackIcon);
-            if (openReturn != null)
-                base = appendProposals(base, new ICompletionProposal[] {openReturn});
+            base = appendProposals(base, DocumentedCompositionProposal.proposals(createAnnotation, fallbackIcon));
             for (var kind : BslExpectedTypeQuickFix.Kind.values())
             {
                 if (Arrays.stream(base).anyMatch(p -> p != null && kind.title.equals(p.getDisplayString())))
@@ -3538,35 +3538,53 @@ public final class BslModuleSpellCheckHook implements IStartup
         @Override
         public void apply(IDocument document)
         {
-            applyTo(document, uri ->
+            applyTo(document, (uri, ready) ->
             {
-                var editor = GoToDefinition.openBslModuleGranularEditor(ForeignModuleModel.fileOf(uri));
-                if (editor == null || !editor.isEditable() || editor.getDocument() == null)
-                {
-                    ToastNotification.show("Комфорт", "Не удалось открыть модуль формы для редактирования", 4_000); //$NON-NLS-1$ //$NON-NLS-2$
-                    return null;
-                }
-                editor.selectAndReveal(0, 0);
-                return editor.getDocument();
+                if (!GoToDefinition.editBslModule(Global.getActivePage(), ForeignModuleModel.fileOf(uri), editor ->
+                    {
+                        if (!editor.isEditable())
+                        {
+                            moduleUnavailable();
+                            return;
+                        }
+                        editor.selectAndReveal(0, 0);
+                        ready.accept(editor.getDocument());
+                    }))
+                    moduleUnavailable();
             }, BslFormDynamicNames::refreshSuppressionAfterSave);
         }
 
-        private void applyTo(IDocument document, Function<URI, IDocument> openModule,
+        private static void moduleUnavailable()
+        {
+            ToastNotification.show("Комфорт", "Не удалось открыть модуль формы для редактирования", 4_000); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+
+        private void applyTo(IDocument document, BiConsumer<URI, Consumer<IDocument>> openModule,
             BiConsumer<URI, URI> refreshAfterSave)
         {
-            boolean local = formModule.equals(sourceModule);
-            IDocument target = local ? document : openModule.apply(formModule);
+            if (formModule.equals(sourceModule))
+                insertSuppression(document);
+            else
+                openModule.accept(formModule, target ->
+                {
+                    if (insertSuppression(target) && sourceModule != null)
+                        refreshAfterSave.accept(formModule, sourceModule);
+                });
+        }
+
+        private static boolean insertSuppression(IDocument target)
+        {
             if (target == null || target.get().lines().anyMatch(ComfortCheckIds::isFormMemberSuppression))
-                return;
+                return false;
             String delimiter = org.eclipse.jface.text.TextUtilities.getDefaultLineDelimiter(target);
             try
             {
                 target.replace(0, 0, "//@skip-check " + ComfortCheckIds.BSL_UNKNOWN_FORM_MEMBER + delimiter); //$NON-NLS-1$
-                if (!local && sourceModule != null)
-                    refreshAfterSave.accept(formModule, sourceModule);
+                return true;
             }
             catch (org.eclipse.jface.text.BadLocationException e)
             {
+                return false;
             }
         }
 
@@ -3601,19 +3619,77 @@ public final class BslModuleSpellCheckHook implements IStartup
         }
     }
 
-    private record OpenReturnProposal(XtextAnnotation annotation, Image icon, CommentInsertion insertion)
+    private record DocumentedCompositionProposal(XtextAnnotation annotation, Image icon, ProposalTarget target, Kind kind)
         implements ICompletionProposal
     {
-        private record CommentInsertion(String method, int offset, String text,
-            BslStructureInsertCommentTypes.OpenReturnKind kind) {}
+        private static final String OPEN_FIELD = "* -"; //$NON-NLS-1$
 
-        static ICompletionProposal from(XtextAnnotation annotation, Image icon)
+        private enum Kind { OPEN, ADD }
+
+        private record CommentInsertion(int offset, String text, int selectionLength)
         {
-            CommentInsertion insertion = findInsertion(annotation);
-            return insertion == null ? null : new OpenReturnProposal(annotation, icon, insertion);
+            int selectionOffset()
+            {
+                return offset + text.length() - selectionLength;
+            }
         }
 
-        private static CommentInsertion findInsertion(XtextAnnotation annotation)
+        private record CommentInsertions(CommentInsertion open, CommentInsertion add)
+        {
+            CommentInsertion forKind(Kind kind)
+            {
+                return kind == Kind.OPEN ? open : add;
+            }
+        }
+
+        private record ProposalTarget(DynamicFeatureAccessComputerHook.OpenConstructorLocation location,
+            String member, String fieldType, CommentInsertions localInsertions) {}
+
+        static ICompletionProposal[] proposals(XtextAnnotation annotation, Image icon)
+        {
+            var target = findTarget(annotation, false);
+            if (target == null)
+                return new ICompletionProposal[0];
+            var insertions = target.localInsertions();
+            if (insertions == null && !target.location().documentedFields())
+            {
+                if (Display.getCurrent() != null)
+                    return new ICompletionProposal[0];
+                insertions = readExternalComment(target);
+                if (insertions == null)
+                    return new ICompletionProposal[0];
+            }
+            List<ICompletionProposal> proposals = new ArrayList<>(2);
+            if (insertions == null || insertions.open() != null)
+                proposals.add(new DocumentedCompositionProposal(annotation, icon, target, Kind.OPEN));
+            if (insertions == null || insertions.add() != null)
+                proposals.add(new DocumentedCompositionProposal(annotation, icon, target, Kind.ADD));
+            return proposals.toArray(ICompletionProposal[]::new);
+        }
+
+        private static CommentInsertions readExternalComment(ProposalTarget target)
+        {
+            var location = target.location();
+            try
+            {
+                var services = IResourceServiceProvider.Registry.INSTANCE.getResourceServiceProvider(location.module());
+                var parser = services == null ? null : services.get(IParser.class);
+                String source = parser == null ? null : BslModuleMethodResolver.moduleText(ForeignModuleModel.fileOf(location.module()));
+                if (source != null && parser.parse(new StringReader(source)).getRootASTElement() instanceof Module module)
+                    return commentInsertions(new Document(source), module, services, location, target.member(), target.fieldType());
+                return null;
+            }
+            catch (org.eclipse.core.runtime.OperationCanceledException | java.util.concurrent.CancellationException canceled)
+            {
+                throw canceled;
+            }
+            catch (BadLocationException | RuntimeException | LinkageError failure)
+            {
+                return null;
+            }
+        }
+
+        private static ProposalTarget findTarget(XtextAnnotation annotation, boolean calculateAssignment)
         {
             Issue issue = annotation.getIssue();
             IXtextDocument document = annotation.getDocument();
@@ -3627,28 +3703,76 @@ public final class BslModuleSpellCheckHook implements IStartup
                 if (leaf == null || leaf.getOffset() != issue.getOffset() || leaf.getLength() != issue.getLength()
                     || !(findFeatureAccessForNameLeaf(leaf) instanceof DynamicFeatureAccess access))
                     return null;
-                var target = DynamicFeatureAccessComputerHook.openConstructor(access);
-                var constructor = target == null ? null : target.function().get();
-                if (constructor == null || constructor.eResource() != resource)
-                    return null;
                 IProject project = projectOf(resource);
                 ICheckRepository repository = Global.getOsgiService(ICheckRepository.class);
                 CheckUid uid = project == null || repository == null ? null
                     : repository.getUidForShortUid(issue.getCode(), project);
                 if (!new CheckUid(ComfortCheckIds.BSL_UNKNOWN_DYNAMIC_PROPERTY, "tormozit.comfort.checks").equals(uid))
                     return null;
-                CommentInsertion result = commentInsertion(document, resource, constructor, target.kind());
+                boolean background = Display.getCurrent() == null;
+                var target = DynamicFeatureAccessComputerHook.openConstructorForFix(access, background);
+                if (target == null)
+                    return null;
+                boolean local = target.module().equals(resource.getURI());
+                String member = access.getName();
+                String fieldType = local || target.documentedFields() || calculateAssignment
+                    ? fieldType(resource, document, leaf.getEndOffset(), access, calculateAssignment) : null;
+                CommentInsertions insertions = local ? commentInsertions(document, resource, target, member, fieldType) : null;
                 Global.tempLog("bsl-open-structure-fix", "module=" + resource.getURI() + " member=" + access.getName()
-                    + " method=" + constructor.getName() + " insertion=" + (result == null ? "none" : result.offset()));
-                return result;
+                    + " method=" + target.method() + " constructorModule=" + target.module() + " local=" + local
+                    + " assignmentTarget=" + (access.eContainer() instanceof SimpleStatement s && s.getLeft() == access)
+                    + " calculateAssignment=" + calculateAssignment + " fieldType=" + fieldType + " insertions=" + insertions);
+                return local && insertions == null ? null : new ProposalTarget(target, member, fieldType, insertions);
             });
         }
 
-        private static CommentInsertion commentInsertion(IDocument document, XtextResource resource,
-            com._1c.g5.v8.dt.bsl.model.Function constructor, BslStructureInsertCommentTypes.OpenReturnKind kind)
+        private static String fieldType(XtextResource resource, IDocument document, int wordEnd,
+            DynamicFeatureAccess access, boolean calculateAssignment)
+        {
+            try
+            {
+                return BslExpectedTypePremiums.propertyTypeForComment(resource, document, wordEnd, access, calculateAssignment);
+            }
+            catch (org.eclipse.core.runtime.OperationCanceledException | java.util.concurrent.CancellationException canceled)
+            {
+                throw canceled;
+            }
+            catch (Exception | LinkageError failure)
+            {
+                Global.tempLog("bsl-open-structure-fix", "module=" + resource.getURI() + " offset=" + wordEnd
+                    + " fieldTypeError=" + failure);
+                return null;
+            }
+        }
+
+        private static CommentInsertions commentInsertions(IDocument document, XtextResource resource,
+            DynamicFeatureAccessComputerHook.OpenConstructorLocation target, String member, String fieldType)
             throws BadLocationException
         {
-            var provider = resource.getResourceServiceProvider().get(BslMultiLineCommentDocumentationProvider.class);
+            if (resource == null || !target.module().equals(resource.getURI()) || resource.getParseResult() == null
+                || !(resource.getParseResult().getRootASTElement() instanceof Module module))
+                return null;
+            return commentInsertions(document, module, resource.getResourceServiceProvider(), target, member, fieldType);
+        }
+
+        private static CommentInsertions commentInsertions(IDocument document, Module module, IResourceServiceProvider services,
+            DynamicFeatureAccessComputerHook.OpenConstructorLocation target, String member, String fieldType)
+            throws BadLocationException
+        {
+            com._1c.g5.v8.dt.bsl.model.Method constructor = null;
+            for (var method : module.allMethods())
+            {
+                if (!target.method().equalsIgnoreCase(method.getName()))
+                    continue;
+                if (constructor != null || target.returnValue()
+                    && !(method instanceof com._1c.g5.v8.dt.bsl.model.Function))
+                    return null;
+                constructor = method;
+            }
+            if (constructor == null || services == null)
+                return null;
+            var kind = target.kind();
+            var provider = services.get(BslMultiLineCommentDocumentationProvider.class);
             if (provider == null)
                 return null;
             List<INode> nodes = provider.getDocumentationNodes(constructor);
@@ -3657,9 +3781,10 @@ public final class BslModuleSpellCheckHook implements IStartup
             List<String> lines = nodes.stream().map(node -> node.getText().stripTrailing()).toList();
             // Этот же разбор сохраняет пустое имя свойства при расчёте полноты структуры.
             var comment = BslCommentUtils.parseTemplateComment(lines, constructor, true);
-            var type = kind.returnType(comment);
-            if (type == null)
+            var documented = kind.documentedTypeRange(comment, target.path(), target.returnValue());
+            if (documented == null)
                 return null;
+            var type = documented.definition();
             var fields = type.getFieldDefinitionExtension();
             if (fields.stream().anyMatch(BslStructureInsertCommentTypes.OpenReturnKind::isOpenField))
                 return null;
@@ -3667,44 +3792,41 @@ public final class BslModuleSpellCheckHook implements IStartup
             int typeLine = type.getLineNumber();
             if (typeLine < 0 || typeLine >= lines.size())
                 return null;
-            int last = lines.size() - 1;
+            int last = Math.min(lines.size(), documented.nextLine()) - 1;
             for (var section : new BslDocumentationComment.Section[] {
-                comment.getParametersSection(), comment.getExampleSection(), comment.getCallOptionsSection() })
+                comment.getParametersSection(), comment.getReturnSection(), comment.getExampleSection(),
+                comment.getCallOptionsSection() })
             {
                 if (section != null && section.getLineNumber() > typeLine)
                     last = Math.min(last, section.getLineNumber() - 1);
             }
             while (last > typeLine && lines.get(last).equals("//"))
                 last--;
-            String property;
+            String prefix;
             if (fields.isEmpty())
             {
+                if (!target.path().isEmpty())
+                    return null;
                 String typeText = lines.get(typeLine);
                 int start = 2;
                 while (start < typeText.length() && Character.isWhitespace(typeText.charAt(start)))
                     start++;
-                property = typeText.substring(0, start) + "  * -";
+                prefix = typeText.substring(0, start) + "  ";
             }
             else
             {
                 int fieldIndex = fields.get(0).getLineNumber();
-                if (fieldIndex <= typeLine || fieldIndex > last)
+                if (fieldIndex <= typeLine || fields.stream().mapToInt(field -> field.getLineNumber()).max().orElseThrow() > last)
                     return null;
                 String fieldLine = lines.get(fieldIndex);
                 int star = fieldLine.indexOf('*');
                 if (star < 0)
                     return null;
-                property = fieldLine.substring(0, star + 1) + " -";
+                int lastStar = star;
+                while (lastStar + 1 < fieldLine.length() && fieldLine.charAt(lastStar + 1) == '*')
+                    lastStar++;
+                prefix = fieldLine.substring(0, lastStar);
             }
-            List<String> edited = new ArrayList<>(lines);
-            int propertyLine = last + 1;
-            edited.add(propertyLine, property);
-            var proposed = kind.returnType(BslCommentUtils.parseTemplateComment(edited, constructor, true));
-            if (proposed == null || proposed.getFieldDefinitionExtension().stream().noneMatch(field ->
-                field.getLineNumber() == propertyLine
-                    && BslStructureInsertCommentTypes.OpenReturnKind.isOpenField(field)))
-                return null;
-
             int commentOffset = nodes.get(last).getOffset();
             IRegion line = document.getLineInformationOfOffset(commentOffset);
             String indent = document.get(line.getOffset(), commentOffset - line.getOffset());
@@ -3714,24 +3836,128 @@ public final class BslModuleSpellCheckHook implements IStartup
             String delimiter = document.getLineDelimiter(document.getLineOfOffset(commentOffset));
             if (delimiter == null)
                 return null;
-            return new CommentInsertion(constructor.getName(), line.getOffset() + line.getLength(),
-                delimiter + indent + property, kind);
+            int offset = line.getOffset() + line.getLength();
+            int propertyLine = last + 1;
+            String openField = prefix + OPEN_FIELD;
+            CommentInsertion open = appendsField(lines, propertyLine, openField, constructor, target, null, false)
+                ? new CommentInsertion(offset, delimiter + indent + openField, OPEN_FIELD.length()) : null;
+            CommentInsertion add = null;
+            if (!fields.isEmpty() && member != null && !member.isBlank()
+                && fields.stream().noneMatch(field -> member.equalsIgnoreCase(field.getName())))
+            {
+                String namedField = prefix + "* " + member + " -" + (fieldType == null ? "" : " " + fieldType);
+                if (appendsField(lines, propertyLine, namedField, constructor, target, member, fieldType != null))
+                    add = new CommentInsertion(offset, delimiter + indent + namedField, 0);
+            }
+            Global.tempLog("bsl-open-structure-fix", "module=" + target.module() + " method=" + target.method()
+                + " path=" + target.path() + " insertAfterLine=" + last
+                + " open=" + (open != null) + " add=" + (add != null));
+            return open == null && add == null ? null : new CommentInsertions(open, add);
+        }
+
+        private static boolean appendsField(List<String> lines, int propertyLine, String property,
+            com._1c.g5.v8.dt.bsl.model.Method method, DynamicFeatureAccessComputerHook.OpenConstructorLocation target,
+            String member, boolean requiresType)
+        {
+            List<String> edited = new ArrayList<>(lines);
+            edited.add(propertyLine, property);
+            var proposed = target.kind().documentedType(BslCommentUtils.parseTemplateComment(edited, method, true),
+                target.path(), target.returnValue());
+            if (proposed == null || proposed.getFieldDefinitionExtension().isEmpty())
+                return false;
+            var fields = proposed.getFieldDefinitionExtension();
+            var lastField = fields.get(fields.size() - 1);
+            return lastField.getLineNumber() == propertyLine && (member == null
+                ? BslStructureInsertCommentTypes.OpenReturnKind.isOpenField(lastField)
+                : member.equals(lastField.getName()) && (!requiresType
+                    || lastField.getTypeSections().stream().anyMatch(section -> !section.getTypeDefinitions().isEmpty())));
         }
 
         @Override
         public void apply(IDocument document)
         {
-            if (annotation.getDocument() != document || !insertion.equals(findInsertion(annotation)))
+            Display display = Display.getCurrent();
+            if (display != null)
+                // Закрытие списка исправлений может восстановить выделение в исходном редакторе.
+                display.asyncExec(() -> applyInEditor(document));
+        }
+
+        private void applyInEditor(IDocument document)
+        {
+            if (annotation.getDocument() != document)
                 return;
+            var current = findTarget(annotation, kind == Kind.ADD);
+            if (current == null || !target.member().equals(current.member()))
+                return;
+
+            var location = current.location();
+            var original = target.location();
+            if (!original.module().equals(location.module()) || !original.method().equals(location.method())
+                || original.kind() != location.kind() || original.returnValue() != location.returnValue()
+                || !original.path().equals(location.path()))
+                return;
+            IFile file = ForeignModuleModel.fileOf(location.module());
+            boolean opened = GoToDefinition.editBslModule(Global.getActivePage(), file, editor -> {
+                if (!editor.isEditable())
+                {
+                    moduleUnavailable();
+                    return;
+                }
+
+                IXtextDocument targetDocument = editor.getDocument();
+                try
+                {
+                    CommentInsertions insertions = current.localInsertions();
+                    if (insertions == null)
+                        // Для другого модуля планируем вставки по актуальной модели открытого редактора.
+                        insertions = targetDocument.readOnly(resource -> commentInsertions(targetDocument, resource, location,
+                            current.member(), current.fieldType()));
+                    else if (targetDocument != document)
+                        insertions = null;
+                    CommentInsertion insertion = insertions == null ? null : insertions.forKind(kind);
+                    Global.tempLog("bsl-open-structure-fix", "editor module=" + location.module() + " method=" + location.method()
+                        + " kind=" + kind + " insertion=" + (insertion == null ? "none" : insertion.offset()));
+                    if (insertion != null && applyInsertion(targetDocument, insertion))
+                    {
+                        editor.setFocus();
+                        editor.selectAndReveal(insertion.selectionOffset(), insertion.selectionLength());
+                        Global.tempLog("bsl-open-structure-fix", "selection module=" + location.module()
+                            + " offset=" + insertion.selectionOffset() + " length=" + insertion.selectionLength());
+                    }
+                    else
+                        ToastNotification.show("Комфорт", "Не удалось изменить документирующий комментарий к " + location.method() + "()", 4_000);
+                }
+                catch (RuntimeException e)
+                {
+                    Global.tempLog("bsl-open-structure-fix", "editor module=" + location.module() + " method=" + location.method()
+                        + " error=" + e);
+                    ToastNotification.show("Комфорт", "Не удалось прочитать документирующий комментарий к " + location.method() + "()", 4_000);
+                }
+            });
+            Global.tempLog("bsl-open-structure-fix", "open module=" + location.module() + " method=" + location.method()
+                + " opened=" + opened);
+            if (!opened)
+                moduleUnavailable();
+        }
+
+        private boolean applyInsertion(IDocument document, CommentInsertion insertion)
+        {
             try
             {
-                Global.tempLog("bsl-open-structure-fix", "method=" + insertion.method() + " apply=" + insertion.offset());
+                Global.tempLog("bsl-open-structure-fix", "method=" + target.location().method() + " apply=" + insertion.offset());
                 document.replace(insertion.offset(), 0, insertion.text());
+                return true;
             }
             catch (BadLocationException e)
             {
-                Global.tempLog("bsl-open-structure-fix", "method=" + insertion.method() + " apply error=" + e);
+                Global.tempLog("bsl-open-structure-fix", "method=" + target.location().method() + " apply error=" + e);
+                return false;
             }
+        }
+
+        private static void moduleUnavailable()
+        {
+            ToastNotification.show("Комфорт", "Не удалось открыть модуль конструктора для редактирования", 4_000);
         }
 
         @Override
@@ -3749,7 +3975,21 @@ public final class BslModuleSpellCheckHook implements IStartup
         @Override
         public String getDisplayString()
         {
-            return "Сделать состав нестрогим в " + insertion.method() + "()";
+            String title = kind == Kind.ADD ? "Добавить в состав" : "Сделать состав нестрогим";
+            var location = target.location();
+            String method = location.method();
+            if (!location.returnValue())
+                return title + ": " + String.join(".", location.path());
+            if (target.localInsertions() == null)
+            {
+                var path = new Path(location.module().toPlatformString(true)).removeFirstSegments(1);
+                var module = GetRef.pathToModuleRef(path.toPortableString());
+                method = module == null ? path.removeFileExtension().toPortableString() + "." + method
+                    : module.toMethodRef(method);
+            }
+            if (!location.path().isEmpty())
+                return title + " поля «" + String.join(".", location.path()) + "» результата " + method + "()";
+            return title + (kind == Kind.ADD ? " результата " : " в ") + method + "()";
         }
 
         @Override
@@ -3768,10 +4008,27 @@ public final class BslModuleSpellCheckHook implements IStartup
     /** Штатный Ctrl+1 плюс общие исправления имён и литералов из подсказки ошибки. */
     private static final class QueryResultQuickAssistProcessor implements IQuickAssistProcessor
     {
+        private final IQuickAssistAssistant assistant;
         private final IQuickAssistProcessor delegate;
+        private QuickAssistRequest previous;
 
-        QueryResultQuickAssistProcessor(IQuickAssistProcessor delegate)
+        private record QuickAssistKey(IDocument document, long stamp, int typesGeneration,
+            int offset, List<Annotation> annotations) {}
+
+        private static final class QuickAssistRequest
         {
+            final QuickAssistKey key;
+            List<ICompletionProposal> proposals = List.of();
+
+            QuickAssistRequest(QuickAssistKey key)
+            {
+                this.key = key;
+            }
+        }
+
+        QueryResultQuickAssistProcessor(IQuickAssistAssistant assistant, IQuickAssistProcessor delegate)
+        {
+            this.assistant = assistant;
             this.delegate = delegate;
         }
 
@@ -3787,15 +4044,16 @@ public final class BslModuleSpellCheckHook implements IStartup
             return BslQueryLiteralSupport.isLiveQueryAnnotation(annotation)
                 || delegate != null && delegate.canFix(annotation)
                 || annotation instanceof XtextAnnotation live
-                    && (FormCollectionSuppression.from(live, null) != null
-                        || OpenReturnProposal.from(live, null) != null
-                        || similarNameProposalForUnresolvedReference(live, null, true) != null);
+                    && (isUnknownNameIssue(live) || FormCollectionSuppression.from(live, null) != null);
         }
 
         @Override
         public boolean canAssist(IQuickAssistInvocationContext context)
         {
-            return delegate != null && delegate.canAssist(context) || !queryProposals(context).isEmpty();
+            if (delegate != null && delegate.canAssist(context))
+                return true;
+            List<Annotation> unknownNames = new ArrayList<>();
+            return !queryProposals(context, unknownNames).isEmpty() || !unknownNames.isEmpty();
         }
 
         @Override
@@ -3805,13 +4063,72 @@ public final class BslModuleSpellCheckHook implements IStartup
             List<ICompletionProposal> result = new ArrayList<>();
             if (base != null)
                 Collections.addAll(result, base);
-            for (ICompletionProposal proposal : queryProposals(context))
+            List<Annotation> unknownNames = new ArrayList<>();
+            for (ICompletionProposal proposal : queryProposals(context, unknownNames))
+                if (result.stream().noneMatch(existing -> existing.getDisplayString().equals(proposal.getDisplayString())))
+                    result.add(proposal);
+            for (ICompletionProposal proposal : requestUnknownNames(context, unknownNames))
                 if (result.stream().noneMatch(existing -> existing.getDisplayString().equals(proposal.getDisplayString())))
                     result.add(proposal);
             return result.toArray(ICompletionProposal[]::new);
         }
 
-        private List<ICompletionProposal> queryProposals(IQuickAssistInvocationContext context)
+        private List<ICompletionProposal> requestUnknownNames(IQuickAssistInvocationContext context,
+            List<Annotation> annotations)
+        {
+            if (annotations.isEmpty())
+                return List.of();
+            ISourceViewer viewer = context.getSourceViewer();
+            if (!(viewer.getDocument() instanceof IDocumentExtension4 versioned))
+                return List.of();
+            var widget = viewer.getTextWidget();
+            if (widget == null || widget.isDisposed())
+                return List.of();
+            var key = new QuickAssistKey(viewer.getDocument(), versioned.getModificationStamp(),
+                BslDocCommentComputedTypes.typesGeneration(), context.getOffset(), List.copyOf(annotations));
+            if (previous != null && previous.key.equals(key))
+                return previous.proposals;
+            var request = new QuickAssistRequest(key);
+            previous = request;
+            var display = widget.getDisplay();
+            Job.createSystem("Комфорт: подготовка быстрых исправлений", monitor -> {
+                List<ICompletionProposal> proposals = new ArrayList<>();
+                for (Annotation annotation : annotations)
+                {
+                    if (monitor.isCanceled() || versioned.getModificationStamp() != key.stamp())
+                        return;
+                    if (annotation instanceof XtextAnnotation xtext)
+                        Collections.addAll(proposals, DocumentedCompositionProposal.proposals(xtext, null));
+                    ICompletionProposal proposal = annotation instanceof XtextAnnotation xtext
+                        ? similarNameProposalForUnresolvedReference(xtext, null, true)
+                        : BslQueryLiteralSupport.requestedQueryNameProposal(annotation);
+                    if (proposal != null)
+                        proposals.add(proposal);
+                }
+                if (!display.isDisposed())
+                    display.asyncExec(() -> {
+                        if (previous != request || widget.isDisposed() || viewer.getDocument() != key.document()
+                            || versioned.getModificationStamp() != key.stamp()
+                            || BslDocCommentComputedTypes.typesGeneration() != key.typesGeneration()
+                            || annotations.stream().anyMatch(Annotation::isMarkedDeleted))
+                            return;
+                        request.proposals = List.copyOf(proposals);
+                        boolean current = widget.isFocusControl() && viewer.getSelectedRange().x == key.offset();
+                        if (!proposals.isEmpty() && current)
+                            assistant.showPossibleQuickAssists();
+                    });
+            }).schedule();
+            return List.of();
+        }
+
+        private boolean isUnknownNameIssue(XtextAnnotation annotation)
+        {
+            Issue issue = annotation.getIssue();
+            return issue != null && unknownNameKind(issue, true) != null;
+        }
+
+        private List<ICompletionProposal> queryProposals(IQuickAssistInvocationContext context,
+            List<Annotation> unknownNames)
         {
             List<ICompletionProposal> result = new ArrayList<>();
             ISourceViewer viewer = context == null ? null : context.getSourceViewer();
@@ -3829,6 +4146,8 @@ public final class BslModuleSpellCheckHook implements IStartup
                 if (BslQueryLiteralSupport.isLiveQueryAnnotation(annotation))
                 {
                     Collections.addAll(result, BslQueryLiteralSupport.liveQueryProposals(annotation));
+                    if (BslQueryLiteralSupport.hasQueryNameCandidates(annotation))
+                        unknownNames.add(annotation);
                     continue;
                 }
                 if (!(annotation instanceof XtextAnnotation live))
@@ -3836,12 +4155,9 @@ public final class BslModuleSpellCheckHook implements IStartup
                 ICompletionProposal proposal = FormCollectionSuppression.from(live, null);
                 if (proposal != null)
                     result.add(proposal);
-                proposal = OpenReturnProposal.from(live, null);
-                if (proposal != null)
-                    result.add(proposal);
-                proposal = similarNameProposalForUnresolvedReference(live, null, true);
-                if (proposal != null)
-                    result.add(proposal);
+                Collections.addAll(result, DocumentedCompositionProposal.proposals(live, null));
+                if (isUnknownNameIssue(live))
+                    unknownNames.add(live);
             }
             return result;
         }
@@ -3884,7 +4200,7 @@ public final class BslModuleSpellCheckHook implements IStartup
      * резолвит имя как cross-reference), затем {@link #candidateNameTable}. {@code undefined-type}
      * покрывается платформенными типами из {@link #platformApiNames()} (каталог
      * {@code McorePackage.Literals.TYPE_ITEM}). Для {@code undefined-label} (в API EDT константа
-     * {@code UNDEFINED_LABLE}) и проверки «Метка после «Перейти» не объявлена» кандидаты берутся
+     * {@code UNDEFINED_LABLE}) и проверки «Неизвестная метка для перехода» кандидаты берутся
      * только из меток той же процедуры или функции - {@link #labelNamesAt}.
      *
      * <p>"Свойство (метод) объекта не обнаружено" - обращение через точку (`Объект.Метод`) к
@@ -3899,16 +4215,17 @@ public final class BslModuleSpellCheckHook implements IStartup
         BslLinkingDiagnosticErrorCodes.UNDEFINED_LABLE,
         BslLinkingDiagnosticErrorCodes.UNDEFINED_TYPE);
 
+    private record PreparedUnknownNameEdit(long stamp, int typesGeneration, UnknownNameEdit edit) {}
+
+    private static final Map<Issue, PreparedUnknownNameEdit> PREPARED_UNKNOWN_NAME_EDITS =
+        Collections.synchronizedMap(new WeakHashMap<>());
+
     private static ICompletionProposal similarNameProposalForUnresolvedReference(XtextAnnotation xa,
         Image icon, boolean onlyComfortCheck)
     {
         try
         {
             Issue issue = xa.getIssue();
-            String code = issue != null ? issue.getCode() : null;
-            boolean isLinking = Diagnostic.LINKING_DIAGNOSTIC.equals(code);
-            boolean isLabelCode = BslLinkingDiagnosticErrorCodes.UNDEFINED_LABLE.equals(code);
-            boolean isDeclaredNameCode = DECLARED_NAME_ERROR_CODES.contains(code);
             if (issue == null)
                 return null;
             Integer offset = issue.getOffset();
@@ -3916,117 +4233,270 @@ public final class BslModuleSpellCheckHook implements IStartup
             IXtextDocument document = xa.getDocument();
             if (offset == null || length == null || document == null)
                 return null;
-            boolean labelCheck = isLabelCode;
-            boolean queryFieldCheck = false;
-            boolean literalCheck = false;
-            boolean unknownMethodCheck = false;
-            boolean dynamicPropertyCheck = false;
-            boolean formMemberCheck = false;
-            if (onlyComfortCheck || !(isLinking || isDeclaredNameCode))
-            {
-                Integer checkKind = ContentAssistSessionReloader.readOnlyPeekAst(document, resource -> {
-                    IProject project = resource == null ? null : projectOf(resource);
-                    ICheckRepository repository = Global.getOsgiService(ICheckRepository.class);
-                    CheckUid uid = project == null || repository == null || code == null ? null
-                        : repository.getUidForShortUid(code, project);
-                    if (new CheckUid(ComfortCheckIds.BSL_QUERY_RESULT_FIELD, "tormozit.comfort.checks").equals(uid)) //$NON-NLS-1$
-                        return 1;
-                    // Имя обработчика оповещения исправляется по тем же допустимым значениям литерала.
-                    if (new CheckUid(ComfortCheckIds.BSL_UNKNOWN_LITERAL, "tormozit.comfort.checks").equals(uid) //$NON-NLS-1$
-                        || new CheckUid("notify-description-to-server-procedure", "com.e1c.v8codestyle.bsl").equals(uid)) //$NON-NLS-1$ //$NON-NLS-2$
-                        return 2;
-                    if (project != null && CreateMethodFix.isUnknownMethodCheck(code, project))
-                        return 3;
-                    if (new CheckUid(ComfortCheckIds.BSL_GOTO_LABEL, "tormozit.comfort.checks").equals(uid)) //$NON-NLS-1$
-                        return 4;
-                    if (new CheckUid(ComfortCheckIds.BSL_UNKNOWN_DYNAMIC_PROPERTY, "tormozit.comfort.checks").equals(uid)) //$NON-NLS-1$
-                        return 5;
-                    if (new CheckUid(ComfortCheckIds.BSL_UNKNOWN_FORM_MEMBER, "tormozit.comfort.checks").equals(uid)) //$NON-NLS-1$
-                        return 6;
-                    return 0;
-                });
-                if (checkKind == null)
-                    return null;
-                queryFieldCheck = checkKind == 1;
-                literalCheck = checkKind == 2;
-                unknownMethodCheck = checkKind == 3;
-                labelCheck |= checkKind == 4;
-                dynamicPropertyCheck = checkKind == 5;
-                formMemberCheck = checkKind == 6;
-            }
-            if (labelCheck)
-                return similarLabelProposal(document, offset, icon);
-            if (literalCheck)
-                return similarLiteralProposal(document, offset, icon);
-            if (dynamicPropertyCheck || formMemberCheck)
-                return similarMemberProposal(document, offset, length, icon, formMemberCheck);
-            if (onlyComfortCheck ? !queryFieldCheck
-                : !(isLinking || isDeclaredNameCode || queryFieldCheck || unknownMethodCheck))
+            if (Display.getCurrent() != null)
                 return null;
-            return buildSimilarNameProposal(document, offset, length, icon, null, queryFieldCheck);
+            var kind = unknownNameKind(issue, onlyComfortCheck);
+            if (kind == null)
+                return null;
+            var versioned = document instanceof IDocumentExtension4 d ? d : null;
+            long stamp = versioned == null ? IDocumentExtension4.UNKNOWN_MODIFICATION_STAMP
+                : versioned.getModificationStamp();
+            int typesGeneration = BslDocCommentComputedTypes.typesGeneration();
+            PreparedUnknownNameEdit ready = PREPARED_UNKNOWN_NAME_EDITS.get(issue);
+            if (ready != null && stamp == ready.stamp() && typesGeneration == ready.typesGeneration())
+                return ready.edit().proposal(document, icon);
+            var edit = ContentAssistSessionReloader.readOnlyPeekAst(document,
+                resource -> unknownNameEdit(kind, issue, document, resource));
+            if (edit == null || versioned != null && stamp != versioned.getModificationStamp())
+                return null;
+            if (stamp != IDocumentExtension4.UNKNOWN_MODIFICATION_STAMP)
+                PREPARED_UNKNOWN_NAME_EDITS.put(issue, new PreparedUnknownNameEdit(stamp, typesGeneration, edit));
+            return edit.proposal(document, icon);
         }
-        catch (Exception e)
+        catch (RuntimeException | LinkageError failure)
         {
             return null;
         }
     }
 
-    private static ICompletionProposal similarMemberProposal(IXtextDocument document, int offset, int length,
-        Image icon, boolean formMember)
+    enum UnknownNameKind
     {
-        return ContentAssistSessionReloader.readOnlyPeekAst(document, resource -> {
-            ILeafNode leaf = resource == null || resource.getParseResult() == null ? null
-                : BslNodeLookup.leafAt(resource.getParseResult().getRootNode(), offset);
-            DynamicFeatureAccess access = findFeatureAccessForNameLeaf(leaf) instanceof DynamicFeatureAccess dynamic
-                ? dynamic : null;
-            String original = document.get(offset, length);
-            String replacement = null;
-            if (access != null && leaf.getOffset() == offset && leaf.getLength() == length && leaf.getText().equals(original))
-                replacement = formMember ? BslFormDynamicNames.correction(access, original)
-                    : DynamicFeatureAccessComputerHook.dynamicPropertyCorrection(access);
-            else if (formMember && leaf != null && NodeModelUtils.findActualSemanticObjectFor(leaf) instanceof StringLiteral literal)
-                replacement = BslFormDynamicNames.correction(literal, original);
-            if (!isIdentifierLike(replacement))
-                return null;
-            return new CompletionProposal(replacement, offset, length, replacement.length(), icon,
-                ISSUE176_PROPOSAL_PREFIX + replacement + "'", null, null); //$NON-NLS-1$
-        });
+        DYNAMIC_PROPERTY, FORM_MEMBER, QUERY_FIELD, LITERAL, LABEL, REFERENCE
+    }
+
+    static UnknownNameKind unknownNameKind(Issue issue, boolean onlyComfortCheck)
+    {
+        String code = issue.getCode();
+        if (code == null)
+            return null;
+        if (BslLinkingDiagnosticErrorCodes.UNDEFINED_LABLE.equals(code))
+            return UnknownNameKind.LABEL;
+        if (DECLARED_NAME_ERROR_CODES.contains(code) || Diagnostic.LINKING_DIAGNOSTIC.equals(code) && !onlyComfortCheck)
+            return UnknownNameKind.REFERENCE;
+        var file = ForeignModuleModel.fileOf(issue.getUriToProblem());
+        if (file == null)
+            return null;
+        IProject project = file.getProject();
+        var repository = Global.getOsgiService(ICheckRepository.class);
+        CheckUid uid = repository == null ? null : repository.getUidForShortUid(code, project);
+        String checkId = uid == null ? code : uid.getCheckId();
+        if (new CheckUid("notify-description-to-server-procedure", "com.e1c.v8codestyle.bsl").equals(uid))
+            return UnknownNameKind.LITERAL;
+        if (uid != null && !new CheckUid(checkId, "tormozit.comfort.checks").equals(uid))
+            return CreateMethodFix.isUnknownMethodCheck(code, project) ? UnknownNameKind.REFERENCE : null;
+        return switch (checkId)
+        {
+            case ComfortCheckIds.BSL_UNKNOWN_DYNAMIC_PROPERTY -> UnknownNameKind.DYNAMIC_PROPERTY;
+            case ComfortCheckIds.BSL_UNKNOWN_FORM_MEMBER -> UnknownNameKind.FORM_MEMBER;
+            case ComfortCheckIds.BSL_QUERY_RESULT_FIELD -> UnknownNameKind.QUERY_FIELD;
+            case ComfortCheckIds.BSL_UNKNOWN_LITERAL -> UnknownNameKind.LITERAL;
+            case ComfortCheckIds.BSL_GOTO_LABEL -> UnknownNameKind.LABEL;
+            default -> CreateMethodFix.isUnknownMethodCheck(code, project) ? UnknownNameKind.REFERENCE : null;
+        };
+    }
+
+    record UnknownNameEdit(int offset, String original, String replacement, String label, String typeLabel)
+    {
+        UnknownNameEdit(int offset, String original, String replacement, String label)
+        {
+            this(offset, original, replacement, label, null);
+        }
+
+        String title()
+        {
+            String suffix = typeLabel == null ? "" : " (" + typeLabel + ")"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            return "Заменить на \"" + label + "\"" + suffix; //$NON-NLS-1$ //$NON-NLS-2$
+        }
+
+        boolean applyTo(IDocument document) throws BadLocationException
+        {
+            if (!original.equals(document.get(offset, original.length())))
+                return false;
+            document.replace(offset, original.length(), replacement);
+            return true;
+        }
+
+        ICompletionProposal proposal(IDocument source, Image icon)
+        {
+            var versioned = source instanceof IDocumentExtension4 document ? document : null;
+            long stamp = versioned == null ? IDocumentExtension4.UNKNOWN_MODIFICATION_STAMP
+                : versioned.getModificationStamp();
+            return new ICompletionProposal()
+            {
+                @Override
+                public void apply(IDocument document)
+                {
+                    if (document != source || versioned != null && stamp != versioned.getModificationStamp())
+                        return;
+                    try
+                    {
+                        applyTo(document);
+                    }
+                    catch (BadLocationException stale)
+                    {
+                        // Текст уже изменён.
+                    }
+                }
+
+                @Override
+                public Point getSelection(IDocument document)
+                {
+                    return new Point(offset + replacement.length(), 0);
+                }
+
+                @Override
+                public String getDisplayString()
+                {
+                    return title();
+                }
+
+                @Override
+                public Image getImage()
+                {
+                    return icon;
+                }
+
+                @Override
+                public String getAdditionalProposalInfo()
+                {
+                    return null;
+                }
+
+                @Override
+                public IContextInformation getContextInformation()
+                {
+                    return null;
+                }
+            };
+        }
+    }
+
+    static UnknownNameEdit unknownNameEdit(UnknownNameKind kind, Issue issue, IDocument document,
+        XtextResource resource) throws BadLocationException
+    {
+        if (Display.getCurrent() != null || issue.getOffset() == null || issue.getLength() == null
+            || resource == null || resource.getParseResult() == null)
+            return null;
+        int offset = issue.getOffset();
+        int length = issue.getLength();
+        if (offset < 0 || length <= 0 || offset > document.getLength() || length > document.getLength() - offset)
+            return null;
+        ILeafNode leaf = BslNodeLookup.leafAt(resource.getParseResult().getRootNode(), offset);
+        if (leaf == null)
+            return null;
+        UnknownNameEdit edit = switch (kind)
+        {
+            case DYNAMIC_PROPERTY, FORM_MEMBER -> similarMemberEdit(document, offset, length, leaf, kind);
+            case LITERAL -> similarLiteralEdit(document, offset, leaf);
+            case LABEL -> similarLabelEdit(resource, document, offset, leaf);
+            case QUERY_FIELD, REFERENCE -> similarReferenceEdit(document, resource, offset, length,
+                kind == UnknownNameKind.QUERY_FIELD);
+        };
+        if (edit != null && kind != UnknownNameKind.LITERAL && kind != UnknownNameKind.LABEL
+            && findFeatureAccessForNameLeaf(leaf) instanceof DynamicFeatureAccess access)
+            edit = withReplacementPropertyTypes(edit, access, resource, document);
+        return edit;
+    }
+
+    private static UnknownNameEdit withReplacementPropertyTypes(UnknownNameEdit edit, DynamicFeatureAccess access,
+        XtextResource resource, IDocument document)
+    {
+        String actual;
+        try
+        {
+            List<TypeItem> types = DynamicFeatureAccessComputerHook.replacementPropertyTypes(access, edit.replacement());
+            actual = MdTypeMapping.diagnosticTypeName(types.stream()
+                .filter(type -> !"Arbitrary".equals(McoreUtil.getTypeName(type))).toList()); //$NON-NLS-1$
+        }
+        catch (org.eclipse.core.runtime.OperationCanceledException | java.util.concurrent.CancellationException canceled)
+        {
+            throw canceled;
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+            return edit;
+        }
+        if (actual == null)
+            return edit;
+
+        String expected;
+        try
+        {
+            expected = BslExpectedTypePremiums.expectedTypeForReplacement(resource, document,
+                edit.offset() + edit.original().length());
+        }
+        catch (org.eclipse.core.runtime.OperationCanceledException | java.util.concurrent.CancellationException canceled)
+        {
+            throw canceled;
+        }
+        catch (Exception | LinkageError failure)
+        {
+            expected = null;
+        }
+        String typeLabel = expected == null ? actual : actual + "->" + expected; //$NON-NLS-1$
+        return new UnknownNameEdit(edit.offset(), edit.original(), edit.replacement(), edit.label(), typeLabel);
+    }
+
+    private static UnknownNameEdit similarReferenceEdit(IDocument document, XtextResource resource,
+        int offset, int length, boolean queryFields) throws BadLocationException
+    {
+        LockedNameLookup lookup = lookupNameUnderLock(resource, offset, queryFields, true);
+        String original = document.get(offset, length);
+        if (lookup == null || lookup.match == null || lookup.match.exact || !lookup.typed.equals(original))
+            return null;
+        return new UnknownNameEdit(offset, original, lookup.match.name, lookup.match.name);
+    }
+
+    private static UnknownNameEdit similarMemberEdit(IDocument document, int offset, int length,
+        ILeafNode leaf, UnknownNameKind kind) throws BadLocationException
+    {
+        DynamicFeatureAccess access = findFeatureAccessForNameLeaf(leaf) instanceof DynamicFeatureAccess dynamic
+            ? dynamic : null;
+        String original = document.get(offset, length);
+        Iterable<String> names = List.of();
+        if (access != null && leaf.getOffset() == offset && leaf.getLength() == length && leaf.getText().equals(original))
+        {
+            if (kind == UnknownNameKind.FORM_MEMBER)
+                names = BslFormDynamicNames.confirmedNames(access, original);
+            else
+                names = DynamicFeatureAccessComputerHook.dynamicPropertyNamesForFix(access);
+        }
+        else if (kind == UnknownNameKind.FORM_MEMBER
+            && NodeModelUtils.findActualSemanticObjectFor(leaf) instanceof StringLiteral literal)
+            names = BslFormDynamicNames.confirmedNames(literal, original);
+        String replacement = similarNameCorrection(names, original);
+        return isIdentifierLike(replacement) ? new UnknownNameEdit(offset, original, replacement, replacement) : null;
     }
 
     /** Общий поиск по Левенштейну, ограниченный допустимыми значениями текущего литерала. */
-    private static ICompletionProposal similarLiteralProposal(IXtextDocument document, int offset, Image icon)
+    private static UnknownNameEdit similarLiteralEdit(IDocument document, int offset, ILeafNode leaf)
+        throws BadLocationException
     {
-        return ContentAssistSessionReloader.readOnlyPeekAst(document, resource -> {
-            if (resource == null || resource.getParseResult() == null)
-                return null;
-            INode leaf = BslNodeLookup.leafAt(resource.getParseResult().getRootNode(), offset);
-            EObject semantic = leaf == null ? null : NodeModelUtils.findActualSemanticObjectFor(leaf);
-            StringLiteral literal = semantic instanceof StringLiteral string ? string
-                : EcoreUtil2.getContainerOfType(semantic, StringLiteral.class);
-            ICompositeNode node = literal == null ? null : NodeModelUtils.findActualNodeFor(literal);
-            if (node == null)
-                return null;
-            String source = document.get(node.getOffset(), node.getLength());
-            var legal = BslLiteralValues.literalCorrectionNames(literal);
-            for (var entry : legal.entrySet())
-            {
-                var part = entry.getKey();
-                if (offset > node.getOffset() && part.offset() >= 0
-                    && (offset < part.offset() || offset >= part.offset() + part.length()))
-                    continue;
-                NameMatch match = matchInNames(entry.getValue(), part.value(), false);
-                if (match == null || match.exact)
-                    continue;
-                String typed = part.value().replace("\"", "\"\""); //$NON-NLS-1$ //$NON-NLS-2$
-                int at = part.offset() < 0 ? source.indexOf(typed) : part.offset() - node.getOffset();
-                if (at < 0 || !source.startsWith(typed, at))
-                    continue;
-                String replacement = match.name.replace("\"", "\"\""); //$NON-NLS-1$ //$NON-NLS-2$
-                return new CompletionProposal(replacement, node.getOffset() + at, typed.length(),
-                    replacement.length(), icon, ISSUE176_PROPOSAL_PREFIX + match.name + "'", null, null); //$NON-NLS-1$
-            }
+        EObject semantic = leaf == null ? null : NodeModelUtils.findActualSemanticObjectFor(leaf);
+        StringLiteral literal = semantic instanceof StringLiteral string ? string
+            : EcoreUtil2.getContainerOfType(semantic, StringLiteral.class);
+        ICompositeNode node = literal == null ? null : NodeModelUtils.findActualNodeFor(literal);
+        if (node == null)
             return null;
-        });
+        String source = document.get(node.getOffset(), node.getLength());
+        var legal = BslLiteralValues.literalCorrectionNames(literal);
+        for (var entry : legal.entrySet())
+        {
+            var part = entry.getKey();
+            if (offset > node.getOffset() && part.offset() >= 0
+                && (offset < part.offset() || offset >= part.offset() + part.length()))
+                continue;
+            NameMatch match = matchInNames(entry.getValue(), part.value(), false);
+            if (match == null || match.exact)
+                continue;
+            String typed = part.value().replace("\"", "\"\""); //$NON-NLS-1$ //$NON-NLS-2$
+            int at = part.offset() < 0 ? source.indexOf(typed) : part.offset() - node.getOffset();
+            if (at < 0 || !source.startsWith(typed, at))
+                continue;
+            String replacement = match.name.replace("\"", "\"\""); //$NON-NLS-1$ //$NON-NLS-2$
+            return new UnknownNameEdit(node.getOffset() + at, typed, replacement, match.name);
+        }
+        return null;
     }
 
     /**
@@ -4038,52 +4508,47 @@ public final class BslModuleSpellCheckHook implements IStartup
      * офсета annotations: метка - один терминал {@code LABEL_TOK} ({@code ~имя}), и офсет может
      * указывать на его середину.
      */
-    private static ICompletionProposal similarLabelProposal(IXtextDocument document, int offset, Image icon)
+    private static UnknownNameEdit similarLabelEdit(XtextResource resource, IDocument document,
+        int offset, ILeafNode leaf) throws BadLocationException
     {
-        return ContentAssistSessionReloader.readOnlyPeekAst(document, resource -> {
-            if (resource == null || resource.getParseResult() == null
-                || !(resource.getParseResult().getRootASTElement() instanceof Module module))
-                return null;
-            ILeafNode leaf = BslNodeLookup.leafAt(resource.getParseResult().getRootNode(), offset);
-            if (leaf == null)
-                return null;
-            String typed = bareLabelName(leaf.getText());
-            if (!isIdentifierLike(typed))
-                return null;
-            GotoStatement target = null;
-            INode labelNode = null;
-            for (GotoStatement goTo : EcoreUtil2.getAllContentsOfType(module, GotoStatement.class))
+        if (!(resource.getParseResult().getRootASTElement() instanceof Module module))
+            return null;
+        String typed = bareLabelName(leaf.getText());
+        if (!isIdentifierLike(typed))
+            return null;
+        GotoStatement target = null;
+        INode labelNode = null;
+        for (GotoStatement goTo : EcoreUtil2.getAllContentsOfType(module, GotoStatement.class))
+        {
+            for (INode node : NodeModelUtils.findNodesForFeature(goTo,
+                BslPackage.Literals.GOTO_STATEMENT__LABEL))
             {
-                for (INode node : NodeModelUtils.findNodesForFeature(goTo,
-                    BslPackage.Literals.GOTO_STATEMENT__LABEL))
+                if (node.getOffset() <= offset && offset <= node.getOffset() + node.getLength())
                 {
-                    if (node.getOffset() <= offset && offset <= node.getOffset() + node.getLength())
-                    {
-                        target = goTo;
-                        labelNode = node;
-                        break;
-                    }
-                }
-                if (target != null)
+                    target = goTo;
+                    labelNode = node;
                     break;
+                }
             }
-            if (target == null)
-                return null;
-            Block block = EcoreUtil2.getContainerOfType(target, com._1c.g5.v8.dt.bsl.model.Method.class);
-            if (block == null)
-                block = EcoreUtil2.getContainerOfType(target, Module.class);
-            if (block == null)
-                return null;
-            List<String> names = labelNamesAt(block);
-            NameMatch match = matchInNames(names, typed);
-            if (match == null || match.exact || match.name.equals(typed))
-                return null;
-            String replacement = "~" + match.name; //$NON-NLS-1$
-            int replaceOffset = labelNode == null ? leaf.getOffset() : labelNode.getOffset();
-            int replaceLength = labelNode == null ? leaf.getLength() : labelNode.getLength();
-            return new CompletionProposal(replacement, replaceOffset, replaceLength, replacement.length(), icon,
-                ISSUE176_PROPOSAL_PREFIX + replacement + "'", null, null); //$NON-NLS-1$
-        });
+            if (target != null)
+                break;
+        }
+        if (target == null)
+            return null;
+        Block block = EcoreUtil2.getContainerOfType(target, com._1c.g5.v8.dt.bsl.model.Method.class);
+        if (block == null)
+            block = EcoreUtil2.getContainerOfType(target, Module.class);
+        if (block == null)
+            return null;
+        String corrected = similarNameCorrection(labelNamesAt(block), typed);
+        if (corrected == null)
+            return null;
+        String replacement = "~" + corrected; //$NON-NLS-1$
+        int replaceOffset = labelNode == null ? leaf.getOffset() : labelNode.getOffset();
+        int replaceLength = labelNode == null ? leaf.getLength() : labelNode.getLength();
+        String original = document.get(replaceOffset, replaceLength);
+        return typed.equals(bareLabelName(original))
+            ? new UnknownNameEdit(replaceOffset, original, replacement, replacement) : null;
     }
 
     /** Имена меток той же процедуры или функции, без префикса {@code ~} и двоеточия. */
@@ -4121,8 +4586,10 @@ public final class BslModuleSpellCheckHook implements IStartup
     private static ICompletionProposal buildSimilarNameProposal(IXtextDocument document,
         int offset, int length, Image icon, IMarker markerToClear, boolean queryFields)
     {
+        if (Display.getCurrent() != null)
+            return null;
         LockedNameLookup found = ContentAssistSessionReloader.readOnlyPeekAst(document,
-            (IUnitOfWork<LockedNameLookup, XtextResource>) resource -> lookupNameUnderLock(resource, offset, queryFields));
+            (IUnitOfWork<LockedNameLookup, XtextResource>) resource -> lookupNameUnderLock(resource, offset, queryFields, false));
         if (found == null)
             return null;
         String typed = found.typed;
@@ -4162,7 +4629,8 @@ public final class BslModuleSpellCheckHook implements IStartup
      * кандидаты из {@link IScope} и общей таблицы. {@code null} - слова нет, предлагать нечего.
      * Не ждать здесь UI-поток: вызывается под {@code document.readOnly}.
      */
-    private static LockedNameLookup lookupNameUnderLock(XtextResource resource, int offset, boolean queryFields)
+    private static LockedNameLookup lookupNameUnderLock(XtextResource resource, int offset, boolean queryFields,
+        boolean requireCompleteMemberList)
     {
         if (resource == null || resource.getParseResult() == null)
             return null;
@@ -4209,6 +4677,8 @@ public final class BslModuleSpellCheckHook implements IStartup
             }
             Global.tempLog("bsl-member-quick-fix", "module=" + resource.getURI() + " offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 + " name=" + typed + " complete=false"); //$NON-NLS-1$ //$NON-NLS-2$
+            if (requireCompleteMemberList)
+                return null;
         }
         NameMatch match = matchFromScope(resource, leaf, typed);
         if (match == null)
@@ -5386,8 +5856,11 @@ public final class BslModuleSpellCheckHook implements IStartup
         // них — своё подавление хаба (issue 870).
         if (BslQueryLiteralSupport.isLiveQueryAnnotation(annotation))
         {
-            ICompletionProposal[] live = BslQueryLiteralSupport.liveQueryProposals(annotation);
+            ICompletionProposal[] live = propsObj instanceof ICompletionProposal[] ready && hasIssue176Proposal(ready)
+                ? ready : BslQueryLiteralSupport.liveQueryProposals(annotation);
             Global.setFieldForce(info, "proposals", live); //$NON-NLS-1$
+            if (viewer != null && !hasIssue176Proposal(live) && BslQueryLiteralSupport.hasQueryNameCandidates(annotation))
+                prepareAnnotationHoverFixes(info, viewer, annotation, live);
             return live.length;
         }
         ICompletionProposal[] merged = propsObj instanceof ICompletionProposal[] arr

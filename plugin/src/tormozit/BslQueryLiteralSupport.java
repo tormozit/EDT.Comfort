@@ -2079,7 +2079,8 @@ final class BslQueryLiteralSupport
          */
         private void resolveDefinedTypeSuffixes(ICompletionProposal[] proposals)
         {
-            if (editor == null || !(editor.getDocument() instanceof IXtextDocument bsl))
+            IDocument document = editor == null ? null : editor.getDocument();
+            if (!(document instanceof IXtextDocument bsl))
                 return;
             Set<String> names = new HashSet<>();
             String projectName = null;
@@ -3644,33 +3645,48 @@ final class BslQueryLiteralSupport
     {
         if (!(annotation instanceof QueryProblemAnnotation live))
             return new ICompletionProposal[0];
-        if (live.correction == null)
-            return new ICompletionProposal[] { new SuppressHubProposal(live) };
-        return new ICompletionProposal[] { new QueryNameProposal(live), new SuppressHubProposal(live) };
+        ICompletionProposal replacement = requestedQueryNameProposal(live);
+        return replacement == null ? new ICompletionProposal[] { new SuppressHubProposal(live) }
+            : new ICompletionProposal[] { replacement, new SuppressHubProposal(live) };
+    }
+
+    static boolean hasQueryNameCandidates(Annotation annotation)
+    {
+        return annotation instanceof QueryProblemAnnotation live && live.candidates != null;
+    }
+
+    static ICompletionProposal requestedQueryNameProposal(Annotation annotation)
+    {
+        if (Display.getCurrent() != null || !(annotation instanceof QueryProblemAnnotation live)
+            || live.candidates == null)
+            return null;
+        var candidates = live.candidates;
+        String replacement = BslModuleSpellCheckHook.similarNameCorrection(candidates.names(), candidates.original());
+        return replacement == null ? null : new QueryNameProposal(live, replacement);
     }
 
     /** Ошибка запроса в литерале, найденная проверкой скрытого редактора запроса. */
     private static final class QueryProblemAnnotation extends Annotation
     {
         final Severity severity;
-        final QueryNameCorrection correction;
+        final QueryNameCandidates candidates;
         /** Позиция в модели аннотаций редактора: сдвигается вместе с текстом. */
         final Position position;
 
         QueryProblemAnnotation(String type, String text, Severity severity, Position position,
-            QueryNameCorrection correction)
+            QueryNameCandidates candidates)
         {
             super(type, false, text);
             this.severity = severity;
             this.position = position;
-            this.correction = correction;
+            this.candidates = candidates;
         }
     }
 
-    private record QueryNameCorrection(String original, String replacement) {}
+    private record QueryNameCandidates(String original, List<String> names) {}
 
     /** EDT передаёт допустимые поля в issueData ошибки CommonExpressionChecker «Field not found». */
-    private static QueryNameCorrection queryNameCorrection(Issue issue, String query)
+    private static QueryNameCandidates queryNameCandidates(Issue issue, String query)
     {
         if (!"Field not found".equals(issue.getCode())) //$NON-NLS-1$
             return null;
@@ -3682,26 +3698,27 @@ final class BslQueryLiteralSupport
                 ? "" : query.substring(offset, offset + length); //$NON-NLS-1$
         boolean identifier = !typed.isEmpty() && (Character.isLetter(typed.charAt(0)) || typed.charAt(0) == '_')
             && typed.chars().allMatch(c -> Character.isLetterOrDigit(c) || c == '_');
-        String replacement = !identifier || names == null ? null
-            : BslModuleSpellCheckHook.similarNameCorrection(Arrays.asList(names), typed);
-        return replacement == null ? null : new QueryNameCorrection(typed, replacement);
+        return !identifier || names == null || names.length == 0 ? null
+            : new QueryNameCandidates(typed, Arrays.asList(names));
     }
 
     /** Позиция сдвигается моделью аннотаций; устаревшее исправление не меняет уже другой текст. */
     private static final class QueryNameProposal implements ICompletionProposal
     {
         private final QueryProblemAnnotation annotation;
+        private final String replacement;
         private int selection = -1;
 
-        QueryNameProposal(QueryProblemAnnotation annotation)
+        QueryNameProposal(QueryProblemAnnotation annotation, String replacement)
         {
             this.annotation = annotation;
+            this.replacement = replacement;
         }
 
         @Override
         public String getDisplayString()
         {
-            return "Заменить на '" + annotation.correction.replacement() + "'"; //$NON-NLS-1$ //$NON-NLS-2$
+            return "Заменить на '" + replacement + "'"; //$NON-NLS-1$ //$NON-NLS-2$
         }
 
         @Override
@@ -3727,16 +3744,16 @@ final class BslQueryLiteralSupport
         {
             selection = -1;
             Position position = annotation.position;
-            QueryNameCorrection correction = annotation.correction;
+            String original = annotation.candidates.original();
             try
             {
                 boolean current = !annotation.isMarkedDeleted() && !position.isDeleted()
-                    && correction.original().equals(document.get(position.getOffset(), position.getLength()));
+                    && original.equals(document.get(position.getOffset(), position.getLength()));
                 if (current)
                 {
                     int offset = position.getOffset();
-                    document.replace(offset, position.getLength(), correction.replacement());
-                    selection = offset + correction.replacement().length();
+                    document.replace(offset, position.getLength(), replacement);
+                    selection = offset + replacement.length();
                 }
             }
             catch (org.eclipse.jface.text.BadLocationException e)
@@ -4272,7 +4289,7 @@ final class BslQueryLiteralSupport
                         continue;
                     // Позиция уже сдвинута моделью при вводе. Не пересоздаём неизменную
                     // отметку: её удаление и добавление вызывает лишнее обновление маркеров (#1042).
-                    QueryNameCorrection correction = queryNameCorrection(issue, schemaText);
+                    QueryNameCandidates candidates = queryNameCandidates(issue, schemaText);
                     QueryProblemAnnotation retained = null;
                     for (QueryProblemAnnotation candidate : previous)
                     {
@@ -4283,7 +4300,7 @@ final class BslQueryLiteralSupport
                             && type.equals(candidate.getType())
                             && issue.getMessage().equals(candidate.getText())
                             && hubSeverity == candidate.severity
-                            && java.util.Objects.equals(correction, candidate.correction))
+                            && java.util.Objects.equals(candidates, candidate.candidates))
                         {
                             retained = candidate;
                             break;
@@ -4298,7 +4315,7 @@ final class BslQueryLiteralSupport
                     // Модель аннотаций сдвигает этот же экземпляр позиции вместе с текстом.
                     Position position = new Position(problemStart, problemEnd - problemStart);
                     QueryProblemAnnotation annotation = new QueryProblemAnnotation(type, issue.getMessage(),
-                        hubSeverity, position, correction);
+                        hubSeverity, position, candidates);
                     coverage.ours.add(annotation);
                     add.put(annotation, position);
                 }
