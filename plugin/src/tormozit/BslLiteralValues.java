@@ -54,6 +54,7 @@ import org.eclipse.xtext.nodemodel.ICompositeNode;
 import org.eclipse.xtext.nodemodel.INode;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.resource.IEObjectDescription;
+import org.eclipse.xtext.resource.IResourceServiceProvider;
 import org.eclipse.xtext.resource.IReferenceDescription;
 import org.eclipse.xtext.resource.XtextResource;
 import org.eclipse.xtext.scoping.IScope;
@@ -6738,6 +6739,9 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     if (offsetOf(jump) < after || endOf(jump) > before)
                         continue;
                     List<LiteralBlock> blocks = literalBlocks(jump, scope);
+                    // Ветка с возвратом завершается. До чтения после неё доходит только другая ветка.
+                    if (jump instanceof ReturnStatement && !literalBlockPrefix(blocks, useBlocks))
+                        continue;
                     if (!conflictingLiteralBlocks(blocks, source.blocks()) && !conflictingLiteralBlocks(blocks, useBlocks))
                         return LiteralReach.POSSIBLE;
                 }
@@ -9241,33 +9245,65 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         private BslStructureInsertCommentTypes.ParameterDocumentation columnDocumentation(ColumnConstructor target,
             Method consumer)
         {
-            if (target.owner() instanceof BslContextDefMethod exported)
+            if (!target.returnValue())
+            {
+                if (!(target.owner() instanceof Method method))
+                    return null;
+                Module owner = EcoreUtil2.getContainerOfType(method, Module.class);
+                return owner == null ? null : BslStructureInsertCommentTypes.parameterDocumentation(method, owner, true);
+            }
+
+            var documentation = columnReturnDocumentation(target, target.owner(), consumer);
+            Set<URI> visited = new HashSet<>();
+            while (documentation != null)
+            {
+                checkCanceled();
+                EObject owner = documentation.owner();
+                Method context = owner instanceof Method method ? method : consumer;
+                var link = BslStructureInsertCommentTypes.returnDocumentationLink(documentation.comment(), context);
+                if (link == null)
+                    return documentation;
+                if (documentation.methodUri() == null || !visited.add(documentation.methodUri()))
+                    return null;
+                Resource scope = owner.eResource();
+                var services = scope == null || scope.getURI() == null ? null : IResourceServiceProvider.Registry.INSTANCE
+                    .getResourceServiceProvider(scope.getURI());
+                EObject linked = ParamHintHtmlModifier.ParameterSeeLinks.resolveIndexedTarget(link, owner, services);
+                linked = ForeignModuleModel.resolveForHint(linked, scope == null ? resource : scope);
+                var next = columnReturnDocumentation(target, linked, consumer);
+                Global.tempLog("bsl-return-column-documentation-fix", "module=" + resource.getURI()
+                    + " method=" + documentation.methodUri() + " link=" + link.getPartsWithOffset()
+                    + " path=" + target.path() + " linkedMethod=" + (next == null ? null : next.methodUri()));
+                if (next != null && consumer != null)
+                    BslDocCommentComputedTypes.rememberSignatureLink(next.methodUri(), consumer);
+                documentation = next;
+            }
+            return null;
+        }
+
+        private BslStructureInsertCommentTypes.ParameterDocumentation columnReturnDocumentation(ColumnConstructor target,
+            EObject owner, Method consumer)
+        {
+            if (owner instanceof BslContextDefMethod exported && !exported.eIsProxy() && exported.isRetVal())
             {
                 URI uri = columnReturnUri(exported);
                 var comment = BslDocCommentComputedTypes.liveIndexedSignature(exported, consumer, true);
                 if (comment == null)
                     comment = BslStructureInsertCommentTypes.indexedMethodDocumentation(exported, true);
-                if (target.kind().documentedType(comment, target.path(), target.returnValue()) == null && uri != null)
+                if (target.kind().documentedType(comment, target.path(), true) == null
+                    && BslStructureInsertCommentTypes.returnDocumentationLink(comment, consumer) == null && uri != null)
                 {
                     XtextResource ready = ForeignModuleModel.peek(uri, resource, false);
                     if (ready != null && uri.hasFragment() && ready.getEObject(uri.fragment()) instanceof Function source)
-                    {
-                        Module sourceModule = EcoreUtil2.getContainerOfType(source, Module.class);
-                        if (sourceModule != null)
-                            comment = BslStructureInsertCommentTypes.parseMethodComment(source, sourceModule, true);
-                    }
+                        return columnReturnDocumentation(target, source, consumer);
                 }
                 return new BslStructureInsertCommentTypes.ParameterDocumentation(exported, comment, uri);
             }
-            if (!(target.owner() instanceof Method method))
+            if (!(owner instanceof Function function) || function.eIsProxy())
                 return null;
-            Module owner = EcoreUtil2.getContainerOfType(method, Module.class);
-            if (owner == null)
-                return null;
-            return target.returnValue()
-                ? new BslStructureInsertCommentTypes.ParameterDocumentation(method,
-                    BslStructureInsertCommentTypes.parseMethodComment(method, owner, true), EcoreUtil.getURI(method))
-                : BslStructureInsertCommentTypes.parameterDocumentation(method, owner, true);
+            Module module = EcoreUtil2.getContainerOfType(function, Module.class);
+            return module == null ? null : new BslStructureInsertCommentTypes.ParameterDocumentation(function,
+                BslStructureInsertCommentTypes.parseMethodComment(function, module, true), EcoreUtil.getURI(function));
         }
 
         private URI columnReturnUri(BslContextDefMethod method)
@@ -9419,6 +9455,11 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 }
 
             Expression assigned = assignedExpression(access, true);
+            if (!writes.isEmpty())
+                Global.tempLog("bsl-return-column-documentation-fix", "module=" + resource.getURI()
+                    + " receiver=" + access.getName() + " offset=" + offsetOf(access)
+                    + " writes=" + writes.stream().map(BslLiteralValues::offsetOf).toList()
+                    + " reachingValue=" + (assigned == null ? -1 : offsetOf(assigned)));
             if (assigned != null)
             {
                 if (assigned.eContainer() instanceof SimpleStatement write && write.getRight() == assigned

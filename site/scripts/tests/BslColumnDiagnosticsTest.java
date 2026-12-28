@@ -40,6 +40,7 @@ import org.eclipse.xtext.util.Triple;
 import org.eclipse.xtext.util.Tuples;
 import org.eclipse.xtext.validation.Issue;
 
+import com._1c.g5.v8.dt.bsl.documentation.comment.BslMultiLineCommentDocumentationProvider;
 import com._1c.g5.v8.dt.bsl.model.BslFactory;
 import com._1c.g5.v8.dt.bsl.model.BslPackage;
 import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
@@ -47,9 +48,12 @@ import com._1c.g5.v8.dt.bsl.model.FeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.Module;
+import com._1c.g5.v8.dt.bsl.model.Expression;
+import com._1c.g5.v8.dt.bsl.model.ForEachStatement;
 import com._1c.g5.v8.dt.bsl.model.OperatorStyleCreator;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.StringLiteral;
+import com._1c.g5.v8.dt.bsl.model.Variable;
 import com._1c.g5.v8.dt.bsl.model.typesytem.TypeSystemMode;
 import com._1c.g5.v8.dt.bsl.model.typesytem.VariableTypeState;
 import com._1c.g5.v8.dt.bsl.model.typesytem.VariableTypeStateProvider;
@@ -66,6 +70,7 @@ import com._1c.g5.v8.dt.mcore.Type;
 import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.util.Environments;
 import com._1c.g5.v8.dt.metadata.mdclass.ScriptVariant;
+import com._1c.g5.v8.dt.metadata.mdtype.MdTypeFactory;
 import com._1c.g5.v8.dt.platform.IEObjectProvider;
 import com._1c.g5.v8.dt.platform.version.Version;
 import com.google.inject.Guice;
@@ -100,9 +105,15 @@ public final class BslColumnDiagnosticsTest
     public static void main(String[] args) throws Exception
     {
         initializePlatform(Path.of(args[0]));
+        if (args.length > 1 && "column-alias".equals(args[1]))
+        {
+            verifyColumnCollectionAlias();
+            return;
+        }
         if (args.length > 1 && "column-parameter-completeness".equals(args[1]))
         {
             verifyColumnParameterCompleteness();
+            verifyGroupedColumnBounds();
             return;
         }
         if (args.length > 1 && "documented-form-collection-member".equals(args[1]))
@@ -157,6 +168,8 @@ public final class BslColumnDiagnosticsTest
             return;
         }
         verifyColumnParameterCompleteness();
+        verifyGroupedColumnBounds();
+        verifyColumnCollectionAlias();
         verifyDocumentedFormCollectionMembers();
         var parsed = parser().parse(new StringReader(BSL));
         if (parsed.hasSyntaxErrors())
@@ -208,6 +221,7 @@ public final class BslColumnDiagnosticsTest
             // Параметры:
             //  М_Движения - ТаблицаЗначений
             Процедура ДополнитьВыборку(М_Движения) Экспорт
+                М_Движения.НоваяСсылка = Истина;
                 КолонкаСсылки = М_Движения.Колонки.Найти("Ссылка");
                 Если КолонкаСсылки <> Неопределено Тогда
                     КолонкаСсылки.Имя = "НоваяСсылка";
@@ -222,6 +236,19 @@ public final class BslColumnDiagnosticsTest
             Процедура ПроверитьНовуюТаблицу()
                 М_Движения = Новый ТаблицаЗначений;
                 М_Движения.Колонки.Добавить("Ссылка");
+                М_Движения.НоваяСсылка = Истина;
+                КолонкаСсылки = М_Движения.Колонки.Найти("Ссылка");
+                Для Каждого СтрокаТаблицы Из М_Движения Цикл
+                    Значение = СтрокаТаблицы.НоваяСсылка;
+                КонецЦикла;
+            КонецПроцедуры
+
+            // Параметры:
+            //  М_Движения - ТаблицаЗначений - описание:
+            //   * Ссылка - Строка
+            //   * НоваяСсылка - Строка
+            Процедура ПроверитьОбновленноеОписание(М_Движения) Экспорт
+                М_Движения.НоваяСсылка = Истина;
                 КолонкаСсылки = М_Движения.Колонки.Найти("Ссылка");
                 Для Каждого СтрокаТаблицы Из М_Движения Цикл
                     Значение = СтрокаТаблицы.НоваяСсылка;
@@ -229,7 +256,14 @@ public final class BslColumnDiagnosticsTest
             КонецПроцедуры
             """;
         var parsed = parser().parse(new StringReader(source));
-        var resource = new XtextResource(URI.createURI("platform:/resource/ColumnDiagnostics/Parameter.bsl"));
+        String extension = "column-parameter-fixture";
+        var resource = new XtextResource(URI.createURI("platform:/resource/ColumnDiagnostics/Parameter." + extension));
+        var commentProvider = new BslMultiLineCommentDocumentationProvider();
+        var documentationServices = (IResourceServiceProvider)Proxy.newProxyInstance(
+            IResourceServiceProvider.class.getClassLoader(), new Class<?>[] {IResourceServiceProvider.class},
+            (proxy, method, args) -> method.getName().equals("get") && args[0] == BslMultiLineCommentDocumentationProvider.class
+                ? commentProvider : null);
+        IResourceServiceProvider.Registry.INSTANCE.getExtensionToFactoryMap().put(extension, documentationServices);
         resource.setParseResult(parsed);
         Module module = (Module)parsed.getRootASTElement();
         resource.getContents().add(module);
@@ -240,12 +274,20 @@ public final class BslColumnDiagnosticsTest
         var complete = BslLiteralValues.class.getDeclaredMethod("columnSetComplete",
             com._1c.g5.v8.dt.bsl.model.Expression.class);
         complete.setAccessible(true);
+        var describeDeclaration = BslLiteralValues.class.getDeclaredMethod("describeDeclaredTableColumns",
+            com._1c.g5.v8.dt.bsl.model.FormalParam.class, List.class, XtextResource.class);
+        describeDeclaration.setAccessible(true);
+        var hasSeparatePropertyCheck = DynamicFeatureAccessComputerHook.class.getDeclaredMethod(
+            "hasSeparatelyCheckedProperties", DynamicFeatureAccess.class, List.class);
+        hasSeparatePropertyCheck.setAccessible(true);
         Type collection = type("ValueTableColumnCollection");
         for (Method procedure : module.allMethods())
         {
             procedure.setEnvironments(Environments.ALL);
             boolean constructed = procedure.getFormalParams().isEmpty();
+            boolean updatedDocumentation = "ПроверитьОбновленноеОписание".equals(procedure.getName());
             DynamicFeatureAccess columns = null;
+            DynamicFeatureAccess tableMember = null;
             DynamicFeatureAccess rowMember = null;
             StringLiteral added = null;
             Type table = type("ValueTable");
@@ -262,7 +304,12 @@ public final class BslColumnDiagnosticsTest
                     access.getTypes().add(table);
                 }
                 else if (node instanceof DynamicFeatureAccess access && "НоваяСсылка".equals(access.getName()))
-                    rowMember = access;
+                {
+                    if (access.getSource() instanceof StaticFeatureAccess receiver && "М_Движения".equals(receiver.getName()))
+                        tableMember = access;
+                    else
+                        rowMember = access;
+                }
                 else if (node instanceof Invocation call && call.getMethodAccess() instanceof DynamicFeatureAccess access)
                 {
                     if ("Найти".equals(access.getName()))
@@ -271,14 +318,15 @@ public final class BslColumnDiagnosticsTest
                         added = (StringLiteral)call.getParams().get(0);
                 }
             }
-            if (columns == null || added == null || rowMember == null)
-                throw new AssertionError("В сценарии должны быть поиск и добавление колонки и чтение поля строки.");
-            // Воспроизводим тип, который EDT отдаёт подсказке: единственная колонка выведена из Добавить.
+            if (columns == null || added == null && !updatedDocumentation || tableMember == null || rowMember == null)
+                throw new AssertionError("В сценарии должны быть поиск колонки, обращения к таблице и строке.");
+            // В готовом типе EDT есть одна колонка, выведенная из кода или из прежнего комментария.
             var origin = BslFactory.eINSTANCE.createBslDerivedPropertySource();
             origin.setModuleUri(resource.getURI().toString());
             origin.setMethodName(procedure.getName());
-            origin.setLocalOffset(NodeModelUtils.getNode(added).getOffset() + 1
-                - NodeModelUtils.getNode(procedure).getTotalOffset());
+            int columnOffset = updatedDocumentation ? source.indexOf("* Ссылка - Строка") + 2
+                : NodeModelUtils.getNode(added).getOffset() + 1;
+            origin.setLocalOffset(columnOffset - NodeModelUtils.getNode(procedure).getTotalOffset());
             var column = McoreFactory.eINSTANCE.createDerivedProperty();
             column.setName("Ссылка");
             column.setNameRu("Ссылка");
@@ -290,7 +338,10 @@ public final class BslColumnDiagnosticsTest
             rows.getTypes().add(row);
             table.setCollectionElementTypes(rows);
             if (constructed)
+            {
                 columns.getSource().getTypes().add(table);
+                tableMember.getSource().getTypes().add(table);
+            }
             rowMember.getSource().getTypes().add(row);
             installTypeServices(resource, table, row);
 
@@ -306,13 +357,199 @@ public final class BslColumnDiagnosticsTest
                 Environments.ALL, List.of(row));
             String result = procedure.getName() + " names=" + names + " hoverComplete=" + hoverComplete
                 + " checkComplete=" + checkComplete + " rowDiagnostic=" + diagnostic;
-            if (!List.of("Ссылка").equals(names) || hoverComplete != constructed || checkComplete != constructed
+            List<String> expectedNames = updatedDocumentation ? List.of("Ссылка", "НоваяСсылка") : List.of("Ссылка");
+            boolean expectedComplete = constructed || updatedDocumentation;
+            if (updatedDocumentation)
+            {
+                Object declaration = describeDeclaration.invoke(null, procedure.getFormalParams().get(0), List.of(table), resource);
+                if (!expectedNames.equals(namesAccessor.invoke(declaration))
+                    || !Boolean.TRUE.equals(completeAccessor.invoke(declaration)))
+                    throw new AssertionError("Состав из комментария параметра: " + declaration);
+            }
+            if (!expectedNames.equals(names) || hoverComplete != expectedComplete || checkComplete != expectedComplete
                 || (diagnostic != null) != constructed)
-                throw new AssertionError(result + " expectedComplete=" + constructed);
+                throw new AssertionError(result + " expectedComplete=" + expectedComplete);
+            if (updatedDocumentation)
+            {
+                Object rowComposition = describe.invoke(null, rowMember.getSource(), List.of(row), resource, true);
+                if (!expectedNames.equals(namesAccessor.invoke(rowComposition))
+                    || !Boolean.TRUE.equals(completeAccessor.invoke(rowComposition)))
+                    throw new AssertionError("Состав строки после правки комментария: " + rowComposition);
+            }
+            String tableDiagnostic = DynamicFeatureAccessComputerHook.unknownDynamicPropertyDiagnostic(tableMember,
+                Environments.ALL, List.of(table));
+            if ((tableDiagnostic != null) != constructed)
+                throw new AssertionError(procedure.getName() + ": диагностика колонки таблицы: " + tableDiagnostic);
+            if (!Boolean.TRUE.equals(hasSeparatePropertyCheck.invoke(null, tableMember, List.of(table))))
+                throw new AssertionError(procedure.getName() + ": обращение к колонке обходит проверку динамических свойств.");
         }
         System.out.println("Полнота колонок совпадает в подсказке и проверке для параметра и новой таблицы.");
     }
 
+
+    private static void verifyColumnCollectionAlias() throws Exception
+    {
+        var resource = parseLiteralFixture("""
+            Процедура Разместить(ФайлыПакета, Колонки, Замена, Имя)
+                Колонки = ФайлыПакета.Картинки.Колонки;
+                Колонки.Добавить("Адрес", Новый ОписаниеТипов("Строка"));
+                Колонки.Добавить("Подпись", Новый ОписаниеТипов("Строка"));
+                Значение = 0;
+                Колонки.Добавить("ЧерезОператор", Новый ОписаниеТипов("Строка"));
+                Колонки = Замена;
+                Колонки.Добавить("Чужая");
+                Для Каждого Картинка Из ФайлыПакета.Картинки Цикл
+                    Значение = Картинка.Адрес;
+                КонецЦикла;
+                Колонки = ФайлыПакета.Картинки.Колонки;
+                Колонки.Добавить(Имя);
+                Для Каждого Картинка Из ФайлыПакета.Картинки Цикл
+                    Значение = Картинка.Адрес;
+                КонецЦикла;
+                ФайлыПакета.Картинки = Замена;
+                Колонки.Добавить("Старая");
+                Для Каждого Картинка Из ФайлыПакета.Картинки Цикл
+                    Значение = Картинка.Адрес;
+                КонецЦикла;
+            КонецПроцедуры
+            """, "ColumnAlias");
+        Method procedure = ((Module)resource.getParseResult().getRootASTElement()).allMethods().get(0);
+        var reads = new ArrayList<DynamicFeatureAccess>();
+        for (var nodes = procedure.eAllContents(); nodes.hasNext();)
+        {
+            EObject node = nodes.next();
+            if (node instanceof StaticFeatureAccess access)
+                for (var parameter : procedure.getFormalParams())
+                    if (parameter.getName().equalsIgnoreCase(access.getName()))
+                        UnknownLiteralBenchmark.bind(access, parameter);
+            if (node instanceof ForEachStatement loop && loop.getCollection() instanceof DynamicFeatureAccess table)
+                reads.add(table);
+        }
+        Type table = type("ValueTable");
+        var rows = McoreFactory.eINSTANCE.createTypeContainerDef();
+        Type row = type("ValueTableRow");
+        row.getContextDef().getProperties().add(typedProperty("Данные", type("String")));
+        rows.getTypes().add(row);
+        table.setCollectionElementTypes(rows);
+        table.getContextDef().getProperties().add(typedProperty("Columns", type("ValueTableColumnCollection")));
+        Type packet = type("Structure");
+        packet.getContextDef().getProperties().add(typedProperty("Картинки", table));
+        installTypeServices(resource, table, row);
+        var rewrite = Class.forName("tormozit.BslStructureInsertCommentTypes$ColumnRenames")
+            .getDeclaredMethod("withPropertyTableColumns", List.class, Variable.class,
+                StaticFeatureAccess.class, Environments.class);
+        rewrite.setAccessible(true);
+        for (int i = 0; i < reads.size(); i++)
+        {
+            var read = (StaticFeatureAccess)reads.get(i).getSource();
+            var updated = (List<?>)rewrite.invoke(null, List.of(packet), procedure.getFormalParams().get(0),
+                read, Environments.ALL);
+            Type updatedPacket = (Type)updated.get(0);
+            Type updatedTable = (Type)updatedPacket.getContextDef().getProperties().get(0).getTypes().get(0);
+            Type updatedRow = (Type)updatedTable.getCollectionElementTypes().allTypes().get(0);
+            var names = updatedRow.getContextDef().allProperties().stream().map(Property::getName).toList();
+            List<String> expected = i < 2 ? List.of("Данные", "Адрес", "Подпись", "ЧерезОператор") : List.of("Данные");
+            if (!names.equals(expected))
+                throw new AssertionError("Чтение " + i + ": ожидались " + expected + ", получены " + names);
+        }
+        var unknown = Class.forName("tormozit.BslStructureInsertCommentTypes")
+            .getDeclaredMethod("unknownColumnAliasAddition", Expression.class);
+        unknown.setAccessible(true);
+        if (unknown.invoke(null, reads.get(0)) != null || unknown.invoke(null, reads.get(1)) == null)
+            throw new AssertionError("Вычисляемое имя колонки должно учитываться с позиции вызова Добавить.");
+    }
+
+    private static Property typedProperty(String name, Type type)
+    {
+        Property property = McoreFactory.eINSTANCE.createProperty();
+        property.setName(name);
+        property.setNameRu(name);
+        property.setEnvironments(Environments.ALL);
+        var types = McoreFactory.eINSTANCE.createTypeContainerDef();
+        types.getTypes().add(type);
+        property.setTypeContainer(types);
+        return property;
+    }
+
+    private static void verifyGroupedColumnBounds() throws Exception
+    {
+        var parsed = parser().parse(new StringReader("""
+            Процедура Проверить(Поля)
+                Таблица = Новый ТаблицаЗначений;
+                Таблица.Свернуть(Поля);
+                Таблица.НайтиСтроки(Новый Структура);
+            КонецПроцедуры
+            """));
+        var resource = new XtextResource(URI.createURI("platform:/resource/ColumnDiagnostics/Grouped.bsl"));
+        resource.setParseResult(parsed);
+        Module module = (Module)parsed.getRootASTElement();
+        resource.getContents().add(module);
+        module.setEnvironments(Environments.ALL);
+        Method method = module.allMethods().get(0);
+        method.setEnvironments(Environments.ALL);
+        var calls = org.eclipse.xtext.EcoreUtil2.getAllContentsOfType(method, Invocation.class);
+        var before = ((DynamicFeatureAccess)calls.get(0).getMethodAccess()).getSource();
+        var after = ((DynamicFeatureAccess)calls.get(1).getMethodAccess()).getSource();
+
+        Type input = type("ValueTable");
+        Type grouped = type("ValueTable");
+        Type row = type("ValueTableRow");
+        Property column = McoreFactory.eINSTANCE.createProperty();
+        column.setName("Ссылка");
+        row.getContextDef().getProperties().add(column);
+        var rows = McoreFactory.eINSTANCE.createTypeContainerRef();
+        rows.getTypes().add(row);
+        input.setCollectionElementTypes(rows);
+        grouped.setCollectionElementTypes(org.eclipse.emf.ecore.util.EcoreUtil.copy(rows));
+        before.getTypes().add(input);
+        after.getTypes().add(grouped);
+        installTypeServices(resource, input, row);
+
+        var projection = Class.forName("tormozit.BslInvocationTypeRules$UnloadComposition").getDeclaredConstructor(
+            boolean.class, com._1c.g5.v8.dt.bsl.model.Expression.class);
+        projection.setAccessible(true);
+        grouped.eAdapters().add((org.eclipse.emf.common.notify.Adapter)projection.newInstance(false, before));
+        var complete = BslLiteralValues.class.getDeclaredMethod("columnSetComplete", com._1c.g5.v8.dt.bsl.model.Expression.class);
+        complete.setAccessible(true);
+        if (!Boolean.TRUE.equals(complete.invoke(null, after)))
+            throw new AssertionError("Свёртка с вычисляемым списком сохраняет полный набор возможных входных колонок.");
+        verifyColumnCompositionUnion(resource, after, grouped, true);
+        input.eAdapters().add((org.eclipse.emf.common.notify.Adapter)projection.newInstance(false, null));
+        if (!Boolean.FALSE.equals(complete.invoke(null, after)))
+            throw new AssertionError("Свёртка с вычисляемым списком не подтверждает полноту открытого входного состава.");
+        verifyColumnCompositionUnion(resource, after, grouped, false);
+    }
+
+    private static void verifyColumnCompositionUnion(XtextResource resource,
+        com._1c.g5.v8.dt.bsl.model.Expression expression, Type table, boolean expectedComplete) throws Exception
+    {
+        var metadata = MdTypeFactory.eINSTANCE;
+        var register = metadata.createInformationRegisterTypes();
+        var recordSet = type("InformationRegisterRecordSet.Напоминания");
+        var recordSetType = metadata.createMdRecordSetType();
+        recordSetType.setType(recordSet);
+        register.setRecordSetType(recordSetType);
+        var record = type("InformationRegisterRecord.Напоминания");
+        var recordType = metadata.createMdRecordType();
+        recordType.setType(record);
+        register.setRecordType(recordType);
+        Property dimension = McoreFactory.eINSTANCE.createProperty();
+        dimension.setName("Пользователь");
+        record.getContextDef().getProperties().add(dimension);
+
+        var describe = DynamicFeatureAccessComputerHook.class.getDeclaredMethod("describeDynamicProperties", EObject.class,
+            com._1c.g5.v8.dt.bsl.model.Expression.class, com._1c.g5.v8.dt.bsl.model.Expression.class,
+            List.class, XtextResource.class, Environments.class);
+        describe.setAccessible(true);
+        Object composition = describe.invoke(null, expression, expression, null, List.of(table, recordSet), resource, Environments.ALL);
+        var names = composition.getClass().getDeclaredMethod("names");
+        var complete = composition.getClass().getDeclaredMethod("complete");
+        names.setAccessible(true);
+        complete.setAccessible(true);
+        if (!List.of("Ссылка", "Пользователь").equals(names.invoke(composition))
+            || !Boolean.valueOf(expectedComplete).equals(complete.invoke(composition)))
+            throw new AssertionError("Состав таблицы и набора записей должен включать обе ветки: " + composition);
+    }
 
     private static void verifyNameCollisions() throws Exception
     {

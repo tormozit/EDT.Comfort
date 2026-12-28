@@ -7,7 +7,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiConsumer;
-import java.util.function.Function;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 import org.eclipse.core.resources.IResourceDelta;
@@ -53,7 +53,9 @@ import com.e1c.g5.v8.dt.check.Issue;
 import com.e1c.g5.v8.dt.check.settings.ISuppressSettingsManager;
 import com.google.inject.Guice;
 
+import tormozit.BslFormDynamicNames;
 import tormozit.BslFormDynamicNames.FormMembers;
+import tormozit.BslLiteralValues;
 import tormozit.ComfortCheckIds.FormMemberCollection;
 import tormozit.Global;
 import tormozit.checks.BslUnknownFormMemberCheck;
@@ -70,6 +72,7 @@ public final class BslExternalFormMemberCheckTest
         Процедура ОбновитьВидимостьВертикальнойПрокруткиВПанелиФильтров(Знач Форма) Экспорт
             Ф = Форма.Элементы.Куон;
             Ф = Форма.Элементы.Поле1;
+            Ф = Форма.Элементы.ФормаОстановить;
         КонецПроцедуры
         """;
 
@@ -98,6 +101,11 @@ public final class BslExternalFormMemberCheckTest
         var field = FormFactory.eINSTANCE.createFormField();
         field.setName("Поле1");
         form.getItems().add(field);
+        var autoCommandBar = FormFactory.eINSTANCE.createAutoCommandBar();
+        form.setAutoCommandBar(autoCommandBar);
+        var stopButton = FormFactory.eINSTANCE.createButton();
+        stopButton.setName("ФормаОстановить");
+        autoCommandBar.getItems().add(stopButton);
         var nativeModule = module(parser, "", FORM_MODULE);
         nativeModule.setOwner(form);
         form.setModule(nativeModule);
@@ -202,6 +210,9 @@ public final class BslExternalFormMemberCheckTest
         var object = model.createDerivedProperty();
         object.setName("Объект");
         object.setSource(attribute);
+        var objectTypes = model.createTypeContainerRef();
+        objectTypes.getTypes().add(objectType);
+        object.setTypeContainer(objectTypes);
         form.getFormContext().getProperties().add(object);
         var self = model.createDerivedProperty();
         self.setName("ThisForm");
@@ -254,6 +265,18 @@ public final class BslExternalFormMemberCheckTest
         ((XtextResource)caller.eResource()).setResourceServiceProvider((IResourceServiceProvider)Proxy.newProxyInstance(
             IResourceServiceProvider.class.getClassLoader(), new Class<?>[] { IResourceServiceProvider.class },
             (unused, method, args) -> method.getName().equals("get") ? services.get(args[0]) : null));
+        for (var nodes = caller.eAllContents(); nodes.hasNext();)
+            if (nodes.next() instanceof Expression expression)
+            {
+                expression.getTypes().addAll(receiverTypes.computeTypes(expression, CLIENT));
+                if (expression instanceof DynamicFeatureAccess access && "Объект".equals(access.getName()))
+                {
+                    var binding = BslFactory.eINSTANCE.createFeatureEntry();
+                    binding.setFeature(object);
+                    binding.setEnvironments(CLIENT);
+                    access.getFeatureEntries().add(binding);
+                }
+            }
 
         var expected = List.of("Неизвестный реквизит формы «ТабличнаяЧасть921»");
         if (!strictFormAttributes(form) || !formDataProblems(caller, source, path).equals(expected))
@@ -281,6 +304,17 @@ public final class BslExternalFormMemberCheckTest
     private static void verifyDirectFormComposition(Module caller, TypeItem type, boolean strict)
         throws ReflectiveOperationException
     {
+        var resource = (XtextResource)caller.eResource();
+        var form = BslFormDynamicNames.concreteForm(List.of(type));
+        if (form == null)
+            throw new AssertionError("Ожидался тип конкретной формы.");
+        var pass = new BslLiteralValues.Pass();
+        boolean missing = BslLiteralValues.missingFormMember(resource, form, FormMemberCollection.ATTRIBUTES,
+            "НесуществующийРеквизит", pass, () -> false);
+        boolean declaredMissing = BslLiteralValues.missingFormMember(resource, form, FormMemberCollection.ATTRIBUTES,
+            "Объект", pass, () -> false);
+        if (missing != strict || declaredMissing)
+            throw new AssertionError("Проверка реквизитов должна использовать тот же полный состав, что и подсказка.");
         var hook = Class.forName("tormozit.DynamicFeatureAccessComputerHook");
         var describe = hook.getDeclaredMethod("describeDynamicProperties", EObject.class, Expression.class,
             Expression.class, List.class, XtextResource.class, Environments.class);
@@ -431,7 +465,7 @@ public final class BslExternalFormMemberCheckTest
             Object proposal = fromIssue.invoke(null, issue, null);
             if (proposal == null)
                 throw new AssertionError("Исправление подавления отсутствует");
-            var apply = type.getDeclaredMethod("applyTo", IDocument.class, Function.class, BiConsumer.class);
+            var apply = type.getDeclaredMethod("applyTo", IDocument.class, BiConsumer.class, BiConsumer.class);
             apply.setAccessible(true);
             URI sourceUri = murzik.eResource().getURI();
             URI formUri = URI.createURI(FORM_MODULE);
@@ -453,15 +487,20 @@ public final class BslExternalFormMemberCheckTest
                     throw new AssertionError(exception);
                 }
             };
-            Function<URI, IDocument> open = uri ->
+            List<Consumer<IDocument>> editorReady = new ArrayList<>();
+            BiConsumer<URI, Consumer<IDocument>> open = (uri, ready) ->
             {
                 if (!FORM_MODULE.equals(uri.toString()))
                     throw new AssertionError("Исправление открыло неверный модуль: " + uri);
-                return destination;
+                editorReady.add(ready);
             };
             apply.invoke(proposal, current, open, refresh);
+            if (!oldForm.equals(destination.get()) || !refreshRequests.isEmpty() || editorReady.size() != 1)
+                throw new AssertionError("Подавление применилось до готовности редактора формы");
+            editorReady.remove(0).accept(destination);
             apply.invoke(proposal, current, open, refresh);
-            apply.invoke(proposal, current, (Function<URI, IDocument>)uri -> null, refresh);
+            editorReady.remove(0).accept(destination);
+            apply.invoke(proposal, current, (BiConsumer<URI, Consumer<IDocument>>)(uri, ready) -> {}, refresh);
             if (!SOURCE.equals(current.get()) || !expected.equals(destination.get()))
                 throw new AssertionError("Директива должна появиться ровно один раз в модуле формы");
             if (!refreshRequests.equals(List.of(sourceUri)))
@@ -478,7 +517,7 @@ public final class BslExternalFormMemberCheckTest
             issue.setUriToProblem(URI.createURI(FORM_MODULE).appendFragment("/0"));
             Object local = fromIssue.invoke(null, issue, null);
             var formDocument = new Document(oldForm);
-            apply.invoke(local, formDocument, (Function<URI, IDocument>)uri ->
+            apply.invoke(local, formDocument, (BiConsumer<URI, Consumer<IDocument>>)(uri, ready) ->
             {
                 throw new AssertionError("Исправление из своего модуля не должно открывать редактор заново");
             }, refresh);

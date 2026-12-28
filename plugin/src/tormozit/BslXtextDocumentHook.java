@@ -287,6 +287,27 @@ public final class BslXtextDocumentHook implements IStartup
         }
     }
 
+    static Set<Method> documentationTypeDependents(BslResource resource, Method changed)
+    {
+        var state = (IncrementalEditorValidation.State)EcoreUtil.getAdapter(resource.eAdapters(),
+            IncrementalEditorValidation.State.class);
+        if (state == null)
+            return Set.of();
+        IncrementalEditorValidation.DocumentationCalls documentation;
+        synchronized (state)
+        {
+            if (!state.documentationMethods.contains(IncrementalEditorValidation.methodKey(changed)))
+                return Set.of();
+            documentation = state.documentationCalls;
+        }
+        Set<Method> dependents = documentation.relatedMethods(changed, BslUtil.getDependMethodsTree(changed), false);
+        dependents.remove(changed);
+        dependents.removeIf(method -> method.eResource() != resource || method.eIsProxy());
+        Global.tempLog("bsl-documentation-type-dependents", "module=" + resource.getURI()
+            + " changed=" + changed.getName() + " methods=" + dependents.stream().map(Method::getName).toList());
+        return dependents;
+    }
+
     static void prepareTypeRefreshValidation(IDocument document, Set<URI> consumers)
     {
         var state = IncrementalEditorValidation.documentState(document);
@@ -1579,7 +1600,7 @@ public final class BslXtextDocumentHook implements IStartup
         private static void addGraph(Method method, Collection<Block> callers,
             DocumentationCalls documentationCalls, Set<Method> methods, boolean scanCallerInvocations)
         {
-            methods.addAll(documentationCalls.relatedMethods(method, callers));
+            methods.addAll(documentationCalls.relatedMethods(method, callers, true));
             methods.addAll(method.getCallees());
             addResolvedCallees(method, methods, false);
             methods.add(method);
@@ -1767,7 +1788,7 @@ public final class BslXtextDocumentHook implements IStartup
                 type.getFieldDefinitionExtension().forEach(field -> collectLinks(field, links));
             }
 
-            Set<Method> relatedMethods(Method method, Collection<Block> codeCallers)
+            Set<Method> relatedMethods(Method method, Collection<Block> codeCallers, boolean includeCallees)
             {
                 Set<Method> result = new LinkedHashSet<>();
                 for (var block : codeCallers)
@@ -1802,11 +1823,14 @@ public final class BslXtextDocumentHook implements IStartup
                                 pending.add(dependent);
                     }
                 }
-                for (String name : callees.getOrDefault(key, Set.of()))
+                if (includeCallees)
                 {
-                    Method callee = methods.get(name);
-                    if (callee != null)
-                        result.add(callee);
+                    for (String name : callees.getOrDefault(key, Set.of()))
+                    {
+                        Method callee = methods.get(name);
+                        if (callee != null)
+                            result.add(callee);
+                    }
                 }
                 return result;
             }
