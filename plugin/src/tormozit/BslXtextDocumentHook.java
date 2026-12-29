@@ -100,6 +100,7 @@ import com._1c.g5.v8.dt.bsl.documentation.comment.LinkPart;
 import com._1c.g5.v8.dt.bsl.documentation.comment.TypeSection;
 import com._1c.g5.v8.dt.bsl.model.BslIndexPackage;
 import com._1c.g5.v8.dt.bsl.model.Block;
+import com._1c.g5.v8.dt.bsl.model.ExplicitVariable;
 import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.Module;
@@ -266,6 +267,45 @@ public final class BslXtextDocumentHook implements IStartup
         {
             return state.edits > 0;
         }
+    }
+
+    static void rememberEditedDocumentation(Resource resource, String method)
+    {
+        var state = (IncrementalEditorValidation.State)EcoreUtil.getAdapter(resource.eAdapters(),
+            IncrementalEditorValidation.State.class);
+        if (state != null && method != null)
+            synchronized (state)
+            {
+                state.rememberEditedDocumentation(method);
+            }
+    }
+
+    /** Снимок только для проверки редактора. Источники хранятся до выгрузки модели. */
+    static Map<URI, Set<String>> editedDocumentationSources(XtextResource consumer)
+    {
+        if (!isEditorModuleCheck(consumer))
+            return Map.of();
+        Map<URI, Set<String>> sources = new LinkedHashMap<>();
+        var local = (IncrementalEditorValidation.State)EcoreUtil.getAdapter(consumer.eAdapters(),
+            IncrementalEditorValidation.State.class);
+        collectEditedDocumentation(sources, consumer.getURI(), local);
+        for (var document : BslQueryResultTypes.openDocuments())
+        {
+            URI uri = document.getResourceURI();
+            if (uri != null && !uri.equals(consumer.getURI()))
+                collectEditedDocumentation(sources, uri, IncrementalEditorValidation.documentState(document));
+        }
+        return sources;
+    }
+
+    private static void collectEditedDocumentation(Map<URI, Set<String>> sources, URI uri,
+        IncrementalEditorValidation.State state)
+    {
+        if (state == null)
+            return;
+        Set<String> edited = state.editedDocumentationSources;
+        if (!edited.isEmpty())
+            sources.computeIfAbsent(uri, ignored -> new LinkedHashSet<>()).addAll(edited);
     }
 
     static void includeRecomputedMethodsInValidation(Resource resource, List<Method> methods)
@@ -774,6 +814,7 @@ public final class BslXtextDocumentHook implements IStartup
             boolean baseline;
             final AtomicBoolean openingValidationRetried = new AtomicBoolean();
             final Set<String> documentationMethods = new LinkedHashSet<>();
+            volatile Set<String> editedDocumentationSources = Set.of();
             DocumentationCalls documentationCalls = DocumentationCalls.EMPTY;
             String header;
             String commentMethod;
@@ -795,6 +836,18 @@ public final class BslXtextDocumentHook implements IStartup
             final java.util.Set<String> validatedNames = new java.util.HashSet<>();
             final Map<URI, Long> pendingTypeRefresh = new LinkedHashMap<>();
             long typeRefreshRevision;
+
+            void rememberEditedDocumentation(String method)
+            {
+                if (method == null)
+                    return;
+                String name = method.toLowerCase(java.util.Locale.ROOT);
+                if (editedDocumentationSources.contains(name))
+                    return;
+                Set<String> updated = new LinkedHashSet<>(editedDocumentationSources);
+                updated.add(name);
+                editedDocumentationSources = Set.copyOf(updated);
+            }
 
             @Override public boolean isAdapterForType(Object type) { return type == State.class; }
         }
@@ -1381,7 +1434,10 @@ public final class BslXtextDocumentHook implements IStartup
                     state.header = currentHeader;
                     state.commentMethod = comment ? key : null;
                     if (comment)
+                    {
                         state.documentationMethods.add(key);
+                        state.rememberEditedDocumentation(method.getName());
+                    }
                     state.declarationMethod = declaration ? key : null;
                     state.commentSlash = commentPrefix ? offset : -1;
                     state.range = knownRange ? range.shifted(inserted.length() - removed, comment) : null;
@@ -1664,11 +1720,20 @@ public final class BslXtextDocumentHook implements IStartup
                 if (provider != null)
                 {
                     boolean oldFormat = BslStructureInsertCommentTypes.oldCommentFormat(module);
+                    Map<ExplicitVariable, LinkPart> declarations = new LinkedHashMap<>();
+                    for (var declaration : module.allDeclareStatements())
+                    {
+                        var link = BslStructureInsertCommentTypes.declarationDocumentationLink(declaration, oldFormat);
+                        if (link != null)
+                            for (ExplicitVariable variable : declaration.getVariables())
+                                declarations.put(variable, link);
+                    }
                     for (Method source : module.allMethods())
                     {
                         try
                         {
                             Set<LinkPart> links = new LinkedHashSet<>();
+                            collectDeclarationLinks(source, declarations, links);
                             LinkPart signature = null;
                             if (!provider.getDocumentationNodes(source).isEmpty())
                             {
@@ -1728,6 +1793,21 @@ public final class BslXtextDocumentHook implements IStartup
                     }
                 }
                 return new DocumentationCalls(callers, callees);
+            }
+
+            private static void collectDeclarationLinks(Method method, Map<ExplicitVariable, LinkPart> declarations,
+                Set<LinkPart> links)
+            {
+                if (declarations.isEmpty())
+                    return;
+                for (StaticFeatureAccess access : EcoreUtil2.getAllContentsOfType(method, StaticFeatureAccess.class))
+                    for (var entry : access.getFeatureEntries())
+                        if (entry.getFeature() instanceof ExplicitVariable variable)
+                        {
+                            var link = declarations.get(variable);
+                            if (link != null)
+                                links.add(link);
+                        }
             }
 
             private static void collectLinks(BslDocumentationComment comment, Set<LinkPart> links)

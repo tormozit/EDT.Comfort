@@ -514,9 +514,7 @@ public final class BslDocCommentComputedTypes
             var documents = BslQueryResultTypes.openDocuments(module);
             for (var document : documents)
             {
-                if (!(document instanceof IDocumentExtension4 stamped))
-                    continue;
-                long version = stamped.getModificationStamp();
+                long version = document.getModificationStamp();
                 if (version == IDocumentExtension4.UNKNOWN_MODIFICATION_STAMP)
                     continue;
                 var previous = LIVE_RETURN_COMPOSITIONS.get(document);
@@ -525,7 +523,7 @@ public final class BslDocCommentComputedTypes
                     var parse = resource == null ? null : resource.getParseResult();
                     if (canceled.isCanceled() || resource == null || !module.equals(resource.getURI())
                         || parse == null || parse.getRootNode() == null
-                        || version != stamped.getModificationStamp()
+                        || version != document.getModificationStamp()
                         || !(BslNodeLookup.rootAst(resource) instanceof com._1c.g5.v8.dt.bsl.model.Module root))
                         return null;
                     Map<URI, LiveReturn> requested = new LinkedHashMap<>();
@@ -556,7 +554,7 @@ public final class BslDocCommentComputedTypes
                     if (!canceled.isCanceled())
                         LIVE_RETURN_COMPOSITIONS.compute(document, (ignored, current) ->
                         {
-                            if (version != stamped.getModificationStamp() || resource.getParseResult() != parse)
+                            if (version != document.getModificationStamp() || resource.getParseResult() != parse)
                                 return current;
                             if (current != null && current != previous && current.stamp() == version
                                 && current.parse().get() == parse)
@@ -577,14 +575,13 @@ public final class BslDocCommentComputedTypes
         for (var document : BslQueryResultTypes.openDocuments(source.trimFragment()))
         {
             var snapshot = LIVE_RETURN_COMPOSITIONS.get(document);
-            if (snapshot == null || !(document instanceof IDocumentExtension4 stamped)
-                || snapshot.stamp() != stamped.getModificationStamp())
+            if (snapshot == null || snapshot.stamp() != document.getModificationStamp())
                 continue;
             var ready = snapshot.returns().get(source);
             Function function = ready == null ? null : ready.function().get();
             var parse = snapshot.parse().get();
             if (parse != null && function != null && function.eResource() instanceof XtextResource resource
-                && resource.getParseResult() == parse && snapshot.stamp() == stamped.getModificationStamp())
+                && resource.getParseResult() == parse && snapshot.stamp() == document.getModificationStamp())
                 return ready;
         }
         return null;
@@ -702,7 +699,7 @@ public final class BslDocCommentComputedTypes
         return DocReturnDependencies.indexedConsumers(resource, sources, used);
     }
 
-    private record SignatureComment(List<String> lines, List<String> parameters, int[] offsets)
+    private record SignatureComment(String method, List<String> lines, List<String> parameters, int[] offsets)
     {
         boolean sameContent(SignatureComment previous)
         {
@@ -749,7 +746,7 @@ public final class BslDocCommentComputedTypes
             if (!method.isExport())
                 continue;
             var nodes = provider.getDocumentationNodes(method);
-            comments.put(EcoreUtil.getURI(method), new SignatureComment(
+            comments.put(EcoreUtil.getURI(method), new SignatureComment(method.getName(),
                 nodes.stream().map(node -> node.getText().trim()).toList(),
                 method.getFormalParams().stream().map(parameter -> java.util.Objects.toString(parameter.getName(), "")).toList(),
                 BslCommentUtils.getCommentLineLocalOffsets(nodes, method)));
@@ -771,7 +768,17 @@ public final class BslDocCommentComputedTypes
         Global.tempLog("bsl-doc-signature-validation", "publish module=" + resource.getURI()
             + " stamp=" + stamp + " exports=" + comments.size() + " changed=" + changed);
         if (!changed.isEmpty())
+        {
+            for (URI uri : changed)
+            {
+                SignatureComment signature = comments.get(uri);
+                if (signature == null && previous != null)
+                    signature = previous.comments().get(uri);
+                if (signature != null)
+                    BslXtextDocumentHook.rememberEditedDocumentation(resource, signature.method());
+            }
             DocReturnDependencies.signaturesChanged(resource, changed);
+        }
     }
 
     private static BslStructureInsertCommentTypes.DocumentedStructureReturn editorStructureReturn(URI source, EObject context)
@@ -786,8 +793,7 @@ public final class BslDocCommentComputedTypes
         for (var document : BslQueryResultTypes.openDocuments(source.trimFragment()))
         {
             EditorSignatures snapshot = EDITOR_SIGNATURES.get(document);
-            if (snapshot == null || !(document instanceof IDocumentExtension4 versioned)
-                || snapshot.stamp() != versioned.getModificationStamp())
+            if (snapshot == null || snapshot.stamp() != document.getModificationStamp())
                 continue;
             SignatureComment signature = snapshot.comments().get(source);
             if (signature != null)
@@ -814,7 +820,7 @@ public final class BslDocCommentComputedTypes
         for (var document : BslQueryResultTypes.openDocuments(source.trimFragment()))
         {
             var snapshot = EDITOR_SIGNATURES.get(document);
-            if (snapshot != null)
+            if (snapshot != null && snapshot.stamp() == document.getModificationStamp())
             {
                 SignatureComment comment = snapshot.comments().get(source);
                 if (comment != null)
@@ -1137,7 +1143,8 @@ public final class BslDocCommentComputedTypes
                 BslXtextDocumentHook.prepareTypeRefreshValidation(document, pending.refreshedConsumers);
                 ContentAssistSessionReloader.restartEditorValidation(document);
             }
-            if (pending.refreshed > 0)
+            var viewer = ContentAssistSessionReloader.getActiveViewer();
+            if (pending.refreshed > 0 && viewer != null && viewer.getDocument() == document)
                 ContentAssistSessionReloader.refreshPopupIfOpen();
         }
 

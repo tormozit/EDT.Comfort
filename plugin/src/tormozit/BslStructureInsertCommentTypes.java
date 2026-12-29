@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.Objects;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.WeakHashMap;
@@ -806,7 +807,10 @@ public final class BslStructureInsertCommentTypes
             return updated[0];
         });
         if (updated[0])
+        {
+            FunctionReturnTypes.invalidatePublishedReturnContext(resource.getURI());
             BslDocCommentComputedTypes.bumpTypesGeneration();
+        }
         return updated[0];
     }
 
@@ -2041,7 +2045,7 @@ public final class BslStructureInsertCommentTypes
         return sideCommentReturnSection(statement, statement, oldCommentFormat(module));
     }
 
-    private static BslDocumentationComment.ReturnSection sideCommentReturnSection(Statement statement, EObject commentOwner,
+    private static BslDocumentationComment.ReturnSection sideCommentReturnSection(EObject statement, EObject commentOwner,
         boolean oldFormat)
     {
         Block block = statement == null ? null : EcoreUtil2.getContainerOfType(statement, Block.class);
@@ -2339,6 +2343,22 @@ public final class BslStructureInsertCommentTypes
         Module module = EcoreUtil2.getContainerOfType(source, Module.class);
         if (method == null || module == null)
             return null;
+        if (source instanceof StaticFeatureAccess access)
+        {
+            var entries = BslLiteralValues.featureEntries(access);
+            if (entries.size() != 1 || !(entries.get(0).getFeature() instanceof ExplicitVariable variable)
+                || !(variable.eContainer() instanceof DeclareStatement declaration)
+                || EcoreUtil2.getContainerOfType(declaration, Method.class) != null
+                || EcoreUtil2.getContainerOfType(declaration, Module.class) != module)
+                return null;
+            LinkPart link = declarationDocumentationLink(declaration, oldCommentFormat(module));
+            Function constructor = link == null ? null
+                : ClosedStructureKeys.linkedStructureFunction(link, method, module, environments);
+            Global.tempLog("bsl-column-fix-declaration-source", "module=" + module.eResource().getURI()
+                + " variable=" + variable.getName() + " link=" + (link == null ? null : link.getLinkText())
+                + " constructor=" + (constructor == null ? null : constructor.getName()));
+            return constructor;
+        }
         if (source instanceof FormalParam parameter)
             return ClosedStructureKeys.documentedParameterFunction(parameter, method, module, environments);
         if (source instanceof Invocation call)
@@ -2376,6 +2396,13 @@ public final class BslStructureInsertCommentTypes
             remaining = remaining.remove(available);
         }
         return remaining.isEmpty() ? constructor : null;
+    }
+
+    static LinkPart declarationDocumentationLink(DeclareStatement declaration, boolean oldFormat)
+    {
+        var link = ClosedStructureKeys.singleReturnLink(sideCommentReturnSection(declaration, declaration, oldFormat), null);
+        return link == null && !oldFormat
+            ? ClosedStructureKeys.singleReturnLink(sideCommentReturnSection(declaration, declaration, true), null) : link;
     }
 
     static LinkPart assignmentTypeLink(SimpleStatement assignment, Method method, boolean oldFormat)
@@ -2449,10 +2476,18 @@ public final class BslStructureInsertCommentTypes
     /** Полное описание параметров из цепочки ссылок на методы, с тем же сопоставлением по имени, что в EDT. */
     static ParameterDocumentation parameterDocumentation(Method method, Module module, boolean oldFormat)
     {
+        return parameterDocumentation(method, module, oldFormat, ignored -> {});
+    }
+
+    static ParameterDocumentation parameterDocumentation(Method method, Module module, boolean oldFormat,
+        java.util.function.Consumer<URI> dependency)
+    {
         BslDocumentationComment comment = parseMethodComment(method, module, oldFormat);
         EObject owner = method;
         URI origin = method.eResource() == null ? null : method.eResource().getURI();
         URI methodUri = origin == null ? null : EcoreUtil.getURI(method);
+        if (methodUri != null)
+            dependency.accept(methodUri);
         if (origin == null || inheritedDocumentationLink(comment) == null)
             return new ParameterDocumentation(owner, comment, methodUri);
 
@@ -2470,6 +2505,7 @@ public final class BslStructureInsertCommentTypes
                 uri = uri.resolve(origin);
             if (uri == null || !visited.add(uri))
                 return new ParameterDocumentation(method, null, EcoreUtil.getURI(method));
+            dependency.accept(uri);
             owner = target;
             methodUri = uri;
             comment = target instanceof BslContextDefMethod exported
@@ -2965,6 +3001,15 @@ public final class BslStructureInsertCommentTypes
             return null;
         var preparation = EXPORTED_MEMBER_TYPES.get();
         Environments environments = BslLiteralValues.memberValidationEnvironments(access);
+        var documentation = receiverColumnDocumentation(access.getSource(), editorExpressionTypes(access.getSource()));
+        if (documentation != null)
+        {
+            if (documentation.obsolete(access.getName()))
+                return null;
+            var documented = documentation.definition(access.getName());
+            if (documented != null)
+                return documented;
+        }
         var snapshot = EXPRESSION_TYPES.getOrCreate(SharedExpressionTypes.class, resource,
             () -> new SharedExpressionTypes(resource.getURI()));
         ExpressionResolution resolution = snapshot.resolve(new TypeQuery(access, environments), access, canceled, true);
@@ -3008,20 +3053,7 @@ public final class BslStructureInsertCommentTypes
             // общими типами из EDT (mergeTypeLists и projectTableRows сохраняют этот порядок).
             if (!targets.isEmpty())
                 return targets.iterator().next();
-            var composition = documentedTableRowComposition(access.getSource(), owners);
-            var documentation = composition == null ? null : composition.constructor();
-            PropertySourceTarget documented = null;
-            String name = access.getName();
-            if (documentation != null && name != null && composition.names().stream().anyMatch(name::equalsIgnoreCase))
-            {
-                Module module = moduleFromSourceUri(documentation.module(), access);
-                Method method = module == null ? null : methodNamed(module, documentation.method());
-                if (method != null)
-                    documented = documentedColumnSource(module, method, documentation, name);
-            }
-            Global.tempLog("bsl-property-definition", "module=" + resource.getURI() + " offset=" + offset
-                + " name=" + name + " columnDocumentation=" + documentation + " target=" + documented);
-            return documented;
+            return null;
         }
     }
 
@@ -3215,7 +3247,8 @@ public final class BslStructureInsertCommentTypes
                 return;
             if (places.isEmpty())
             {
-                fallback.run();
+                if (target.columnDocumentation() == null)
+                    fallback.run();
                 return;
             }
             current = choosePropertySource(editor, places, target.propertyName());
@@ -3228,17 +3261,22 @@ public final class BslStructureInsertCommentTypes
     /** Читаем текущий AST открытого модуля, а не смещение из сохранённой ссылки потребителя. */
     private static List<PropertySourceTarget> currentPropertySources(Resource resource, PropertySourceTarget target)
     {
+        if (target.columnDocumentation() != null)
+        {
+            var location = target.columnDocumentation();
+            if (resource == null || !location.module().equals(resource.getURI())
+                || !(BslNodeLookup.rootAst(resource) instanceof Module module))
+                return List.of();
+            Method method = methodNamed(module, location.method());
+            var current = method == null ? null : documentedColumnSource(module, method, location, target.propertyName());
+            return current == null ? List.of() : List.of(current);
+        }
         EObject object = resource.getEObject(target.uri().fragment());
         Method method = EcoreUtil2.getContainerOfType(object, Method.class);
         Module module = EcoreUtil2.getContainerOfType(method, Module.class);
         ICompositeNode node = method == null ? null : NodeModelUtils.findActualNodeFor(method);
         if (module == null || node == null)
             return null;
-        if (target.columnDocumentation() != null)
-        {
-            var current = documentedColumnSource(module, method, target.columnDocumentation(), target.propertyName());
-            return current == null ? List.of() : List.of(current);
-        }
         List<PropertySourceTarget> result = new ArrayList<>();
         COMMENT_FIELD_PARSE.set(Boolean.TRUE);
         try
@@ -3357,6 +3395,13 @@ public final class BslStructureInsertCommentTypes
         PropertySourceTarget(URI uri, int offset, int length, String propertyName)
         {
             this(uri, offset, length, propertyName, null);
+        }
+
+        String htmlLink()
+        {
+            return BslEditorHoverHook.parameterHintLink(
+                org.eclipse.jface.internal.text.html.HTMLPrinter.convertToHTMLContent(propertyName),
+                () -> openPropertySource(this));
         }
     }
 
@@ -8589,7 +8634,14 @@ public final class BslStructureInsertCommentTypes
         return resolution == null ? null : resolution.types();
     }
 
-    record ExpressionResolution(List<TypeItem> types, List<Property> properties) {}
+    record ExpressionResolution(List<TypeItem> types, List<Property> properties, List<String> documentedTypes,
+        PropertySourceTarget documentedSource)
+    {
+        ExpressionResolution(List<TypeItem> types, List<Property> properties)
+        {
+            this(types, properties, null, null);
+        }
+    }
 
     // Временная диагностика потери типа Контекст после частичного разбора.
     private static final class ContextParameterTrace
@@ -8686,6 +8738,35 @@ public final class BslStructureInsertCommentTypes
             ExpressionResolution ready = readyExpressionResolution(access, environments);
             return ready == null ? new ExpressionResolution(List.of(), List.of()) : ready;
         }
+        if (!DynamicFeatureAccessComputerHook.isMethodAccess(access))
+        {
+            var documented = receiverColumnDocumentation(access.getSource(), editorExpressionTypes(access.getSource()));
+            if (documented != null)
+            {
+                if (documented.obsolete(access.getName()))
+                    return new ExpressionResolution(List.of(), List.of());
+                List<String> names = documented.typesOf(access.getName());
+                if (names != null)
+                {
+                    var source = documented.source();
+                    ExpressionResolution nativeResolution = names.isEmpty()
+                        ? nativeEditorPropertyResolution(access, resource, environments) : null;
+                    List<TypeItem> types = nativeResolution == null ? documentedColumnTypes(access, source, names)
+                        : nativeResolution.types();
+                    Global.tempLog("bsl-documented-column-member", "module=" + resource.getURI()
+                        + " member=" + access.getName() + " source=" + source + " declared=" + names
+                        + " resolvedCount=" + types.size());
+                    return new ExpressionResolution(types, nativeResolution == null ? List.of() : nativeResolution.properties(),
+                        names, documented.definition(access.getName()));
+                }
+            }
+        }
+        return nativeEditorPropertyResolution(access, resource, environments);
+    }
+
+    private static ExpressionResolution nativeEditorPropertyResolution(DynamicFeatureAccess access, XtextResource resource,
+        Environments environments)
+    {
         InteractiveTypes active = INTERACTIVE_TYPES.get();
         var snapshot = EXPRESSION_TYPES.getOrCreate(SharedExpressionTypes.class, resource,
             () -> new SharedExpressionTypes(resource.getURI()));
@@ -8693,12 +8774,34 @@ public final class BslStructureInsertCommentTypes
             active == null ? () -> Thread.currentThread().isInterrupted() : active.canceled, false);
     }
 
-    record RowColumn(String name, List<TypeItem> types) {}
+    static List<TypeItem> documentedColumnTypes(EObject context,
+        DynamicFeatureAccessComputerHook.OpenConstructorLocation source, List<String> names)
+    {
+        if (names.isEmpty() || org.eclipse.swt.widgets.Display.getCurrent() != null)
+            return List.of();
+        Module module = moduleFromSourceUri(source.module(), context);
+        Method method = module == null ? null : methodNamed(module, source.method());
+        return method == null ? List.of() : names.stream()
+            .map(name -> TypeOfBranchNarrowing.typeByName(method, name)).filter(Objects::nonNull).toList();
+    }
 
-    static List<RowColumn> readyRowColumns(Expression receiver, List<TypeItem> owners)
+    record RowColumn(String name, List<TypeItem> types, List<String> documentedTypes, PropertySourceTarget source)
+    {
+        List<String> displayTypes(XtextResource resource)
+        {
+            return documentedTypes == null || documentedTypes.isEmpty()
+                ? BslExpectedTypePremiums.displayTypeNames(types, resource) : documentedTypes;
+        }
+    }
+
+    record RowColumns(List<RowColumn> columns, Set<String> obsolete) {}
+
+    static RowColumns readyRowColumns(Expression receiver, List<TypeItem> owners)
     {
         if (receiver == null || owners.isEmpty())
-            return List.of();
+            return new RowColumns(List.of(), Set.of());
+        var documentation = BslLiteralValues.withoutUndefined(owners).stream().allMatch(BslLiteralValues::isColumnRow)
+            ? receiverColumnDocumentation(receiver, owners) : null;
         Environments environments = BslLiteralValues.memberValidationEnvironments(receiver);
         Map<String, List<Property>> columns = new java.util.LinkedHashMap<>();
         for (TypeItem owner : owners)
@@ -8713,6 +8816,8 @@ public final class BslStructureInsertCommentTypes
                     || column.environments() != null && !column.environments().containsAny(environments))
                     continue;
                 String name = rowColumnName(column);
+                if (documentation != null && (documentation.obsolete(column.getName()) || documentation.obsolete(name)))
+                    continue;
                 if (name != null && !name.isBlank())
                     columns.computeIfAbsent(name.toLowerCase(Locale.ROOT), ignored -> new ArrayList<>())
                         .add(DynamicFeatureAccessComputerHook.currentRowProperty(column, type, receiver.eResource()));
@@ -8729,38 +8834,34 @@ public final class BslStructureInsertCommentTypes
                 fields.record(column, effective, effective.getTypes());
                 addMissing(types, effective.getTypes());
             }
-            result.add(new RowColumn(rowColumnName(variants.get(0)), fields.applyTo(types, types)));
+            String name = rowColumnName(variants.get(0));
+            result.add(new RowColumn(name, fields.applyTo(types, types),
+                documentation == null ? null : documentation.typesOf(name),
+                documentation == null ? null : documentation.definition(name)));
         }
-        // Готовый тип строки может ещё хранить старый состав после правки описания исходной таблицы.
-        var composition = documentedTableRowComposition(receiver, owners);
-        if (composition != null)
-        {
-            List<String> added = composition.names().stream()
-                .filter(name -> !columns.containsKey(name.toLowerCase(Locale.ROOT))).toList();
-            for (String name : added)
-                result.add(new RowColumn(name, List.of()));
-            Global.tempLog("bsl-assist-documented-row-columns", "module=" + receiver.eResource().getURI()
-                + " receiver=" + EcoreUtil.getURI(receiver).fragment() + " modelColumns=" + columns.keySet()
-                + " documentation=" + composition.constructor() + " added=" + added);
-        }
-        return result;
+        if (documentation == null)
+            return new RowColumns(result, Set.of());
+        documentation.types().forEach((name, types) -> {
+            if (!columns.containsKey(name.toLowerCase(Locale.ROOT)))
+                result.add(new RowColumn(name, List.of(), types, documentation.definition(name)));
+        });
+        return new RowColumns(result, documentation.obsolete().stream().filter(documentation::obsolete)
+            .collect(java.util.stream.Collectors.toUnmodifiableSet()));
     }
 
-    private static DynamicFeatureAccessComputerHook.PropertyComposition documentedTableRowComposition(Expression receiver,
+    private static DynamicFeatureAccessComputerHook.DocumentedColumns receiverColumnDocumentation(Expression receiver,
         List<TypeItem> owners)
     {
         if (org.eclipse.swt.widgets.Display.getCurrent() != null || receiver == null
             || !(receiver.eResource() instanceof XtextResource resource))
             return null;
-        List<TypeItem> rows = BslLiteralValues.withoutUndefined(owners);
-        if (rows.isEmpty() || !rows.stream().allMatch(type -> "ValueTableRow".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
+        List<TypeItem> alternatives = BslLiteralValues.withoutUndefined(owners);
+        if (alternatives.isEmpty() || !(alternatives.stream().allMatch(BslLiteralValues::isColumnRow)
+            || alternatives.stream().allMatch(BslLiteralValues::isColumnTable)))
             return null;
-        var composition = BslLiteralValues.describeDynamicColumns(receiver, rows, resource, true);
-        var constructor = composition.constructor();
-        Global.tempLog("bsl-documented-row-composition", "module=" + resource.getURI()
-            + " receiver=" + EcoreUtil.getURI(receiver).fragment() + " complete=" + composition.complete()
-            + " documentation=" + constructor + " names=" + composition.names());
-        return composition.complete() && constructor != null && constructor.documentedFields() ? composition : null;
+        var composition = DynamicFeatureAccessComputerHook.describeDynamicProperties(receiver, receiver, null, owners,
+            resource, BslLiteralValues.memberValidationEnvironments(receiver));
+        return composition == null || !composition.complete() ? null : composition.documentedColumns();
     }
 
     private static String rowColumnName(Property column)

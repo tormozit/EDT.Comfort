@@ -116,6 +116,11 @@ public final class BslColumnDiagnosticsTest
             verifyGroupedColumnBounds();
             return;
         }
+        if (args.length > 1 && "documented-column-removal".equals(args[1]))
+        {
+            verifyColumnParameterCompleteness(Path.of(args[0], "documented-column-removal.log"));
+            return;
+        }
         if (args.length > 1 && "documented-form-collection-member".equals(args[1]))
         {
             verifyDocumentedFormCollectionMembers();
@@ -133,6 +138,7 @@ public final class BslColumnDiagnosticsTest
             {
                 verifyFormNameCache();
                 verifyExternalFormParameter();
+                verifyFormParameterReadsThroughCalls();
             }
             return;
         }
@@ -168,6 +174,7 @@ public final class BslColumnDiagnosticsTest
             return;
         }
         verifyColumnParameterCompleteness();
+        verifyColumnParameterCompleteness(Path.of(args[0], "documented-column-removal.log"));
         verifyGroupedColumnBounds();
         verifyColumnCollectionAlias();
         verifyDocumentedFormCollectionMembers();
@@ -217,6 +224,11 @@ public final class BslColumnDiagnosticsTest
 
     private static void verifyColumnParameterCompleteness() throws Exception
     {
+        verifyColumnParameterCompleteness(null);
+    }
+
+    private static void verifyColumnParameterCompleteness(Path removalLog) throws Exception
+    {
         String source = """
             // Параметры:
             //  М_Движения - ТаблицаЗначений
@@ -255,15 +267,35 @@ public final class BslColumnDiagnosticsTest
                 КонецЦикла;
             КонецПроцедуры
             """;
+        int removedColumnOffset = source.indexOf("* НоваяСсылка - Строка") + 2;
+        if (removalLog != null)
+            source = source.replace("//   * НоваяСсылка - Строка\n", "");
         var parsed = parser().parse(new StringReader(source));
-        String extension = "column-parameter-fixture";
-        var resource = new XtextResource(URI.createURI("platform:/resource/ColumnDiagnostics/Parameter." + extension));
         var commentProvider = new BslMultiLineCommentDocumentationProvider();
         var documentationServices = (IResourceServiceProvider)Proxy.newProxyInstance(
             IResourceServiceProvider.class.getClassLoader(), new Class<?>[] {IResourceServiceProvider.class},
             (proxy, method, args) -> method.getName().equals("get") && args[0] == BslMultiLineCommentDocumentationProvider.class
                 ? commentProvider : null);
-        IResourceServiceProvider.Registry.INSTANCE.getExtensionToFactoryMap().put(extension, documentationServices);
+        var providers = IResourceServiceProvider.Registry.INSTANCE.getExtensionToFactoryMap();
+        Object previous = providers.put("bsl", documentationServices);
+        try
+        {
+            verifyColumnParameterCompleteness(source, parsed, removalLog, removedColumnOffset);
+        }
+        finally
+        {
+            if (previous == null)
+                providers.remove("bsl");
+            else
+                providers.put("bsl", previous);
+            Global.stopTempLogFlusher();
+        }
+    }
+
+    private static void verifyColumnParameterCompleteness(String source, IParseResult parsed, Path removalLog,
+        int removedColumnOffset) throws Exception
+    {
+        var resource = new XtextResource(URI.createURI("platform:/resource/ColumnDiagnostics/Parameter.bsl"));
         resource.setParseResult(parsed);
         Module module = (Module)parsed.getRootASTElement();
         resource.getContents().add(module);
@@ -286,6 +318,8 @@ public final class BslColumnDiagnosticsTest
             procedure.setEnvironments(Environments.ALL);
             boolean constructed = procedure.getFormalParams().isEmpty();
             boolean updatedDocumentation = "ПроверитьОбновленноеОписание".equals(procedure.getName());
+            if (removalLog != null && !updatedDocumentation)
+                continue;
             DynamicFeatureAccess columns = null;
             DynamicFeatureAccess tableMember = null;
             DynamicFeatureAccess rowMember = null;
@@ -334,6 +368,19 @@ public final class BslColumnDiagnosticsTest
             column.setReadable(true);
             column.setSource(origin);
             row.getContextDef().getProperties().add(column);
+            if (removalLog != null)
+            {
+                var staleColumn = McoreFactory.eINSTANCE.createDerivedProperty();
+                staleColumn.setName("НоваяСсылка");
+                staleColumn.setNameRu("НоваяСсылка");
+                staleColumn.setEnvironments(Environments.ALL);
+                staleColumn.setReadable(true);
+                var staleOrigin = org.eclipse.emf.ecore.util.EcoreUtil.copy(origin);
+                staleOrigin.setLocalOffset(removedColumnOffset - NodeModelUtils.getNode(procedure).getTotalOffset());
+                staleColumn.setSource(staleOrigin);
+                row.getContextDef().getProperties().add(staleColumn);
+                verifyDocumentedColumnRecheck(staleColumn, resource.getURI(), procedure.getName());
+            }
             var rows = McoreFactory.eINSTANCE.createTypeContainerRef();
             rows.getTypes().add(row);
             table.setCollectionElementTypes(rows);
@@ -357,6 +404,34 @@ public final class BslColumnDiagnosticsTest
                 Environments.ALL, List.of(row));
             String result = procedure.getName() + " names=" + names + " hoverComplete=" + hoverComplete
                 + " checkComplete=" + checkComplete + " rowDiagnostic=" + diagnostic;
+            if (removalLog != null)
+            {
+                Object rowComposition = describe.invoke(null, rowMember.getSource(), List.of(row), resource, true);
+                Object rowNames = namesAccessor.invoke(rowComposition);
+                boolean rowComplete = (boolean)completeAccessor.invoke(rowComposition);
+                String tableDiagnostic = DynamicFeatureAccessComputerHook.unknownDynamicPropertyDiagnostic(tableMember,
+                    Environments.ALL, List.of(table));
+                var documentedColumns = rowComposition.getClass().getDeclaredMethod("documentedColumns");
+                documentedColumns.setAccessible(true);
+                Object documentation = documentedColumns.invoke(rowComposition);
+                String observed = result + " rowNames=" + rowNames + " rowComplete=" + rowComplete
+                    + " tableDiagnostic=" + tableDiagnostic + " documentation=" + documentation;
+                Files.writeString(removalLog, observed + System.lineSeparator());
+                if (!List.of("Ссылка").equals(names) || !List.of("Ссылка").equals(rowNames)
+                    || !hoverComplete || !checkComplete || !rowComplete || diagnostic == null || tableDiagnostic == null
+                    || documentation == null)
+                    throw new AssertionError("Удалённая колонка осталась в составе или не вернулась диагностика: " + observed);
+                var typesOf = documentation.getClass().getDeclaredMethod("typesOf", String.class);
+                var definition = documentation.getClass().getDeclaredMethod("definition", String.class);
+                typesOf.setAccessible(true);
+                definition.setAccessible(true);
+                if (!List.of("Строка").equals(typesOf.invoke(documentation, "Ссылка"))
+                    || definition.invoke(documentation, "Ссылка") == null
+                    || definition.invoke(documentation, "НоваяСсылка") != null)
+                    throw new AssertionError("Тип и источник колонки должны соответствовать актуальному описанию: " + observed);
+                System.out.println("Удаление документированной колонки отражено в таблице, строке и диагностике.");
+                return;
+            }
             List<String> expectedNames = updatedDocumentation ? List.of("Ссылка", "НоваяСсылка") : List.of("Ссылка");
             boolean expectedComplete = constructed || updatedDocumentation;
             if (updatedDocumentation)
@@ -383,7 +458,23 @@ public final class BslColumnDiagnosticsTest
             if (!Boolean.TRUE.equals(hasSeparatePropertyCheck.invoke(null, tableMember, List.of(table))))
                 throw new AssertionError(procedure.getName() + ": обращение к колонке обходит проверку динамических свойств.");
         }
+        if (removalLog != null)
+            throw new AssertionError("Не найден сценарий удаления документированной колонки.");
         System.out.println("Полнота колонок совпадает в подсказке и проверке для параметра и новой таблицы.");
+    }
+
+    private static void verifyDocumentedColumnRecheck(Property property, URI module, String method) throws Exception
+    {
+        var check = DynamicFeatureAccessComputerHook.class.getDeclaredMethod("canHaveStaleColumn",
+            Property.class, URI.class, Map.class);
+        check.setAccessible(true);
+        var unrelatedModule = URI.createPlatformResourceURI("/ColumnDiagnostics/Unrelated.bsl", true);
+        String scope = method.toLowerCase(java.util.Locale.ROOT);
+        if (Boolean.TRUE.equals(check.invoke(null, property, module, Map.of()))
+            || Boolean.TRUE.equals(check.invoke(null, property, module, Map.of(module, Set.of("другойметод"))))
+            || Boolean.TRUE.equals(check.invoke(null, property, module, Map.of(unrelatedModule, Set.of(scope))))
+            || !Boolean.TRUE.equals(check.invoke(null, property, module, Map.of(module, Set.of(scope)))))
+            throw new AssertionError("Готовая колонка должна перепроверяться только при правке её источника.");
     }
 
 
@@ -893,6 +984,79 @@ public final class BslColumnDiagnosticsTest
         }
         if (checked != 3)
             throw new AssertionError("Ожидались три вызова проверки.");
+    }
+
+    private static void verifyFormParameterReadsThroughCalls() throws Exception
+    {
+        String source = """
+            Процедура ПриСозданииНаСервере(Отказ, СтандартнаяОбработка)
+                Подготовить(Параметры);
+                Подготовить(Новый Структура);
+                Прочитать(Новый Структура, "ЧужойКлюч", Неопределено);
+            КонецПроцедуры
+
+            Процедура Подготовить(ПереданныеПараметры)
+                Прочитать(ПереданныеПараметры, "УведомитьОДоставке", НеизвестныйРеквизит());
+                Прочитать(ПереданныеПараметры, "Получено", "ОтправленоПолучено");
+                Заголовки = ПереданныеПараметры.ЗаголовкиИнтернета;
+            КонецПроцедуры
+
+            Процедура Прочитать(Коллекция, ИмяПараметра, ИмяРеквизита)
+                Если Коллекция.Свойство(ИмяПараметра) Тогда
+                    ЗначениеПараметра = Коллекция[ИмяПараметра];
+                КонецЕсли;
+                ЗначениеПоИндексу = Коллекция["ТолькоИндекс"];
+            КонецПроцедуры
+            """;
+        var parsed = parser().parse(new StringReader(source));
+        var resource = new XtextResource(URI.createURI("platform:/resource/FormLiteral/FormModule.bsl"));
+        resource.setParseResult(parsed);
+        var module = (Module)parsed.getRootASTElement();
+        resource.getContents().add(module);
+        var analysisClass = Class.forName("tormozit.BslLiteralValues$Analysis");
+        var constructor = analysisClass.getDeclaredConstructor(XtextResource.class, boolean.class, boolean.class,
+            String.class, int.class, BslLiteralValues.Pass.class);
+        constructor.setAccessible(true);
+        Object analysis = constructor.newInstance(resource, false, true, "", 0, new BslLiteralValues.Pass());
+        var targetKey = analysisClass.getDeclaredField("formParameterKey");
+        targetKey.setAccessible(true);
+        targetKey.set(analysis, "УведомитьОДоставке");
+        var targets = analysisClass.getDeclaredField("formParameterTargets");
+        targets.setAccessible(true);
+        targets.set(analysis, new java.util.LinkedHashMap<String, EObject>());
+        var collect = analysisClass.getDeclaredMethod("collectFormParameterReads", Module.class,
+            com._1c.g5.v8.dt.mcore.ContextDef.class, String.class);
+        collect.setAccessible(true);
+        String formName = "ОбщаяФорма.НастройкиПисьма";
+        if (!(boolean)collect.invoke(analysis, module, null, formName))
+            throw new AssertionError("Посторонний аргумент повлиял на полноту списка параметров формы.");
+        var values = analysisClass.getDeclaredField("values");
+        values.setAccessible(true);
+        Set<?> names = ((Map<?, ?>)values.get(analysis)).keySet();
+        if (!names.equals(Set.of("уведомитьодоставке", "получено", "заголовкиинтернета", "толькоиндекс")))
+            throw new AssertionError("Неверные параметры формы: " + names);
+        Object target = ((Map<?, ?>)targets.get(analysis)).get(formName);
+        if (!(target instanceof StringLiteral literal) || !(literal.eContainer() instanceof Invocation call)
+            || call.getParams().get(1) != literal)
+            throw new AssertionError("Переход должен вести к фактическому аргументу с именем параметра.");
+
+        var export = analysisClass.getDeclaredMethod("formParameterExport", Module.class, String.class);
+        export.setAccessible(true);
+        Object firstExport = export.invoke(analysis, module, formName);
+        Object secondAnalysis = constructor.newInstance(resource, false, true, "", 0, new BslLiteralValues.Pass());
+        if (firstExport != export.invoke(secondAnalysis, module, formName))
+            throw new AssertionError("Два запроса к одному разбору должны использовать один экспорт.");
+        var updated = parser().parse(new StringReader(source.replace("УведомитьОДоставке", "НовыйКлюч")));
+        var updatedModule = (Module)updated.getRootASTElement();
+        resource.getContents().set(0, updatedModule);
+        resource.setParseResult(updated);
+        Object updatedAnalysis = constructor.newInstance(resource, false, true, "", 0, new BslLiteralValues.Pass());
+        if (firstExport == export.invoke(updatedAnalysis, updatedModule, formName))
+            throw new AssertionError("После правки модуля формы нужен новый экспорт.");
+        collect.invoke(updatedAnalysis, updatedModule, null, formName);
+        Set<?> updatedNames = ((Map<?, ?>)values.get(updatedAnalysis)).keySet();
+        if (!updatedNames.contains("новыйключ") || updatedNames.contains("уведомитьодоставке"))
+            throw new AssertionError("Ключи формы остались от предыдущей версии: " + updatedNames);
     }
 
     private static void verifyTemporaryParseTypeCache() throws Exception

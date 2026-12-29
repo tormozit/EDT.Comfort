@@ -102,6 +102,7 @@ final class BslAddedWordProposal implements ICompletionProposal, ICompletionProp
     /** Член найден в тексте метода, его наличие у приёмника EDT не подтверждает. */
     private boolean ghostMember;
     private boolean rowColumn;
+    private BslStructureInsertCommentTypes.PropertySourceTarget columnSource;
     private boolean formModuleMember;
     private boolean formLiteralMember;
     private List<String> inferredTypes = List.of();
@@ -155,11 +156,23 @@ final class BslAddedWordProposal implements ICompletionProposal, ICompletionProp
 
     static BslAddedWordProposal rowColumn(String name, List<String> types)
     {
+        return rowColumn(name, types, null);
+    }
+
+    static BslAddedWordProposal rowColumn(String name, List<String> types,
+        BslStructureInsertCommentTypes.PropertySourceTarget source)
+    {
         BslAddedWordProposal proposal = new BslAddedWordProposal(name, Kind.PROPERTY, name,
             Absorb.WORD, -1, null, null, false, true, false);
         proposal.rowColumn = true;
+        proposal.columnSource = source;
         proposal.inferredTypes = List.copyOf(types);
         return proposal.rankedWithStock();
+    }
+
+    BslStructureInsertCommentTypes.PropertySourceTarget columnSource()
+    {
+        return columnSource;
     }
 
     static BslAddedWordProposal formModuleMember(String name, boolean literal)
@@ -673,6 +686,13 @@ final class BslAddedWordProposal implements ICompletionProposal, ICompletionProp
     @Override
     public String getAdditionalProposalInfo()
     {
+        if (columnSource != null)
+        {
+            String type = inferredTypes.isEmpty() ? "" : "<div><b>Тип</b>: "
+                + org.eclipse.jface.internal.text.html.HTMLPrinter.convertToHTMLContent(String.join(" | ", inferredTypes))
+                + "</div>";
+            return IrBslHoverHtml.wrapForAssistBrowser(type + "<div><b>Описание</b>: " + columnSource.htmlLink() + "</div>");
+        }
         if (ghostMember)
         {
             return (additionalInfo != null ? additionalInfo : "Добавлено, т.к. использовано в других выражениях метода") //$NON-NLS-1$
@@ -697,7 +717,9 @@ final class BslAddedWordProposal implements ICompletionProposal, ICompletionProp
     @Override
     public IInformationControlCreator getInformationControlCreator()
     {
-        return null;
+        return columnSource == null ? null : IrBslHoverHtml.wrapCreator(parent ->
+            new org.eclipse.jface.internal.text.html.BrowserInformationControl(parent,
+                org.eclipse.jface.resource.JFaceResources.DIALOG_FONT, false));
     }
 
     @Override

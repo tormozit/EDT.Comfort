@@ -1,0 +1,16 @@
+Manifest-Version: 1.0
+Bundle-ManifestVersion: 2
+Bundle-Name: Comfort EDT UI Tests
+Bundle-SymbolicName: tormozit.comfort.tests.edtui
+Bundle-Version: 1.0.0
+Bundle-RequiredExecutionEnvironment: JavaSE-17
+Require-Bundle: org.junit,
+ org.eclipse.core.commands,
+ org.eclipse.jface.text,
+ org.eclipse.swt,
+ org.eclipse.ui,
+ org.eclipse.xtext.ui,
+ com._1c.g5.v8.dt.bsl.ui,
+ tormozit.comfort
+
+

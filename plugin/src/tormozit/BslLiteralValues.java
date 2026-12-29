@@ -22,6 +22,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -250,6 +251,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
     private static final ThreadLocal<Set<URI>> MISSING_COMPLETION_MODULES = new ThreadLocal<>();
     private static final ThreadLocal<ValidationTimings> VALIDATION_TIMINGS = new ThreadLocal<>();
     private static final ThreadLocal<ValidationTimings> TYPE_CACHE_MISS_TIMINGS = new ThreadLocal<>();
+    private static final BslSourceModelCache FORM_PARAMETER_EXPORTS = new BslSourceModelCache(true);
     private static final Object ROW_COLUMN_PASSES = new Object();
     private static final BslSourceModelCache UNKNOWN_MEMBER_SOURCE_INDEX = new BslSourceModelCache();
 
@@ -2102,17 +2104,28 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         List<String> aliases = new ArrayList<>();
         for (Property column : analysis.columnProperties(types))
         {
+            if (obsoleteColumn(composition, column))
+                continue;
             addUnique(aliases, column.getName());
             addUnique(aliases, column.getNameRu());
         }
         if (composition.columnSource() != null)
             for (Property column : analysis.columnProperties(analysis.typesOf(composition.columnSource())))
             {
+                if (obsoleteColumn(composition, column))
+                    continue;
                 addUnique(aliases, column.getName());
                 addUnique(aliases, column.getNameRu());
             }
         return new DynamicFeatureAccessComputerHook.PropertyComposition(composition.names(), composition.complete(),
-            composition.independentOfReceiver(), List.copyOf(aliases), composition.constructor(), composition.incompleteSource());
+            composition.independentOfReceiver(), List.copyOf(aliases), composition.constructor(), composition.incompleteSource(),
+            List.of(), composition.documentedColumns());
+    }
+
+    private static boolean obsoleteColumn(ColumnComposition composition, Property column)
+    {
+        var documentation = composition.documentedColumns();
+        return documentation != null && (documentation.obsolete(column.getName()) || documentation.obsolete(column.getNameRu()));
     }
 
     static DynamicFeatureAccessComputerHook.PropertyComposition describeQueryMembers(List<TypeItem> types)
@@ -2578,7 +2591,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
         /** Синтаксические вхождения. Позиция и достижимость проверяются отдельно для каждого литерала. */
         private final Map<EObject, Map<LiteralUseKind, Map<String, LiteralUses>>> literalUses = new IdentityHashMap<>();
         private final Map<EObject, Analysis.LiteralAssignments> literalAssignments = new IdentityHashMap<>();
-        private final Map<ColumnConstructor, Optional<DocumentedColumns>> documentedColumnReturns = new HashMap<>();
+        private final Map<ColumnConstructor, DocumentedColumnRead> documentedColumnReturns = new HashMap<>();
         private final Map<SimpleStatement, Optional<FormalParam>> documentedAssignmentParameters = new IdentityHashMap<>();
         private final Map<EObject, Map<EObject, List<Analysis.LiteralBlock>>> literalBlocksByScope = new IdentityHashMap<>();
         /** Исходный метод по набору ресурсов, в котором разрешался, и полному URI. */
@@ -3956,7 +3969,15 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
 
     /** Полнота означает отсутствие источников неизвестных имён; пустой состав сам по себе не проверяется. */
     record ColumnComposition(List<String> names, boolean complete, boolean documentedRow, Expression columnSource,
-        boolean independentOfReceiver, OpenConstructorLocation constructor, CompositionSource incompleteSource) {}
+        boolean independentOfReceiver, OpenConstructorLocation constructor, CompositionSource incompleteSource,
+        DynamicFeatureAccessComputerHook.DocumentedColumns documentedColumns)
+    {
+        ColumnComposition(List<String> names, boolean complete, boolean documentedRow, Expression columnSource,
+            boolean independentOfReceiver, OpenConstructorLocation constructor, CompositionSource incompleteSource)
+        {
+            this(names, complete, documentedRow, columnSource, independentOfReceiver, constructor, incompleteSource, null);
+        }
+    }
 
     private record ColumnConstructor(EObject owner, OpenReturnKind kind, List<String> path, boolean returnValue)
     {
@@ -3974,7 +3995,10 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
     }
 
     private record DocumentedColumns(boolean open, CompositionSource source,
-        DynamicFeatureAccessComputerHook.OpenConstructorLocation location, List<String> documentedNames) {}
+        OpenConstructorLocation location, List<String> documentedNames, Map<String, List<String>> documentedTypes,
+        Set<URI> dependencies) {}
+
+    private record DocumentedColumnRead(DocumentedColumns columns, Set<URI> dependencies) {}
 
     private record UnknownMembers(CompositionSource source)
     {
@@ -5875,11 +5899,12 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             }
             if (undocumented)
                 return documented.isEmpty() && hasCompleteIncomingColumns(parameter, names);
-            if (documented.size() == names.size())
-                return documented.containsAll(names);
-            List<String> currentNames = columnNamesWithUpdatedDocumentation(tables, access, names,
-                documentedColumns(tables, access));
-            return documented.size() == currentNames.size() && documented.containsAll(currentNames);
+            if (documented.size() == names.size() && documented.containsAll(names))
+                return true;
+            var description = documentedColumns(tables, access);
+            return currentColumnDocumentation(tables, access, names, description) != null
+                && documented.size() == description.documentedNames().size()
+                && documented.containsAll(description.documentedNames());
         }
 
         /** Таблица или строка без конкретных колонок и не собранная конструктором в коде. */
@@ -8091,6 +8116,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 return false;
             boolean formParameters = creator != null || !fromForm.isEmpty();
             Set<Form> forms = new HashSet<>();
+            boolean formKeysComplete = true;
             for (EObject object : contents(scope, Invocation.class))
             {
                 if (!(object instanceof Invocation invocation) || invocation.getMethodAccess() == null
@@ -8113,12 +8139,12 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                     return true;
                 }
                 if (forms.add(form) && form != null)
-                    addFormParameters(form, formName);
+                    formKeysComplete &= addFormParameters(form, formName);
             }
             if (!forms.isEmpty())
             {
                 // Неизвестная форма может принимать другие параметры, которых в собранном списке нет.
-                full = !forms.contains(null);
+                full = !forms.contains(null) && formKeysComplete;
                 return true;
             }
             if (!in(structureType, STRUCTURE, "ФиксированнаяСтруктура")) //$NON-NLS-1$
@@ -9049,7 +9075,8 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             var constructor = documented == null ? null : documented.location();
             if (documented != null && documented.open())
                 return new ColumnComposition(modelNames, false, false, null, false, constructor, documented.source());
-            List<String> names = columnNamesWithUpdatedDocumentation(types, owner, modelNames, documented);
+            var live = currentColumnDocumentation(types, owner, modelNames, documented);
+            List<String> names = live == null ? modelNames : documented.documentedNames();
             var unknownMembers = BslStructureInsertCommentTypes.measureDynamicPropertyPhase(
                 BslStructureInsertCommentTypes.DynamicPropertyPhase.COLUMN_UNKNOWN_SOURCE,
                 () -> expressionUnknownMembers(owner, true, 0, 0));
@@ -9078,20 +9105,21 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 List<TypeItem> tableTypes = table == null ? List.of() : withoutUndefined(typesOf(table));
                 ColumnComposition origin = !tableTypes.isEmpty() && tableTypes.stream().allMatch(BslLiteralValues::isColumnTable)
                     ? columnCompositionAtOwner(tableTypes, table) : null;
-                boolean knownFromTable = origin != null && origin.complete()
-                    && names.stream().allMatch(name -> origin.names().stream().anyMatch(name::equalsIgnoreCase));
-                // После правки комментария в готовом типе строки могут остаться прежние колонки.
-                // Для строки с документированными колонками полный состав берём из исходной таблицы.
-                boolean updatedDocumentation = knownFromTable && origin.names().size() != names.size()
-                    && origin.constructor() != null && origin.constructor().documentedFields()
-                    && types.stream().map(this::resolve).allMatch(this::hasOnlyDocumentedRowColumns);
-                boolean complete = knownFromTable && (origin.names().size() == names.size() || updatedDocumentation);
+                boolean knownFromTable = origin != null && origin.complete();
+                var rowDocumentation = knownFromTable && origin.documentedColumns() != null
+                    && types.stream().map(this::resolve).allMatch(this::hasOnlyDocumentedRowColumns)
+                    ? includingObsoleteColumns(origin.documentedColumns(), origin.names(), types, names) : null;
+                boolean complete = knownFromTable && (rowDocumentation != null
+                    || origin.names().size() == names.size()
+                        && names.stream().allMatch(name -> origin.names().stream().anyMatch(name::equalsIgnoreCase)));
                 Global.tempLog("bsl-hint-parameter-columns", "module=" + resource.getURI() + " rowOffset=" + offsetOf(owner)
-                    + " tableOffset=" + offsetOf(table) + " completeFromTable=" + complete + " names=" + names);
+                    + " tableOffset=" + offsetOf(table) + " completeFromTable=" + complete + " names=" + names
+                    + " documentation=" + rowDocumentation);
                 if (complete)
-                    return new ColumnComposition(updatedDocumentation ? origin.names() : names, true, documentedRow,
-                        updatedDocumentation ? table : null, false,
-                        constructor == null ? origin.constructor() : constructor, null);
+                    return new ColumnComposition(rowDocumentation == null ? names : origin.names(), true, documentedRow,
+                        rowDocumentation == null ? null : table, false,
+                        rowDocumentation == null && constructor != null ? constructor : origin.constructor(), null,
+                        rowDocumentation);
                 if (origin != null)
                     incompleteSource = origin.incompleteSource();
             }
@@ -9120,23 +9148,64 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if (complete && constructor == null && owner instanceof StaticFeatureAccess access)
                 constructor = incomingColumnDocumentation(access, names);
             return new ColumnComposition(names, complete, documentedRow, null, false, constructor,
-                incompleteSource);
+                incompleteSource, complete ? live : null);
         }
 
-        private List<String> columnNamesWithUpdatedDocumentation(List<TypeItem> types, Expression owner,
-            List<String> modelNames, DocumentedColumns documented)
+        private DynamicFeatureAccessComputerHook.DocumentedColumns currentColumnDocumentation(List<TypeItem> types,
+            Expression owner, List<String> modelNames, DocumentedColumns documented)
         {
-            if (documented == null || documented.documentedNames().isEmpty()
+            if (documented == null || documented.location() == null || documented.documentedNames().isEmpty()
+                || modelNames.isEmpty()
                 || !types.stream().allMatch(type -> "ValueTable".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
-                return modelNames;
-            List<String> documentedNames = documented.documentedNames();
-            // После правки комментарий может обновиться раньше готового типа таблицы в EDT.
-            boolean updatedDocumentation = !modelNames.isEmpty() && documentedNames.size() > modelNames.size()
-                && modelNames.stream().allMatch(name -> documentedNames.stream().anyMatch(name::equalsIgnoreCase));
+                return null;
+            var current = new DynamicFeatureAccessComputerHook.DocumentedColumns(documented.location(),
+                documented.documentedTypes(), Set.of(), documented.dependencies());
+            var result = includingObsoleteColumns(current, documented.documentedNames(), types, modelNames);
             Global.tempLog("bsl-hint-parameter-columns", "module=" + resource.getURI() + " tableOffset=" + offsetOf(owner)
-                + " modelNames=" + modelNames + " documentedNames=" + documentedNames
-                + " updatedDocumentation=" + updatedDocumentation);
-            return updatedDocumentation ? documentedNames : modelNames;
+                + " modelNames=" + modelNames + " documentedNames=" + documented.documentedNames()
+                + " documentation=" + result);
+            return result;
+        }
+
+        private DynamicFeatureAccessComputerHook.DocumentedColumns includingObsoleteColumns(
+            DynamicFeatureAccessComputerHook.DocumentedColumns documentation, List<String> currentNames,
+            List<TypeItem> types, List<String> modelNames)
+        {
+            Set<String> obsolete = new LinkedHashSet<>(documentation.obsolete());
+            Set<String> current = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            current.addAll(currentNames);
+            List<Property> properties = null;
+            for (String name : modelNames)
+            {
+                if (current.contains(name))
+                    continue;
+                if (properties == null)
+                    properties = columnProperties(types);
+                var matching = properties.stream().filter(property -> name.equalsIgnoreCase(property.getName())
+                    || name.equalsIgnoreCase(property.getNameRu())).toList();
+                if (matching.isEmpty() || matching.stream().anyMatch(property -> !fromColumnDescription(property, documentation.source())))
+                    return null;
+                obsolete.add(lower(name));
+                for (Property property : matching)
+                {
+                    if (property.getName() != null)
+                        obsolete.add(lower(property.getName()));
+                    if (property.getNameRu() != null)
+                        obsolete.add(lower(property.getNameRu()));
+                }
+            }
+            return new DynamicFeatureAccessComputerHook.DocumentedColumns(documentation.source(),
+                documentation.types(), Set.copyOf(obsolete), documentation.dependencies());
+        }
+
+        private boolean fromColumnDescription(Property property, OpenConstructorLocation location)
+        {
+            if (!(property instanceof DerivedProperty derived)
+                || !(derived.getSource() instanceof BslDerivedPropertySource source)
+                || !location.matches(source, resource))
+                return false;
+            XtextResource model = ForeignModuleModel.peek(location.module(), resource, false);
+            return model != null && !BslStructureInsertCommentTypes.isColumnAdditionSource(source, model);
         }
 
         private OpenConstructorLocation incomingColumnDocumentation(StaticFeatureAccess access, List<String> names)
@@ -9213,44 +9282,58 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if (constructor == null)
                 return null;
             Method consumer = methodOf(owner);
-            if (constructor.owner() instanceof BslContextDefMethod exported && consumer != null)
-                BslDocCommentComputedTypes.rememberSignatureLink(columnReturnUri(exported), consumer);
-            return pass.documentedColumnReturns.computeIfAbsent(constructor, target -> {
-                var documentation = columnDocumentation(target, consumer);
-                if (documentation == null)
-                    return Optional.empty();
-                var type = target.kind().documentedType(documentation.comment(), target.path(), target.returnValue());
-                if (!target.returnValue() && target.owner() instanceof Method method)
-                    Global.tempLog("bsl-open-structure-fix", "module=" + resource.getURI() + " method="
-                        + method.getName() + " parameterPath=" + target.path()
-                        + " definitionLine=" + (type == null ? "none" : type.getLineNumber()));
-                var location = DynamicFeatureAccessComputerHook.OpenConstructorLocation.of(documentation.methodUri(),
-                    documentation.methodName(), target.kind(), target.path(), target.returnValue(), type);
-                if (type == null)
-                {
-                    // Для экспортного вызова известен исходный метод. Отсутствующий в индексе состав
-                    // проверяется по исходному комментарию при фоновой подготовке исправления.
-                    return target.owner() instanceof BslContextDefMethod && location != null
-                        ? Optional.of(new DocumentedColumns(false, null, location, List.of())) : Optional.empty();
-                }
-                boolean open = type.getFieldDefinitionExtension().stream().anyMatch(OpenReturnKind::isOpenField);
-                Method source = open ? documentation.sourceMethod() : null;
-                boolean canRefreshNames = target.returnValue() ? !target.path().isEmpty() : target.path().size() == 1;
-                List<String> documentedNames = canRefreshNames ? closedDocumentedColumnNames(type) : List.of();
-                return Optional.of(new DocumentedColumns(open,
-                    source == null ? null : BslStructureInsertCommentTypes.openFieldSource(source, type), location, documentedNames));
-            }).orElse(null);
+            var read = pass.documentedColumnReturns.computeIfAbsent(constructor, target -> readDocumentedColumns(target, consumer));
+            if (consumer != null)
+                for (URI dependency : read.dependencies())
+                    BslDocCommentComputedTypes.rememberSignatureLink(dependency, consumer);
+            return read.columns();
+        }
+
+        private DocumentedColumnRead readDocumentedColumns(ColumnConstructor target, Method consumer)
+        {
+            Set<URI> dependencies = new LinkedHashSet<>();
+            var documentation = columnDocumentation(target, consumer, dependencies);
+            if (documentation == null)
+                return new DocumentedColumnRead(null, Set.copyOf(dependencies));
+            var type = target.kind().documentedType(documentation.comment(), target.path(), target.returnValue());
+            if (!target.returnValue() && target.owner() instanceof Method method)
+                Global.tempLog("bsl-open-structure-fix", "module=" + resource.getURI() + " method="
+                    + method.getName() + " parameterPath=" + target.path()
+                    + " definitionLine=" + (type == null ? "none" : type.getLineNumber()));
+            var location = OpenConstructorLocation.of(documentation.methodUri(),
+                documentation.methodName(), target.kind(), target.path(), target.returnValue(), type);
+            if (type == null)
+            {
+                var locationOnly = target.owner() instanceof BslContextDefMethod && location != null
+                    ? new DocumentedColumns(false, null, location, List.of(), Map.of(), Set.copyOf(dependencies)) : null;
+                return new DocumentedColumnRead(locationOnly, Set.copyOf(dependencies));
+            }
+            boolean open = type.getFieldDefinitionExtension().stream().anyMatch(OpenReturnKind::isOpenField);
+            Method source = open ? documentation.sourceMethod() : null;
+            boolean canRefreshNames = target.returnValue() || target.path().size() == 1;
+            List<String> documentedNames = canRefreshNames ? closedDocumentedColumnNames(type) : List.of();
+            Map<String, List<String>> documentedTypes = new LinkedHashMap<>();
+            if (!documentedNames.isEmpty())
+                for (var field : type.getFieldDefinitionExtension())
+                    documentedTypes.putIfAbsent(field.getName(), field.getTypeSections().stream()
+                        .flatMap(section -> section.getTypeDefinitions().stream()).map(TypeSection.TypeDefinition::getTypeName)
+                        .filter(Objects::nonNull).distinct().toList());
+            Set<URI> sources = Set.copyOf(dependencies);
+            var columns = new DocumentedColumns(open, source == null ? null : BslStructureInsertCommentTypes.openFieldSource(source, type),
+                location, documentedNames, Collections.unmodifiableMap(documentedTypes), sources);
+            return new DocumentedColumnRead(columns, sources);
         }
 
         private BslStructureInsertCommentTypes.ParameterDocumentation columnDocumentation(ColumnConstructor target,
-            Method consumer)
+            Method consumer, Set<URI> dependencies)
         {
             if (!target.returnValue())
             {
                 if (!(target.owner() instanceof Method method))
                     return null;
                 Module owner = EcoreUtil2.getContainerOfType(method, Module.class);
-                return owner == null ? null : BslStructureInsertCommentTypes.parameterDocumentation(method, owner, true);
+                return owner == null ? null
+                    : BslStructureInsertCommentTypes.parameterDocumentation(method, owner, true, dependencies::add);
             }
 
             var documentation = columnReturnDocumentation(target, target.owner(), consumer);
@@ -9258,12 +9341,15 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             while (documentation != null)
             {
                 checkCanceled();
+                URI methodUri = documentation.methodUri();
+                if (methodUri != null)
+                    dependencies.add(methodUri);
                 EObject owner = documentation.owner();
                 Method context = owner instanceof Method method ? method : consumer;
                 var link = BslStructureInsertCommentTypes.returnDocumentationLink(documentation.comment(), context);
                 if (link == null)
                     return documentation;
-                if (documentation.methodUri() == null || !visited.add(documentation.methodUri()))
+                if (methodUri == null || !visited.add(methodUri))
                     return null;
                 Resource scope = owner.eResource();
                 var services = scope == null || scope.getURI() == null ? null : IResourceServiceProvider.Registry.INSTANCE
@@ -9274,8 +9360,6 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
                 Global.tempLog("bsl-return-column-documentation-fix", "module=" + resource.getURI()
                     + " method=" + documentation.methodUri() + " link=" + link.getPartsWithOffset()
                     + " path=" + target.path() + " linkedMethod=" + (next == null ? null : next.methodUri()));
-                if (next != null && consumer != null)
-                    BslDocCommentComputedTypes.rememberSignatureLink(next.methodUri(), consumer);
                 documentation = next;
             }
             return null;
@@ -9472,10 +9556,10 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             if (!writes.isEmpty())
                 return null;
             var entries = featureEntries(access);
-            return entries.size() == 1 && entries.get(0).getFeature() instanceof FormalParam parameter
-                ? ColumnConstructor.returned(
-                    BslStructureInsertCommentTypes.linkedColumnConstructor(parameter, memberValidationEnvironments(access)), kind)
-                : null;
+            EObject source = entries.size() == 1 && entries.get(0).getFeature() instanceof FormalParam parameter
+                ? parameter : access;
+            return ColumnConstructor.returned(
+                BslStructureInsertCommentTypes.linkedColumnConstructor(source, memberValidationEnvironments(access)), kind);
         }
 
         /** Источник внутри функции может быть её параметром, который подставляется на месте вызова. */
@@ -9905,7 +9989,7 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
          * в её коде. Системные — свойства {@code Параметры} контекста формы: туда EDT кладёт параметры формы вместе с
          * параметрами расширения ({@code Отбор}, {@code ТекущаяСтрока} у формы списка и т. п.).
          */
-        void addFormParameters(Form form, String formName)
+        boolean addFormParameters(Form form, String formName)
         {
             if (formParameterKey != null)
                 for (FormParameter parameter : form.getParameters())
@@ -9932,78 +10016,260 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             // Ожидаемые параметры читаются в ПриСозданииНаСервере и вызываемых им методах формы.
             Module formModule = form.getModule();
             if (formModule == null || formModule.eIsProxy())
-                return;
+                return true;
+            return collectFormParameterReads(formModule, context, formName);
+        }
+
+        private record FormParameterScope(Method method, Set<FormalParam> collections) {}
+
+        private record FormParameterCall(FormParameterScope caller, Invocation invocation) {}
+
+        private record FormParameterRead(FormParameterScope scope, Expression key) {}
+
+        private record FormParameterDemand(FormParameterScope scope, FormalParam parameter) {}
+
+        /** Пустое имя обозначает приёмник ЗаполнитьЗначенияСвойств с типом из актуальной модели формы. */
+        private record FormParameterExportEntry(String name, WeakReference<Expression> source) {}
+
+        private record FormParameterExport(List<FormParameterExportEntry> entries, boolean complete) {}
+
+        private boolean collectFormParameterReads(Module formModule, ContextDef context, String formName)
+        {
+            FormParameterExport export = formParameterExport(formModule, formName);
+            for (FormParameterExportEntry entry : export.entries())
+            {
+                checkCanceled();
+                Expression source = entry.source().get();
+                if (entry.name().isEmpty())
+                {
+                    if (source != null)
+                        addFilledFormParameters(source, context);
+                }
+                else
+                {
+                    add(entry.name());
+                    if (source != null)
+                        rememberFormParameterTarget(formName, entry.name(), source);
+                }
+            }
+            return export.complete();
+        }
+
+        private void addFilledFormParameters(Expression receiver, ContextDef context)
+        {
+            // Вычислитель в чужом ресурсе не знает имя реквизита формы. Берём его тип из контекста формы.
+            if (receiver instanceof StaticFeatureAccess access && access.getName() != null && context != null)
+                for (Property property : context.allProperties())
+                    if ((access.getName().equalsIgnoreCase(property.getName())
+                        || access.getName().equalsIgnoreCase(dualName(property))) && !property.getTypes().isEmpty())
+                    {
+                        addAll(properties(property.getTypes()));
+                        return;
+                    }
+            addAll(properties(typesOf(receiver)));
+        }
+
+        private FormParameterExport formParameterExport(Module formModule, String formName)
+        {
+            Resource source = formModule.eResource();
+            return source == null ? scanFormParameterReads(formModule, formName)
+                : FORM_PARAMETER_EXPORTS.getOrCreate(FormParameterExport.class, source,
+                    () -> scanFormParameterReads(formModule, formName));
+        }
+
+        private FormParameterExport scanFormParameterReads(Module formModule, String formName)
+        {
+            long started = System.nanoTime();
+            List<FormParameterExportEntry> entries = new ArrayList<>();
+            Set<String> names = new HashSet<>();
             Set<Method> localMethods = Collections.newSetFromMap(new IdentityHashMap<>());
-            List<Method> pending = new ArrayList<>();
+            Map<String, List<Method>> methodsByName = new HashMap<>();
+            Map<Invocation, Set<Method>> callTargets = new IdentityHashMap<>();
+            Map<Expression, Expression> origins = new IdentityHashMap<>();
+            Map<FormParameterScope, List<FormParameterCall>> incoming = new HashMap<>();
+            List<FormParameterScope> pending = new ArrayList<>();
+            Set<FormParameterScope> entryPoints = new HashSet<>();
             for (Method method : formModule.allMethods())
             {
                 localMethods.add(method);
+                methodsByName.computeIfAbsent(lower(method.getName()), ignored -> new ArrayList<>()).add(method);
                 if (in(method.getName(), "ПриСозданииНаСервере", "OnCreateAtServer")) //$NON-NLS-1$ //$NON-NLS-2$
-                    pending.add(method);
+                {
+                    var scope = new FormParameterScope(method, Set.of());
+                    incoming.put(scope, new ArrayList<>());
+                    entryPoints.add(scope);
+                    pending.add(scope);
+                }
             }
-            Set<Method> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+            // Сначала распространяем только происхождение коллекции, сохраняя подходящие места вызовов.
+            ArrayDeque<FormParameterRead> reads = new ArrayDeque<>();
             for (int i = 0; i < pending.size(); i++)
             {
-                checkCanceled();
-                Method method = pending.get(i);
-                if (!visited.add(method))
-                    continue;
-                for (EObject object : contents(method, Invocation.class, DynamicFeatureAccess.class))
+                FormParameterScope scope = pending.get(i);
+                for (EObject object : contents(scope.method(), Invocation.class, DynamicFeatureAccess.class, IndexAccess.class))
                 {
                     if (object instanceof Invocation invocation && invocation.getMethodAccess() != null)
                     {
-                        // У загруженного модуля другой формы FeatureEntries могут быть ещё не рассчитаны.
-                        // Неквалифицированный вызов локального метода разрешаем по имени в том же модуле.
-                        if (invocation.getMethodAccess() instanceof StaticFeatureAccess access
-                            && access.getFeatureEntries().isEmpty() && access.getName() != null)
-                            for (Method called : localMethods)
-                                if (access.getName().equalsIgnoreCase(called.getName()) && !visited.contains(called))
-                                    pending.add(called);
-                        for (FeatureEntry entry : featureEntries(invocation.getMethodAccess()))
+                        for (Method called : callTargets.computeIfAbsent(invocation,
+                            call -> formParameterCallees(call, formModule, localMethods, methodsByName)))
                         {
-                            EObject feature = entry != null ? entry.getFeature() : null;
-                            if (feature != null && feature.eIsProxy())
-                                feature = EcoreUtil.resolve(feature, formModule.eResource());
-                            if (feature instanceof Method called && localMethods.contains(called)
-                                && !visited.contains(called))
-                                pending.add(called);
+                            Set<FormalParam> collections = new HashSet<>();
+                            List<Expression> args = invocation.getParams();
+                            List<FormalParam> params = called.getFormalParams();
+                            for (int arg = 0; arg < Math.min(args.size(), params.size()); arg++)
+                                if (isFormParameterReceiver(args.get(arg), scope, origins))
+                                    collections.add(params.get(arg));
+                            var callee = new FormParameterScope(called, Set.copyOf(collections));
+                            incoming.computeIfAbsent(callee, key ->
+                            {
+                                pending.add(key);
+                                return new ArrayList<>();
+                            }).add(new FormParameterCall(scope, invocation));
                         }
-                        Expression key = formParameterKeyOf(invocation);
+                        Expression key = formParameterKeyOf(invocation, scope, origins);
                         if (key != null)
-                        {
-                            String name = literalText(key);
-                            add(name);
-                            rememberFormParameterTarget(formName, name, key);
-                        }
+                            reads.addLast(new FormParameterRead(scope, key));
                     }
                     // ЗаполнитьЗначенияСвойств(Объект, Параметры): параметрами могут быть все свойства первого аргумента.
                     if (object instanceof Invocation fill && isFillPropertyValues(fill) && fill.getParams().size() >= 2
-                        && isFormParameters(fill.getParams().get(1)))
+                        && isFormParameterReceiver(fill.getParams().get(1), scope, origins))
                     {
                         Expression receiver = fill.getParams().get(0);
-                        // Имя в модуле формы штатный вычислитель в чужом ресурсе не знает: его тип — у свойства контекста формы.
-                        List<TypeItem> fillTypes = new ArrayList<>();
-                        if (receiver instanceof StaticFeatureAccess receiverAccess && context != null)
-                            for (Property property : context.allProperties())
-                                if (receiverAccess.getName() != null
-                                    && (receiverAccess.getName().equalsIgnoreCase(property.getName())
-                                        || receiverAccess.getName().equalsIgnoreCase(dualName(property))))
-                                {
-                                    fillTypes.addAll(property.getTypes());
-                                    break;
-                                }
-                        if (fillTypes.isEmpty())
-                            fillTypes = typesOf(receiver);
-                        addAll(properties(fillTypes));
+                        if (receiver != null)
+                            entries.add(new FormParameterExportEntry("", new WeakReference<>(receiver))); //$NON-NLS-1$
                     }
-                    if (object instanceof DynamicFeatureAccess access && isFormParameters(access.getSource())
-                        && !(access.eContainer() instanceof Invocation invocation && invocation.getMethodAccess() == access))
-                    {
-                        add(access.getName());
-                        rememberFormParameterTarget(formName, access.getName(), access);
-                    }
+                    if (object instanceof DynamicFeatureAccess access
+                        && !(access.eContainer() instanceof Invocation invocation && invocation.getMethodAccess() == access)
+                        && isFormParameterReceiver(access.getSource(), scope, origins))
+                        exportFormParameter(entries, names, access.getName(), access);
+                    if (object instanceof IndexAccess index && index.getIndex() != null
+                        && !(index.eContainer() instanceof SimpleStatement statement && statement.getLeft() == index)
+                        && isFormParameterReceiver(index.getSource(), scope, origins))
+                        reads.addLast(new FormParameterRead(scope, index.getIndex()));
                 }
             }
+
+            long keysStarted = System.nanoTime();
+            int readCount = reads.size();
+            int inspectedArguments = 0;
+            int unresolvedKeys = 0;
+            Set<FormParameterDemand> visited = new HashSet<>();
+            // Только теперь раскрываем фактические аргументы, от которых зависит прочитанный ключ.
+            while (!reads.isEmpty())
+            {
+                checkCanceled();
+                FormParameterRead read = reads.removeFirst();
+                Expression key = formParameterOrigin(read.key(), origins);
+                String name = literalText(key);
+                if (!name.isEmpty())
+                {
+                    exportFormParameter(entries, names, name, key);
+                    continue;
+                }
+                FormalParam parameter = formParameterReference(key, read.scope().method());
+                if (parameter == null)
+                {
+                    unresolvedKeys++;
+                    continue;
+                }
+                if (!visited.add(new FormParameterDemand(read.scope(), parameter)))
+                    continue;
+                if (entryPoints.contains(read.scope()))
+                    unresolvedKeys++;
+                int position = read.scope().method().getFormalParams().indexOf(parameter);
+                for (FormParameterCall call : incoming.get(read.scope()))
+                {
+                    checkCanceled();
+                    inspectedArguments++;
+                    List<Expression> args = call.invocation().getParams();
+                    Expression actual = position < args.size() ? args.get(position) : null;
+                    if (!isEmptyArgument(actual))
+                        reads.addLast(new FormParameterRead(call.caller(), actual));
+                    else if (parameter.getDefaultValue() != null)
+                        reads.addLast(new FormParameterRead(read.scope(), parameter.getDefaultValue()));
+                    else
+                        unresolvedKeys++;
+                }
+            }
+            Global.tempLog("bsl-form-parameters", "form=" + formName + " scopes=" + pending.size() //$NON-NLS-1$ //$NON-NLS-2$
+                + " calls=" + callTargets.size() + " reads=" + readCount + " keyArguments=" + inspectedArguments //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " unresolvedKeys=" + unresolvedKeys + " collectionUs=" + (keysStarted - started) / 1000 //$NON-NLS-1$ //$NON-NLS-2$
+                + " keysUs=" + (System.nanoTime() - keysStarted) / 1000 + " names=" + names.size()); //$NON-NLS-1$ //$NON-NLS-2$
+            return new FormParameterExport(List.copyOf(entries), unresolvedKeys == 0);
+        }
+
+        private static void exportFormParameter(List<FormParameterExportEntry> entries, Set<String> names, String name,
+            Expression source)
+        {
+            if (name != null && !name.isBlank() && names.add(lower(name.trim())))
+                entries.add(new FormParameterExportEntry(name.trim(), new WeakReference<>(source)));
+        }
+
+        private static Set<Method> formParameterCallees(Invocation invocation, Module formModule,
+            Set<Method> localMethods, Map<String, List<Method>> methodsByName)
+        {
+            FeatureAccess access = invocation.getMethodAccess();
+            List<FeatureEntry> entries = featureEntries(access);
+            // У модуля другой формы ссылки ещё могут быть не рассчитаны.
+            if (access instanceof StaticFeatureAccess && entries.isEmpty())
+                return Set.copyOf(methodsByName.getOrDefault(lower(access.getName()), List.of()));
+            Set<Method> called = new LinkedHashSet<>();
+            for (FeatureEntry entry : entries)
+            {
+                EObject feature = entry != null ? entry.getFeature() : null;
+                if (feature != null && feature.eIsProxy())
+                    feature = EcoreUtil.resolve(feature, formModule.eResource());
+                if (feature instanceof Method method && localMethods.contains(method))
+                    called.add(method);
+            }
+            return called;
+        }
+
+        private boolean isFormParameterReceiver(Expression expression, FormParameterScope scope,
+            Map<Expression, Expression> origins)
+        {
+            Expression origin = formParameterOrigin(expression, origins);
+            if (!(origin instanceof StaticFeatureAccess access))
+                return false;
+            FormalParam parameter = formParameterReference(access, scope.method());
+            if (parameter != null)
+                return scope.collections().contains(parameter);
+            return isFormParameters(access) && featureEntries(access).stream()
+                .noneMatch(entry -> entry != null && entry.getFeature() instanceof Variable);
+        }
+
+        private Expression formParameterOrigin(Expression expression, Map<Expression, Expression> origins)
+        {
+            if (!(expression instanceof StaticFeatureAccess))
+                return expression;
+            if (origins.containsKey(expression))
+                return origins.get(expression);
+            Expression reference = expression;
+            while (reference instanceof StaticFeatureAccess variable && variable.getName() != null)
+            {
+                checkCanceled();
+                Method method = methodOf(variable);
+                if (method == null)
+                    break;
+                LiteralAssignments assignments = pass.literalAssignments.computeIfAbsent(method,
+                    ignored -> literalAssignments(method, method));
+                if (!assignments.writes().containsKey(lower(variable.getName())))
+                    break;
+                reference = assignedExpression(variable, true);
+            }
+            origins.put(expression, reference);
+            return reference;
+        }
+
+        private static FormalParam formParameterReference(Expression expression, Method method)
+        {
+            if (!(expression instanceof StaticFeatureAccess access) || access.getName() == null)
+                return null;
+            for (FormalParam parameter : method.getFormalParams())
+                if (access.getName().equalsIgnoreCase(parameter.getName())
+                    && featureEntries(access).stream().allMatch(entry -> entry != null && entry.getFeature() == parameter))
+                    return parameter;
+            return null;
         }
 
         /**
@@ -10051,16 +10317,18 @@ public final class BslLiteralValues extends AbstractStringLiteralProposalProvide
             return null;
         }
 
-        private Expression formParameterKeyOf(Invocation invocation)
+        private Expression formParameterKeyOf(Invocation invocation, FormParameterScope scope,
+            Map<Expression, Expression> origins)
         {
             if (!(invocation.getMethodAccess() instanceof DynamicFeatureAccess access))
                 return null;
             List<Expression> args = invocation.getParams();
             String method = access.getName();
-            if (!args.isEmpty() && in(method, "Свойство", "Property") && isFormParameters(access.getSource())) //$NON-NLS-1$ //$NON-NLS-2$
+            if (!args.isEmpty() && in(method, "Свойство", "Property") //$NON-NLS-1$ //$NON-NLS-2$
+                && isFormParameterReceiver(access.getSource(), scope, origins))
                 return args.get(0);
             if (args.size() >= 2 && method != null && startsWithIgnoreCase(method, "СвойствоСтруктуры") //$NON-NLS-1$
-                && isFormParameters(args.get(0)))
+                && isFormParameterReceiver(args.get(0), scope, origins))
                 return args.get(1);
             return null;
         }

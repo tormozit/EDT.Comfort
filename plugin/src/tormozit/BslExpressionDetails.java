@@ -709,6 +709,9 @@ final class BslExpressionDetails
         Set<String> indexes = new LinkedHashSet<>();
         Set<String> hints = new LinkedHashSet<>();
         List<TypeItem> describedTypes = new ArrayList<>();
+        Set<String> documentedTypes = new LinkedHashSet<>();
+        Set<BslStructureInsertCommentTypes.PropertySourceTarget> documentedSources = new LinkedHashSet<>();
+        boolean hasDocumentedColumn = false;
         List<Property> resolvedProperties = new ArrayList<>();
         Map<String, String> dynamicProperties = new LinkedHashMap<>();
         int dynamicValues = 0;
@@ -736,6 +739,13 @@ final class BslExpressionDetails
                 object = call;
             BslStructureInsertCommentTypes.ExpressionResolution resolution = object instanceof DynamicFeatureAccess access
                 ? BslStructureInsertCommentTypes.editorPropertyResolution(access) : null;
+            if (resolution != null && resolution.documentedTypes() != null)
+            {
+                hasDocumentedColumn = true;
+                documentedTypes.addAll(resolution.documentedTypes());
+                if (resolution.documentedSource() != null)
+                    documentedSources.add(resolution.documentedSource());
+            }
             Property property = object instanceof Property value ? value : resolution == null ? property(object, resource)
                 : BslStructureInsertCommentTypes.propertyForHint(resolution.properties(), resource);
             boolean template = property != null && BslLiteralValues.isPropertyNameTemplate(property);
@@ -803,6 +813,8 @@ final class BslExpressionDetails
         typeHtml = MetadataTypeMenu.decorateForms(typeHtml, resource,
             SmartContentAssistProcessor.resolveEditorForLiteralAudit(request.viewer.get()));
         String type = typeHtml == null || typeHtml.isBlank() ? "" : typeHtml;
+        if (type.isEmpty() && !documentedTypes.isEmpty())
+            type = HTMLPrinter.convertToHTMLContent(String.join(" | ", documentedTypes)); //$NON-NLS-1$
         boolean strict = completeProperties && dynamicValues == members.size();
         DeferredCompositionLink deferredLink = strict || sourceLookups.isEmpty() ? null
             : new DeferredCompositionLink(List.copyOf(sourceLookups), incompleteSource);
@@ -812,8 +824,13 @@ final class BslExpressionDetails
             attribute(html, "Индексы", String.join(" ", indexes.stream().map(value -> "[" + value + "]").toList())); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
         if (!hints.isEmpty())
             attribute(html, "Подсказка", String.join("\n", hints)); //$NON-NLS-1$ //$NON-NLS-2$
+        if (documentedSources.size() == 1)
+        {
+            var source = documentedSources.iterator().next();
+            html.append("<div><b>Описание</b>: ").append(source.htmlLink()).append("</div>"); //$NON-NLS-1$ //$NON-NLS-2$
+        }
         String propertyHtml = recoverResolvedPropertyPage(input, request, resolvedProperties, resource);
-        String unknownProperty = propertyHtml.isEmpty() && members.size() == 1
+        String unknownProperty = !hasDocumentedColumn && propertyHtml.isEmpty() && members.size() == 1
             && members.get(0) instanceof DynamicFeatureAccess access
             ? unknownPropertyHeading(input, resource, access) : ""; //$NON-NLS-1$
         return new Details(type, html.toString(), "", properties, propertyHtml, unknownProperty, deferredLink); //$NON-NLS-1$

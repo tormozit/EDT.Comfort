@@ -6473,7 +6473,13 @@ return EMPTY;
     }
 
     private record ResolvedMemberReceiver(String signature, Map<String, BslAddedWordProposal> columns,
-        List<String> types) {}
+        Set<String> obsoleteColumns, List<String> types)
+    {
+        boolean hasColumnChanges()
+        {
+            return !columns.isEmpty() || !obsoleteColumns.isEmpty();
+        }
+    }
 
     private record MemberReceiverTypes(IDocument document, long stamp, int dot, String members, long revision,
         ResolvedMemberReceiver resolved)
@@ -6572,7 +6578,7 @@ return EMPTY;
                         || !ContentAssistSessionReloader.isModelCurrent(document))
                         return;
                     memberReceiverTypes = new MemberReceiverTypes(document, stamp, dot, result.signature(), revision, result);
-                    if (!result.columns().isEmpty())
+                    if (result.hasColumnChanges())
                         promoteRowColumns(viewer, dot, revision, result);
                     else if (!previous.members().equals(result.signature()))
                         recomputeMemberStock(viewer, dot);
@@ -6621,7 +6627,7 @@ return EMPTY;
         boolean fullStock = nativeMemberCount(current) > 0 && (takeBackground ? !background.parentTypes().isEmpty()
             : currentParent != null && currentParent.document() == document && currentParent.dot() == dot
                 && currentParent.dependencyRevision() == revision && !currentParent.types().isEmpty());
-        ICompletionProposal[] promoted = withRowColumns(current, receiver.columns());
+        ICompletionProposal[] promoted = withRowColumns(current, receiver);
         if (useBackground)
             backgroundStock = new BackgroundStock(dot, background.gen(), context, promoted, background.dataEvents(),
                 revision, true, receiver.types());
@@ -6671,16 +6677,20 @@ return EMPTY;
     }
 
     private static ICompletionProposal[] withRowColumns(ICompletionProposal[] proposals,
-        Map<String, BslAddedWordProposal> columns)
+        ResolvedMemberReceiver receiver)
     {
+        Map<String, BslAddedWordProposal> columns = receiver.columns();
         Map<String, BslAddedWordProposal> remaining = new LinkedHashMap<>(columns);
+        Map<ICompletionProposal, BslAddedWordProposal> fromDocumentation = new java.util.IdentityHashMap<>();
         for (ICompletionProposal proposal : proposals)
         {
             ICompletionProposal raw = unwrapProposal(proposal);
-            if (!(raw instanceof BslAddedWordProposal))
+            if (!(raw instanceof BslAddedWordProposal) && !proposalIsMethod(proposal))
             {
                 BslAddedWordProposal column = remaining.remove(filterMatchName(raw).toLowerCase(java.util.Locale.ROOT));
-                if (column != null && raw instanceof ConfigurableCompletionProposal configurable)
+                if (column != null && column.columnSource() != null)
+                    fromDocumentation.put(proposal, column);
+                else if (column != null && raw instanceof ConfigurableCompletionProposal configurable)
                 {
                     String original = configurable.getDisplayString();
                     int parent = original == null ? -1 : original.lastIndexOf(" ~ "); //$NON-NLS-1$
@@ -6692,7 +6702,21 @@ return EMPTY;
         List<ICompletionProposal> result = new ArrayList<>(proposals.length + remaining.size());
         for (ICompletionProposal proposal : proposals)
         {
-            if (unwrapProposal(proposal) instanceof BslAddedWordProposal word
+            ICompletionProposal raw = unwrapProposal(proposal);
+            String name = filterMatchName(raw).toLowerCase(java.util.Locale.ROOT);
+            if (receiver.obsoleteColumns().contains(name) && !proposalIsMethod(proposal))
+                continue;
+            BslAddedWordProposal replacement = fromDocumentation.get(proposal);
+            if (replacement != null)
+            {
+                result.add(replacement);
+                continue;
+            }
+            BslAddedWordProposal documented = columns.get(name);
+            if (!(raw instanceof BslAddedWordProposal) && documented != null && documented.columnSource() != null
+                && !proposalIsMethod(proposal))
+                continue;
+            if (raw instanceof BslAddedWordProposal word
                 && (word.isRowColumn() || word.isGhostMember() && !word.isMethod()))
             {
                 String key = word.getWord().toLowerCase(java.util.Locale.ROOT);
@@ -6700,7 +6724,8 @@ return EMPTY;
                 {
                     BslAddedWordProposal column = remaining.remove(key);
                     if (column != null)
-                        result.add(word.isRowColumn() && word.getInferredTypes().equals(column.getInferredTypes())
+                        result.add(word.isRowColumn() && java.util.Objects.equals(word.columnSource(), column.columnSource())
+                            && word.getInferredTypes().equals(column.getInferredTypes())
                             ? proposal : column);
                     continue;
                 }
@@ -11152,9 +11177,9 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
         MemberReceiverTypes receiver = memberReceiverTypes;
         if (receiver != null && receiver.document() == liveDoc && receiver.stamp() == MemberReceiverTypes.stamp(liveDoc)
             && receiver.dot() == dotContextKey && receiver.revision() == dependencyRevision && receiver.resolved() != null
-            && !receiver.resolved().columns().isEmpty())
+            && receiver.resolved().hasColumnChanges())
         {
-            result = withRowColumns(result, receiver.resolved().columns());
+            result = withRowColumns(result, receiver.resolved());
             parentTypes = receiver.resolved().types();
         }
         // Контекст на экране жив, а кэш его уже забыл — восстанавливаем ключ. Без этого
@@ -13718,10 +13743,12 @@ private static int compareDelegateOrder(ICompletionProposal p1, ICompletionPropo
             if (signature == null)
                 return null;
             Map<String, BslAddedWordProposal> columns = new LinkedHashMap<>();
-            for (var column : BslStructureInsertCommentTypes.readyRowColumns(receiver, types))
+            var row = BslStructureInsertCommentTypes.readyRowColumns(receiver, types);
+            for (var column : row.columns())
                 columns.put(column.name().toLowerCase(java.util.Locale.ROOT), BslAddedWordProposal.rowColumn(column.name(),
-                    BslExpectedTypePremiums.displayTypeNames(column.types(), resource)));
-            return new ResolvedMemberReceiver(signature, columns, BslExpectedTypePremiums.displayTypeNames(types, resource));
+                    column.displayTypes(resource), column.source()));
+            return new ResolvedMemberReceiver(signature, columns, row.obsolete(),
+                BslExpectedTypePremiums.displayTypeNames(types, resource));
         }
 
         private static String memberTypesSignature(List<TypeItem> receiverTypes)

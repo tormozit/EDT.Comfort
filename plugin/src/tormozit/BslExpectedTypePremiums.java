@@ -1446,11 +1446,14 @@ final class BslExpectedTypePremiums
         Map<String, List<String>> columnTypes = new LinkedHashMap<>();
         if (!comment && Display.getCurrent() == null)
         {
-            for (var column : BslStructureInsertCommentTypes.readyRowColumns(parent, parentTypes))
+            var row = BslStructureInsertCommentTypes.readyRowColumns(parent, parentTypes);
+            for (String name : row.obsolete())
+                memberNames.remove("p:" + name); //$NON-NLS-1$
+            for (var column : row.columns())
             {
                 String key = "p:" + lower(column.name()); //$NON-NLS-1$
                 memberNames.putIfAbsent(key, column.name());
-                columnTypes.put(key, displayTypeNames(column.types(), resource));
+                columnTypes.put(key, column.displayTypes(resource));
             }
         }
         Map<String, List<String>> memberTypes = new LinkedHashMap<>(columnTypes);

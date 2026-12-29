@@ -123,7 +123,7 @@ final class BslSourceModelCache
     {
         SourceVersion source = version(resource);
         Key namespaced = new Key(this, key);
-        State state = source.state;
+        State state = bindings ? source.boundState : source.state;
         if (traceTypeSnapshots)
         {
             source.typeSnapshotKey = namespaced;

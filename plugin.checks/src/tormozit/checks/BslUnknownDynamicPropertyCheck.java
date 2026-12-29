@@ -77,6 +77,7 @@ public final class BslUnknownDynamicPropertyCheck extends BasicCheck<Object>
             Global.tempLog("bsl-unknown-dynamic-property-performance", "module=" + resource.getURI()
                 + " complete=" + (complete && !monitor.isCanceled()) + " totalUs=" + (System.nanoTime() - started) / 1_000
                 + " accesses=" + timings.accesses + " known=" + timings.known
+                + " recheckedKnown=" + timings.recheckedKnown
                 + " environmentUs=" + timings.environmentNanos / 1_000 + " environmentCalls=" + timings.environmentCalls
                 + " receiverUs=" + timings.receiverNanos / 1_000 + " receiverCalls=" + timings.receiverCalls
                 + " diagnosticUs=" + timings.diagnosticNanos / 1_000 + " candidates=" + timings.candidates
@@ -98,6 +99,13 @@ public final class BslUnknownDynamicPropertyCheck extends BasicCheck<Object>
             return null;
 
         List<Problem> problems = new ArrayList<>();
+        var editedColumns = DynamicFeatureAccessComputerHook.editedColumnDocumentation(resource);
+        java.util.function.Predicate<Property> recheckKnown = property -> {
+            if (!editedColumns.test(property))
+                return false;
+            timings.recheckedKnown++;
+            return true;
+        };
         var contents = BslXtextDocumentHook.validationContents(module);
         while (contents.hasNext() && !monitor.isCanceled())
         {
@@ -106,7 +114,7 @@ public final class BslUnknownDynamicPropertyCheck extends BasicCheck<Object>
                 || access.eContainer() instanceof Invocation call && call.getMethodAccess() == access)
                 continue;
             timings.accesses++;
-            if (hasResolvedProperty(access, access.getFeatureEntries()))
+            if (hasResolvedProperty(access, access.getFeatureEntries(), recheckKnown))
             {
                 timings.known++;
                 continue;
@@ -153,7 +161,8 @@ public final class BslUnknownDynamicPropertyCheck extends BasicCheck<Object>
             phaseStarted = System.nanoTime();
             try
             {
-                if (hasResolvedProperty(access, members.getLastObject(access, environments, true)))
+                if (hasResolvedProperty(access, members.getLastObject(access, environments, true),
+                    property -> DynamicFeatureAccessComputerHook.confirmedObsoleteColumn(access, property)))
                     continue;
             }
             finally
@@ -170,6 +179,7 @@ public final class BslUnknownDynamicPropertyCheck extends BasicCheck<Object>
     {
         private int accesses;
         private int known;
+        private int recheckedKnown;
         private int environmentCalls;
         private long environmentNanos;
         private int receiverCalls;
@@ -180,13 +190,15 @@ public final class BslUnknownDynamicPropertyCheck extends BasicCheck<Object>
         private int issues;
     }
 
-    private static boolean hasResolvedProperty(DynamicFeatureAccess access, List<FeatureEntry> entries)
+    private static boolean hasResolvedProperty(DynamicFeatureAccess access, List<FeatureEntry> entries,
+        java.util.function.Predicate<Property> needsRecheck)
     {
         for (FeatureEntry entry : entries)
             if (entry.getFeature() instanceof Property property && !property.eIsProxy()
                 && !(property instanceof DerivedProperty derived && derived.getSource() == null
                     && derived.eContainer() == null)
-                && (access.getName().equalsIgnoreCase(property.getName()) || access.getName().equalsIgnoreCase(property.getNameRu())))
+                && (access.getName().equalsIgnoreCase(property.getName()) || access.getName().equalsIgnoreCase(property.getNameRu()))
+                && !needsRecheck.test(property))
                 return true;
         return false;
     }
