@@ -258,6 +258,8 @@ public final class ParamHintHtmlModifier
         if (installed)
             return;
         installed = true;
+        System.getProperties().put("tormozit.bslParamHint.projectionReset", (Runnable) () -> //$NON-NLS-1$
+            Global.tempLog("bsl-insert-caret", "paramHint ignored transient projection caret at 0")); //$NON-NLS-1$ //$NON-NLS-2$
 
         ContentAssistDebug.log("ParamHintHtmlModifier: install SWT.Show filter"); //$NON-NLS-1$
 
@@ -772,6 +774,7 @@ public final class ParamHintHtmlModifier
         private final Object handler;
         private final org.eclipse.ui.IWorkbenchSite site;
         private Object info;
+        private InvocationSnapshot invocationSnapshot;
         private final int expressionStart;
 
         private PreparedParamHint(Object handler, org.eclipse.ui.IWorkbenchSite site, int expressionStart)
@@ -806,6 +809,8 @@ public final class ParamHintHtmlModifier
                 {
                 }
             }
+            if (info != null)
+                invocationSnapshot = resolveInvocationSnapshot(resource, caret, null);
         }
 
         boolean isReady()
@@ -813,20 +818,41 @@ public final class ParamHintHtmlModifier
             return info != null;
         }
 
+        List<Object> readInsertionPages(EObject signature)
+        {
+            Object documentation = Global.getField(handler, "documentation"); //$NON-NLS-1$
+            Object languageProvider = Global.getField(handler, "languageProvider"); //$NON-NLS-1$
+            String lang = asString(Global.invoke(languageProvider, "getLanguage")); //$NON-NLS-1$
+            if (lang == null || lang.isBlank())
+                lang = "ru"; //$NON-NLS-1$
+            List<Object> pages = new ArrayList<>();
+            FindMissSupport.collectContentAssistPages(
+                Global.invoke(documentation, "getHoverDocumentationPages", signature, lang), pages); //$NON-NLS-1$
+            return pages;
+        }
+
         boolean show(ITextViewer viewer)
         {
             if (info == null)
                 return false;
-            // Предварительная подсказка видна — уточняем её в том же окне, без закрытия.
-            if (refineProvisionalInPlace(handler, viewer, info, site))
-                return true;
-            Object oldControl = Global.getField(handler, "infoControl"); //$NON-NLS-1$
-            if (oldControl != null)
-                Global.invoke(oldControl, "dispose"); //$NON-NLS-1$
-            Global.setFieldForce(handler, "infoControl", null); //$NON-NLS-1$
-            // Раньше этот флаг ставил preExecute штатной команды.
-            sigPickOnOpenPending.set(true);
-            return showParamInfoViaHandler(handler, viewer, info, site, true, false);
+            var previous = preparedInvocation.get();
+            preparedInvocation.set(java.util.Optional.ofNullable(invocationSnapshot));
+            try
+            {
+                // Предварительная подсказка видна — уточняем её в том же окне, без закрытия.
+                if (refineProvisionalInPlace(handler, viewer, info, site))
+                    return true;
+                Object oldControl = Global.getField(handler, "infoControl"); //$NON-NLS-1$
+                if (oldControl != null)
+                    Global.invoke(oldControl, "dispose"); //$NON-NLS-1$
+                Global.setFieldForce(handler, "infoControl", null); //$NON-NLS-1$
+                sigPickOnOpenPending.set(true);
+                return showParamInfoViaHandler(handler, viewer, info, site, true, false);
+            }
+            finally
+            {
+                preparedInvocation.set(previous);
+            }
         }
     }
 
@@ -2085,54 +2111,86 @@ public final class ParamHintHtmlModifier
     /** Окно подсказки, показанное по сигнатуре выбранного пункта до готовности модели. */
     private static java.lang.ref.WeakReference<Object> provisionalControl =
         new java.lang.ref.WeakReference<>(null);
+    private static final ThreadLocal<java.util.Optional<InvocationSnapshot>> preparedInvocation = new ThreadLocal<>();
+
+    static EObject insertionSignature(ICompletionProposal proposal)
+    {
+        EObject signature = SmartContentAssistProcessor.selectedSignature(proposal);
+        if (signature != null)
+            return signature;
+        ICompletionProposal raw = SmartContentAssistProcessor.unwrapProposal(proposal);
+        if (raw instanceof ConfigurableCompletionProposal configurable)
+        {
+            Object info = Global.getField(configurable, "additionalProposalInfo"); //$NON-NLS-1$
+            if (info instanceof Method method && !method.eIsProxy())
+                return method;
+            if (info instanceof com._1c.g5.v8.dt.bsl.model.Method method && !method.eIsProxy())
+                return method;
+        }
+        return null;
+    }
+
+    static boolean hasInsertionParameters(EObject signature)
+    {
+        if (signature instanceof FakeCtor ctor)
+            return !ctor.getParams().isEmpty();
+        if (signature instanceof com._1c.g5.v8.dt.bsl.model.Method method)
+            return !method.getFormalParams().isEmpty();
+        if (signature instanceof ParamSet set)
+            return !set.getParams().isEmpty();
+        return signature instanceof Method method
+            && method.getParamSet().stream().anyMatch(set -> !set.getParams().isEmpty());
+    }
 
     /**
-     * Подсказка сразу после вставки метода из списка, без чтения дерева модуля: его блокировку
-     * может держать проверка EDT. Сигнатура берётся из выбранного пункта, границы вызова — из
-     * вставленного текста. Подсказку по готовой модели опрос показывает поверх этой.
+     * Штатные страницы выбранного пункта уже готовы. До разбора нужны только границы
+     * вызова из вставленного текста. Данные готового AST уточняют это же окно.
      *
      * @param openParen смещение «(» вставленного вызова
      */
-    static boolean showProvisionalParamHint(ITextViewer viewer, EObject signature, int openParen)
+    static boolean showProvisionalParamHint(ITextViewer viewer, int openParen, List<?> pages)
     {
         try
         {
-            if (viewer == null || !(signature instanceof ParamSet set)
-                || !(set.eContainer() instanceof Method method))
+            if (viewer == null || pages.isEmpty())
                 return false;
             IDocument document = viewer.getDocument();
             if (document == null || openParen < 0 || openParen >= document.getLength()
                 || document.getChar(openParen) != '(')
                 return false;
             int close = openParen + 1;
-            while (close < document.getLength() && document.getChar(close) != ')')
-                close++;
+            int depth = 0;
+            char quote = 0;
+            List<Integer> commas = new ArrayList<>();
+            for (; close < document.getLength(); close++)
+            {
+                char ch = document.getChar(close);
+                if (quote != 0)
+                {
+                    if (ch == quote)
+                        quote = 0;
+                    continue;
+                }
+                if (ch == '"' || ch == '\'')
+                    quote = ch;
+                else if (ch == '/' && close + 1 < document.getLength() && document.getChar(close + 1) == '/')
+                    while (close + 1 < document.getLength() && document.getChar(close + 1) != '\n')
+                        close++;
+                else if (ch == ')' && depth == 0)
+                    break;
+                else if (ch == '(' || ch == '[')
+                    depth++;
+                else if (ch == ')' || ch == ']')
+                    depth--;
+                else if (ch == ',' && depth == 0)
+                    commas.add(close);
+            }
             if (close >= document.getLength())
                 return false;
             Object handler = resolveParamHoverHandlerForMiss();
             if (handler == null || !PARAM_HOVER_HANDLER_CLASS.equals(handler.getClass().getName()))
                 return false;
-            Object documentation = Global.getField(handler, "documentation"); //$NON-NLS-1$
-            Object languageProvider = Global.getField(handler, "languageProvider"); //$NON-NLS-1$
-            if (documentation == null)
-                return false;
-            String lang = asString(Global.invoke(languageProvider, "getLanguage")); //$NON-NLS-1$
-            if (lang == null || lang.isBlank())
-                lang = "ru"; //$NON-NLS-1$
-            List<Object> pages = new ArrayList<>();
-            collectMethodPages(documentation, method, lang, pages);
-            if (pages.isEmpty())
-                return false;
-            int paramSize = 0;
-            int maxParam = 0;
-            for (ParamSet candidate : method.getParamSet())
-            {
-                if (candidate == null || candidate.getParams() == null)
-                    continue;
-                int n = candidate.getParams().size();
-                paramSize = Math.max(paramSize, n);
-                maxParam = Math.max(maxParam, Math.max(n, candidate.getMaxParams()));
-            }
+            int paramSize = pages.stream().mapToInt(ParamHintHtmlModifier::countPageParams).max().orElse(0);
             IWorkbenchWindow window = PlatformUI.getWorkbench().getActiveWorkbenchWindow();
             org.eclipse.ui.IWorkbenchPart part = window != null && window.getActivePage() != null
                 ? window.getActivePage().getActivePart() : null;
@@ -2147,9 +2205,8 @@ public final class ParamHintHtmlModifier
             Global.setFieldForce(info, "pages", pages); //$NON-NLS-1$
             Global.setFieldForce(info, "paramNumber", Integer.valueOf(0)); //$NON-NLS-1$
             Global.setFieldForce(info, "paramSize", Integer.valueOf(paramSize)); //$NON-NLS-1$
-            Global.setFieldForce(info, "maxParam", Integer.valueOf(maxParam)); //$NON-NLS-1$
-            // Пустой список, не null: иначе штатный CustomCaretListener сразу закроет подсказку.
-            Global.setFieldForce(info, "commaPosition", new ArrayList<Integer>()); //$NON-NLS-1$
+            Global.setFieldForce(info, "maxParam", Integer.valueOf(paramSize)); //$NON-NLS-1$
+            Global.setFieldForce(info, "commaPosition", commas); //$NON-NLS-1$
             Global.setFieldForce(info, "initialOffset", Integer.valueOf(openParen)); //$NON-NLS-1$
             Global.setFieldForce(info, "firstAvailablePosition", Integer.valueOf(openParen)); //$NON-NLS-1$
             Global.setFieldForce(info, "lastAvailablePosition", Integer.valueOf(close + 1)); //$NON-NLS-1$
@@ -2158,7 +2215,17 @@ public final class ParamHintHtmlModifier
                 Global.invoke(oldControl, "dispose"); //$NON-NLS-1$
             Global.setFieldForce(handler, "infoControl", null); //$NON-NLS-1$
             sigPickOnOpenPending.set(true);
-            boolean shown = showParamInfoViaHandler(handler, viewer, info, site, true, false);
+            var previous = preparedInvocation.get();
+            boolean shown;
+            preparedInvocation.set(java.util.Optional.empty());
+            try
+            {
+                shown = showParamInfoViaHandler(handler, viewer, info, site, true, false);
+            }
+            finally
+            {
+                preparedInvocation.set(previous);
+            }
             if (shown)
             {
                 provisionalControl = new java.lang.ref.WeakReference<>(Global.getField(handler, "infoControl")); //$NON-NLS-1$
@@ -2168,7 +2235,7 @@ public final class ParamHintHtmlModifier
         }
         catch (Exception | LinkageError ex)
         {
-            // Модель метода могла меняться параллельно — тогда подсказку покажет опрос.
+            Global.tempLogException("bsl-insert-caret", "provisional parameter hint", ex); //$NON-NLS-1$ //$NON-NLS-2$
             return false;
         }
     }
@@ -3245,7 +3312,7 @@ public final class ParamHintHtmlModifier
             @Override
             public void caretMoved(CaretEvent event)
             {
-                if (closed.get())
+                if (closed.get() || tormozit.early.Activator.isProjectionCaretReset(event.caretOffset))
                     return;
                 int caret = SmartContentAssistProcessor.widgetToModelOffset(viewer,
                     event.caretOffset);
@@ -8148,18 +8215,23 @@ public final class ParamHintHtmlModifier
 
     private static void fillInvocationContext(HoverContext ctx)
     {
-        ActiveEditor active = resolveParamHintEditor();
-        if (active == null || !(active.document instanceof IXtextDocument xdoc) || active.caret < 0)
-            return;
         try
         {
-            String hintName = hintMethodName(ctx);
-            InvocationSnapshot snap = ContentAssistSessionReloader.readOnlyPeekAst(xdoc,
-                (IUnitOfWork<InvocationSnapshot, XtextResource>) resource -> {
-                    if (resource == null)
-                        return null;
-                    return resolveInvocationSnapshot(resource, active.caret, hintName);
-                });
+            var prepared = preparedInvocation.get();
+            InvocationSnapshot snap;
+            if (prepared != null)
+                snap = prepared.orElse(null);
+            else
+            {
+                if (browserMatches(provisionalControl.get(), ctx.browser))
+                    return;
+                ActiveEditor active = resolveParamHintEditor();
+                if (active == null || !(active.document instanceof IXtextDocument xdoc) || active.caret < 0)
+                    return;
+                String hintName = hintMethodName(ctx);
+                snap = ContentAssistSessionReloader.readOnlyPeekAst(xdoc,
+                    resource -> resource == null ? null : resolveInvocationSnapshot(resource, active.caret, hintName));
+            }
             if (snap == null)
                 return;
             ctx.invocationFound = true;

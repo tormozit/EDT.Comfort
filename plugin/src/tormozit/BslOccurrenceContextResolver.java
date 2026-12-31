@@ -4,11 +4,14 @@ import java.util.ArrayDeque;
 import java.util.List;
 import java.util.LinkedHashSet;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.nio.file.Files;
 import java.awt.BasicStroke;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
@@ -54,6 +57,7 @@ import org.eclipse.xtext.resource.XtextResource;
 import org.eclipse.xtext.ui.resource.IResourceSetProvider;
 import org.eclipse.xtext.ui.resource.XtextLiveScopeResourceSetProvider;
 
+import com._1c.g5.v8.dt.bsl.documentation.comment.LinkPart;
 import com._1c.g5.v8.dt.bsl.model.Expression;
 import com._1c.g5.v8.dt.bsl.model.FeatureEntry;
 import com._1c.g5.v8.dt.bsl.model.FormalParam;
@@ -966,9 +970,12 @@ public final class BslOccurrenceContextResolver
     /** То же для указанного набора ресурсов (например, нового из {@link #newLiveResourceSet}). */
     static XtextResource loadLinkedResource(URI uri, ResourceSet resourceSet)
     {
-        Resource resource = BslStructureInsertCommentTypes.measureDependencyPhase(
-            BslStructureInsertCommentTypes.DynamicPropertyPhase.DEPENDENCY_LOAD,
-            () -> resourceSet.getResource(uri, true));
+        return loadLinkedResource(uri, resourceSet, false);
+    }
+
+    static XtextResource loadLinkedResource(URI uri, ResourceSet resourceSet, boolean prepareForeignModule)
+    {
+        Resource resource = resourceSet.getResource(uri, true);
         if (!(resource instanceof XtextResource xtextResource))
             return null;
         // Конвейер редактора/сборщика, без которого TypesComputer даёт пустоту: пакетное
@@ -981,20 +988,90 @@ public final class BslOccurrenceContextResolver
             bslResource.setSaveContextDefMethodType(false);
             bslResource.setDeepAnalysis(true);
             if (!bslResource.isLinkedBatch())
-                BslStructureInsertCommentTypes.measureDependencyPhase(
-                    BslStructureInsertCommentTypes.DynamicPropertyPhase.DEPENDENCY_LINK, () ->
-                    {
-                        bslResource.linkBatched(null);
-                        return null;
-                    });
-            BslStructureInsertCommentTypes.measureDependencyPhase(
-                BslStructureInsertCommentTypes.DynamicPropertyPhase.DEPENDENCY_DERIVED_STATE, () ->
-                {
-                    bslResource.installDerivedState(false);
-                    return null;
-                });
+            {
+                var parse = bslResource.getParseResult();
+                if (prepareForeignModule
+                    && uri.toString().endsWith("/CommonModules/УправлениеДоступомСлужебный/Module.bsl")
+                    && DocTargetSearchCache.ENABLED && parse != null
+                    && parse.getRootASTElement() instanceof Module module)
+                    tormozit.early.Activator.withBslDocTargetSearchCache(module, new DocTargetSearchCache(),
+                        () -> bslResource.linkBatched(null));
+                else
+                    bslResource.linkBatched(null);
+            }
+            bslResource.installDerivedState(false);
         }
         return xtextResource;
+    }
+
+    private static final class DocTargetSearchCache implements tormozit.early.Activator.BslDocTargetSearchCache
+    {
+        private static final int CAPACITY = 100;
+        private static final boolean ENABLED = enabled();
+        private static final tormozit.early.Activator.BslDocTargetLookup UNCACHED =
+            new tormozit.early.Activator.BslDocTargetLookup(null, null);
+
+        private record SearchKey(int source, int resourceSet, int scopes, int projects, int context,
+            String text, boolean parenthesized, List<String> parts) {}
+
+        private final Map<Object, Integer> identities = new IdentityHashMap<>();
+        private final Map<SearchKey, EObject> targets = new LinkedHashMap<>(128, 0.75f, true);
+
+        private static boolean enabled()
+        {
+            var directory = Global.tempLogParent();
+            if (directory == null)
+                return true;
+            var file = directory.resolve("bsl-doc-target-search-cache-mode.txt");
+            try
+            {
+                return !Files.isRegularFile(file) || !"off".equalsIgnoreCase(Files.readString(file).strip());
+            }
+            catch (java.io.IOException failure)
+            {
+                return true;
+            }
+        }
+
+        @Override
+        public synchronized tormozit.early.Activator.BslDocTargetLookup lookup(Object request, Object source,
+            Object scopes, Object projects, Object context)
+        {
+            if (!(request instanceof LinkPart link) || !(source instanceof EObject object) || scopes == null
+                || projects == null || context == null)
+                return UNCACHED;
+            Resource resource = object.eResource();
+            ResourceSet resourceSet = resource == null ? null : resource.getResourceSet();
+            if (resourceSet == null)
+                return UNCACHED;
+            String initial = link.getInitialContent();
+            var key = new SearchKey(id(source), id(resourceSet), id(scopes), id(projects), id(context),
+                link.getLinkText(), initial != null && initial.startsWith("("),
+                link.getPartsWithOffset().stream().map(part -> part.getFirst()).toList());
+            EObject target = targets.get(key);
+            if (target != null && (target.eIsProxy() || target.eResource() == null))
+            {
+                targets.remove(key);
+                target = null;
+            }
+            return new tormozit.early.Activator.BslDocTargetLookup(key, target);
+        }
+
+        @Override
+        public synchronized void remember(Object key, Object target)
+        {
+            if (!(key instanceof SearchKey search) || !(target instanceof EObject object)
+                || object.eIsProxy() || object.eResource() == null)
+                return;
+            targets.put(search, object);
+            if (targets.size() > CAPACITY)
+                targets.remove(targets.keySet().iterator().next());
+        }
+
+        private int id(Object value)
+        {
+            return identities.computeIfAbsent(value, key -> identities.size() + 1);
+        }
     }
 
     private static String resolveTypeFromModel(XtextResource xtextResource, IFile file, String content,

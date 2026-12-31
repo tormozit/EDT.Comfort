@@ -61,6 +61,9 @@ public class ComfortInitializer extends AbstractPreferenceInitializer
             ComfortSettings.PREF_ECONOMICAL_METHOD_COMMENT,
             ComfortSettings.DEFAULT_ECONOMICAL_METHOD_COMMENT);
         store.setDefault(
+            ComfortSettings.PREF_OPENING_VALIDATION_MIN_LINES,
+            ComfortSettings.DEFAULT_OPENING_VALIDATION_MIN_LINES);
+        store.setDefault(
             ComfortSettings.PREF_BRACKET_CONTENT_HINT_ENABLED,
             ComfortSettings.DEFAULT_BRACKET_CONTENT_HINT_ENABLED);
         store.setDefault(

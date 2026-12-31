@@ -527,6 +527,29 @@ public class BslInvocationTypeRules
         return item.eAdapters().stream().anyMatch(ComputedAttributeFields.class::isInstance);
     }
 
+    /** Ключи результата ссылаются на вызов. Точный диапазон нужен только при переходе. */
+    static BslStructureInsertCommentTypes.PropertySourceTarget attributeKeyTarget(Invocation call, String name)
+    {
+        FeatureAccess access = call.getMethodAccess();
+        Entry entry = access == null || access.getName() == null ? null : RULES.get(access.getName().toLowerCase(Locale.ROOT));
+        if (entry == null || entry.rule() != Rule.ATTRIBUTES_VALUES || call.getParams().size() < 2)
+            return null;
+        var argument = Call.attributeArgument(call.getParams().get(1));
+        var keys = argument == null ? null : Call.attributeKeys(argument.text());
+        var key = keys == null ? null : keys.get(name);
+        if (key == null)
+            return null;
+        var origin = argument.literalAt(key.from());
+        var end = argument.literalAt(key.to() - 1);
+        if (origin == null || end == null)
+            return null;
+        int start = origin.offsetOf(key.from());
+        int last = end.offsetOf(key.to() - 1);
+        return start < 0 || last < start ? null
+            : new BslStructureInsertCommentTypes.PropertySourceTarget(EcoreUtil.getURI(origin.literal()),
+                start, last + 1 - start, key.name());
+    }
+
     private static class CompleteStructureFields extends AdapterImpl
     {
     }
@@ -1265,7 +1288,7 @@ public class BslInvocationTypeRules
                     return null;
                 fields.put(key, types);
             }
-            Type result = newStructure(fields);
+            Type result = newAttributeStructure(fields);
             if (result != null)
                 result.eAdapters().add(new ComputedAttributeFields());
             return result;
@@ -1284,7 +1307,33 @@ public class BslInvocationTypeRules
                     return null;
                 fields.put(key, List.of());
             }
-            return completeStructure(newStructure(fields));
+            return completeStructure(newAttributeStructure(fields));
+        }
+
+        private Type newAttributeStructure(Map<String, Collection<TypeItem>> fields)
+        {
+            BslDerivedPropertySource source = fields.isEmpty() ? null : attributeStructureSource(invocation);
+            return newStructure(fields, () -> source);
+        }
+
+        private static BslDerivedPropertySource attributeStructureSource(Invocation call)
+        {
+            Resource resource = call.eResource();
+            FeatureAccess access = call.getMethodAccess();
+            if (resource == null || resource.getURI() == null || access == null)
+                return null;
+            var names = NodeModelUtils.findNodesForFeature(access, BslPackage.Literals.FEATURE_ACCESS__NAME);
+            Method method = EcoreUtil2.getContainerOfType(call, Method.class);
+            EObject scope = method == null ? EcoreUtil2.getContainerOfType(call, Module.class) : method;
+            ICompositeNode node = scope == null ? null : NodeModelUtils.findActualNodeFor(scope);
+            if (node == null || names.isEmpty())
+                return null;
+            var source = BslFactory.eINSTANCE.createBslDerivedPropertySource();
+            source.setModuleUri(resource.getURI().toString());
+            if (method != null)
+                source.setMethodName(method.getName());
+            source.setLocalOffset(names.get(0).getOffset() - node.getTotalOffset());
+            return source;
         }
 
         /** {@code ВычислитьЗначениеРеквизитаОбъектаБСП}: значение реквизита пустой ссылки первого подходящего типа. */
@@ -1710,10 +1759,6 @@ public class BslInvocationTypeRules
                 if (!complete && access instanceof DynamicFeatureAccess grouping)
                     boundSource = grouping.getSource();
             }
-            Global.tempLog("bsl-column-grouping", "module=" + resource.getURI() + " offset=" + offsetOf(invocation)
-                + " keepOriginal=" + keepOriginal + " inputComplete=" + inputComplete
-                + " complete=" + complete + " deferred=" + (boundSource != null)
-                + " names=" + selected.stream().map(Property::getName).toList());
             return projectedTable(new UnloadColumns(selected, complete), boundSource);
         }
 
@@ -2216,7 +2261,7 @@ public class BslInvocationTypeRules
                 TypeItem type = jsonType(field.getValue(), true, source, complete);
                 fields.put(String.valueOf(field.getKey()), type == null ? List.of() : List.of(type));
             }
-            Type result = newStructure(fields, source);
+            Type result = newStructure(fields, () -> source == null ? null : EcoreUtil.copy(source));
             return complete ? completeStructure(result) : result;
         }
 
@@ -2576,24 +2621,25 @@ public class BslInvocationTypeRules
             return structure == null ? null : BslDocCommentTypeMerge.copyWithRefContext(structure, environments, false);
         }
 
-        Type newStructure(Map<String, Collection<TypeItem>> fields)
-        {
-            return newStructure(fields, null);
-        }
-
-        private Type newStructure(Map<String, Collection<TypeItem>> fields, BslDerivedPropertySource source)
+        private Type newStructure(Map<String, Collection<TypeItem>> fields, Supplier<BslDerivedPropertySource> source)
         {
             Type structure = baseStructure();
-            if (structure == null)
-                return null;
+            if (structure != null)
+                addStructureFields(structure, fields, source);
+            return structure;
+        }
+
+        private static void addStructureFields(Type structure, Map<String, Collection<TypeItem>> fields,
+            Supplier<BslDerivedPropertySource> source)
+        {
             for (Map.Entry<String, Collection<TypeItem>> field : fields.entrySet())
             {
                 DerivedProperty property = newProperty(field.getKey(), field.getValue(), true);
-                if (source != null)
-                    property.setSource(EcoreUtil.copy(source));
+                BslDerivedPropertySource fieldSource = source.get();
+                if (fieldSource != null)
+                    property.setSource(fieldSource);
                 structure.getContextDef().getProperties().add(property);
             }
-            return structure;
         }
 
         /** Структура с теми же ключами и типами значений, что у структуры-параметра. */
@@ -2746,6 +2792,81 @@ public class BslInvocationTypeRules
         }
 
         // ---- значения выражений ----
+
+        private record AttributeKey(String name, int from, int to) {}
+
+        private record AttributeLiteral(StringLiteral literal, DefaultStringLiteralTextProvider provider,
+            int from, int to, int sourceBase)
+        {
+            int offsetOf(int position)
+            {
+                var location = sourceBase < 0 ? null : provider.getLocation(position - from);
+                return location == null ? -1 : sourceBase + location.getSecond();
+            }
+        }
+
+        private record AttributeArgument(String text, List<AttributeLiteral> literals)
+        {
+            AttributeLiteral literalAt(int position)
+            {
+                for (AttributeLiteral literal : literals)
+                    if (position >= literal.from() && position < literal.to())
+                        return literal;
+                return null;
+            }
+        }
+
+        private static AttributeArgument attributeArgument(Expression expression)
+        {
+            StringBuilder text = new StringBuilder();
+            List<AttributeLiteral> literals = new ArrayList<>();
+            return collectAttributeLiterals(expression, text, literals) ? new AttributeArgument(text.toString(), literals) : null;
+        }
+
+        private static boolean collectAttributeLiterals(Expression expression, StringBuilder text, List<AttributeLiteral> literals)
+        {
+            if (expression instanceof StringLiteral literal)
+            {
+                var provider = new DefaultStringLiteralTextProvider(literal);
+                var lines = NodeModelUtils.findNodesForFeature(literal, BslPackage.Literals.STRING_LITERAL__LINES);
+                int start = text.length();
+                text.append(provider.getText());
+                literals.add(new AttributeLiteral(literal, provider, start, text.length(),
+                    lines.isEmpty() ? -1 : lines.get(0).getOffset()));
+                return true;
+            }
+            return expression instanceof BinaryExpression binary && binary.getOperation() == BinaryOperation.PLUS
+                && collectAttributeLiterals(binary.getLeft(), text, literals)
+                && collectAttributeLiterals(binary.getRight(), text, literals);
+        }
+
+        private static Map<String, AttributeKey> attributeKeys(String text)
+        {
+            Map<String, AttributeKey> keys = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            int offset = 0;
+            for (String part : text.replace('\r', ' ').replace('\n', ' ').split(",")) //$NON-NLS-1$
+            {
+                String token = part.trim();
+                var alias = ALIAS.matcher(token);
+                boolean aliased = alias.find();
+                String path = aliased ? token.substring(0, alias.start()) : token;
+                String[] segments = path.split("\\.", -1); //$NON-NLS-1$
+                for (int i = 0; i < segments.length; i++)
+                {
+                    segments[i] = segments[i].trim();
+                    if (!IDENTIFIER.matcher(segments[i]).matches())
+                        return null;
+                }
+                String spelling = aliased ? token.substring(alias.end()) : token;
+                String name = aliased ? spelling : String.join("", segments); //$NON-NLS-1$
+                if (!IDENTIFIER.matcher(name).matches() || keys.containsKey(name))
+                    return null;
+                int start = offset + part.indexOf(token) + (aliased ? alias.end() : 0);
+                keys.put(name, new AttributeKey(name, start, start + spelling.length()));
+                offset += part.length() + 1;
+            }
+            return keys;
+        }
 
         /** {@code ВычислитьЗначениеВыражения} для строки: литерал или сложение литералов. */
         static String stringValue(Expression expression)

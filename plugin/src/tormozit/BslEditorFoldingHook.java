@@ -45,10 +45,14 @@ import org.eclipse.jface.text.Position;
 import org.eclipse.jface.text.Region;
 import org.eclipse.jface.text.information.IInformationProviderExtension2;
 import org.eclipse.jface.text.source.Annotation;
+import org.eclipse.jface.text.source.AnnotationModelEvent;
 import org.eclipse.jface.text.source.AnnotationRulerColumn;
 import org.eclipse.jface.text.source.CompositeRuler;
 import org.eclipse.jface.text.source.IAnnotationHover;
 import org.eclipse.jface.text.source.IAnnotationHoverExtension;
+import org.eclipse.jface.text.source.IAnnotationModel;
+import org.eclipse.jface.text.source.IAnnotationModelListener;
+import org.eclipse.jface.text.source.IAnnotationModelListenerExtension;
 import org.eclipse.jface.text.source.ILineRange;
 import org.eclipse.jface.text.source.ISourceViewer;
 import org.eclipse.jface.text.source.projection.IProjectionListener;
@@ -116,6 +120,7 @@ public final class BslEditorFoldingHook
         if (Boolean.TRUE.equals(viewer.getData(HOVER_MARKER)))
             return;
         viewer.setData(HOVER_MARKER, Boolean.TRUE);
+        new FoldBatchTrace(viewer);
         viewer.getTextWidget().addPaintListener(event -> paintQueryIndices(viewer, event));
         viewer.addProjectionListener(new IProjectionListener()
         {
@@ -125,6 +130,149 @@ public final class BslEditorFoldingHook
             }
             @Override public void projectionDisabled() {}
         });
+    }
+
+    /** Временный журнал источника события и решения JFace о пакетном обновлении. */
+    private static final class FoldBatchTrace implements IProjectionListener, IAnnotationModelListener,
+        IAnnotationModelListenerExtension
+    {
+        private static final String TOPIC = "bsl-folding-batch"; //$NON-NLS-1$
+        private static final StackWalker STACK = StackWalker.getInstance();
+        private final ProjectionViewer viewer;
+        private ProjectionAnnotationModel model;
+
+        private FoldBatchTrace(ProjectionViewer viewer)
+        {
+            this.viewer = viewer;
+            viewer.addProjectionListener(this);
+            viewer.getTextWidget().addDisposeListener(event -> {
+                projectionDisabled();
+                viewer.removeProjectionListener(this);
+            });
+            projectionEnabled();
+        }
+
+        @Override
+        public void projectionEnabled()
+        {
+            ProjectionAnnotationModel current = viewer.getProjectionAnnotationModel();
+            if (model == current)
+                return;
+            projectionDisabled();
+            model = current;
+            if (model != null)
+                model.addAnnotationModelListener(this);
+        }
+
+        @Override
+        public void projectionDisabled()
+        {
+            if (model != null)
+            {
+                model.removeAnnotationModelListener(this);
+                model = null;
+            }
+        }
+
+        @Override
+        public void modelChanged(IAnnotationModel changedModel)
+        {
+        }
+
+        @Override
+        public void modelChanged(AnnotationModelEvent event)
+        {
+            try
+            {
+                IAnnotationModel producer = event.getAnnotationModel();
+                StringBuilder details = new StringBuilder("publishEvent").append(eventKey(viewer, event)) //$NON-NLS-1$
+                    .append(" world=").append(event.isWorldChange()); //$NON-NLS-1$
+                appendFolds(details, " added", event, producer, event.getAddedAnnotations(), false); //$NON-NLS-1$
+                appendFolds(details, " changed", event, producer, event.getChangedAnnotations(), false); //$NON-NLS-1$
+                appendFolds(details, " removed", event, producer, event.getRemovedAnnotations(), true); //$NON-NLS-1$
+                Global.tempLog(TOPIC, details.append(" source=").append(source()).toString()); //$NON-NLS-1$
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                Global.tempLogException(TOPIC, "publishEvent", failure); //$NON-NLS-1$
+            }
+        }
+
+        private static void appendFolds(StringBuilder details, String label, AnnotationModelEvent event,
+            IAnnotationModel producer, Annotation[] annotations, boolean removed)
+        {
+            details.append(label).append('=').append(annotations.length).append('[');
+            for (Annotation annotation : annotations)
+            {
+                Position position = removed ? event.getPositionOfRemovedAnnotation(annotation)
+                    : producer.getPosition(annotation);
+                details.append(System.identityHashCode(annotation)).append(':').append(annotation.getType());
+                if (annotation instanceof ProjectionAnnotation fold)
+                    details.append(fold.isCollapsed() ? ":collapsed" : ":expanded"); //$NON-NLS-1$ //$NON-NLS-2$
+                if (position != null)
+                {
+                    details.append(':').append(position.getClass().getSimpleName()).append('@')
+                        .append(position.getOffset()).append('+').append(position.getLength());
+                    // Штатное слияние DefaultFoldedPosition сравнивает и границы скрываемого текста.
+                    if (position instanceof org.eclipse.xtext.ui.editor.folding.DefaultFoldedPosition)
+                        details.append(":content=").append(Global.getField(position, "contentStart")) //$NON-NLS-1$ //$NON-NLS-2$
+                            .append('+').append(Global.getField(position, "contentLength")); //$NON-NLS-1$
+                }
+                details.append(' ');
+            }
+            details.append(']');
+        }
+
+        static void decision(Object[] args)
+        {
+            if (!(args[0] instanceof ProjectionViewer viewer) || !Boolean.TRUE.equals(viewer.getData(HOVER_MARKER))
+                || !(args[1] instanceof AnnotationModelEvent event))
+                return;
+            try
+            {
+                Object queue = args[2];
+                StringBuilder details = new StringBuilder("redrawDecision").append(eventKey(viewer, event)) //$NON-NLS-1$
+                    .append(" batch=").append(args[3]) //$NON-NLS-1$
+                    .append(" threshold=15") //$NON-NLS-1$
+                    .append(" cost=").append(Global.getField(queue, "fExpectedExecutionCosts")); //$NON-NLS-1$ //$NON-NLS-2$
+                Object commands = Global.getField(queue, "fList"); //$NON-NLS-1$
+                if (commands instanceof List<?> list)
+                {
+                    details.append(" commands=").append(list.size()).append('['); //$NON-NLS-1$
+                    for (Object command : list)
+                        details.append(Global.getField(command, "fType")).append('@') //$NON-NLS-1$
+                            .append(Global.getField(command, "fOffset")).append('+') //$NON-NLS-1$
+                            .append(Global.getField(command, "fLength")).append(' '); //$NON-NLS-1$
+                    details.append("] commandTypes=0:add,1:remove,2:invalidate"); //$NON-NLS-1$
+                }
+                else
+                    details.append(" commands=unavailable"); //$NON-NLS-1$
+                Global.tempLog(TOPIC, details.toString());
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                Global.tempLogException(TOPIC, "redrawDecision", failure); //$NON-NLS-1$
+            }
+        }
+
+        private static String eventKey(ProjectionViewer viewer, AnnotationModelEvent event)
+        {
+            return documentKey(viewer.getDocument()) + " model=" + System.identityHashCode(event.getAnnotationModel()) //$NON-NLS-1$
+                + " event=" + System.identityHashCode(event); //$NON-NLS-1$
+        }
+
+        private static String documentKey(IDocument doc)
+        {
+            long stamp = doc instanceof IDocumentExtension4 versioned ? versioned.getModificationStamp() : -1;
+            return " doc=" + System.identityHashCode(doc) + " stamp=" + stamp //$NON-NLS-1$ //$NON-NLS-2$
+                + " thread=" + Thread.currentThread().getName(); //$NON-NLS-1$
+        }
+
+        private static String source()
+        {
+            return STACK.walk(frames -> frames.skip(1).limit(24).map(StackWalker.StackFrame::toString)
+                .collect(java.util.stream.Collectors.joining(" <- "))); //$NON-NLS-1$
+        }
     }
 
     /** Только видимые строки виджета; номера запросов рассчитаны вместе со свёртками. */
@@ -211,11 +359,12 @@ public final class BslEditorFoldingHook
             });
         }
 
-        synchronized void request()
+        synchronized long request()
         {
             requested++;
             if (job.getState() == org.eclipse.core.runtime.jobs.Job.NONE)
                 job.schedule();
+            return requested;
         }
 
         private synchronized long generation()
@@ -320,10 +469,19 @@ public final class BslEditorFoldingHook
             {
                 if (replacingPreviews)
                     waiting.readPreviewStates(model);
+                int calculatedCount = calculated.positions.size();
                 java.util.Collection<org.eclipse.xtext.ui.editor.folding.FoldedPosition> positions =
                     (java.util.Collection<org.eclipse.xtext.ui.editor.folding.FoldedPosition>) filter.invoke(target, calculated.positions);
+                int filteredCount = positions.size();
                 Annotation[] removed = (Annotation[]) merge.invoke(target, positions, model);
                 Annotation[] deletions = retainExpandedEndRegions(doc, model, positions, removed);
+                Global.tempLog(FoldBatchTrace.TOPIC, "merge" + FoldBatchTrace.documentKey(doc) //$NON-NLS-1$
+                    + " model=" + System.identityHashCode(model) + " generation=" + generation //$NON-NLS-1$ //$NON-NLS-2$
+                    + " provider=" + target.getClass().getName() //$NON-NLS-1$
+                    + " calculated=" + calculatedCount + " afterFilter=" + filteredCount //$NON-NLS-1$ //$NON-NLS-2$
+                    + " retainedByMerge=" + (filteredCount - positions.size()) + " additions=" + positions.size() //$NON-NLS-1$ //$NON-NLS-2$
+                    + " removedByMerge=" + removed.length + " deletions=" + deletions.length //$NON-NLS-1$ //$NON-NLS-2$
+                    + " transferring=" + transferring); //$NON-NLS-1$
                 if (transferring)
                     publishTransferredFolds(target, source, model, positions, deletions, waiting);
                 else
@@ -1691,6 +1849,8 @@ public final class BslEditorFoldingHook
             return Boolean.FALSE;
         try
         {
+            IDocument requestedDocument;
+            long generation;
             synchronized (updates)
             {
                 Object source = Global.getField(provider, "viewer"); //$NON-NLS-1$
@@ -1705,8 +1865,12 @@ public final class BslEditorFoldingHook
                     current = new FoldingUpdate(provider, viewer, doc);
                     updates.put(provider, current);
                 }
-                current.request();
+                requestedDocument = doc;
+                generation = current.request();
             }
+            Global.tempLog(FoldBatchTrace.TOPIC, "request" + FoldBatchTrace.documentKey(requestedDocument) //$NON-NLS-1$
+                + " generation=" + generation + " provider=" + provider.getClass().getName() //$NON-NLS-1$ //$NON-NLS-2$
+                + " providerId=" + System.identityHashCode(provider) + " source=" + FoldBatchTrace.source()); //$NON-NLS-1$ //$NON-NLS-2$
         }
         catch (Exception | LinkageError e)
         {
@@ -1841,6 +2005,9 @@ public final class BslEditorFoldingHook
             (Function<Object, Object>) BslEditorFoldingHook::isInitiallyCollapsed);
         System.getProperties().put(PROP_FOLDING_UPDATE,
             (java.util.function.BiFunction<Object, Boolean, Boolean>) BslEditorFoldingHook::requestFoldingUpdate);
+        System.getProperties().put("tormozit.bslFolding.batchTrace", (Consumer<Object[]>) FoldBatchTrace::decision); //$NON-NLS-1$
+        Global.tempLog(FoldBatchTrace.TOPIC, "installed redrawHookMatches=" //$NON-NLS-1$
+            + System.getProperty("tormozit.bslFolding.batchTrace.patch", "pending")); //$NON-NLS-1$ //$NON-NLS-2$
         System.getProperties().put("tormozit.bslDragFolding", //$NON-NLS-1$
             (BiConsumer<String, Object[]>) DragFolding::handle);
         System.getProperties().put("tormozit.bslClipboardFolding.scope", //$NON-NLS-1$

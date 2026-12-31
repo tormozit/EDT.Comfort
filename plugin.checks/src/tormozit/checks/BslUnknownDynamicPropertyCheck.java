@@ -29,7 +29,6 @@ import tormozit.BslStructureInsertCommentTypes;
 import tormozit.BslXtextDocumentHook;
 import tormozit.ComfortCheckIds;
 import tormozit.DynamicFeatureAccessComputerHook;
-import tormozit.Global;
 
 public final class BslUnknownDynamicPropertyCheck extends BasicCheck<Object>
 {
@@ -60,35 +59,17 @@ public final class BslUnknownDynamicPropertyCheck extends BasicCheck<Object>
     {
         if (!(object instanceof Module module) || !(module.eResource() instanceof XtextResource resource))
             return;
-        long started = System.nanoTime();
-        var timings = new Timings();
-        boolean complete = false;
-        try
-        {
-            List<Problem> problems = BslStructureInsertCommentTypes.withStructureSyntaxCheckPass(resource,
-                monitor::isCanceled, () -> checkModule(module, resource, monitor, timings));
-            complete = problems != null && !monitor.isCanceled();
-            if (complete)
-                for (Problem problem : problems)
-                    acceptor.addIssue(problem.message(), problem.access(), BslPackage.Literals.FEATURE_ACCESS__NAME);
-        }
-        finally
-        {
-            Global.tempLog("bsl-unknown-dynamic-property-performance", "module=" + resource.getURI()
-                + " complete=" + (complete && !monitor.isCanceled()) + " totalUs=" + (System.nanoTime() - started) / 1_000
-                + " accesses=" + timings.accesses + " known=" + timings.known
-                + " recheckedKnown=" + timings.recheckedKnown
-                + " environmentUs=" + timings.environmentNanos / 1_000 + " environmentCalls=" + timings.environmentCalls
-                + " receiverUs=" + timings.receiverNanos / 1_000 + " receiverCalls=" + timings.receiverCalls
-                + " diagnosticUs=" + timings.diagnosticNanos / 1_000 + " candidates=" + timings.candidates
-                + " lastObjectUs=" + timings.lastObjectNanos / 1_000 + " issues=" + timings.issues);
-        }
+        List<Problem> problems = BslStructureInsertCommentTypes.withStructureSyntaxCheckPass(resource,
+            monitor::isCanceled, () -> checkModule(module, resource, monitor));
+        if (problems != null && !monitor.isCanceled())
+            for (Problem problem : problems)
+                acceptor.addIssue(problem.message(), problem.access(), BslPackage.Literals.FEATURE_ACCESS__NAME);
     }
 
     private record Problem(DynamicFeatureAccess access, String message) {}
 
     private static List<Problem> checkModule(Module module, XtextResource resource,
-        IProgressMonitor monitor, Timings timings)
+        IProgressMonitor monitor)
     {
         var services = resource.getResourceServiceProvider();
         if (services == null)
@@ -100,12 +81,6 @@ public final class BslUnknownDynamicPropertyCheck extends BasicCheck<Object>
 
         List<Problem> problems = new ArrayList<>();
         var editedColumns = DynamicFeatureAccessComputerHook.editedColumnDocumentation(resource);
-        java.util.function.Predicate<Property> recheckKnown = property -> {
-            if (!editedColumns.test(property))
-                return false;
-            timings.recheckedKnown++;
-            return true;
-        };
         var contents = BslXtextDocumentHook.validationContents(module);
         while (contents.hasNext() && !monitor.isCanceled())
         {
@@ -113,81 +88,22 @@ public final class BslUnknownDynamicPropertyCheck extends BasicCheck<Object>
                 || access.getName() == null || access.getName().isBlank()
                 || access.eContainer() instanceof Invocation call && call.getMethodAccess() == access)
                 continue;
-            timings.accesses++;
-            if (hasResolvedProperty(access, access.getFeatureEntries(), recheckKnown))
-            {
-                timings.known++;
+            if (hasResolvedProperty(access, access.getFeatureEntries(), editedColumns))
                 continue;
-            }
-            long phaseStarted = System.nanoTime();
-            timings.environmentCalls++;
-            Environments environments;
-            try
-            {
-                Environmental scope = EcoreUtil2.getContainerOfType(access, Environmental.class);
-                environments = scope == null ? null : preferences.getLoadEnvs(access).intersect(scope.environments());
-            }
-            finally
-            {
-                timings.environmentNanos += System.nanoTime() - phaseStarted;
-            }
+            Environmental scope = EcoreUtil2.getContainerOfType(access, Environmental.class);
+            Environments environments = scope == null ? null : preferences.getLoadEnvs(access).intersect(scope.environments());
             if (environments == null || environments.isEmpty())
                 continue;
-            phaseStarted = System.nanoTime();
-            timings.receiverCalls++;
-            List<TypeItem> receivers;
-            try
-            {
-                receivers = BslStructureInsertCommentTypes.expressionTypes(access.getSource(), environments, monitor::isCanceled);
-            }
-            finally
-            {
-                timings.receiverNanos += System.nanoTime() - phaseStarted;
-            }
-            phaseStarted = System.nanoTime();
-            String message;
-            try
-            {
-                message = DynamicFeatureAccessComputerHook.unknownDynamicPropertyDiagnostic(access, environments,
-                    receivers == null ? List.of() : receivers);
-            }
-            finally
-            {
-                timings.diagnosticNanos += System.nanoTime() - phaseStarted;
-            }
-            if (message == null)
+            List<TypeItem> receivers = BslStructureInsertCommentTypes.expressionTypes(access.getSource(), environments,
+                monitor::isCanceled);
+            String message = DynamicFeatureAccessComputerHook.unknownDynamicPropertyDiagnostic(access, environments,
+                receivers == null ? List.of() : receivers);
+            if (message == null || hasResolvedProperty(access, members.getLastObject(access, environments, true),
+                property -> DynamicFeatureAccessComputerHook.confirmedObsoleteColumn(access, property)))
                 continue;
-            timings.candidates++;
-            phaseStarted = System.nanoTime();
-            try
-            {
-                if (hasResolvedProperty(access, members.getLastObject(access, environments, true),
-                    property -> DynamicFeatureAccessComputerHook.confirmedObsoleteColumn(access, property)))
-                    continue;
-            }
-            finally
-            {
-                timings.lastObjectNanos += System.nanoTime() - phaseStarted;
-            }
             problems.add(new Problem(access, message));
         }
-        timings.issues = problems.size();
         return problems;
-    }
-
-    private static final class Timings
-    {
-        private int accesses;
-        private int known;
-        private int recheckedKnown;
-        private int environmentCalls;
-        private long environmentNanos;
-        private int receiverCalls;
-        private long receiverNanos;
-        private long diagnosticNanos;
-        private int candidates;
-        private long lastObjectNanos;
-        private int issues;
     }
 
     private static boolean hasResolvedProperty(DynamicFeatureAccess access, List<FeatureEntry> entries,

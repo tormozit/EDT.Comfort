@@ -212,7 +212,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                     SpecialMemberTemplates.withoutGenericFormItems(args[0]))),
                 args.length > 1 ? (Resource)args[1] : null));
         System.getProperties().put("tormozit.dynamicFeatureAccess.propertyPairs", //$NON-NLS-1$
-            (Function<Object[], Object>) args -> CurrentRowDefinition.propertyPairs(args[0], (Resource)args[1]));
+            (Function<Object[], Object>) args -> CurrentRowDefinition.propertyPairs(args[0], (Resource)args[1],
+                args.length > 2 && args[2] instanceof String propertyName ? propertyName : null));
         System.getProperties().put("tormozit.dynamicFeatureAccess.formItemTypes", //$NON-NLS-1$
             (Function<Object[], Object>) args -> AbstractTypeMembers.withNodeOwners(FormItemTypes.expand(args), args[1],
                 null, false));
@@ -234,6 +235,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 (DynamicFeatureAccess)args[1]));
         System.getProperties().put("tormozit.bslValidator.checkLastMember",
             (Function<Object[], Object>) DynamicFeatureAccessComputerHook::checkLastMember);
+        System.getProperties().put("tormozit.bslValidator.unknownMethodReceiverTypes", //$NON-NLS-1$
+            (Function<Object[], Object>) DynamicFeatureAccessComputerHook::unknownMethodReceiverTypes);
         System.getProperties().put("tormozit.bslValidator.unknownMemberDescription", //$NON-NLS-1$
             (java.util.function.BiFunction<Object[], String, String>) DynamicFeatureAccessComputerHook::unknownMemberDescription);
         System.getProperties().put("tormozit.bslValidator.openType", //$NON-NLS-1$
@@ -1210,6 +1213,39 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         }
     }
 
+    private static Object unknownMethodReceiverTypes(Object[] args)
+    {
+        Object original = args[0];
+        if (!(args[1] instanceof DynamicFeatureAccess access) || !isMethodAccess(access)
+            || !(args[2] instanceof DynamicFeatureAccess receiver) || access.getSource() != receiver
+            || !(args[3] instanceof Environments environments) || !(original instanceof List<?> nativeTypes))
+            return original;
+        try
+        {
+            List<String> names = nativeTypes.stream()
+                .map(type -> type instanceof TypeItem item ? McoreUtil.getTypeName(item) : null).toList();
+            // При частичном разборе штатный расчёт может ещё не видеть тип динамического поля.
+            boolean needsTypes = names.stream().allMatch(name -> name == null || "Undefined".equals(name)) //$NON-NLS-1$
+                || names.contains("Arbitrary"); //$NON-NLS-1$
+            List<TypeItem> refined = List.of();
+            if (needsTypes)
+                try (var scope = BslStructureInsertCommentTypes.memberRefinementTypes(access))
+                {
+                    refined = BslStructureInsertCommentTypes.interactiveExpressionTypes(receiver, environments);
+                }
+            // Форматирование предупреждения по-прежнему проверяет полноту и наличие самого метода.
+            return refined.isEmpty() ? original : refined;
+        }
+        catch (org.eclipse.core.runtime.OperationCanceledException | java.util.concurrent.CancellationException canceled)
+        {
+            throw canceled;
+        }
+        catch (RuntimeException | LinkageError ignored)
+        {
+            return original;
+        }
+    }
+
     private static boolean hasResolvedMember(Collection<?> entries)
     {
         return entries.stream().anyMatch(entry ->
@@ -1375,13 +1411,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             return null;
         }
         var target = composition.constructor();
-        if (target != null)
-        {
-            Global.tempLog("bsl-open-structure-fix", "module=" + access.eResource().getURI()
-                + " member=" + access.getName() + " kind=" + target.kind() + " constructor="
-                + target.method() + " constructorModule=" + target.module() + " path=" + target.path()
-                + " documentedFields=" + target.documentedFields());
-        }
         rememberDynamicProperty(access, types, composition);
         return formatUnknownDynamicProperty(access, types);
     }
@@ -1418,7 +1447,21 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         return documentation != null && documentation.supersedes(property, access.eResource());
     }
 
-    static String formatUnknownDynamicProperty(DynamicFeatureAccess access, List<TypeItem> types)
+    static String dynamicPropertyHeading(DynamicFeatureAccess access, List<TypeItem> types,
+        List<TypeItem> dynamicOwners, boolean resolved)
+    {
+        // Подсказка использует тот же расчёт полноты, не сохраняя результат проверки для быстрых исправлений.
+        PropertyComposition composition = resolved ? null : checkedDynamicPropertyComposition(access,
+            BslLiteralValues.memberValidationEnvironments(access), types);
+        boolean missing = composition != null && composition.missing(access.getName());
+        Global.tempLog("bsl-dynamic-property-heading", "module=" + access.eResource().getURI()
+            + " member=" + access.getName() + " resolved=" + resolved
+            + " complete=" + (composition == null ? null : composition.complete()) + " missing=" + missing);
+        return missing ? formatUnknownDynamicProperty(access, dynamicOwners)
+            : formatMemberMessage(access, dynamicOwners, "Динамическое свойство", ""); //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
+    private static String formatUnknownDynamicProperty(DynamicFeatureAccess access, List<TypeItem> types)
     {
         return formatMemberMessage(access, types, "Неизвестное динамическое свойство", ""); //$NON-NLS-1$ //$NON-NLS-2$
     }
@@ -1437,13 +1480,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         PropertyComposition composition;
         try
         {
-            composition = BslStructureInsertCommentTypes.measureDynamicPropertyPhase(
-                BslStructureInsertCommentTypes.DynamicPropertyPhase.COMPOSITION,
-                () -> describeDynamicProperties(receiver, receiver, null, types, resource, environments));
-            Global.tempLog("bsl-dynamic-member-composition", "module=" + resource.getURI() + " member=" + access.getName()
-                + " complete=" + (composition == null ? null : composition.complete())
-                + " hasOpenCompositionTarget=" + (composition != null && composition.constructor() != null)
-                + " names=" + (composition == null ? List.of() : composition.names()));
+            composition = describeDynamicProperties(receiver, receiver, null, types, resource, environments);
         }
         catch (org.eclipse.core.runtime.OperationCanceledException | java.util.concurrent.CancellationException canceled)
         {
@@ -1460,16 +1497,9 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             && !BslUndefinedOrigin.isKnownColumnReceiverValue(receiver))
             return null;
         var documentation = composition.documentedColumns();
-        if (documentation != null && documentation.obsolete(access.getName()))
-            Global.tempLog("bsl-dynamic-member-composition", "module=" + resource.getURI() + " obsolete=" + access.getName()
-                + " source=" + documentation.source());
         Set<String> declared = new LinkedHashSet<>();
-        boolean known = BslStructureInsertCommentTypes.measureDynamicPropertyPhase(
-            BslStructureInsertCommentTypes.DynamicPropertyPhase.DECLARED_MEMBERS, () ->
-            {
-                addDeclaredMemberNames(declared, access, types, environments, documentation);
-                return declared.stream().anyMatch(access.getName()::equalsIgnoreCase);
-            });
+        addDeclaredMemberNames(declared, access, types, environments, documentation);
+        boolean known = declared.stream().anyMatch(access.getName()::equalsIgnoreCase);
         return known ? null : composition;
     }
 
@@ -1555,11 +1585,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             if (!found)
                 UnreadyCommonModule.hold(access, owners);
             boolean complete = !found && refinedMemberListComplete(access, owners);
-            if (!method)
-                Global.tempLog("bsl-unknown-property-completeness", "module=" + access.eResource().getURI()
-                    + " member=" + access.getName() + " owners=" + refined.stream().map(McoreUtil::getTypeName).toList()
-                    + " lookupOwners=" + owners.stream().map(McoreUtil::getTypeName).toList()
-                    + " environments=" + environments + " found=" + found + " report=" + complete);
             return complete ? formatMessage.apply(refined) : null;
         }
     }
@@ -1661,7 +1686,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
     }
 
     record StructureSourceLookup(WeakReference<Expression> expression,
-        WeakReference<com._1c.g5.v8.dt.bsl.model.Method> constructor)
+        WeakReference<com._1c.g5.v8.dt.bsl.model.Method> constructor, Environments environments)
     {
         CompositionSource find(XtextResource resource, java.util.function.BooleanSupplier canceled)
         {
@@ -1669,9 +1694,12 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             if (receiver == null || receiver.eResource() != resource || canceled.getAsBoolean())
                 return null;
             var method = constructor.get();
-            CompositionSource source = method == null ? null : BslStructureInsertCommentTypes.openFieldSource(method,
+            var documented = method == null ? null : BslStructureInsertCommentTypes.openFieldSource(method,
                 BslStructureInsertCommentTypes.OpenReturnKind.STRUCTURE, List.of());
-            return source != null ? source : BslLiteralValues.findUnknownStructureMemberSource(receiver, resource, canceled);
+            if (documented != null)
+                return documented;
+            var types = BslStructureInsertCommentTypes.interactiveExpressionTypes(receiver, environments);
+            return BslStructureInsertCommentTypes.structureInsertionSource(receiver, types, environments, canceled);
         }
     }
 
@@ -1846,11 +1874,6 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                     : describePropertyGroup(object, expression, proposalOwner, group.getValue(), resource, environments,
                         sourceLinks));
             composition = unionPropertyCompositions(parts);
-            if (groups.size() > 1)
-                Global.tempLog("bsl-composition-union", "module=" + resource.getURI() + " types="
-                    + types.stream().map(McoreUtil::getTypeName).toList() + " parts=" + parts.stream()
-                        .map(part -> part == null ? "unknown" : part.complete() + " " + part.names()).toList()
-                    + " complete=" + (composition == null ? null : composition.complete()));
         }
         if (composition != null && composition.complete() && expression != null && !composition.independentOfReceiver()
             && BslLiteralValues.hasArbitraryMemberReceiver(expression))
@@ -2030,20 +2053,13 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
     {
         if (expression == null)
             return null;
-        var exact = BslStructureInsertCommentTypes.measureDynamicPropertyPhase(
-            BslStructureInsertCommentTypes.DynamicPropertyPhase.STRUCTURE_FLOW,
-            () -> BslStructureInsertCommentTypes.structureKeyComposition(expression, types, environments));
+        var exact = BslStructureInsertCommentTypes.structureKeyComposition(expression, types, environments);
         if (exact == null && types.stream().noneMatch(BslStructureInsertCommentTypes::hasStructureKeys))
             return null;
         var names = new java.util.TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
-        BslStructureInsertCommentTypes.measureDynamicPropertyPhase(
-            BslStructureInsertCommentTypes.DynamicPropertyPhase.STRUCTURE_KEYS, () ->
-            {
-                names.addAll(BslLiteralValues.guardedStructureKeys(expression, resource));
-                if (exact == null)
-                    names.addAll(BslStructureInsertCommentTypes.reachingStructureKeys(expression, environments));
-                return null;
-            });
+        names.addAll(BslLiteralValues.guardedStructureKeys(expression, resource));
+        if (exact == null)
+            names.addAll(BslStructureInsertCommentTypes.reachingStructureKeys(expression, environments));
         boolean independentOfReceiver = exact != null && exact.independentOfReceiver();
         boolean complete = exact != null && exact.complete() && exact.keys().containsAll(names)
             && (independentOfReceiver || !BslLiteralValues.hasArbitraryMemberReceiver(expression));
@@ -2051,7 +2067,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             names.addAll(exact.keys());
         List<StructureSourceLookup> sourceLookups = !complete && sourceLinks
             ? List.of(new StructureSourceLookup(new WeakReference<>(expression),
-                new WeakReference<>(exact == null ? null : exact.constructor()))) : List.of();
+                new WeakReference<>(exact == null ? null : exact.constructor()), environments)) : List.of();
         OpenConstructorLocation constructor = exact == null ? null : structureConstructorLocation(exact.constructor(), resource);
         if (constructor == null && complete && expression instanceof Invocation call)
             constructor = exportedStructureLocation(call, resource, environments);
@@ -2631,7 +2647,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 if (member instanceof Triple<?, ?, ?> triple
                     && triple.getSecond() instanceof Collection<?> properties)
                 {
-                    Collection<?> specialized = specialize(properties, triple.getThird(), resource);
+                    Collection<?> specialized = FormItemTypes.withTableCommandBars(
+                        specialize(properties, triple.getThird(), resource), triple.getThird(), resource, null);
                     if (specialized != properties)
                     {
                         if (updated == null)
@@ -2644,7 +2661,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             return updated == null ? result : updated;
         }
 
-        static Object propertyPairs(Object result, Resource resource)
+        static Object propertyPairs(Object result, Resource resource, String name)
         {
             if (!(result instanceof Collection<?> pairs))
                 return result;
@@ -2655,6 +2672,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                 if (item instanceof Pair<?, ?> pair && pair.getFirst() instanceof Collection<?> properties)
                 {
                     Collection<?> specialized = specialize(properties, pair.getSecond(), resource);
+                    if (name != null)
+                        specialized = FormItemTypes.withTableCommandBars(specialized, pair.getSecond(), resource, name);
                     if (specialized != properties)
                     {
                         if (updated == null)
@@ -2692,6 +2711,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
 
         private static Property specialize(Property property, Type owner, Resource resource)
         {
+            if (FormItemTypes.isCommandBarName(property.getName(), property.getNameRu()))
+                return FormItemTypes.withTableCommandBarType(property, owner, resource);
             if (property.getCode() != PROPERTY_CODE || !"CurrentRow".equals(property.getName()) //$NON-NLS-1$
                 || !"FormTable".equals(owner.getName())) //$NON-NLS-1$
                 return property;

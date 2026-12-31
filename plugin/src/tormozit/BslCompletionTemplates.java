@@ -24,21 +24,29 @@ final class BslCompletionTemplates
     static boolean isByValueKeyword(ICompletionProposal proposal)
     {
         ICompletionProposal raw = SmartContentAssistProcessor.unwrapProposal(proposal);
-        if (!(raw instanceof ConfigurableCompletionProposal cp))
-            return false;
-        String replacement = cp.getReplacementString();
-        return replacement != null && (replacement.trim().equalsIgnoreCase("Знач") //$NON-NLS-1$
-            || replacement.trim().equalsIgnoreCase("Val")); //$NON-NLS-1$
+        return raw instanceof ConfigurableCompletionProposal cp && cp.getReplacementString() != null
+            && isByValueKeywordText(cp.getReplacementString().trim());
     }
 
-    /** «Знач» / {@code Val}: пробел после ключевого слова, каретка перед именем параметра. */
-    static Point applyByValueKeyword(ICompletionProposal proposal, IDocument document, ITextViewer viewer,
+    private static boolean isByValueKeywordText(String keyword)
+    {
+        return keyword.equalsIgnoreCase("Знач") || keyword.equalsIgnoreCase("Val"); //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
+    /** После «Знач» / {@code Val} и «Новый» / {@code New} каретка ставится за пробелом. */
+    static Point applyKeywordWithTrailingSpace(ICompletionProposal proposal, IDocument document, ITextViewer viewer,
         int caret, Integer stateMask)
     {
-        if (!isByValueKeyword(proposal) || document == null)
+        if (document == null || !(SmartContentAssistProcessor.unwrapProposal(proposal)
+            instanceof ConfigurableCompletionProposal cp))
             return null;
-        ConfigurableCompletionProposal cp = (ConfigurableCompletionProposal)
-            SmartContentAssistProcessor.unwrapProposal(proposal);
+        String replacement = cp.getReplacementString();
+        if (replacement == null)
+            return null;
+        String keyword = replacement.trim();
+        boolean newKeyword = keyword.equalsIgnoreCase("Новый") || keyword.equalsIgnoreCase("New"); //$NON-NLS-1$ //$NON-NLS-2$
+        if (!newKeyword && !isByValueKeywordText(keyword))
+            return null;
         int start = cp.getReplacementOffset();
         Point selected = viewer != null ? viewer.getSelectedRange() : null;
         int length = caret - start + (selected != null && selected.x == caret ? selected.y : 0);
@@ -49,7 +57,11 @@ final class BslCompletionTemplates
             return null;
         try
         {
-            String text = cp.getReplacementString().stripTrailing();
+            if (newKeyword && (SmartContentAssistProcessor.isCommentAssistContext(document, caret)
+                || SmartContentAssistProcessor.isStringLiteralAssistContext(document, caret)
+                || start > 0 && document.getChar(start - 1) == '.'))
+                return null;
+            String text = replacement.stripTrailing();
             boolean existingSpace = start + length < document.getLength()
                 && document.getChar(start + length) == ' ';
             if (!existingSpace)

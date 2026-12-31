@@ -15,9 +15,12 @@ import org.eclipse.xtext.resource.XtextResource;
 import com._1c.g5.v8.dt.bsl.model.BslContextDefMethod;
 import com._1c.g5.v8.dt.bsl.model.BslContextDefProperty;
 import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
+import com._1c.g5.v8.dt.bsl.model.ExecuteStatement;
 import com._1c.g5.v8.dt.bsl.model.Expression;
 import com._1c.g5.v8.dt.bsl.model.FeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.FeatureEntry;
+import com._1c.g5.v8.dt.bsl.model.ForEachStatement;
+import com._1c.g5.v8.dt.bsl.model.ForStatement;
 import com._1c.g5.v8.dt.bsl.model.FormalParam;
 import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.Method;
@@ -36,6 +39,8 @@ import com._1c.g5.v8.dt.mcore.Type;
 import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.util.Environments;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
+
+import tormozit.early.BslSyntaxErrors;
 
 /** Определяет, означает ли тип Undefined конкретное значение Неопределено. */
 public final class BslUndefinedOrigin
@@ -57,7 +62,11 @@ public final class BslUndefinedOrigin
     /** Проверка члена строки может сама разрешить метод, если EDT ещё не сохранила результат поиска. */
     static boolean isKnownColumnReceiverValue(Expression expression)
     {
-        return isPlatformOnly(expression, new HashSet<>(), BslUndefinedOrigin::hasPlatformColumnReceiverSignature);
+        boolean known = isPlatformOnly(expression, new HashSet<>(), BslUndefinedOrigin::hasPlatformColumnReceiverSignature);
+        var node = NodeModelUtils.getNode(expression);
+        Global.tempLog("bsl-column-undefined-origin", "module=" + expression.eResource().getURI()
+            + " offset=" + (node == null ? -1 : node.getOffset()) + " known=" + known);
+        return known;
     }
 
     private static boolean isPlatformOnly(Expression expression, Set<EObject> visiting,
@@ -80,12 +89,11 @@ public final class BslUndefinedOrigin
             : EcoreUtil2.getContainerOfType(variable, Method.class);
         if (method == null)
             return false;
-        // Выходной параметр тоже присваивает значение: прежние правые части уже
-        // не доказывают, что Undefined означает именно Неопределено.
+        // Перепривязка аргумента меняет происхождение значения. Запись свойств объекта его сохраняет.
         for (Invocation invocation : EcoreUtil2.getAllContentsOfType(method, Invocation.class))
             for (int i = 0; i < invocation.getParams().size(); i++)
                 if (invocation.getParams().get(i) instanceof StaticFeatureAccess argument
-                    && refersTo(argument, variable) && isOutputArgument(invocation, i))
+                    && refersTo(argument, variable) && mayReplaceArgumentValue(invocation, i))
                     return false;
         boolean assigned = false;
         for (SimpleStatement assignment : EcoreUtil2.getAllContentsOfType(method, SimpleStatement.class))
@@ -100,9 +108,48 @@ public final class BslUndefinedOrigin
     }
 
     /** Направление параметра берём из сигнатуры, включая передачу без Знач в BSL. */
-    private static boolean isOutputArgument(Invocation invocation, int index)
+    private static boolean mayReplaceArgumentValue(Invocation invocation, int index)
     {
-        return isOutputArgument(invocation, index, featureEntries(invocation.getMethodAccess()));
+        List<FeatureEntry> entries = featureEntries(invocation.getMethodAccess());
+        if (!isOutputArgument(invocation, index, entries))
+            return false;
+        return entries.stream().anyMatch(entry -> {
+            EObject feature = entry.getFeature();
+            if (feature instanceof Method method && index < method.getFormalParams().size())
+            {
+                FormalParam formal = method.getFormalParams().get(index);
+                return !formal.isByValue() && !keepsLocalParameterValue(invocation, method, formal);
+            }
+            if (feature instanceof com._1c.g5.v8.dt.mcore.Method method && isPlatformDeclaration(method)
+                && method.getCode() == 2304 && "FillPropertyValues".equals(method.getName())) //$NON-NLS-1$
+                return false;
+            return isOutputArgument(invocation, index, List.of(entry));
+        });
+    }
+
+    private static boolean keepsLocalParameterValue(Invocation invocation, Method method, FormalParam parameter)
+    {
+        if (!(method.eResource() instanceof XtextResource resource) || invocation.eResource() != resource
+            || resource.getParseResult() == null || BslSyntaxErrors.hasErrors(resource.getParseResult()))
+            return false;
+        for (var nodes = method.eAllContents(); nodes.hasNext();)
+        {
+            BslNodeLookup.checkCanceled();
+            EObject node = nodes.next();
+            if (node instanceof ExecuteStatement || node instanceof Invocation call
+                && call.getMethodAccess() instanceof StaticFeatureAccess target
+                && ("Eval".equalsIgnoreCase(target.getName()) || "Вычислить".equalsIgnoreCase(target.getName()))) //$NON-NLS-1$ //$NON-NLS-2$
+                return false;
+            if (!(node instanceof StaticFeatureAccess access) || !parameter.getName().equalsIgnoreCase(access.getName()))
+                continue;
+            EObject parent = access.eContainer();
+            if (parent instanceof SimpleStatement assignment && assignment.getLeft() == access && assignment.getRight() != null
+                || parent instanceof ForEachStatement loop && loop.getVariableAccess() == access
+                || parent instanceof ForStatement loop && loop.getVariableAccess() == access
+                || parent instanceof Invocation call && call.getParams().contains(access))
+                return false;
+        }
+        return true;
     }
 
     static boolean isKnownInputArgument(Invocation invocation, int index)
@@ -248,8 +295,7 @@ public final class BslUndefinedOrigin
         for (FeatureEntry entry : entries)
         {
             EObject feature = entry.getFeature();
-            boolean tableFind = isCopiedTableFind(feature);
-            boolean platform = tableFind || isPlatformDeclaration(feature)
+            boolean platform = isCopiedColumnFind(feature) || isPlatformDeclaration(feature)
                 && !(feature instanceof BslContextDefMethod) && !(feature instanceof BslContextDefProperty);
             allPlatform &= platform;
         }
@@ -257,16 +303,17 @@ public final class BslUndefinedOrigin
     }
 
     /**
-     * ValueTableDynamicContextDefProvider уточняет тип строки в копии платформенного метода Find.
-     * У метода в производном контексте таблицы может не быть собственного ресурса.
+     * EDT уточняет тип строки в копии платформенного Find таблицы или коллекции строк дерева.
+     * У метода в производном контексте может не быть собственного ресурса.
      */
-    private static boolean isCopiedTableFind(EObject feature)
+    private static boolean isCopiedColumnFind(EObject feature)
     {
         return feature instanceof com._1c.g5.v8.dt.mcore.Method method
             && method.eClass() == McorePackage.Literals.METHOD && !method.eIsProxy()
             && "Find".equals(method.getName()) //$NON-NLS-1$
             && method.eContainer() instanceof ContextDef context && context.eContainer() instanceof Type owner
-            && "ValueTable".equals(McoreUtil.getTypeName(owner)) //$NON-NLS-1$
+            && ("ValueTable".equals(McoreUtil.getTypeName(owner)) //$NON-NLS-1$
+                || "ValueTreeRowCollection".equals(McoreUtil.getTypeName(owner))) //$NON-NLS-1$
             && method.getRetValType().stream().anyMatch(type -> "Undefined".equals(McoreUtil.getTypeName(type))); //$NON-NLS-1$
     }
 

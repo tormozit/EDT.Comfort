@@ -7,6 +7,7 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -25,6 +26,7 @@ import org.eclipse.core.runtime.jobs.JobChangeAdapter;
 import org.eclipse.emf.common.util.TreeIterator;
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
+import org.eclipse.jface.text.ITextViewer;
 import org.eclipse.jface.viewers.LabelProvider;
 import org.eclipse.swt.SWTException;
 import org.eclipse.swt.graphics.GC;
@@ -34,6 +36,10 @@ import org.eclipse.swt.widgets.Display;
 import org.eclipse.ui.IStartup;
 import org.eclipse.ui.IWorkbenchWindow;
 import org.eclipse.ui.PlatformUI;
+import org.eclipse.xtext.ui.editor.XtextEditor;
+import org.eclipse.xtext.ui.editor.XtextSourceViewer;
+import org.eclipse.xtext.ui.editor.model.IXtextDocument;
+import org.eclipse.xtext.ui.editor.model.XtextDocument;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.resource.XtextResource;
 import org.eclipse.xtext.util.CancelIndicator;
@@ -75,7 +81,18 @@ public class BackgroundJobsStatusLineHook implements IStartup
     private static final Map<IProgressMonitor, NavigatorValidation> NAVIGATOR_WORKERS = new WeakHashMap<>();
     private static final Map<Job, NativeValidationJob> NATIVE_VALIDATION_JOBS = new WeakHashMap<>();
     private static final Map<IProgressMonitor, NativeModuleRun> NATIVE_MODULE_RUNS = new WeakHashMap<>();
-    private static final long LONG_MODULE_NANOS = TimeUnit.SECONDS.toNanos(5);
+    private static final long SLOW_JOB_DELAY_MS = 2000;
+    private static final long LONG_MODULE_NANOS = TimeUnit.MILLISECONDS.toNanos(SLOW_JOB_DELAY_MS);
+    private static final int MAX_VISIBLE_JOBS = 10;
+    private static final String OUTLINE_JOB =
+        "org.eclipse.handly.ui.outline.SourceElementLinkingHelper$LinkToOutlineJob"; //$NON-NLS-1$
+    private static final String HIGHLIGHTING_JOB = "calculating highlighting"; //$NON-NLS-1$
+    private static final String RECONCILER_JOB = "Xtext Editor Reconciler"; //$NON-NLS-1$
+    private static final Map<Job, URI> BACKGROUND_MODULES = new WeakHashMap<>();
+    private static final Map<Job, TypePreparationProgress> SYSTEM_JOB_PROGRESS = new HashMap<>();
+    private static final Set<TypePreparationProgress> VISIBLE_SYSTEM_JOB_PROGRESS = new HashSet<>();
+    private static final Set<TypePreparationProgress> DEFERRED_SYSTEM_JOB_PROGRESS = new LinkedHashSet<>();
+    private static boolean systemJobProgressActive;
     private static final String RESTART_LABEL = "перезапуск";
     private static final AtomicBoolean NATIVE_REFRESH_PENDING = new AtomicBoolean();
     private static final AtomicBoolean VALIDATION_REDRAW_PENDING = new AtomicBoolean();
@@ -99,6 +116,7 @@ public class BackgroundJobsStatusLineHook implements IStartup
             (BiFunction<String, Job, String>) BackgroundJobsStatusLineHook::panelTitle);
         System.getProperties().put("tormozit.validationPanel.status",
             (BiFunction<String, Job, String>) BackgroundJobsStatusLineHook::panelStatus);
+        installSystemJobProgress(display);
         scheduleRecheck(display);
     }
 
@@ -120,6 +138,289 @@ public class BackgroundJobsStatusLineHook implements IStartup
         }
         logEditorValidation(job, "progress-registered", "module=" + module + " system=" + job.isSystem());
         redrawValidation();
+    }
+
+    static Consumer<IStatus> typePreparationStarted(URI module)
+    {
+        var indicator = new TypePreparationProgress(module, "Проверка", null);
+        var progress = new ValidationProgress(shortModuleName(module), false);
+        progress.editorModule = module;
+        progress.preparingTypes = true;
+        synchronized (VALIDATIONS)
+        {
+            VALIDATIONS.put(indicator, progress);
+        }
+        logEditorValidation(indicator, "type-preparation-registered", "module=" + module);
+        indicator.schedule();
+        return indicator::finish;
+    }
+
+    /** Добавляет модуль к штатному названию фоновой задачи в панели «Состояния». */
+    static Job showSlowTypeJob(Job job, URI module)
+    {
+        if (module != null)
+        {
+            synchronized (SYSTEM_JOB_PROGRESS)
+            {
+                BACKGROUND_MODULES.put(job, module);
+            }
+        }
+        return job;
+    }
+
+    /** У XtextDocument URI берётся из поля resource, без чтения модели через tryReadOnly. */
+    static URI editorDocumentUri(IXtextDocument document)
+    {
+        return document instanceof XtextDocument xtext ? xtext.getResourceURI() : null;
+    }
+
+    static URI currentEditorJobModule()
+    {
+        Job job = Job.getJobManager().currentJob();
+        if (job == null)
+            return null;
+        synchronized (VALIDATIONS)
+        {
+            ValidationProgress progress = VALIDATIONS.get(job);
+            if (progress != null && progress.editorModule != null)
+                return progress.editorModule;
+        }
+        if (BslEditorHighlightingHook.SERVER_CALL_HIGHLIGHTING_JOB.equals(job.getName()))
+        {
+            synchronized (SYSTEM_JOB_PROGRESS)
+            {
+                return BACKGROUND_MODULES.get(job);
+            }
+        }
+        return nativeEditorJobModule(job);
+    }
+
+    private static String nativeEditorJobTitle(Job job)
+    {
+        return switch (job.getName())
+        {
+            case HIGHLIGHTING_JOB -> "Раскраска кода модуля";
+            case OUTLINE_JOB -> "Синхронизация структуры модуля с курсором";
+            case RECONCILER_JOB -> "Обновление модели модуля в редакторе";
+            case "Bsl resolve cross references job" -> "Разрешение перекрёстных ссылок BSL";
+            default -> null;
+        };
+    }
+
+    private static URI nativeEditorJobModule(Job job)
+    {
+        return switch (job.getName())
+        {
+            case HIGHLIGHTING_JOB -> {
+                Object reconciler = Global.getField(job, "this$0"); //$NON-NLS-1$
+                Object viewer = Global.getField(reconciler, "sourceViewer"); //$NON-NLS-1$
+                yield viewer instanceof XtextSourceViewer source ? editorDocumentUri(source.getXtextDocument()) : null;
+            }
+            case OUTLINE_JOB -> {
+                // Handly выбирает страницу собственного редактора. Обращаемся к страницам только из UI.
+                Object linker = Display.getCurrent() == null ? null : Global.getField(job, "this$0"); //$NON-NLS-1$
+                Object editor = Global.invoke(linker, "getTargetEditor"); //$NON-NLS-1$
+                yield editor instanceof XtextEditor xtext ? editorDocumentUri(xtext.getDocument()) : null;
+            }
+            case RECONCILER_JOB -> {
+                // Handly хранит viewer, штатный XtextReconciler — editor.
+                Object viewer = Global.getField(job, "viewer"); //$NON-NLS-1$
+                if (viewer instanceof ITextViewer text && text.getDocument() instanceof IXtextDocument document)
+                    yield editorDocumentUri(document);
+                Object editor = Global.getField(job, "editor"); //$NON-NLS-1$
+                yield editor instanceof XtextEditor xtext ? editorDocumentUri(xtext.getDocument()) : null;
+            }
+            default -> null;
+        };
+    }
+
+    static String editorModulePath(URI module)
+    {
+        String path = module.toPlatformString(true);
+        return path == null || module.segmentCount() < 3 ? shortModuleName(module)
+            : URI.decode(module.segment(1)) + " · " + qualifiedModuleName(path);
+    }
+
+    private static void installSystemJobProgress(Display display)
+    {
+        var manager = Job.getJobManager();
+        synchronized (SYSTEM_JOB_PROGRESS)
+        {
+            systemJobProgressActive = true;
+        }
+        var listener = new JobChangeAdapter()
+        {
+            @Override
+            public void running(IJobChangeEvent event)
+            {
+                trackSystemJob(event.getJob());
+            }
+
+            @Override
+            public void done(IJobChangeEvent event)
+            {
+                TypePreparationProgress indicator;
+                synchronized (SYSTEM_JOB_PROGRESS)
+                {
+                    Job finished = event.getJob();
+                    if (finished instanceof TypePreparationProgress progress)
+                        VISIBLE_SYSTEM_JOB_PROGRESS.remove(progress);
+                    indicator = SYSTEM_JOB_PROGRESS.remove(finished);
+                    DEFERRED_SYSTEM_JOB_PROGRESS.remove(indicator);
+                }
+                if (indicator != null)
+                    indicator.finish(event.getResult());
+                showDeferredSystemJobs();
+            }
+        };
+        manager.addJobChangeListener(listener);
+        for (Job job : manager.find(null))
+            trackSystemJob(job);
+
+        display.disposeExec(() ->
+        {
+            manager.removeJobChangeListener(listener);
+            List<TypePreparationProgress> indicators;
+            synchronized (SYSTEM_JOB_PROGRESS)
+            {
+                systemJobProgressActive = false;
+                indicators = List.copyOf(SYSTEM_JOB_PROGRESS.values());
+                SYSTEM_JOB_PROGRESS.clear();
+                VISIBLE_SYSTEM_JOB_PROGRESS.clear();
+                DEFERRED_SYSTEM_JOB_PROGRESS.clear();
+                BACKGROUND_MODULES.clear();
+            }
+            indicators.forEach(indicator -> indicator.finish(Status.CANCEL_STATUS));
+        });
+    }
+
+    private static void trackSystemJob(Job job)
+    {
+        if (!job.isSystem())
+            return;
+        synchronized (SYSTEM_JOB_PROGRESS)
+        {
+            if (!systemJobProgressActive || job.getState() != Job.RUNNING || SYSTEM_JOB_PROGRESS.containsKey(job))
+                return;
+            URI module = BACKGROUND_MODULES.get(job);
+            String editorTitle = nativeEditorJobTitle(job);
+            String name = editorTitle == null ? job.getName() : editorTitle;
+            if (name.isBlank())
+                name = "Фоновая задача EDT";
+            String title = BslEditorHighlightingHook.SERVER_CALL_HIGHLIGHTING_JOB.equals(name) ? withEditor(name, module)
+                : module == null ? name : name + " · " + shortModuleName(module);
+            var indicator = new TypePreparationProgress(module, title, job);
+            SYSTEM_JOB_PROGRESS.put(job, indicator);
+            indicator.schedule(SLOW_JOB_DELAY_MS);
+        }
+    }
+
+    private static boolean admitSystemJobIndicator(TypePreparationProgress indicator)
+    {
+        synchronized (SYSTEM_JOB_PROGRESS)
+        {
+            if (SYSTEM_JOB_PROGRESS.get(indicator.source) != indicator)
+                return false;
+            if (visibleJobCount() >= MAX_VISIBLE_JOBS)
+            {
+                DEFERRED_SYSTEM_JOB_PROGRESS.add(indicator);
+                return false;
+            }
+            VISIBLE_SYSTEM_JOB_PROGRESS.add(indicator);
+            return true;
+        }
+    }
+
+    private static void showDeferredSystemJobs()
+    {
+        synchronized (SYSTEM_JOB_PROGRESS)
+        {
+            if (DEFERRED_SYSTEM_JOB_PROGRESS.isEmpty())
+                return;
+            int available = MAX_VISIBLE_JOBS - visibleJobCount();
+            var deferred = DEFERRED_SYSTEM_JOB_PROGRESS.iterator();
+            while (available > 0 && deferred.hasNext())
+            {
+                var indicator = deferred.next();
+                if (indicator.getState() == Job.NONE)
+                {
+                    deferred.remove();
+                    indicator.schedule();
+                    available--;
+                }
+            }
+        }
+    }
+
+    /** Под блокировкой SYSTEM_JOB_PROGRESS. Ожидающие допуска индикаторы ещё не считаются видимыми. */
+    private static int visibleJobCount()
+    {
+        int count = VISIBLE_SYSTEM_JOB_PROGRESS.size();
+        for (Job job : Job.getJobManager().find(null))
+            if (job.getState() == Job.RUNNING && !job.isSystem()
+                && !(job instanceof TypePreparationProgress progress && progress.source != null))
+                count++;
+        return count;
+    }
+
+    /** Видимая строка прогресса для работы, которую выполняет другое задание. */
+    private static final class TypePreparationProgress extends Job
+    {
+        private final URI module;
+        private final Job source;
+        private final long started = System.nanoTime();
+        private IProgressMonitor progress;
+        private IStatus result;
+
+        TypePreparationProgress(URI module, String title, Job source)
+        {
+            super(title);
+            this.module = module;
+            this.source = source;
+            setPriority(Job.SHORT);
+        }
+
+        @Override protected synchronized IStatus run(IProgressMonitor monitor)
+        {
+            if (result != null)
+                return result;
+            if (source != null && (!source.isSystem() || source.getState() != Job.RUNNING
+                || !admitSystemJobIndicator(this)))
+                return Status.CANCEL_STATUS;
+            progress = monitor;
+            monitor.beginTask(getName(), IProgressMonitor.UNKNOWN);
+            logEditorValidation(this, "type-preparation-visible-job", "name=" + getName() + " module=" + module);
+            redrawValidation();
+            return ASYNC_FINISH;
+        }
+
+        void finish(IStatus status)
+        {
+            IProgressMonitor monitor;
+            synchronized (this)
+            {
+                if (result != null)
+                    return;
+                result = status;
+                monitor = progress;
+                progress = null;
+            }
+            logEditorValidation(this, "type-preparation-finished", "module=" + module + " ok=" + status.isOK()
+                + " elapsedMs=" + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+            validationFinished(this);
+            if (monitor == null)
+                cancel();
+            else
+            {
+                monitor.done();
+                done(status);
+            }
+        }
+
+        @Override protected void canceling()
+        {
+            finish(Status.CANCEL_STATUS);
+        }
     }
 
     private enum EditorStage { FIRST, WAITING, FINAL, COMPLETE }
@@ -162,6 +463,7 @@ public class BackgroundJobsStatusLineHook implements IStartup
                 stage = waiting == null ? EditorStage.FIRST : EditorStage.WAITING;
             }
             var progress = new ValidationProgress(shortModuleName(module), false);
+            progress.editorModule = module;
             progress.editorStage = stage;
             progress.editorWaiting = waiting;
             VALIDATIONS.put(job, progress);
@@ -180,6 +482,7 @@ public class BackgroundJobsStatusLineHook implements IStartup
         synchronized (VALIDATIONS)
         {
             var progress = new ValidationProgress(shortModuleName(module), false);
+            progress.editorModule = module;
             progress.editorStage = EditorStage.WAITING;
             progress.editorJob = editorRef;
             progress.editorWaiting = waiting;
@@ -265,7 +568,7 @@ public class BackgroundJobsStatusLineHook implements IStartup
         redrawValidation();
     }
 
-    private static String shortModuleName(URI module)
+    static String shortModuleName(URI module)
     {
         String fileName = module.trimFileExtension().lastSegment();
         // В проекте Module.bsl и ObjectModule.bsl лежат в каталоге объекта, Module.bsl формы — в каталоге формы.
@@ -274,7 +577,7 @@ public class BackgroundJobsStatusLineHook implements IStartup
         return URI.decode(name);
     }
 
-    static void validationPlan(Module module, Map<?, ?> context, List<?> blocks)
+    static void validationPlan(Module module, Map<?, ?> context, List<?> blocks, int completedMethods)
     {
         Job job = Job.getJobManager().currentJob();
         boolean nativeModule;
@@ -290,10 +593,10 @@ public class BackgroundJobsStatusLineHook implements IStartup
                     progress.pending.add(method);
             }
             progress.context = new WeakReference<>(context);
-            progress.total = progress.pending.size();
-            progress.completed = 0;
+            progress.total = progress.pending.size() + completedMethods;
+            progress.completed = completedMethods;
             if (!progress.navigator && !progress.nativeModule)
-                logEditorValidation(job, "method-plan", "methods=" + progress.total);
+                logEditorValidation(job, "method-plan", "methods=" + progress.total + " completed=" + completedMethods);
             nativeModule = progress.nativeModule;
             if (progress.navigator)
                 progress.module = new WeakReference<>(module);
@@ -784,20 +1087,44 @@ public class BackgroundJobsStatusLineHook implements IStartup
 
     private static String panelTitle(String title, Job job)
     {
-        if (job.getState() != Job.RUNNING || !job.getName().equals(title))
+        if (job.getState() != Job.RUNNING)
             return title;
         synchronized (VALIDATIONS)
         {
             ValidationProgress progress = panelProgress(job);
-            if (progress == null)
-                return title;
-            String suffix = progress.suffix();
-            String activeCheck = suffix.endsWith("%") && progress.checkTitle != null && !progress.checkTitle.isBlank()
-                ? " · " + progress.checkTitle : "";
-            if (progress.editorJob != null)
-                return "Проверка · " + progress.moduleName + suffix;
-            return title + " · " + progress.moduleName + suffix + activeCheck;
+            if (progress != null)
+            {
+                String activeCheck = progress.checkTitle == null || progress.checkTitle.isBlank()
+                    ? "" : " · " + progress.checkTitle;
+                String suffix = progress.suffix();
+                if (progress.editorModule != null)
+                    return replaceJobTitle(title, job.getName(),
+                        withEditor("Проверка кода", progress.editorModule) + suffix + activeCheck);
+                if (job.getName().equals(title))
+                    return title + " · " + progress.moduleName + suffix + (suffix.endsWith("%") ? activeCheck : "");
+            }
         }
+        if (job instanceof TypePreparationProgress indicator && indicator.source != null)
+        {
+            if (nativeEditorJobTitle(indicator.source) != null)
+                return replaceJobTitle(title, job.getName(),
+                    withEditor(job.getName(), nativeEditorJobModule(indicator.source)));
+            return title;
+        }
+        String caption = nativeEditorJobTitle(job);
+        return caption == null ? title
+            : replaceJobTitle(title, job.getName(), withEditor(caption, nativeEditorJobModule(job)));
+    }
+
+    private static String withEditor(String title, URI module)
+    {
+        return module == null ? title : title + " · редактор " + editorModulePath(module);
+    }
+
+    private static String replaceJobTitle(String title, String oldName, String caption)
+    {
+        int start = title.indexOf(oldName);
+        return start < 0 ? title : title.substring(0, start) + caption + title.substring(start + oldName.length());
     }
 
     /** Вызывается под блокировкой VALIDATIONS. */
@@ -928,8 +1255,10 @@ public class BackgroundJobsStatusLineHook implements IStartup
         int checkFraction;
         String checkId;
         String checkTitle;
+        URI editorModule;
         int walksStarted;
         boolean checkingModule;
+        boolean preparingTypes;
         boolean navigatorDone;
         boolean navigatorRetry;
         EditorStage editorStage;
@@ -987,6 +1316,8 @@ public class BackgroundJobsStatusLineHook implements IStartup
 
         String suffix()
         {
+            if (preparingTypes)
+                return " · расчёт типов";
             if (navigatorDone)
                 return " · готово";
             int tenths = displayedPercentTenths();
@@ -1223,7 +1554,7 @@ public class BackgroundJobsStatusLineHook implements IStartup
         }
 
         Integer mainPercent = percentOf(mainJobInfo);
-        String taskName = mainJob.getName();
+        String taskName = panelTitle(mainJob.getName(), mainJob);
 
         List<Integer> otherPercents = new ArrayList<>();
         for (Object jobInfo : jobInfos)

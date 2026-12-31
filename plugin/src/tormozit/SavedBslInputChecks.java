@@ -1,6 +1,10 @@
 package tormozit;
 
+import java.io.DataInput;
+import java.io.DataOutput;
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -51,7 +55,7 @@ final class SavedBslInputChecks
 
     static void begin(XtextResource resource, boolean partial)
     {
-        var pass = new EditorPass(resource.getURI(), partial);
+        var pass = new EditorPass(resource.getURI(), partial, false);
         synchronized (LOCK)
         {
             RUNNING.put(resource, pass);
@@ -91,13 +95,28 @@ final class SavedBslInputChecks
     {
         private final URI caller;
         private final boolean partial;
+        private final boolean observeOnly;
         private final Map<Call, InputShape> calls = new HashMap<>();
         private final Map<URI, String> versions = new HashMap<>();
 
-        private EditorPass(URI caller, boolean partial)
+        private EditorPass(URI caller, boolean partial, boolean observeOnly)
         {
             this.caller = caller;
             this.partial = partial;
+            this.observeOnly = observeOnly;
+        }
+
+        static EditorPass observeBatch(URI caller)
+        {
+            return new EditorPass(caller, false, true);
+        }
+
+        CheckedCalls snapshot()
+        {
+            synchronized (LOCK)
+            {
+                return new CheckedCalls(calls);
+            }
         }
 
         InputLookup inputs(URI source, String name, int count, Supplier<InputLookup> indexed)
@@ -111,6 +130,8 @@ final class SavedBslInputChecks
 
         private SavedInputs current(Call call)
         {
+            if (observeOnly)
+                return null;
             SavedInputs saved;
             synchronized (LOCK)
             {
@@ -157,6 +178,105 @@ final class SavedBslInputChecks
         }
         if (outdated)
             scheduleEditorChecks(Set.of(resource.getURI()));
+    }
+
+    static final class CheckedCalls
+    {
+        private final Map<Call, InputShape> calls;
+
+        private CheckedCalls(Map<Call, InputShape> calls)
+        {
+            this.calls = Collections.unmodifiableMap(new HashMap<>(calls));
+        }
+
+        CheckedCalls merge(CheckedCalls other)
+        {
+            Map<Call, InputShape> combined = new HashMap<>(calls);
+            other.calls.forEach((call, shape) ->
+            {
+                if (shape != null || !combined.containsKey(call))
+                    combined.put(call, shape);
+            });
+            return new CheckedCalls(combined);
+        }
+
+        void writeTo(DataOutput out) throws IOException
+        {
+            out.writeInt(calls.size());
+            for (var entry : calls.entrySet())
+            {
+                Call call = entry.getKey();
+                out.writeUTF(call.method().toString());
+                out.writeUTF(call.name());
+                out.writeInt(call.count());
+                InputShape shape = entry.getValue();
+                out.writeBoolean(shape != null);
+                if (shape == null)
+                    continue;
+                List<Set<String>> parameters = shape.parameters();
+                out.writeInt(parameters.size());
+                for (Set<String> types : parameters)
+                {
+                    out.writeInt(types.size());
+                    for (String type : types)
+                        out.writeUTF(type);
+                }
+            }
+        }
+
+        static CheckedCalls readFrom(DataInput in) throws IOException
+        {
+            Map<Call, InputShape> calls = new HashMap<>();
+            int count = readSize(in);
+            for (int i = 0; i < count; i++)
+            {
+                var call = new Call(URI.createURI(in.readUTF()), in.readUTF(), in.readInt());
+                if (!in.readBoolean())
+                {
+                    calls.put(call, null);
+                    continue;
+                }
+                int arity = readSize(in);
+                List<Set<String>> parameters = new ArrayList<>(arity);
+                for (int parameter = 0; parameter < arity; parameter++)
+                {
+                    int typeCount = readSize(in);
+                    Set<String> types = new HashSet<>();
+                    for (int type = 0; type < typeCount; type++)
+                        types.add(in.readUTF());
+                    parameters.add(Set.copyOf(types));
+                }
+                calls.put(call, new InputShape(List.copyOf(parameters)));
+            }
+            return new CheckedCalls(calls);
+        }
+
+        private static int readSize(DataInput in) throws IOException
+        {
+            int size = in.readInt();
+            if (size < 0 || size > 1_000_000)
+                throw new IOException("Invalid checked calls size"); //$NON-NLS-1$
+            return size;
+        }
+    }
+
+    static CheckedCalls snapshotCheckedCalls(XtextResource resource)
+    {
+        synchronized (LOCK)
+        {
+            return new CheckedCalls(CHECKED.getOrDefault(resource, Map.of()));
+        }
+    }
+
+    static void restoreCheckedCalls(XtextResource resource, CheckedCalls snapshot)
+    {
+        synchronized (LOCK)
+        {
+            if (snapshot.calls.isEmpty())
+                CHECKED.remove(resource);
+            else
+                CHECKED.put(resource, new HashMap<>(snapshot.calls));
+        }
     }
 
     static void saved(IFile file, long stamp)
@@ -230,6 +350,7 @@ final class SavedBslInputChecks
             {
                 if (file.getModificationStamp() != stamp)
                     return;
+                BslXtextDocumentHook.invalidateOpeningValidationResults(file.getProject());
                 REFRESHED.putAll(current);
             }
             Set<URI> changed = new HashSet<>();

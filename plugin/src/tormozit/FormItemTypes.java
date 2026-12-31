@@ -3,9 +3,11 @@ package tormozit;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -15,15 +17,27 @@ import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.InternalEObject;
 import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.emf.ecore.util.EcoreUtil;
+import org.eclipse.xtext.EcoreUtil2;
 import org.eclipse.xtext.resource.IEObjectDescription;
+import org.eclipse.xtext.resource.XtextResource;
 
+import com._1c.g5.v8.dt.form.model.AutoCommandBar;
+import com._1c.g5.v8.dt.form.model.FormItemContainer;
+import com._1c.g5.v8.dt.form.model.Table;
 import com._1c.g5.v8.dt.mcore.ContextDef;
+import com._1c.g5.v8.dt.mcore.DerivedProperty;
+import com._1c.g5.v8.dt.mcore.McoreFactory;
 import com._1c.g5.v8.dt.mcore.McorePackage;
+import com._1c.g5.v8.dt.mcore.Property;
 import com._1c.g5.v8.dt.mcore.Type;
 import com._1c.g5.v8.dt.mcore.TypeItem;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
+import com._1c.g5.v8.dt.mcore.util.Environments;
 import com._1c.g5.v8.dt.platform.IEObjectProvider;
+import com._1c.g5.v8.dt.platform.version.IRuntimeVersionSupport;
 import com._1c.g5.v8.dt.platform.version.Version;
+
+import tormozit.early.PlatformDocWeaving;
 
 /**
  * Члены неспециализированных элементов управляемой формы. Платформа разбивает {@code ПолеФормы},
@@ -60,6 +74,193 @@ public final class FormItemTypes
 
     private FormItemTypes()
     {
+    }
+
+    /** Сохранённые контексты форм читаются без повторного расчёта или записи в BM. */
+    static Collection<?> withTableCommandBars(Collection<?> properties, Object owner, Resource resource, String name)
+    {
+        if (!(owner instanceof Type collection) || collection.eIsProxy()
+            || !"FormAllItems".equals(collection.getName())) //$NON-NLS-1$
+            return properties;
+        var additions = new ArrayList<Property>();
+        var replaced = new HashSet<Property>();
+        try
+        {
+            if (collection.getContextDef() == null)
+                return properties;
+            List<Property> declared = collection.getContextDef().allProperties();
+            Map<String, Property> byName = new LinkedHashMap<>();
+            for (Property property : declared)
+            {
+                if (property.getName() != null)
+                    byName.putIfAbsent(property.getName().toLowerCase(Locale.ROOT), property);
+                if (property.getNameRu() != null)
+                    byName.putIfAbsent(property.getNameRu().toLowerCase(Locale.ROOT), property);
+            }
+            Set<String> returnedNames = new HashSet<>();
+            for (Object candidate : properties)
+                if (candidate instanceof Property property && !property.eIsProxy()
+                    && !BslLiteralValues.isPropertyNameTemplate(property))
+                {
+                    if (property.getName() != null)
+                        returnedNames.add(property.getName().toLowerCase(Locale.ROOT));
+                    if (property.getNameRu() != null)
+                        returnedNames.add(property.getNameRu().toLowerCase(Locale.ROOT));
+                }
+            TypeItem extension = null;
+            for (Property property : declared)
+            {
+                if (!(property instanceof DerivedProperty derived) || !(derived.getSource() instanceof Table table))
+                    continue;
+                var panel = table.getAutoCommandBar();
+                if (panel != null)
+                    addCommandBarItems(panel, property.environments(), name, byName, returnedNames, additions);
+                String panelName = PlatformDocWeaving.tableCommandBarName(table.getName(),
+                    table.getCommandBarLocation(), table.getShowCommandBar());
+                if (panelName == null || name != null && !name.equalsIgnoreCase(panelName))
+                    continue;
+                String key = panelName.toLowerCase(Locale.ROOT);
+                Property existing = byName.get(key);
+                if (existing != null && (!(existing instanceof DerivedProperty previous)
+                    || !(previous.getSource() instanceof AutoCommandBar previousPanel) || previousPanel.eContainer() != table
+                    || hasTypeName(existing.getTypes(), COMMAND_BAR_EXTENSION)))
+                    continue;
+                if (extension == null)
+                {
+                    extension = tableCommandBarExtension(resource);
+                    if (extension == null)
+                        continue;
+                }
+                var alias = McoreFactory.eINSTANCE.createDerivedProperty();
+                alias.setName(panelName);
+                alias.setNameRu(panelName);
+                alias.setEnvironments(new Environments(property.environments().toArray()));
+                alias.setReadable(true);
+                alias.setWritable(true);
+                alias.setSource(panel != null ? panel : table);
+                var type = McoreFactory.eINSTANCE.createTypeContainerRef();
+                type.getTypes().add(extension);
+                alias.setTypeContainer(type);
+                if (existing != null)
+                    replaced.add(existing);
+                byName.put(key, alias);
+                additions.add(alias);
+            }
+            if (additions.isEmpty())
+                return properties;
+            List<Object> result = new ArrayList<>(properties);
+            result.removeAll(replaced);
+            result.addAll(additions);
+            return result;
+        }
+        catch (org.eclipse.core.runtime.OperationCanceledException canceled)
+        {
+            throw canceled;
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+            return properties;
+        }
+    }
+
+    /** Имена из сохранённой панели дополняют контекст, типы берёт штатный сервис модели формы. */
+    private static void addCommandBarItems(FormItemContainer panel, Environments environments, String name,
+        Map<String, Property> declared, Set<String> returnedNames, List<Property> additions)
+    {
+        for (var item : panel.getItems())
+        {
+            if (item.eIsProxy())
+                continue;
+            String itemName = item.getName();
+            if (itemName != null && !itemName.isBlank() && (name == null || name.equalsIgnoreCase(itemName)))
+            {
+                String key = itemName.toLowerCase(Locale.ROOT);
+                if (!returnedNames.contains(key))
+                {
+                    Property property = declared.get(key);
+                    if (property == null || BslLiteralValues.isPropertyNameTemplate(property))
+                        property = declaredCommandBarItem(item, environments);
+                    if (property != null)
+                    {
+                        returnedNames.add(key);
+                        additions.add(property);
+                    }
+                }
+            }
+            if (item instanceof FormItemContainer nested)
+                addCommandBarItems(nested, environments, name, declared, returnedNames, additions);
+        }
+    }
+
+    private static Property declaredCommandBarItem(com._1c.g5.v8.dt.form.model.FormItem item, Environments environments)
+    {
+        var types = PropertySheetPlatformPropertyResolver.formItemPlatformTypes(item);
+        if (types.isEmpty())
+            return null;
+        var property = McoreFactory.eINSTANCE.createDerivedProperty();
+        property.setName(item.getName());
+        property.setNameRu(item.getName());
+        property.setEnvironments(environments);
+        property.setReadable(true);
+        property.setSource(item);
+        var type = McoreFactory.eINSTANCE.createTypeContainerRef();
+        type.getTypes().addAll(types);
+        property.setTypeContainer(type);
+        return property;
+    }
+
+    private static TypeItem tableCommandBarExtension(Resource resource)
+    {
+        if (resource instanceof XtextResource xtext && xtext.getResourceServiceProvider() != null)
+        {
+            var versions = xtext.getResourceServiceProvider().get(IRuntimeVersionSupport.class);
+            if (versions != null)
+            {
+                var version = versions.getRuntimeVersionOrDefault(resource, Version.LATEST);
+                var provider = IEObjectProvider.Registry.INSTANCE.get(McorePackage.Literals.TYPE_ITEM, version);
+                if (provider != null && provider.<EObject>getProxy(COMMAND_BAR_EXTENSION) instanceof TypeItem extension)
+                    return extension;
+            }
+        }
+        return platformType(COMMAND_BAR_EXTENSION);
+    }
+
+    /** Тип штатного свойства таблицы с контекстом её подчинённых элементов. */
+    static Property withTableCommandBarType(Property property, Type owner, Resource resource)
+    {
+        if (!"FormTable".equals(owner.getName()) || !isCommandBarName(property.getName(), property.getNameRu())) //$NON-NLS-1$
+            return property;
+        try
+        {
+            List<TypeItem> types = property.getTypes();
+            if (types.size() != 1 || !"FormGroup".equals(McoreUtil.getTypeName(types.get(0)))) //$NON-NLS-1$
+                return property;
+            TypeItem extension = tableCommandBarExtension(resource);
+            if (extension == null)
+                return property;
+            if (types.get(0) instanceof Type group && !group.eIsProxy() && group.getContextDef() != null
+                && ForeignModuleModel.resolveForHint(extension, resource) instanceof Type platform && !platform.eIsProxy())
+            {
+                Type concrete = EcoreUtil2.cloneWithProxies(platform);
+                if (concrete.getContextDef() == null)
+                    concrete.setContextDef(McoreFactory.eINSTANCE.createContextDef());
+                concrete.getContextDef().getRefContextDefs().add(group.getContextDef());
+                extension = concrete;
+            }
+            Property copy = EcoreUtil2.cloneWithProxies(property);
+            var container = McoreFactory.eINSTANCE.createTypeContainerRef();
+            container.getTypes().add(extension);
+            copy.setTypeContainer(container);
+            return copy;
+        }
+        catch (org.eclipse.core.runtime.OperationCanceledException canceled)
+        {
+            throw canceled;
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+            return property;
+        }
     }
 
     /** Только представление: EDT хранит известное расширение в refContextDefs копии базового типа. */

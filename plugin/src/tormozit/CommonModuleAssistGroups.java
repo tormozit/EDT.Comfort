@@ -151,7 +151,7 @@ final class CommonModuleAssistGroups
             return null;
         int start = receiverStart;
         String base = receiver.substring(0, receiver.length() - 1);
-        return ContentAssistSessionReloader.readOnlyForContentAssist(document, resource ->
+        org.eclipse.xtext.util.concurrent.IUnitOfWork<ICompletionProposal[], XtextResource> calculate = resource ->
         {
             if (resource == null)
                 return null;
@@ -182,7 +182,11 @@ final class CommonModuleAssistGroups
                 }
             }
             return result.toArray(new ICompletionProposal[result.size()]);
-        });
+        };
+        if (ContentAssistSessionReloader.supportsAssistSnapshot(document))
+            return ContentAssistSessionReloader.tryComputeOnReadyAssistSnapshot(document, dot, false,
+                () -> false, () -> ContentAssistSessionReloader.readOnlyPeekAst(document, calculate));
+        return ContentAssistSessionReloader.readOnlyForContentAssist(document, calculate);
     }
 
     /**

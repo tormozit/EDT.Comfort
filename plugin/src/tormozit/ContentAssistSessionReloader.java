@@ -11,6 +11,7 @@ import org.eclipse.jface.text.DocumentEvent;
 import org.eclipse.jface.text.IInformationControlCreator;
 import org.eclipse.jface.text.ITextViewer;
 import org.eclipse.jface.text.ITextViewerExtension5;
+import org.eclipse.jface.text.Region;
 import org.eclipse.jface.text.IViewportListener;
 import org.eclipse.jface.text.TextViewer;
 import org.eclipse.jface.text.link.LinkedModeModel;
@@ -27,11 +28,19 @@ import org.eclipse.jface.text.contentassist.ICompletionListener;
 import org.eclipse.jface.text.contentassist.ICompletionListenerExtension;
 import org.eclipse.jface.text.contentassist.ICompletionProposal;
 import org.eclipse.jface.text.contentassist.IContentAssistProcessor;
+import org.eclipse.xtext.ui.editor.contentassist.ContentAssistContext;
+import org.eclipse.xtext.ui.editor.contentassist.ICompletionProposalAcceptor;
+import org.eclipse.xtext.ui.editor.contentassist.PrefixMatcher;
+import org.eclipse.xtext.GrammarUtil;
+import org.eclipse.xtext.RuleCall;
 import org.eclipse.jface.text.source.AnnotationModelEvent;
 import org.eclipse.jface.text.source.SourceViewer;
 import org.eclipse.jface.text.source.projection.ProjectionViewer;
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
+import org.eclipse.emf.ecore.EReference;
+import org.eclipse.emf.ecore.EStructuralFeature;
+import org.eclipse.emf.ecore.InternalEObject;
 import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.custom.CaretEvent;
@@ -51,8 +60,8 @@ import org.eclipse.ui.IWorkbenchPartSite;
 import org.eclipse.ui.PlatformUI;
 import org.eclipse.ui.commands.ICommandService;
 import org.eclipse.xtext.EcoreUtil2;
-import org.eclipse.xtext.linking.lazy.LazyLinkingResource;
 import org.eclipse.xtext.nodemodel.ICompositeNode;
+import org.eclipse.xtext.nodemodel.impl.NodeModelBuilder;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.resource.EObjectAtOffsetHelper;
 import org.eclipse.xtext.resource.IResourceServiceProvider;
@@ -60,21 +69,45 @@ import org.eclipse.xtext.resource.XtextResource;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import org.eclipse.xtext.util.concurrent.IUnitOfWork;
 
+import com._1c.g5.v8.dt.bsl.model.BslFactory;
+import com._1c.g5.v8.dt.bsl.model.BslPackage;
+import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
+import com._1c.g5.v8.dt.bsl.model.Expression;
 import com._1c.g5.v8.dt.bsl.model.FeatureAccess;
+import com._1c.g5.v8.dt.bsl.model.IndexAccess;
+import com._1c.g5.v8.dt.bsl.model.Invocation;
+import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
+import com._1c.g5.v8.dt.bsl.model.ProposalElement;
+import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
+import com._1c.g5.v8.dt.bsl.model.impl.DynamicFeatureAccessImpl;
+import com._1c.g5.v8.dt.bsl.model.impl.StaticFeatureAccessImpl;
 import com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer;
+import com._1c.g5.v8.dt.bsl.resource.BslResource;
 import com._1c.g5.v8.dt.bsl.resource.BslResolveCrossReferencesJob;
+import com._1c.g5.v8.dt.bsl.model.Method;
+import com._1c.g5.v8.dt.bsl.model.FantomVariableOccurrence;
+import com._1c.g5.v8.dt.bsl.model.Variable;
+import com._1c.g5.v8.dt.bsl.model.impl.SimpleStatementImpl;
+import com._1c.g5.v8.dt.bsl.services.BslGrammarAccess;
 import com._1c.g5.v8.dt.bsl.ui.editor.BslXtextEditor;
 import com._1c.g5.v8.dt.mcore.Environmental;
+import com._1c.g5.v8.dt.mcore.Property;
 import com._1c.g5.v8.dt.core.platform.IDtProject;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Сессия assist: prepend к {@code fFilterRunnable} для {@link SmartFilterTracker},
@@ -208,6 +241,7 @@ public final class ContentAssistSessionReloader
     private volatile int pendingParamHintDesiredCaret = -1;
     /** Набор параметров вставленного пункта — для подсказки до готовности модели. */
     private volatile org.eclipse.emf.ecore.EObject pendingParamHintSignature;
+    private List<?> pendingParamHintPages = List.of();
     /**
      * Ввод {@code (} или {@code ,} — открыть подсказку параметров метода,
      * если она не открыта (багфикс штатной логики).
@@ -225,6 +259,8 @@ public final class ContentAssistSessionReloader
     private volatile char pendingParamHintKind;
     /** Последняя выделенная строка popup — для сдвига каретки после пробела у {@code =}. */
     private ICompletionProposal lastAssistSelection;
+    private InsertedReceiver insertedReceiver;
+    private AssistPriority popupValidationPriority;
     /** Поколение отложенного param hint — отмена повторного timerExec. */
     private final AtomicInteger paramHintPostGen = new AtomicInteger();
     /** Ссылка меняется только на UI; done публикует результат фонового чтения. */
@@ -387,6 +423,8 @@ this.completionListener = new CompletionListenerAdapter() {
                 ContentAssistPopupSync.applySideHintDelay(assistant);
                 int caret = ContentAssistPopupSync.syncSessionOffsets(assistant, viewer);
                 IDocument startDoc = viewer != null ? viewer.getDocument() : null;
+                if (popupValidationPriority == null && supportsAssistSnapshot(startDoc))
+                    popupValidationPriority = AssistPriority.beginValidationHold(startDoc);
                 ContentAssistPopupSync.syncEqualsSpacePad(assistant, startDoc, caret);
                 boolean inLiteral = caret >= 0
                     && SmartContentAssistProcessor.isStringLiteralAssistContext(viewer, caret);
@@ -509,6 +547,7 @@ lastCaretDocumentStamp = -1;
 
             private void assistSessionEndedImpl(ContentAssistEvent event)
             {
+                closePopupValidationPriority();
                 viewer.removeVerifyKeyListener(emptyProposalKeyListener);
                 boolean manualAwait = isManualIrAssistAwaitingWords();
                 boolean closingStalePopup = ContentAssistPopupSync.isClosingStalePopup(assistant);
@@ -677,6 +716,7 @@ boolean inLiteral = endCaret >= 0
 
     private void detach()
     {
+        closePopupValidationPriority();
         if (openSessionReloader == this)
             openSessionReloader = null;
         if (ACTIVE_RELOADER.get() == this)
@@ -1037,8 +1077,10 @@ boolean inLiteral = endCaret >= 0
             {
                 logAssistTiming(event.getDocument(), "edit", System.nanoTime(), //$NON-NLS-1$
                     "offset=" + event.getOffset() + " removed=" + event.getLength() //$NON-NLS-1$ //$NON-NLS-2$
-                        + " inserted=" + (event.getText() == null ? 0 : event.getText().length())); //$NON-NLS-1$
+                        + " inserted=" + (event.getText() == null ? 0 : event.getText().length()) //$NON-NLS-1$
+                        + " stamp=" + modificationStamp(event.getDocument())); //$NON-NLS-1$
                 noteDocumentChangedForValidation(event);
+                rememberInsertedReceiver(event);
                 if (inputJumpProbe != null)
                     inputJumpProbe.documentChanged(event);
                 resetAssistFilterPrefixOnNonFilterChar(event);
@@ -1081,6 +1123,8 @@ boolean inLiteral = endCaret >= 0
         pendingBslDocumentListener = null;
         pendingShowParamHintAfterInsert = false;
         pendingParamHintDesiredCaret = -1;
+        pendingParamHintSignature = null;
+        pendingParamHintPages = List.of();
         if (event == null || event.getDocument() == null || event.getText() == null)
             return;
         String text = event.getText();
@@ -1088,6 +1132,14 @@ boolean inLiteral = endCaret >= 0
         boolean insertInProgress = isAssistProposalInsertInProgress();
         boolean irApply = Boolean.TRUE.equals(
             SmartCompletionProposal.IR_PROPOSAL_APPLY_IN_PROGRESS.get());
+        if (hasParen && text.length() > 1)
+        {
+            IDocument doc = event.getDocument();
+            ICompletionProposal applying = SmartCompletionProposal.proposalBeingApplied(doc);
+            Global.tempLog("bsl-insert-caret", "insert doc=" + System.identityHashCode(doc) //$NON-NLS-1$ //$NON-NLS-2$
+                + " offset=" + event.getOffset() + " length=" + text.length() + " assist=" + insertInProgress //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " ir=" + irApply + " proposal=" + (applying == null ? "none" : applying.getClass().getName())); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        }
         if (text.length() > 1)
             scheduleEqualsSpacePadAfterInsert(event);
         if (!insertInProgress && !hasParen)
@@ -1112,20 +1164,29 @@ boolean inLiteral = endCaret >= 0
         }
         if (text.isEmpty() || !hasParen)
             return;
-        SmartContentAssistProcessor.ensureCtorDataEventForInsert(event);
         IDocument doc = event.getDocument();
+        int desiredCaret = event.getOffset() + text.indexOf('(') + 1;
+        ICompletionProposal applying = SmartCompletionProposal.proposalBeingApplied(doc);
+        pendingParamHintSignature = ParamHintHtmlModifier.insertionSignature(applying);
+        DataEventDiag before = readDataEventDiag(findBslDocumentListener(doc), text);
+        SmartContentAssistProcessor.ensureCtorDataEventForInsert(event);
         IDocumentListener bslListener = findBslDocumentListener(doc);
         if (bslListener == null)
         {
+            if (ParamHintHtmlModifier.hasInsertionParameters(pendingParamHintSignature))
+                scheduleParamHintForExistingCall(desiredCaret);
+            Global.tempLog("bsl-insert-caret", "prepare doc=" + System.identityHashCode(doc) //$NON-NLS-1$ //$NON-NLS-2$
+                + " offset=" + event.getOffset() + " listener=missing before=" + before); //$NON-NLS-1$ //$NON-NLS-2$
             return;
         }
         pendingBslDocumentListener = bslListener;
         clearProposalPositionChoices(bslListener, text);
         sanitizeDataEventObjectsWithoutRsp(bslListener, text);
         DataEventDiag after = readDataEventDiag(bslListener, text);
-        int open = text.indexOf('(');
-        int desiredCaret = open >= 0 ? event.getOffset() + open + 1 : -1;
-        if (!after.hasKey && desiredCaret >= 0)
+        Global.tempLog("bsl-insert-caret", "prepare doc=" + System.identityHashCode(doc) //$NON-NLS-1$ //$NON-NLS-2$
+            + " offset=" + event.getOffset() + " desired=" + desiredCaret //$NON-NLS-1$ //$NON-NLS-2$
+            + " before=" + before + " after=" + after); //$NON-NLS-1$ //$NON-NLS-2$
+        if (!after.hasKey)
         {
             // Для пункта EDT не завела DataEvent под текст вставки (в карте только чужая
             // запись) — штатной LinkedMode-подсказки не будет. Показываем свою, если у
@@ -1133,11 +1194,10 @@ boolean inLiteral = endCaret >= 0
             ICompletionProposal selected = lastAssistSelection;
             if (selected == null)
                 selected = ContentAssistPopupSync.peekSelectedProposal(assistant);
-            if (SmartContentAssistProcessor.selectedSignatureParamCount(selected) > 0)
-            {
+            if (pendingParamHintSignature == null)
+                pendingParamHintSignature = ParamHintHtmlModifier.insertionSignature(selected);
+            if (ParamHintHtmlModifier.hasInsertionParameters(pendingParamHintSignature))
                 scheduleParamHintForExistingCall(desiredCaret);
-                pendingParamHintSignature = SmartContentAssistProcessor.selectedSignature(selected);
-            }
         }
         // Штатный ParametersHover строится из objects; если все отфильтрованы
         // (прикладной метод / bm:// без RSP) — подсказку параметров откроем сами.
@@ -1151,7 +1211,7 @@ boolean inLiteral = endCaret >= 0
         // при allInfo непустом). Пуст — значит редактировать нечего (вызов без параметров,
         // напр. ТекущаяДата()) — своей подсказкой это не подменять, иначе показывается
         // виртуальный параметр там, где параметров нет вовсе (issue 557).
-        if (desiredCaret >= 0 && after.allInfoSize > 0)
+        if (after.allInfoSize > 0)
         {
             pendingShowParamHintAfterInsert = true;
             pendingParamHintDesiredCaret = desiredCaret;
@@ -1169,6 +1229,9 @@ boolean inLiteral = endCaret >= 0
         pendingShowParamHintAfterInsert = true;
         pendingParamHintDesiredCaret = desiredCaret;
         pendingParamHintKind = 0;
+        if (pendingParamHintSignature == null && viewer != null)
+            pendingParamHintSignature = ParamHintHtmlModifier.insertionSignature(
+                SmartCompletionProposal.proposalBeingApplied(viewer.getDocument()));
         scheduleParamHintAfterInsert();
     }
 
@@ -1216,8 +1279,13 @@ boolean inLiteral = endCaret >= 0
             ICompletionProposal[] empty = new ICompletionProposal[0];
             for (Object pos : allInfo)
             {
-                if (!(pos instanceof ProposalPosition))
+                if (!(pos instanceof ProposalPosition position))
                     continue;
+                if (BslTypeCatalog.suppressDeferredConstructorChoices(position))
+                {
+                    cleared++;
+                    continue;
+                }
                 Object current = proposalsField.get(pos);
                 if (current instanceof ICompletionProposal[] arr && arr.length == 0)
                     continue;
@@ -1284,6 +1352,8 @@ boolean inLiteral = endCaret >= 0
         pendingParamHintKind = 0;
         org.eclipse.emf.ecore.EObject insertedSignature = pendingParamHintSignature;
         pendingParamHintSignature = null;
+        List<?> insertedPages = pendingParamHintPages;
+        pendingParamHintPages = List.of();
         if (desired < 0)
         {
             return;
@@ -1339,11 +1409,18 @@ boolean inLiteral = endCaret >= 0
         {
             return;
         }
-        // Сразу после вставки из списка — подсказка по сигнатуре пункта, без ожидания модели
-        // (её может держать проверка EDT); опрос ниже заменит её подсказкой по модели.
-        if (hintKind == 0 && insertedSignature != null && modelCaret == desired
-            && !isExpressionFieldViewer())
-            ParamHintHtmlModifier.showProvisionalParamHint(viewer, insertedSignature, desired - 1);
+        boolean fromCompletion = hintKind == 0 && modelCaret == desired && !isExpressionFieldViewer();
+        boolean shown = false;
+        if (fromCompletion)
+        {
+            long started = System.nanoTime();
+            shown = ParamHintHtmlModifier.showProvisionalParamHint(viewer, desired - 1, insertedPages);
+            logAssistTiming(viewer.getDocument(), "paramHintFromInsert", System.nanoTime(), //$NON-NLS-1$
+                "caret=" + modelCaret + " target=" + desired + " signature=" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    + (insertedSignature == null ? "none" : insertedSignature.eClass().getName()) //$NON-NLS-1$
+                    + " pages=" + insertedPages.size() + " shown=" + shown //$NON-NLS-1$ //$NON-NLS-2$
+                    + " elapsedNs=" + (System.nanoTime() - started)); //$NON-NLS-1$
+        }
         // Опрос уже идёт (например, начатый при вставке метода) — не начинаем новый:
         // инкремент поколения убил бы предыдущий, и ожидание готовности AST началось бы
         // заново. Достаточно передать ему новую позицию каретки (лог 22:00:59: запятая
@@ -1357,9 +1434,42 @@ boolean inLiteral = endCaret >= 0
         paramHintPollDesired = desired;
         paramHintPollActive = true;
         final int gen = paramHintPostGen.incrementAndGet();
+        if (fromCompletion && !shown && insertedSignature != null)
+            loadInsertionParamHint(insertedSignature, desiredCaret, gen, display);
         final long startedMs = System.currentTimeMillis();
         display.timerExec(0,
             () -> pollAstReadyThenShowParamHint(desiredCaret, gen, 0, startedMs, 0L, hintKind));
+    }
+
+    private void loadInsertionParamHint(EObject signature, int caret, int generation, Display display)
+    {
+        IDocument doc = viewer.getDocument();
+        long stamp = paramHintDocumentStamp(doc);
+        var hint = ParamHintHtmlModifier.captureParamHint(viewer);
+        if (hint == null)
+            return;
+        org.eclipse.core.runtime.jobs.Job job = org.eclipse.core.runtime.jobs.Job.createSystem(
+            "Комфорт: описание параметров выбранного пункта", monitor -> { //$NON-NLS-1$
+                try
+                {
+                    List<?> pages = hint.readInsertionPages(signature);
+                    logAssistTiming(doc, "paramHintInsertionPages", System.nanoTime(), //$NON-NLS-1$
+                        "caret=" + caret + " pages=" + pages.size()); //$NON-NLS-1$ //$NON-NLS-2$
+                    if (!pages.isEmpty() && !display.isDisposed())
+                        display.asyncExec(() -> {
+                            if (generation == paramHintPostGen.get() && viewer.getDocument() == doc
+                                && paramHintDocumentStamp(doc) == stamp && modelCaretOffset() == caret
+                                && !isAnyParamHintShellVisible() && !isParamHoverInfoControlVisible())
+                                ParamHintHtmlModifier.showProvisionalParamHint(viewer, caret - 1, pages);
+                        });
+                }
+                catch (RuntimeException | LinkageError failure)
+                {
+                    Global.tempLogException("bsl-insert-caret", "insert documentation", failure); //$NON-NLS-1$ //$NON-NLS-2$
+                }
+            });
+        job.setPriority(org.eclipse.core.runtime.jobs.Job.INTERACTIVE);
+        job.schedule();
     }
 
     private static final int PARAM_HINT_AST_POLL_MS = 20;
@@ -1416,35 +1526,21 @@ boolean inLiteral = endCaret >= 0
                 paramHintPollDesired = -1;
                 return;
             }
-            boolean syncRead = isExpressionFieldViewer();
             ParamHintPreparation request = new ParamHintPreparation(doc, gen, caret, stamp, hint);
             request.job = org.eclipse.core.runtime.jobs.Job.create("Комфорт: подготовка подсказки параметров", monitor -> { //$NON-NLS-1$
                 java.util.function.BooleanSupplier obsolete = () -> monitor.isCanceled()
                     || gen != paramHintPostGen.get() || paramHintDocumentStamp(doc) != request.stamp;
                 try
                 {
-                    withModelSyncHeld(doc, obsolete, () -> {
-                        if (obsolete.getAsBoolean())
+                    readOnlyPeekAstLowPriority(doc, monitor, resource -> {
+                        if (resource == null || obsolete.getAsBoolean())
                             return null;
-                        // Описание вызова и ParameterInfo должны относиться к одному
-                        // чтению: первый read мог ещё видеть старый разбор, а второй — новый.
-                        IUnitOfWork<Void, XtextResource> prepare = resource -> {
-                            if (resource != null && !obsolete.getAsBoolean())
-                            {
-                                request.ast = describeInvocationAt(caret, doc, resource);
-                                // Чтение для автодополнения не ждёт догоняющего разбора: запятая
-                                // уже в тексте, но ещё не в AST — подсказка выделила бы прежний
-                                // параметр и так и осталась бы с ним.
-                                request.modelStale = isParseBehindDocument(resource, doc);
-                                if (!obsolete.getAsBoolean())
-                                    request.hint.compute(resource, caret);
-                            }
-                            return null;
-                        };
-                        if (syncRead)
-                            doc.readOnly(prepare);
-                        else
-                            readOnlyForContentAssist(doc, prepare);
+                        request.modelStale = isParseBehindDocument(resource, doc);
+                        if (!request.modelStale && !obsolete.getAsBoolean())
+                        {
+                            request.ast = describeInvocationAt(caret, doc, resource);
+                            request.hint.compute(resource, caret);
+                        }
                         return null;
                     });
                     return org.eclipse.core.runtime.Status.OK_STATUS;
@@ -1455,6 +1551,9 @@ boolean inLiteral = endCaret >= 0
                 }
                 finally
                 {
+                    logAssistTiming(doc, "paramHintSnapshot", System.nanoTime(), "caret=" + caret //$NON-NLS-1$ //$NON-NLS-2$
+                        + " stale=" + request.modelStale + " ready=" + request.hint.isReady() //$NON-NLS-1$ //$NON-NLS-2$
+                        + " canceled=" + monitor.isCanceled()); //$NON-NLS-1$
                     request.done = true;
                 }
             });
@@ -1470,7 +1569,7 @@ boolean inLiteral = endCaret >= 0
                 }
             });
             paramHintPreparation = prepared = request;
-            request.job.schedule();
+            request.job.schedule(matches ? PARAM_HINT_RETRY_MS : 0);
         }
         if (!prepared.done)
         {
@@ -1493,31 +1592,18 @@ boolean inLiteral = endCaret >= 0
         return doc instanceof IDocumentExtension4 stamped ? stamped.getModificationStamp() : doc.getLength();
     }
 
-    /** Не ждать ни завершения разбора, ни освобождения правила на UI. */
-    private static String paramHintModelBusyReason(IDocument doc)
-    {
-        if (isModelSyncBusy(doc))
-            return "sync"; //$NON-NLS-1$
-        // Штатный locker ждёт эти задания отдельно от ContentAssistResourceSync.
-        // Проверяем тем же API EDT, без readOnly и без входа в монитор ресурса.
-        if (Global.getField(doc, "resource") instanceof LazyLinkingResource resource //$NON-NLS-1$
-            && !BslResolveCrossReferencesJob.findJobsByResource(resource).isEmpty())
-            return "crossReferences"; //$NON-NLS-1$
-        return null;
-    }
-
-    /** Не ждать ни завершения разбора, ни освобождения правила на UI. */
-    private static Boolean tryBeginParamHintModelHold(org.eclipse.core.runtime.jobs.Job sync)
+    /** Попытаться удержать готовую модель, не вставая в очередь за разбором. */
+    private static boolean tryBeginAssistSnapshotHold(org.eclipse.core.runtime.jobs.Job sync)
     {
         if (sync == null)
-            return Boolean.FALSE;
+            return false;
         org.eclipse.core.runtime.jobs.ISchedulingRule rule = syncHoldRule(sync);
         synchronized (rule)
         {
-            if (sync.getState() != org.eclipse.core.runtime.jobs.Job.NONE)
-                return null;
             if (sync.getRule() != rule)
             {
+                if (sync.getState() != org.eclipse.core.runtime.jobs.Job.NONE)
+                    return false;
                 try
                 {
                     sync.setRule(rule);
@@ -1525,7 +1611,7 @@ boolean inLiteral = endCaret >= 0
                 catch (RuntimeException e)
                 {
                     // EDT успела поставить задание между проверкой состояния и setRule.
-                    return null;
+                    return false;
                 }
             }
         }
@@ -1537,19 +1623,19 @@ boolean inLiteral = endCaret >= 0
             // Проверено в ImplicitJobs.begin/ThreadJob.joinRun: свободное правило
             // берётся сразу; при конфликте отмена проверяется до начала ожидания.
             manager.beginRule(rule, noWait);
-            traceHoldAcquired(System.nanoTime(), "uiGate", sync); //$NON-NLS-1$
-            return Boolean.TRUE;
+            traceHoldAcquired(System.nanoTime(), "snapshot", sync); //$NON-NLS-1$
+            return true;
         }
         catch (org.eclipse.core.runtime.OperationCanceledException e)
         {
             // ImplicitJobs.begin регистрирует ThreadJob и при отмене (finally).
             // Снять незавершённый beginRule нужно и в этом случае.
             manager.endRule(rule);
-            return null;
+            return false;
         }
         catch (RuntimeException e)
         {
-            return null;
+            return false;
         }
     }
 
@@ -1641,24 +1727,7 @@ boolean inLiteral = endCaret >= 0
                 return;
             }
         }
-        // Идёт разбор EDT: чтение ниже ждало бы его в beginRule (withModelSyncHeld) на UI.
-        // Опрашиваем дальше, UI не ждёт.
-        IDocument pollDoc = viewer != null ? viewer.getDocument() : null;
-        String modelBusy = paramHintModelBusyReason(pollDoc);
-        if (modelBusy != null)
-        {
-            deferParamHintForModel(desiredCaret, gen, attempt, startedMs, lastExecMs, hintKind);
-            return;
-        }
         String astAt = prepared.ast;
-        // Само чтение может поставить догоняющий разбор. Он ещё удерживается нашим
-        // правилом: отпустить его и повторить после разбора, не входить в штатный readOnly.
-        modelBusy = paramHintModelBusyReason(pollDoc);
-        if (modelBusy != null)
-        {
-            deferParamHintForModel(desiredCaret, gen, attempt, startedMs, lastExecMs, hintKind);
-            return;
-        }
         boolean ownOpen = isOwnCallOpenParen(astAt, desiredCaret);
         boolean callCovers = astHasCallNode(astAt) && nodeEndCoversCaret(astAt, desiredCaret);
         boolean astReady = isAstDescriptionReady(astAt)
@@ -1713,12 +1782,6 @@ boolean inLiteral = endCaret >= 0
             display.timerExec(PARAM_HINT_RETRY_MS,
                 () -> pollAstReadyThenShowParamHint(desiredCaret, gen, attempt + 1, startedMs,
                     lastExecMs, hintKind));
-            return;
-        }
-        modelBusy = paramHintModelBusyReason(pollDoc);
-        if (modelBusy != null)
-        {
-            deferParamHintForModel(desiredCaret, gen, attempt, startedMs, lastExecMs, hintKind);
             return;
         }
         prepared.used = true;
@@ -2353,7 +2416,9 @@ boolean inLiteral = endCaret >= 0
                         selected = ContentAssistPopupSync.peekSelectedProposal(assistant);
                     ParamHintHtmlModifier.rememberSelectedConstructorSignature(selected, d,
                         pendingParamHintDesiredCaret);
-                    pendingParamHintSignature = SmartContentAssistProcessor.selectedSignature(selected);
+                    if (pendingParamHintSignature == null)
+                        pendingParamHintSignature = ParamHintHtmlModifier.insertionSignature(selected);
+                    pendingParamHintPages = stockInsertionParamHintPages(d, pendingParamHintDesiredCaret);
                     forceRemoveLinkedModeParamHintListeners();
                     ParamHintHtmlModifier.dismissAllVisible();
                 }
@@ -2365,6 +2430,22 @@ boolean inLiteral = endCaret >= 0
             ContentAssistDebug.debugModeLog("H-INSERT", "postDoItDiag", "registerError", //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
                 "{\"ex\":\"" + ContentAssistDebug.jsonEscapeForLog(String.valueOf(ex)) + "\"}"); //$NON-NLS-1$ //$NON-NLS-2$
         }
+    }
+
+    private List<?> stockInsertionParamHintPages(IDocument doc, int caret)
+    {
+        LinkedModeModel model = caret >= 0 ? LinkedModeModel.getModel(doc, caret) : null;
+        if (model != null && Global.getField(viewer, "fTextListeners") instanceof List<?> listeners) //$NON-NLS-1$
+        {
+            for (Object listener : listeners)
+            {
+                if (listener != null && listener.getClass().getName().endsWith("BslSelectionChangedListener") //$NON-NLS-1$
+                    && Global.getField(listener, "model") == model //$NON-NLS-1$
+                    && Global.getField(listener, "pages") instanceof List<?> pages && !pages.isEmpty()) //$NON-NLS-1$
+                    return new ArrayList<>(pages);
+            }
+        }
+        return List.of();
     }
 
     /**
@@ -2461,6 +2542,11 @@ boolean inLiteral = endCaret >= 0
                 && mapDiag.allInfoSize > 0
                 && (expressionField || pendingShowParamHintAfterInsert
                     || insertEnd >= 0 && modelCaret == insertEnd);
+            boolean modelAtArgument = hasModel && desired >= 0 && LinkedModeModel.getModel(doc, desired) != null;
+            Global.tempLog("bsl-insert-caret", phase + " doc=" + System.identityHashCode(doc) //$NON-NLS-1$ //$NON-NLS-2$
+                + " offset=" + insertOffset + " caret=" + modelCaret + " desired=" + desired + " end=" + insertEnd //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+                + " listener=" + bslPresent + " dataEvent=" + mapDiag + " linked=" + hasModel //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " linkedAtArgument=" + modelAtArgument + " restore=" + needRestore); //$NON-NLS-1$ //$NON-NLS-2$
             if (needRestore)
             {
                 viewer.setSelectedRange(desired, 0);
@@ -2629,13 +2715,13 @@ boolean inLiteral = endCaret >= 0
             SmartContentAssistProcessor.uiBlockLog("modelSync.uiSkip", "read"); //$NON-NLS-1$ //$NON-NLS-2$
             return null;
         }
+        long stamp = modificationStamp(doc);
+        boolean restartNeeded = !isValidatedAndIdle(doc);
         Object result = withModelSyncHeld(doc, null,
             () -> invokeBslRead(doc, "readOnlyForContentAssist", queryWork)); //$NON-NLS-1$
         if (result != BSL_READ_MISSING)
         {
-            // Прямой тип BslXtextDocument тянет отсутствующий в build path
-            // HandlyXtextDocument; сам публичный метод подтверждён в EDT-бандле.
-            Global.invokeVoid(doc, "checkAndUpdateAnnotations"); //$NON-NLS-1$
+            restartValidationAfterAssistRead(doc, stamp, restartNeeded);
             @SuppressWarnings("unchecked")
             T typed = (T) result;
             return typed;
@@ -2737,7 +2823,6 @@ boolean inLiteral = endCaret >= 0
                     monitor.setCanceled(true);
                     return null;
                 }
-                long ruleStarted = System.nanoTime();
                 try
                 {
                     // Отменённый монитор разрешает свободное правило, но немедленно
@@ -2752,7 +2837,7 @@ boolean inLiteral = endCaret >= 0
                     monitor.setCanceled(true);
                     return null;
                 }
-                traceHoldAcquired(ruleStarted, "low", sync); //$NON-NLS-1$
+                traceHoldAcquired(System.nanoTime(), "low", sync); //$NON-NLS-1$
                 LOW_PRIORITY_HOLDERS.add(monitor);
                 try
                 {
@@ -2788,12 +2873,15 @@ boolean inLiteral = endCaret >= 0
             // ставим заново, если она могла пострадать. Простаивающая проверка, уже прошедшая
             // по этому тексту, не тронута — повтор только удвоил бы её.
             if (invoked && !peekOnly)
-            {
-                boolean changed = stamp == -1 || modificationStamp(doc) != stamp;
-                if (restartNeeded || changed)
-                    Global.invokeVoid(doc, "checkAndUpdateAnnotations"); //$NON-NLS-1$
-            }
+                restartValidationAfterAssistRead(doc, stamp, restartNeeded);
         }
+    }
+
+    private static void restartValidationAfterAssistRead(IDocument doc, long stamp, boolean restartNeeded)
+    {
+        boolean changed = stamp == -1 || modificationStamp(doc) != stamp;
+        if ((restartNeeded || changed) && !AssistPriority.deferMissedValidation(doc, "read")) //$NON-NLS-1$
+            Global.invokeVoid(doc, "checkAndUpdateAnnotations"); //$NON-NLS-1$
     }
 
     /**
@@ -2802,11 +2890,19 @@ boolean inLiteral = endCaret >= 0
      */
     private static boolean isValidatedAndIdle(IDocument doc)
     {
+        return isValidatedAndIdle(doc, Long.MIN_VALUE);
+    }
+
+    private static boolean isValidatedAndIdle(IDocument doc, long requestedAt)
+    {
         if (!(Global.invoke(doc, "getValidationJob") instanceof org.eclipse.core.runtime.jobs.Job job) //$NON-NLS-1$
             || job.getState() != org.eclipse.core.runtime.jobs.Job.NONE)
             return false;
         ValidationWatch watch = VALIDATION_WATCHES.get(doc);
-        return watch != null && watch.validatedAt != 0 && watch.validatedAt >= watch.changedAt;
+        if (watch == null)
+            return false;
+        long validatedAt = watch.validatedAt;
+        return validatedAt != 0 && validatedAt >= watch.changedAt && validatedAt >= requestedAt;
     }
 
     private static long modificationStamp(IDocument doc)
@@ -2950,6 +3046,1208 @@ boolean inLiteral = endCaret >= 0
     /** Потолок ожидания готовности модели: выход раньше — по устареванию запроса. */
     private static final long MODEL_READY_CAP_MS = 15_000;
 
+    private static final String ASSIST_READ_SNAPSHOT = "tormozit.bslXtextDoc.assistReadSnapshot"; //$NON-NLS-1$
+    private static final String ASSIST_MODEL_BUSY = "tormozit.bslXtextDoc.assistModelBusy"; //$NON-NLS-1$
+    private static final String ASSIST_LOCAL_NAMES = "tormozit.bslXtextDoc.assistLocalNames"; //$NON-NLS-1$
+    private static final String OUTLINE_LINK_JOB =
+        "org.eclipse.handly.ui.outline.SourceElementLinkingHelper$LinkToOutlineJob"; //$NON-NLS-1$
+    private static final String ASSIST_MEMBER_CONTEXT = "tormozit.bslXtextDoc.assistMemberContext"; //$NON-NLS-1$
+    private static final String DOC_LOCKER_PATCH = "tormozit.bslXtextDoc.lockerPatch"; //$NON-NLS-1$
+    private static final ThreadLocal<AssistSnapshot> ASSIST_SNAPSHOT = new ThreadLocal<>();
+    private static final ThreadLocal<Integer> CONSTRUCTOR_PROBE = new ThreadLocal<>();
+    private static final Map<IXtextDocument, LocalNames> LAST_LOCAL_NAMES =
+        Collections.synchronizedMap(new WeakHashMap<>());
+
+    private record LocalNames(int offset, String method, int methodStart, List<String> names)
+    {
+        boolean matches(Method scope, int probe)
+        {
+            var node = scope == null ? null : NodeModelUtils.getNode(scope);
+            return java.util.Objects.equals(method, scope == null ? "" : scope.getName()) //$NON-NLS-1$
+                && (methodStart >= 0 ? node != null && node.getOffset() == methodStart : offset == probe);
+        }
+    }
+
+    private static final java.util.regex.Pattern WORD_LINE_PREFIX = java.util.regex.Pattern.compile(
+        "[ \\t]*(?:[\\p{L}_][\\p{L}\\p{N}_]*[ \\t]*=[ \\t]*)?"); //$NON-NLS-1$
+
+
+    private static boolean localNamesReady(XtextResource resource)
+    {
+        return Boolean.TRUE.equals(Global.invoke(resource, "isLocalResolveCrossReference")); //$NON-NLS-1$
+    }
+
+    private static void completePreviousLocalNames(Object[] args)
+    {
+        AssistSnapshot snapshot = ASSIST_SNAPSHOT.get();
+        if (snapshot == null || !snapshot.wordProbe() || !snapshot.validatedPrefix()
+            || !Boolean.TRUE.equals(args[2]))
+            return;
+        ContentAssistContext context = (ContentAssistContext) args[3];
+        EObject model = context.getCurrentModel();
+        if (model == null || !(model.eResource() instanceof BslResource resource))
+            return;
+        boolean localReady = localNamesReady(resource);
+        logAssistTiming(snapshot.document(), "assistLocalNames", System.nanoTime(), "probe=" + snapshot.offset() //$NON-NLS-1$ //$NON-NLS-2$
+            + " context=" + context.getOffset() + " localReady=" + localReady); //$NON-NLS-1$ //$NON-NLS-2$
+        if (context.getOffset() != snapshot.offset() || !context.getPrefix().isEmpty())
+            return;
+        Method method = EcoreUtil2.getContainerOfType(model, Method.class);
+        String scope = method == null ? "" : method.getName(); //$NON-NLS-1$
+        var methodNode = method == null ? null : NodeModelUtils.getNode(method);
+        Map<String, String> current = new LinkedHashMap<>();
+        for (Object candidate : (Collection<?>) args[1])
+        {
+            if (candidate instanceof Variable variable && variable.getName() != null)
+                current.putIfAbsent(variable.getName().toLowerCase(Locale.ROOT), variable.getName());
+        }
+        if (localReady)
+        {
+            LAST_LOCAL_NAMES.put(snapshot.document(),
+                new LocalNames(snapshot.offset(), scope, methodNode == null ? -1 : methodNode.getOffset(),
+                    List.copyOf(current.values())));
+            return;
+        }
+        LocalNames previous = LAST_LOCAL_NAMES.get(snapshot.document());
+        if (previous == null || !previous.matches(method, snapshot.offset()))
+            throw new AssistSnapshotChanged();
+        Object provider = args[0];
+        Object image = Global.invoke(provider, "getDeclareVariablePropImg", false); //$NON-NLS-1$
+        Object priorities = Global.invoke(provider, "getPriorityHelper"); //$NON-NLS-1$
+        int restored = 0;
+        for (String name : previous.names())
+        {
+            if (!current.containsKey(name.toLowerCase(Locale.ROOT))
+                && Global.invoke(provider, "createSimpleProposals", name, image, context, args[4]) //$NON-NLS-1$
+                    instanceof ICompletionProposal proposal)
+            {
+                Global.invoke(priorities, "adjustDeclareElementPriority", proposal, context.getPrefix(), 150); //$NON-NLS-1$
+                restored++;
+            }
+        }
+        logAssistTiming(snapshot.document(), "assistPreviousLocalNames", System.nanoTime(), //$NON-NLS-1$
+            "offset=" + snapshot.offset() + " current=" + current.size() + " previous=" + previous.names().size() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " restored=" + restored); //$NON-NLS-1$
+    }
+
+    private record AssistSnapshot(IXtextDocument document, int offset,
+        java.util.function.BooleanSupplier abort, VirtualMemberAccess virtualAccess, boolean wordProbe,
+        boolean validatedPrefix)
+    {
+        AssistSnapshot(IXtextDocument document, int offset, java.util.function.BooleanSupplier abort)
+        {
+            this(document, offset, abort, null, false, false);
+        }
+
+        boolean matches(XtextResource resource)
+        {
+            if (abort != null && abort.getAsBoolean() || !(resource instanceof BslResource bsl))
+                return false;
+            boolean selectedMember = virtualAccess != null && virtualAccess.inserted != null;
+            boolean ordinaryWord = wordProbe && validatedPrefix;
+            var parse = resource.getParseResult();
+            if (parse == null || parse.getRootNode() == null)
+                return false;
+            if (!selectedMember && !localNamesReady(resource))
+            {
+                LocalNames previous = ordinaryWord ? LAST_LOCAL_NAMES.get(document) : null;
+                if (previous == null)
+                    return false;
+                String live = document.get();
+                if (offset > live.length())
+                    return false;
+                Method scope = modelTextMatchesUpTo(document, resource, offset)
+                    ? methodOnLine(parse.getRootNode(), lineStart(live, offset))
+                    : wordSnapshotMethod(document, resource, offset);
+                if (!(previous.methodStart() < 0 && previous.offset() == offset || previous.matches(scope, offset)))
+                    return false;
+            }
+            if (virtualAccess != null)
+                return resource == virtualAccess.eResource() && parse == virtualAccess.parse
+                    && virtualAccess.matchesText(parse.getRootNode().getText(), document.get(), offset);
+            if (validatedPrefix && CONSTRUCTOR_PROBE.get() != null
+                && constructorMethod(document, resource, CONSTRUCTOR_PROBE.get()) != null)
+                return true;
+            if (validatedPrefix)
+            {
+                if (!modelTextMatchesUpTo(document, resource, offset))
+                    return ordinaryWord && wordSnapshotMethod(document, resource, offset) != null;
+                if (ordinaryWord || bsl.isLinkedBatch())
+                    return true;
+                return hasParsedMemberReceiver(resource, parse.getRootNode());
+            }
+            if (!bsl.isLinkedBatch())
+                return false;
+            ICompositeNode root = parse.getRootNode();
+            String model = root.getText();
+            String live = document.get();
+            if (matchesText(model, live, offset))
+                return true;
+            return wordProbe && matchesWordProbe(root, model, live, offset);
+        }
+
+        private boolean hasParsedMemberReceiver(XtextResource resource, ICompositeNode root)
+        {
+            int dot = offset - 1;
+            String text = root.getText();
+            Expression receiver = dot > 0 && dot < text.length() && text.charAt(dot) == '.'
+                ? SmartContentAssistProcessor.ReceiverTypeLabel.receiverInResource(resource, dot, offset) : null;
+            logAssistTiming(document, "memberSnapshotScope", System.nanoTime(), "offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$
+                + " batchLinked=false receiver=" + (receiver == null ? "-" : receiver.getClass().getSimpleName())); //$NON-NLS-1$ //$NON-NLS-2$
+            // Список членов рассчитывает тип своего получателя в штатном BslProposalProvider.
+            return receiver != null;
+        }
+
+        private static boolean matchesVirtualDot(String model, String live, int offset)
+        {
+            int dot = offset - 1;
+            if (dot <= 0 || offset > live.length() || live.charAt(dot) != '.'
+                || !model.regionMatches(0, live, 0, dot) || filterEnd(model, dot) != dot)
+                return false;
+            int suffix = filterEnd(live, offset);
+            int modelSuffix = dot < model.length() && model.charAt(dot) == '.' ? filterEnd(model, offset) : dot;
+            return model.length() - modelSuffix == live.length() - suffix
+                && model.regionMatches(modelSuffix, live, suffix, live.length() - suffix);
+        }
+
+        private static boolean matchesText(String model, String live, int offset)
+        {
+            if (offset == Integer.MAX_VALUE)
+                return model.equals(live);
+            if (offset < 0 || offset > live.length() || !model.regionMatches(0, live, 0, offset))
+                return false;
+            int modelEnd = filterEnd(model, offset);
+            int liveEnd = filterEnd(live, offset);
+            // Снимок может отставать только на набираемый префикс. Изменения остального
+            // текста могут изменить область видимости или типы, в том числе после каретки.
+            return model.length() - modelEnd == live.length() - liveEnd
+                && model.regionMatches(modelEnd, live, liveEnd, live.length() - liveEnd)
+                && (offset > 0 && live.charAt(offset - 1) == '.'
+                    || modelEnd <= liveEnd && model.regionMatches(offset, live, offset, modelEnd - offset));
+        }
+
+        private static boolean matchesWordProbe(ICompositeNode root, String model, String live, int offset)
+        {
+            if (offset < 0 || offset >= live.length() || !model.regionMatches(0, live, 0, offset))
+                return false;
+            int liveEnd = filterEnd(live, offset);
+            if (liveEnd == offset)
+                return false;
+            var leaf = BslNodeLookup.leafAt(root, offset);
+            EObject semantic = leaf == null ? null : NodeModelUtils.findActualSemanticObjectFor(leaf);
+            while (semantic != null && !(semantic instanceof SimpleStatement))
+                semantic = semantic.eContainer();
+            if (!(semantic instanceof SimpleStatement statement) || statement.getRight() != null)
+                return false;
+            Expression expression = statement.getLeft();
+            var node = NodeModelUtils.getNode(expression);
+            if (node == null || node.getOffset() != offset)
+                return false;
+            // После удаления старого «Имя.Член» и начала ввода слова позиция штатного
+            // словаря та же. Допускаем только чтение простой цепочки без вызовов и присваивания.
+            while (expression instanceof DynamicFeatureAccess access)
+                expression = access.getSource();
+            int modelEnd = node.getEndOffset();
+            return expression instanceof StaticFeatureAccess
+                && model.length() - modelEnd == live.length() - liveEnd
+                && model.regionMatches(modelEnd, live, liveEnd, live.length() - liveEnd);
+        }
+
+        private static int filterEnd(String text, int offset)
+        {
+            while (offset < text.length()
+                && (Character.isLetterOrDigit(text.charAt(offset)) || text.charAt(offset) == '_'))
+                offset++;
+            return offset;
+        }
+    }
+
+    private static final java.util.regex.Pattern CONSTRUCTOR_LINE_PREFIX = java.util.regex.Pattern.compile(
+        "[ \\t]*(?:[\\p{L}_][\\p{L}\\p{N}_]*[ \\t]*=[ \\t]*)?(?:Новый|New)[ \\t]+", //$NON-NLS-1$
+        java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.UNICODE_CASE);
+
+    private static int lineStart(String text, int offset)
+    {
+        return Math.max(text.lastIndexOf('\n', offset - 1), text.lastIndexOf('\r', offset - 1)) + 1;
+    }
+
+    private static int lineEnd(String text, int offset)
+    {
+        while (offset < text.length() && text.charAt(offset) != '\n' && text.charAt(offset) != '\r')
+            offset++;
+        return offset;
+    }
+
+    private static Method methodOnLine(ICompositeNode root, int start)
+    {
+        var leaf = BslNodeLookup.leafAt(root, start);
+        for (org.eclipse.xtext.nodemodel.INode node = leaf; node != null; node = node.getParent())
+        {
+            if (node.getSemanticElement() instanceof Method method)
+                return method;
+        }
+        return null;
+    }
+
+    private static Method wordSnapshotMethod(IDocument doc, XtextResource resource, int offset)
+    {
+        var root = resource.getParseResult().getRootNode();
+        String live = doc.get();
+        if (offset <= 0 || offset > live.length())
+            return null;
+        int start = lineStart(live, offset);
+        int liveEnd = lineEnd(live, offset);
+        int wordEnd = AssistSnapshot.filterEnd(live, offset);
+        String model = root.getText();
+        String prefix = live.substring(start, offset);
+        if (!WORD_LINE_PREFIX.matcher(prefix).matches() || wordEnd == offset && prefix.indexOf('=') < 0)
+            return null;
+        String suffix = live.substring(wordEnd, liveEnd).strip();
+        if (!suffix.isEmpty() && !suffix.equals(";")) //$NON-NLS-1$
+            return null;
+        int modelEnd = model.length() - (live.length() - liveEnd);
+        if (modelEnd < 0 || !model.regionMatches(modelEnd, live, liveEnd, live.length() - liveEnd))
+            return null;
+        if (start < model.length() && modelEnd >= start && lineEnd(model, start) == modelEnd
+            && model.regionMatches(0, live, 0, start))
+            return methodOnLine(root, start);
+        Method scope = modelEnd == 0 ? null : methodOnLine(root, modelEnd - 1);
+        var methodNode = scope == null ? null : NodeModelUtils.getNode(scope);
+        var firstStatement = scope == null || scope.getStatements().isEmpty()
+            ? null : NodeModelUtils.getNode(scope.getStatements().get(0));
+        boolean sameBody = methodNode != null && firstStatement != null
+            && wordEditStaysInMethodBody(model, modelEnd, live, offset, firstStatement.getOffset(),
+                methodNode.getEndOffset());
+        logAssistTiming(doc, "wordSnapshotMethodBody", System.nanoTime(), "offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$
+            + " modelEnd=" + modelEnd + " method=" + (scope == null ? "-" : scope.getName()) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            + " sameBody=" + sameBody); //$NON-NLS-1$
+        return sameBody ? scope : null;
+    }
+
+    private static final java.util.regex.Pattern WORD_SCOPE_BOUNDARY = java.util.regex.Pattern.compile(
+        "[#&]|(?<![\\p{L}\\p{N}_])(?:Процедура|Функция|КонецПроцедуры|КонецФункции" //$NON-NLS-1$
+            + "|Procedure|Function|EndProcedure|EndFunction)(?![\\p{L}\\p{N}_])", //$NON-NLS-1$
+        java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.UNICODE_CASE);
+
+    /** Хвост после текущей строки уже совпал. Заголовок и объявления до тела тоже должны совпасть. */
+    private static boolean wordEditStaysInMethodBody(String model, int modelEnd, String live, int offset,
+        int bodyStart, int methodEnd)
+    {
+        if (bodyStart > Math.min(modelEnd, offset) || modelEnd >= methodEnd
+            || !model.regionMatches(0, live, 0, bodyStart))
+            return false;
+        int firstChanged = bodyStart;
+        while (firstChanged < modelEnd && firstChanged < offset
+            && model.charAt(firstChanged) == live.charAt(firstChanged))
+            firstChanged++;
+        // Сканируем и конец строки до пробы: правка могла зацепить границу или директиву посередине токена.
+        firstChanged = Math.max(bodyStart, lineStart(live, firstChanged));
+        return !WORD_SCOPE_BOUNDARY.matcher(model).region(firstChanged, modelEnd).find()
+            && !WORD_SCOPE_BOUNDARY.matcher(live).region(firstChanged, offset).find();
+    }
+
+    static ContentAssistContext[] ensureWordSnapshotContext(ITextViewer viewer, int offset,
+        XtextResource resource, ContentAssistContext[] contexts)
+    {
+        AssistSnapshot snapshot = ASSIST_SNAPSHOT.get();
+        if (snapshot == null || !snapshot.wordProbe() || !snapshot.validatedPrefix()
+            || snapshot.document() != viewer.getDocument() || snapshot.offset() != offset
+            || modelTextMatchesUpTo(snapshot.document(), resource, offset))
+            return contexts;
+        Method method = wordSnapshotMethod(snapshot.document(), resource, offset);
+        if (method == null)
+            throw new AssistSnapshotChanged();
+        var original = contexts == null ? new ContentAssistContext[0] : contexts;
+        for (var context : original)
+        {
+            if (context.getOffset() == offset && context.getPrefix().isEmpty()
+                && EcoreUtil2.getContainerOfType(context.getCurrentModel(), Method.class) == method
+                && hasWordRule(context))
+            {
+                logAssistTiming(snapshot.document(), "wordSnapshotLiveSyntax", System.nanoTime(), "offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$
+                    + " contexts=" + original.length + " nativeScope=true supplemented=false" //$NON-NLS-1$ //$NON-NLS-2$
+                    + " acceptedContext=" + Integer.toHexString(System.identityHashCode(context)) //$NON-NLS-1$
+                    + " method=" + method.getName()); //$NON-NLS-1$
+                return contexts;
+            }
+        }
+
+        // Для простого слова или правой части присваивания Primary -> FeatureResolving
+        // запускает штатный словарь EDT. Сохраняем остальные правила, найденные в живом тексте.
+        var services = resource.getResourceServiceProvider();
+        var grammar = services == null ? null : services.get(BslGrammarAccess.class);
+        var builder = services == null ? null : services.get(ContentAssistContext.Builder.class);
+        var node = NodeModelUtils.getNode(method);
+        boolean supplemented = node != null && grammar != null && builder != null;
+        logAssistTiming(snapshot.document(), "wordSnapshotLiveSyntax", System.nanoTime(), "offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$
+            + " contexts=" + original.length + " nativeScope=false supplemented=" + supplemented); //$NON-NLS-1$ //$NON-NLS-2$
+        if (!supplemented)
+            throw new AssistSnapshotChanged();
+        var parse = resource.getParseResult();
+        var statement = new VirtualStatement(method);
+        attachVirtualNode(statement, node, parse.getRootNode().getText());
+        int end = SmartContentAssistProcessor.computeIdentifierWordEnd(snapshot.document(), offset);
+        builder.setRootModel(parse.getRootASTElement()).setRootNode(parse.getRootNode())
+            .setCurrentNode(NodeModelUtils.getNode(statement)).setLastCompleteNode(node)
+            .setCurrentModel(statement).setPreviousModel(statement)
+            .setResource(resource).setViewer(viewer).setOffset(offset)
+            .setPrefix("").setSelectedText("").setReplaceRegion(new Region(offset, end - offset)) //$NON-NLS-1$ //$NON-NLS-2$
+            .setMatcher(original.length == 0 ? new PrefixMatcher.IgnoreCase() : original[0].getMatcher());
+        builder.accept(grammar.getPrimaryAccess().getFeatureResolvingParserRuleCall_1());
+        var result = new ArrayList<ContentAssistContext>(original.length + 1);
+        result.add(builder.toContext());
+        for (var context : original)
+        {
+            if (hasWordRule(context))
+            {
+                // Убираем только словарь с неверной привязкой к модели, сохраняя остальные
+                // элементы грамматики этого контекста с их исходными параметрами.
+                var remaining = services.get(ContentAssistContext.Builder.class);
+                remaining.setRootModel(context.getRootModel()).setRootNode(context.getRootNode())
+                    .setCurrentNode(context.getCurrentNode()).setLastCompleteNode(context.getLastCompleteNode())
+                    .setCurrentModel(context.getCurrentModel()).setPreviousModel(context.getPreviousModel())
+                    .setResource(context.getResource()).setViewer(context.getViewer()).setOffset(context.getOffset())
+                    .setPrefix(context.getPrefix()).setSelectedText(context.getSelectedText())
+                    .setReplaceRegion(context.getReplaceRegion()).setMatcher(context.getMatcher());
+                for (var element : context.getFirstSetGrammarElements())
+                    if (!isWordRule(element))
+                        remaining.accept(element);
+                result.add(remaining.toContext());
+            }
+            else
+                result.add(context);
+        }
+        return result.toArray(ContentAssistContext[]::new);
+    }
+
+    private static boolean hasWordRule(ContentAssistContext context)
+    {
+        return context.getFirstSetGrammarElements().stream().anyMatch(ContentAssistSessionReloader::isWordRule);
+    }
+
+    private static boolean isWordRule(org.eclipse.xtext.AbstractElement element)
+    {
+        return element instanceof RuleCall call && call.getRule() != null
+            && "FeatureResolving".equals(call.getRule().getName()); //$NON-NLS-1$
+    }
+
+    private static Method constructorMethod(IDocument doc, XtextResource resource, int typeStart)
+    {
+        var parse = resource.getParseResult();
+        if (parse == null || parse.getRootNode() == null)
+            return null;
+        var root = parse.getRootNode();
+        String live = doc.get();
+        String model = root.getText();
+        if (typeStart <= 0 || typeStart > live.length())
+            return null;
+        int start = lineStart(live, typeStart);
+        int liveEnd = lineEnd(live, typeStart);
+        int modelEnd = lineEnd(model, start);
+        if (!CONSTRUCTOR_LINE_PREFIX.matcher(live.substring(start, typeStart)).matches()
+            || !model.regionMatches(0, live, 0, start)
+            || model.length() - modelEnd != live.length() - liveEnd
+            || !model.regionMatches(modelEnd, live, liveEnd, live.length() - liveEnd)
+            || !live.substring(AssistSnapshot.filterEnd(live, typeStart), liveEnd).strip().matches(";?")) //$NON-NLS-1$
+            return null;
+        return methodOnLine(root, start);
+    }
+
+    private static final class VirtualStatement extends SimpleStatementImpl
+    {
+        private final Method method;
+
+        VirtualStatement(Method method)
+        {
+            this.method = method;
+        }
+
+        @Override public EObject eContainer() { return method; }
+        @Override public InternalEObject eInternalContainer() { return (InternalEObject) method; }
+        @Override public Resource eResource() { return method.eResource(); }
+    }
+
+    static <T> T tryComputeConstructorSnapshot(IXtextDocument doc, int offset, int typeStart,
+        java.util.function.BooleanSupplier abort, java.util.function.Supplier<T> body)
+    {
+        CONSTRUCTOR_PROBE.set(typeStart);
+        try
+        {
+            return tryComputeOnReadyAssistSnapshot(doc, offset, false, abort, body);
+        }
+        finally
+        {
+            CONSTRUCTOR_PROBE.remove();
+        }
+    }
+
+    static ContentAssistContext[] ensureConstructorContext(ITextViewer viewer, int offset,
+        XtextResource resource, ContentAssistContext[] contexts)
+    {
+        Integer typeStart = CONSTRUCTOR_PROBE.get();
+        AssistSnapshot snapshot = ASSIST_SNAPSHOT.get();
+        if (typeStart == null || snapshot == null || snapshot.document() != viewer.getDocument()
+            || snapshot.offset() != offset)
+            return contexts;
+        Method method = constructorMethod(snapshot.document(), resource, typeStart);
+        var services = resource.getResourceServiceProvider();
+        var builder = services == null ? null : services.get(ContentAssistContext.Builder.class);
+        var grammar = services == null ? null : services.get(BslGrammarAccess.class);
+        var node = method == null ? null : NodeModelUtils.getNode(method);
+        logAssistTiming(snapshot.document(), "constructorSnapshot", System.nanoTime(), "offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$
+            + " typeStart=" + typeStart + " method=" + (method == null ? "-" : method.getName()) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            + " ready=" + (node != null && builder != null && grammar != null)); //$NON-NLS-1$
+        if (node == null || builder == null || grammar == null)
+            return contexts;
+        var parse = resource.getParseResult();
+        var statement = new VirtualStatement(method);
+        attachVirtualNode(statement, node, parse.getRootNode().getText());
+        var current = NodeModelUtils.getNode(statement);
+        int end = SmartContentAssistProcessor.computeIdentifierWordEnd(snapshot.document(), typeStart);
+        builder.setRootModel(parse.getRootASTElement()).setRootNode(parse.getRootNode())
+            .setCurrentNode(current).setLastCompleteNode(node)
+            .setCurrentModel(statement).setPreviousModel(statement)
+            .setResource(resource).setViewer(viewer).setOffset(offset)
+            .setPrefix("").setSelectedText("").setReplaceRegion(new Region(typeStart, end - typeStart)) //$NON-NLS-1$ //$NON-NLS-2$
+            .setMatcher(contexts != null && contexts.length != 0 ? contexts[0].getMatcher()
+                : new PrefixMatcher.IgnoreCase());
+        builder.accept(grammar.getCreatorAccess().getTypeAssignment_1_1_1());
+        return new ContentAssistContext[] { builder.toContext() };
+    }
+
+    /** Повторяем проверку под монитором ресурса и блокировкой чтения EDT. */
+    private static boolean canReadAssistSnapshot(Object locker)
+    {
+        AssistSnapshot snapshot = ASSIST_SNAPSHOT.get();
+        if (snapshot == null || Global.getField(locker, "this$0") != snapshot.document()) //$NON-NLS-1$
+            return false;
+        boolean ready = Global.getField(snapshot.document(), "resource") instanceof XtextResource resource //$NON-NLS-1$
+            && snapshot.matches(resource);
+        logAssistTiming(snapshot.document(), "snapshotRead", System.nanoTime(), //$NON-NLS-1$
+            "end=" + snapshot.offset() + " ready=" + ready + " wordProbe=" + snapshot.wordProbe() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " validatedPrefix=" + snapshot.validatedPrefix()); //$NON-NLS-1$
+        if (!ready && isRetryableAssistSnapshot(snapshot))
+            throw new AssistSnapshotChanged();
+        return ready;
+    }
+
+    private static boolean isRetryableAssistSnapshot(AssistSnapshot snapshot)
+    {
+        return snapshot.offset() == Integer.MAX_VALUE || snapshot.virtualAccess() != null || snapshot.validatedPrefix();
+    }
+
+    private static void retryBusyAssistSnapshot(Object locker)
+    {
+        AssistSnapshot snapshot = ASSIST_SNAPSHOT.get();
+        if (snapshot != null && isRetryableAssistSnapshot(snapshot)
+            && Global.getField(locker, "this$0") == snapshot.document()) //$NON-NLS-1$
+            throw new AssistSnapshotChanged();
+    }
+
+    /**
+     * Узел для одного вызова complete_ExtName. Получатель остаётся в исходном дереве:
+     * установка containment-ссылки setSource сняла бы его с родителя.
+     */
+    private static final class VirtualMemberAccess extends DynamicFeatureAccessImpl
+    {
+        private final Expression receiver;
+        private final Expression position;
+        private final org.eclipse.xtext.parser.IParseResult parse;
+        private final InsertedReceiver inserted;
+        private final int anchorStart;
+        private final int modelReceiverEnd;
+        private boolean contextUsed;
+        private boolean contextSupplied;
+        private int accepted;
+
+        VirtualMemberAccess(Expression receiver, Expression position, org.eclipse.xtext.parser.IParseResult parse,
+            ICompositeNode receiverNode, String modelText, InsertedReceiver inserted, int anchorStart, int modelReceiverEnd)
+        {
+            this.receiver = receiver;
+            this.position = position;
+            this.parse = parse;
+            this.inserted = inserted;
+            this.anchorStart = anchorStart;
+            this.modelReceiverEnd = modelReceiverEnd;
+
+            // EDT сравнивает диапазон узла с правой частью присваивания для выбора ожидаемого типа.
+            attachVirtualNode(this, receiverNode, modelText);
+        }
+
+        boolean matchesText(String modelText, String live, int offset)
+        {
+            return inserted == null ? AssistSnapshot.matchesVirtualDot(modelText, live, offset)
+                : inserted.matches(modelText, live, anchorStart, modelReceiverEnd, offset);
+        }
+
+        @Override public Expression getSource() { return receiver; }
+        @Override public EObject eContainer() { return position.eContainer(); }
+        @Override public InternalEObject eInternalContainer() { return ((InternalEObject)position).eInternalContainer(); }
+        @Override public EStructuralFeature eContainingFeature() { return position.eContainingFeature(); }
+        @Override public EReference eContainmentFeature() { return position.eContainmentFeature(); }
+        @Override public Resource eResource() { return position.eResource(); }
+    }
+
+    private static void attachVirtualNode(EObject target, ICompositeNode node, String modelText)
+    {
+        var builder = new NodeModelBuilder();
+        var root = builder.newRootNode(modelText);
+        var copy = builder.newCompositeNode(node.getGrammarElement(), 0, root);
+        builder.newLeafNode(node.getOffset(), node.getLength(), node.getGrammarElement(), false, null, copy);
+        builder.associateWithSemanticElement(copy, target);
+    }
+
+    private static final class VirtualReceiverAccess extends StaticFeatureAccessImpl
+    {
+        private final Expression position;
+
+        VirtualReceiverAccess(Expression position, ICompositeNode node, String modelText, InsertedReceiver inserted)
+        {
+            this.position = position;
+            setName(inserted.name());
+            for (EObject feature : inserted.features())
+            {
+                var entry = BslFactory.eINSTANCE.createFeatureEntry();
+                entry.setFeature(feature);
+                getFeatureEntries().add(entry);
+            }
+            attachVirtualNode(this, node, modelText);
+        }
+
+        @Override public EObject eContainer() { return position.eContainer(); }
+        @Override public InternalEObject eInternalContainer() { return ((InternalEObject)position).eInternalContainer(); }
+        @Override public EStructuralFeature eContainingFeature() { return position.eContainingFeature(); }
+        @Override public EReference eContainmentFeature() { return position.eContainmentFeature(); }
+        @Override public Resource eResource() { return position.eResource(); }
+    }
+
+    static record InsertedReceiver(int start, String name, List<? extends EObject> features, int dot,
+        InsertedReceiver parent, int replacementStart)
+    {
+        InsertedReceiver(int start, String name, List<? extends EObject> features, int dot, InsertedReceiver parent)
+        {
+            this(start, name, features, dot, parent, start);
+        }
+
+        boolean matches(String model, String live, int anchorStart, int modelEnd, int offset)
+        {
+            if (dot < 0 || dot + 1 != offset || offset > live.length() || live.charAt(dot) != '.'
+                || !model.regionMatches(0, live, 0, anchorStart))
+                return false;
+            for (InsertedReceiver part = this; part != null && part.replacementStart() >= anchorStart; part = part.parent())
+                if (!live.regionMatches(part.start(), part.name(), 0, part.name().length())
+                    || live.charAt(part.dot()) != '.')
+                    return false;
+            int liveEnd = AssistSnapshot.filterEnd(live, offset);
+            return model.length() - modelEnd == live.length() - liveEnd
+                && model.regionMatches(modelEnd, live, liveEnd, live.length() - liveEnd);
+        }
+
+        boolean editsMemberFilter(DocumentEvent event)
+        {
+            if (dot < 0 || event.getOffset() <= dot)
+                return false;
+            String text = event.getText();
+            if (text != null && AssistSnapshot.filterEnd(text, 0) != text.length())
+                return false;
+            try
+            {
+                for (int i = dot + 1; i < event.getOffset(); i++)
+                    if (!SmartContentAssistProcessor.isFilterChar(event.getDocument().getChar(i)))
+                        return false;
+                return true;
+            }
+            catch (BadLocationException e)
+            {
+                return false;
+            }
+        }
+    }
+
+    private void rememberInsertedReceiver(DocumentEvent event)
+    {
+        InsertedReceiver previous = insertedReceiver;
+        insertedReceiver = null;
+        String text = event.getText();
+        if (previous != null && previous.dot() < 0 && ".".equals(text) && event.getLength() == 0 //$NON-NLS-1$
+            && event.getOffset() == previous.start() + previous.name().length())
+        {
+            insertedReceiver = new InsertedReceiver(previous.start(), previous.name(), previous.features(),
+                event.getOffset(), previous.parent(), previous.replacementStart());
+            return;
+        }
+        ICompletionProposal applying = SmartCompletionProposal.proposalBeingApplied(event.getDocument());
+        if (applying == null)
+        {
+            if (previous != null && previous.dot() == event.getOffset() && event.getLength() == 1
+                && (text == null || text.isEmpty()))
+            {
+                insertedReceiver = new InsertedReceiver(previous.start(), previous.name(), previous.features(),
+                    -1, previous.parent(), previous.replacementStart());
+                logAssistTiming(event.getDocument(), "insertedReceiver", System.nanoTime(), //$NON-NLS-1$
+                    "dotRemoved=" + event.getOffset() + " start=" + previous.start()); //$NON-NLS-1$ //$NON-NLS-2$
+            }
+            else if (previous != null && previous.editsMemberFilter(event))
+                insertedReceiver = previous;
+            return;
+        }
+        ICompletionProposal proposal = SmartContentAssistProcessor.unwrapProposal(applying);
+        if (text == null || text.isEmpty()
+            || !(proposal instanceof org.eclipse.xtext.ui.editor.contentassist.ConfigurableCompletionProposal configurable)
+            || configurable.getReplacementOffset() != event.getOffset())
+        {
+            logAssistTiming(event.getDocument(), "insertedReceiverApply", System.nanoTime(), //$NON-NLS-1$
+                "start=" + event.getOffset() + " outcome=noReplacement"); //$NON-NLS-1$ //$NON-NLS-2$
+            return;
+        }
+        // Форматирование вставки может добавить пробел после знака присваивания.
+        int nameStart = 0;
+        while (nameStart < text.length() && (text.charAt(nameStart) == ' ' || text.charAt(nameStart) == '\t'))
+            nameStart++;
+        int nameEnd = AssistSnapshot.filterEnd(text, nameStart);
+        if (nameEnd == nameStart || nameEnd != text.length() && !text.substring(nameEnd).equals(".")) //$NON-NLS-1$
+        {
+            logAssistTiming(event.getDocument(), "insertedReceiverApply", System.nanoTime(), //$NON-NLS-1$
+                "start=" + event.getOffset() + " outcome=notMemberName"); //$NON-NLS-1$ //$NON-NLS-2$
+            return;
+        }
+        String name = text.substring(nameStart, nameEnd);
+        Object info = Global.getField(configurable, "additionalProposalInfo"); //$NON-NLS-1$
+        List<? extends EObject> features = selectedReceiverFeatures(info, name);
+        logAssistTiming(event.getDocument(), "insertedReceiverApply", System.nanoTime(), //$NON-NLS-1$
+            "start=" + event.getOffset() + " info=" + (info == null ? "-" : info.getClass().getName()) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " features=" + features.size() + " variable=" //$NON-NLS-1$ //$NON-NLS-2$
+                + (!features.isEmpty() && features.get(0) instanceof Variable));
+        if (features.isEmpty())
+            return;
+        int dot = nameEnd < text.length() ? event.getOffset() + nameEnd : -1;
+        InsertedReceiver parent = previous != null && previous.dot() >= 0
+            && previous.dot() + 1 == event.getOffset() ? previous : null;
+        insertedReceiver = new InsertedReceiver(event.getOffset() + nameStart, name, features, dot, parent,
+            event.getOffset());
+        logAssistTiming(event.getDocument(), "insertedReceiver", System.nanoTime(), //$NON-NLS-1$
+            "start=" + event.getOffset() + " length=" + name.length() + " dot=" + dot //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " leadingWhitespace=" + nameStart + " continued=" + (parent != null)); //$NON-NLS-1$
+    }
+
+    private static List<? extends EObject> selectedReceiverFeatures(Object info, String name)
+    {
+        Object member = info instanceof ProposalElement group && group.getList().size() == 1
+            ? group.getList().get(0) : info;
+        if (member instanceof FantomVariableOccurrence occurrence
+            && occurrence.eGet(BslPackage.Literals.FANTOM_VARIABLE_OCCURRENCE__VARIABLE, false) instanceof Variable variable
+            && !variable.eIsProxy() && name.equalsIgnoreCase(variable.getName()))
+            return List.of(variable);
+        return selectedProperties(info, name);
+    }
+
+    private static List<Property> selectedProperties(Object info, String name)
+    {
+        List<?> members = info instanceof ProposalElement group ? group.getList()
+            : info instanceof Property property ? List.of(property) : List.of();
+        List<Property> properties = new ArrayList<>(members.size());
+        for (Object member : members)
+        {
+            if (!(member instanceof Property property) || property.eIsProxy()
+                || !name.equalsIgnoreCase(property.getName()) && !name.equalsIgnoreCase(property.getNameRu()))
+                return List.of();
+            if (!properties.contains(property))
+                properties.add(property);
+        }
+        return List.copyOf(properties);
+    }
+
+    static InsertedReceiver insertedReceiverAt(ITextViewer viewer, int dot)
+    {
+        var reloader = viewer instanceof SourceViewer source ? forViewer(source) : null;
+        InsertedReceiver inserted = reloader == null ? null : reloader.insertedReceiver;
+        return inserted != null && inserted.dot() == dot ? inserted : null;
+    }
+
+    private static VirtualMemberAccess findVirtualMemberAccess(IXtextDocument doc, XtextResource resource, int offset,
+        InsertedReceiver inserted, boolean localReferencesReady)
+    {
+        var parse = resource.getParseResult();
+        if (parse == null || parse.getRootNode() == null)
+            return null;
+        String modelText = parse.getRootNode().getText();
+        String live = doc.get();
+        int dot = offset - 1;
+        boolean dotMatches = AssistSnapshot.matchesVirtualDot(modelText, live, offset);
+        logAssistTiming(doc, "virtualDotText", System.nanoTime(), "offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$
+            + " modelLength=" + modelText.length() + " documentLength=" + live.length() //$NON-NLS-1$ //$NON-NLS-2$
+            + " beforeDot=" + (dot >= 0 && modelText.regionMatches(0, live, 0, dot)) //$NON-NLS-1$
+            + " dotInSnapshot=" + (dot >= 0 && dot < modelText.length() && modelText.charAt(dot) == '.') //$NON-NLS-1$
+            + " matches=" + dotMatches); //$NON-NLS-1$
+        if (!localReferencesReady || !dotMatches)
+            return findBoundVirtualReceiver(doc, parse, modelText, live, offset, inserted, localReferencesReady);
+        var leaf = BslNodeLookup.leafAt(parse.getRootNode(), dot - 1);
+        for (EObject current = leaf == null ? null : NodeModelUtils.findActualSemanticObjectFor(leaf);
+            current != null; current = current.eContainer())
+        {
+            if (!(current instanceof Expression receiver))
+                continue;
+            Expression position = receiver;
+            if (receiver.eContainer() instanceof DynamicFeatureAccess member && member.getSource() == receiver)
+                position = member;
+            if (!(position.eContainer() instanceof SimpleStatement))
+                continue;
+            var node = NodeModelUtils.getNode(receiver);
+            if (node != null && node.getEndOffset() == dot
+                && (receiver instanceof FeatureAccess || receiver instanceof Invocation || receiver instanceof IndexAccess))
+            {
+                logAssistTiming(doc, "virtualDotReceiver", System.nanoTime(), "offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$
+                    + " dotInSnapshot=" + (position != receiver)); //$NON-NLS-1$
+                return new VirtualMemberAccess(receiver, position, parse, NodeModelUtils.findActualNodeFor(receiver),
+                    modelText, null, -1, dot);
+            }
+            if (position == receiver)
+                break;
+        }
+        return findBoundVirtualReceiver(doc, parse, modelText, live, offset, inserted, localReferencesReady);
+    }
+
+    private static VirtualMemberAccess findBoundVirtualReceiver(IXtextDocument doc,
+        org.eclipse.xtext.parser.IParseResult parse, String model, String live, int offset,
+        InsertedReceiver inserted, boolean localReferencesReady)
+    {
+        VirtualMemberAccess selected = findInsertedReceiverAccess(doc, parse, model, live, offset, inserted);
+        if (selected != null || !localReferencesReady || offset <= 1 || offset > live.length()
+            || live.charAt(offset - 1) != '.')
+            return selected;
+        int dot = offset - 1;
+        int start = dot;
+        while (start > 0 && SmartContentAssistProcessor.isFilterChar(live.charAt(start - 1)))
+            start--;
+        int line = lineStart(live, start);
+        String prefix = live.substring(line, start);
+        if (start == dot || !WORD_LINE_PREFIX.matcher(prefix).matches()
+            || !model.regionMatches(0, live, 0, start))
+            return null;
+        int liveEnd = AssistSnapshot.filterEnd(live, offset);
+        int modelEnd = model.length() - (live.length() - liveEnd);
+        if (modelEnd < start || !model.regionMatches(modelEnd, live, liveEnd, live.length() - liveEnd)
+            || !live.regionMatches(true, start, model, start, modelEnd - start) || modelEnd - start > dot - start)
+            return null;
+        String name = live.substring(start, dot);
+        Method method = methodOnLine(parse.getRootNode(), start);
+        var methodNode = method == null ? null : NodeModelUtils.getNode(method);
+        List<Variable> matches = new ArrayList<>();
+        if (method != null)
+        {
+            matches.addAll(method.getImplicitVariables());
+            matches.addAll(method.getFormalParams());
+            for (var declaration : method.getDeclareStatements())
+                matches.addAll(declaration.getVariables());
+            matches.removeIf(variable -> variable.eIsProxy() || !name.equalsIgnoreCase(variable.getName()));
+        }
+        logAssistTiming(doc, "virtualTypedLocal", System.nanoTime(), "offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$
+            + " start=" + start + " modelEnd=" + modelEnd + " bindings=" + matches.size() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            + " assignment=" + (prefix.indexOf('=') >= 0)); //$NON-NLS-1$
+        if (methodNode == null || matches.size() != 1)
+            return null;
+        var statement = new VirtualStatement(method);
+        var receiver = BslFactory.eINSTANCE.createStaticFeatureAccess();
+        receiver.setName(name);
+        var entry = BslFactory.eINSTANCE.createFeatureEntry();
+        entry.setFeature(matches.get(0));
+        receiver.getFeatureEntries().add(entry);
+        if (prefix.indexOf('=') >= 0)
+            statement.setRight(receiver);
+        else
+            statement.setLeft(receiver);
+        var nodes = new NodeModelBuilder();
+        var root = nodes.newRootNode(live);
+        var node = nodes.newCompositeNode(methodNode.getGrammarElement(), 0, root);
+        nodes.newLeafNode(start, dot - start, methodNode.getGrammarElement(), false, null, node);
+        nodes.associateWithSemanticElement(node, receiver);
+        var binding = new InsertedReceiver(start, name, List.of(matches.get(0)), dot, null);
+        return new VirtualMemberAccess(receiver, receiver, parse, node, live, binding, start, modelEnd);
+    }
+
+    private static VirtualMemberAccess findInsertedReceiverAccess(IXtextDocument doc, org.eclipse.xtext.parser.IParseResult parse,
+        String modelText, String live, int offset, InsertedReceiver inserted)
+    {
+        if (inserted == null || inserted.dot() != offset - 1 || inserted.features().stream().anyMatch(EObject::eIsProxy))
+            return null;
+        // AST может заканчиваться на имени перед точкой, уже имеющейся в тексте разбора.
+        // Границу заменённой цепочки определяет совпадающий хвост документа, а не конец узла.
+        int modelEnd = modelText.length() - (live.length() - AssistSnapshot.filterEnd(live, offset));
+        int candidates = 0;
+        for (InsertedReceiver anchor = inserted; anchor != null; anchor = anchor.parent())
+        {
+            int start = anchor.replacementStart();
+            if (modelEnd <= start || !inserted.matches(modelText, live, start, modelEnd, offset))
+                continue;
+            int i = start;
+            while (i < modelEnd && (modelText.charAt(i) == '.' || SmartContentAssistProcessor.isFilterChar(modelText.charAt(i))))
+                i++;
+            if (i != modelEnd)
+                continue;
+            candidates++;
+            var leaf = BslNodeLookup.leafAt(parse.getRootNode(), start);
+            EObject semantic = leaf == null ? null : NodeModelUtils.findActualSemanticObjectFor(leaf);
+            var statement = semantic == null ? null : EcoreUtil2.getContainerOfType(semantic, SimpleStatement.class);
+            if (statement == null)
+                continue;
+            boolean assignment = statement.getRight() != null;
+            Expression expression = assignment ? statement.getRight() : statement.getLeft();
+            if (!(expression instanceof FeatureAccess position))
+                continue;
+            var node = NodeModelUtils.findActualNodeFor(position);
+            int positionEnd = node == null ? -1 : node.getEndOffset();
+            boolean sourceNode = positionEnd > modelEnd;
+            // После незавершённой точки внешний узел может захватить имя из следующей строки.
+            // Для диапазона берём источник цепочки, для контекста сохраняем исходное выражение.
+            // Текст до anchor и после modelEnd уже проверен в InsertedReceiver.matches.
+            for (FeatureAccess part = position; node != null && node.getEndOffset() > modelEnd
+                && part instanceof DynamicFeatureAccess access && access.getSource() instanceof FeatureAccess source;)
+            {
+                part = source;
+                node = NodeModelUtils.findActualNodeFor(part);
+            }
+            boolean sourceMatchesBoundary = node != null && (node.getEndOffset() == modelEnd
+                || node.getEndOffset() == modelEnd - 1 && modelText.charAt(modelEnd - 1) == '.');
+            if (node == null || node.getOffset() > start || node.getEndOffset() < start || node.getEndOffset() > modelEnd
+                || sourceNode && !sourceMatchesBoundary)
+            {
+                logAssistTiming(doc, "virtualSelectedMemberRange", System.nanoTime(), "offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$
+                    + " assignment=" + assignment + " anchor=" + start + " modelEnd=" + modelEnd //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    + " positionEnd=" + positionEnd + " sourceNode=" + sourceNode //$NON-NLS-1$ //$NON-NLS-2$
+                    + " nodeStart=" + (node == null ? -1 : node.getOffset()) //$NON-NLS-1$
+                    + " nodeEnd=" + (node == null ? -1 : node.getEndOffset())); //$NON-NLS-1$
+                continue;
+            }
+            if (inserted.features().get(0) instanceof Variable variable)
+            {
+                Method scope = EcoreUtil2.getContainerOfType(position, Method.class);
+                boolean sameScope = scope != null && variable.eResource() == position.eResource()
+                    && EcoreUtil2.getContainerOfType(variable, Method.class) == scope;
+                logAssistTiming(doc, "virtualSelectedLocal", System.nanoTime(), "offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$
+                    + " sameScope=" + sameScope); //$NON-NLS-1$
+                if (!sameScope)
+                    continue;
+            }
+            logAssistTiming(doc, "virtualSelectedMember", System.nanoTime(), "offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$
+                + " anchor=" + start + " modelEnd=" + modelEnd + " nodeEnd=" + node.getEndOffset() //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " assignment=" + assignment + " positionEnd=" + positionEnd //$NON-NLS-1$ //$NON-NLS-2$
+                + " sourceNode=" + sourceNode); //$NON-NLS-1$
+            Expression receiver = new VirtualReceiverAccess(position, node, modelText, inserted);
+            return new VirtualMemberAccess(receiver, position, parse, node, modelText, inserted, start, modelEnd);
+        }
+        logAssistTiming(doc, "virtualSelectedMember", System.nanoTime(), "offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$
+            + " modelEnd=" + modelEnd + " matchingTextAnchors=" + candidates); //$NON-NLS-1$ //$NON-NLS-2$
+        return null;
+    }
+
+    private static Object[] assistMemberContext(Object[] arguments)
+    {
+        AssistSnapshot snapshot = ASSIST_SNAPSHOT.get();
+        VirtualMemberAccess access = snapshot == null ? null : snapshot.virtualAccess();
+        if (access == null)
+            return arguments;
+        var context = (ContentAssistContext)arguments[1];
+        if (snapshot.document() != context.getDocument() || context.getOffset() != snapshot.offset()
+            || context.getResource() != access.eResource())
+            return arguments;
+        // EDT разрешает процедуры у DynamicFeatureAccess, если точка стоит вне правой
+        // части присваивания. Узел исходной переменной оставлял в списке только функции.
+        var adapted = context.copy().setCurrentModel(access)
+            .setPrefix("").setReplaceRegion(new org.eclipse.jface.text.Region(snapshot.offset(), 0)).toContext(); //$NON-NLS-1$
+        logAssistTiming(snapshot.document(), "virtualDotProposalContext", System.nanoTime(), "offset=" //$NON-NLS-1$ //$NON-NLS-2$
+            + snapshot.offset() + " model=" + adapted.getCurrentModel().getClass().getSimpleName()); //$NON-NLS-1$
+        access.contextUsed = true;
+        var delegate = (ICompletionProposalAcceptor)arguments[2];
+        arguments[0] = access;
+        arguments[1] = adapted;
+        arguments[2] = new ICompletionProposalAcceptor()
+        {
+            @Override
+            public void accept(ICompletionProposal proposal)
+            {
+                delegate.accept(proposal);
+                if (proposal != null)
+                    access.accepted++;
+            }
+
+            @Override
+            public boolean canAcceptMoreProposals()
+            {
+                return delegate.canAcceptMoreProposals();
+            }
+        };
+        return arguments;
+    }
+
+    static ContentAssistContext[] ensureVirtualMemberContext(ITextViewer viewer, int offset,
+        XtextResource resource, ContentAssistContext[] contexts)
+    {
+        AssistSnapshot snapshot = ASSIST_SNAPSHOT.get();
+        VirtualMemberAccess access = snapshot == null ? null : snapshot.virtualAccess();
+        if (access == null || snapshot.document() != viewer.getDocument() || snapshot.offset() != offset
+            || access.eResource() != resource)
+            return contexts;
+        // ExtName может присутствовать в старом контексте с узлами другого выражения.
+        // Для виртуальной точки всегда привязываем контекст к найденному получателю.
+        ICompositeNode node = NodeModelUtils.getNode(access.position);
+        var grammar = GrammarUtil.getGrammar(node.getGrammarElement());
+        var rule = grammar == null ? null : GrammarUtil.findRuleForName(grammar, "FeatureResolving"); //$NON-NLS-1$
+        if (rule == null)
+            return contexts;
+        for (RuleCall call : GrammarUtil.containedRuleCalls(rule))
+        {
+            if (!isMemberNameRule(call))
+                continue;
+            var services = resource.getResourceServiceProvider();
+            var builder = services == null ? null : services.get(ContentAssistContext.Builder.class);
+            if (builder == null)
+                return contexts;
+            builder.setRootModel(access.parse.getRootASTElement()).setRootNode(access.parse.getRootNode())
+                .setCurrentNode(node).setLastCompleteNode(node)
+                .setCurrentModel(access.position).setPreviousModel(access.position)
+                .setResource(resource).setViewer(viewer).setOffset(offset)
+                .setPrefix("").setSelectedText("").setReplaceRegion(new Region(offset, 0)) //$NON-NLS-1$ //$NON-NLS-2$
+                .setMatcher(contexts != null && contexts.length != 0 ? contexts[0].getMatcher()
+                    : new PrefixMatcher.IgnoreCase());
+            builder.accept(call);
+            access.contextSupplied = true;
+            logAssistTiming(snapshot.document(), "virtualDotContext", System.nanoTime(), "offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$
+                + " anchor=" + node.getOffset() + " originalContexts=" + (contexts == null ? 0 : contexts.length)); //$NON-NLS-1$ //$NON-NLS-2$
+            return new ContentAssistContext[] { builder.toContext() };
+        }
+        return contexts;
+    }
+
+    private static boolean isMemberNameRule(RuleCall call)
+    {
+        return call.getRule() != null && "ExtName".equals(call.getRule().getName()); //$NON-NLS-1$
+    }
+
+    /** Список для точки, которой ещё нет в готовом AST. Состав и порядок формирует EDT. */
+    static ICompletionProposal[] tryComputeWithVirtualMemberDot(IXtextDocument doc, int offset,
+        InsertedReceiver inserted,
+        java.util.function.BooleanSupplier abort, java.util.function.Supplier<ICompletionProposal[]> body,
+        java.util.function.Predicate<ICompletionProposal[]> complete)
+    {
+        long started = System.nanoTime();
+        String outcome = "unavailable"; //$NON-NLS-1$
+        int accepted = 0;
+        boolean contextSupplied = false;
+        boolean usedSelectedBinding = false;
+        try
+        {
+            if (!supportsAssistSnapshot(doc) || !Boolean.getBoolean(ASSIST_MEMBER_CONTEXT + ".woven")) //$NON-NLS-1$
+            {
+                outcome = "unsupported"; //$NON-NLS-1$
+                return null;
+            }
+            if (abort.getAsBoolean())
+            {
+                outcome = "aborted"; //$NON-NLS-1$
+                return null;
+            }
+            var sync = assistSyncJob(doc);
+            if (!tryBeginAssistSnapshotHold(sync))
+            {
+                outcome = sync == null ? "noSyncJob" : "syncRuleBusy"; //$NON-NLS-1$ //$NON-NLS-2$
+                return null;
+            }
+            try
+            {
+                AssistSnapshot snapshot = readOnlyPeekAst(doc, resource ->
+                {
+                    if (!(resource instanceof BslResource bsl))
+                        return null;
+                    // Приёмник из выбранной строки уже связан с Property. Для простого
+                    // выражения без присваивания его тип не зависит от разрешения локальных ссылок.
+                    boolean localReferencesReady = localNamesReady(resource);
+                    VirtualMemberAccess access = findVirtualMemberAccess(doc, resource, offset, inserted,
+                        localReferencesReady);
+                    logAssistTiming(doc, "virtualDotCheck", System.nanoTime(), "modelLinked=" + bsl.isLinkedBatch() //$NON-NLS-1$ //$NON-NLS-2$
+                        + " localReady=" + localReferencesReady + " receiverReady=" + (access != null) //$NON-NLS-1$ //$NON-NLS-2$
+                        + " anchor=" + (access == null ? -1 : access.anchorStart)); //$NON-NLS-1$
+                    return access == null ? null : new AssistSnapshot(doc, offset, abort, access, false, false);
+                });
+                if (snapshot == null)
+                {
+                    outcome = "snapshotMismatch"; //$NON-NLS-1$
+                    return null;
+                }
+                usedSelectedBinding = snapshot.virtualAccess().inserted != null;
+                ICompletionProposal[] result = computeInitialAssistSnapshot(snapshot, body);
+                accepted = snapshot.virtualAccess().accepted;
+                contextSupplied = snapshot.virtualAccess().contextSupplied;
+                if (accepted > 0 && !abort.getAsBoolean() && complete.test(result))
+                {
+                    outcome = "ready"; //$NON-NLS-1$
+                    return result;
+                }
+                outcome = result == null ? "deferred" //$NON-NLS-1$
+                    : snapshot.virtualAccess().contextUsed ? "incomplete" : "noMemberContext"; //$NON-NLS-1$ //$NON-NLS-2$
+                return null;
+            }
+            finally
+            {
+                endModelSyncHold();
+            }
+        }
+        catch (AssistSnapshotChanged changed)
+        {
+            outcome = "changed"; //$NON-NLS-1$
+            return null;
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+            outcome = "failed"; //$NON-NLS-1$
+            Global.tempLogException("assist-virtual-dot", "offset=" + offset, failure); //$NON-NLS-1$ //$NON-NLS-2$
+            return null;
+        }
+        finally
+        {
+            long finished = System.nanoTime();
+            logAssistTiming(doc, "virtualDot", finished, "end=" + offset + " outcome=" + outcome //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " contextSupplied=" + contextSupplied + " accepted=" + accepted //$NON-NLS-1$ //$NON-NLS-2$
+                + " insertedReceiver=" + (inserted != null) + " usedSelectedBinding=" + usedSelectedBinding //$NON-NLS-1$ //$NON-NLS-2$
+                + " elapsedNs=" + (finished - started)); //$NON-NLS-1$
+        }
+    }
+
+    private static final class AssistSnapshotChanged extends RuntimeException
+    {
+        private static final long serialVersionUID = 1L;
+    }
+
+    static boolean supportsAssistSnapshot(IDocument doc)
+    {
+        return hasPeekRead(doc)
+            && System.getProperty(DOC_LOCKER_PATCH, "").endsWith(" snapshot=1"); //$NON-NLS-1$ //$NON-NLS-2$
+    }
+
+    /** Первый список читает готовый префикс, не ставя ContentAssistResourceSync в очередь. */
+    static <T> T tryComputeOnReadyAssistSnapshot(IXtextDocument doc, int offset, boolean wordProbe,
+        java.util.function.BooleanSupplier abort, java.util.function.Supplier<T> body)
+    {
+        long started = System.nanoTime();
+        String outcome = "busy"; //$NON-NLS-1$
+        boolean held = false;
+        try
+        {
+            if (abort.getAsBoolean())
+            {
+                outcome = "canceled"; //$NON-NLS-1$
+                return null;
+            }
+            if (wordProbe && Global.getField(doc, "resource") instanceof BslResource resource //$NON-NLS-1$
+                && BslResolveCrossReferencesJob.findJobsByResource(resource).stream().anyMatch(job ->
+                    job.getState() == org.eclipse.core.runtime.jobs.Job.RUNNING
+                        && Global.getField(job, "resource") == resource)) //$NON-NLS-1$
+            {
+                outcome = "crossReferencesBusy"; //$NON-NLS-1$
+                return null;
+            }
+            held = tryBeginAssistSnapshotHold(assistSyncJob(doc));
+            if (!held)
+                return null;
+            AssistSnapshot snapshot = new AssistSnapshot(doc, offset, abort, null, wordProbe, true);
+            if (!Boolean.TRUE.equals(readOnlyPeekAst(doc, resource ->
+            {
+                // Для словаря matches проверяет подходящий контекст и доступность локальных
+                // имён, включая последний снимок. Полное связывание нужно фоновой догрузке.
+                boolean ready = snapshot.matches(resource);
+                if (wordProbe)
+                    logAssistTiming(doc, "wordSnapshotScope", System.nanoTime(), "offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$
+                        + " ready=" + ready + " batchLinked=" + (resource instanceof BslResource bsl && bsl.isLinkedBatch()) //$NON-NLS-1$ //$NON-NLS-2$
+                        + " localReady=" + Global.invoke(resource, "isLocalResolveCrossReference")); //$NON-NLS-1$ //$NON-NLS-2$
+                return ready;
+            })))
+            {
+                outcome = "prefixPending"; //$NON-NLS-1$
+                return null;
+            }
+            outcome = "ready"; //$NON-NLS-1$
+            return computeInitialAssistSnapshot(snapshot, body);
+        }
+        catch (AssistSnapshotChanged changed)
+        {
+            outcome = "changed"; //$NON-NLS-1$
+            return null;
+        }
+        finally
+        {
+            if (held)
+                endModelSyncHold();
+            logAssistTiming(doc, "initialSnapshot", System.nanoTime(), "offset=" + offset //$NON-NLS-1$ //$NON-NLS-2$
+                + " outcome=" + outcome + " elapsedNs=" + (System.nanoTime() - started)); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+    }
+
+    /** Фоновая догрузка читает только уже синхронизированную модель. */
+    static <T> T tryComputeOnCurrentAssistSnapshot(IXtextDocument doc, java.util.function.BooleanSupplier abort,
+        java.util.function.Supplier<T> body)
+    {
+        if (!tryBeginAssistSnapshotHold(assistSyncJob(doc)))
+            return null;
+        try
+        {
+            AssistSnapshot snapshot = new AssistSnapshot(doc, Integer.MAX_VALUE, abort);
+            long stamp = modificationStamp(doc);
+            if (!Boolean.TRUE.equals(readOnlyPeekAst(doc, snapshot::matches)))
+                return null;
+            T result = computeOnAssistSnapshot(snapshot, body);
+            boolean unchanged = stamp == -1 ? Boolean.TRUE.equals(readOnlyPeekAst(doc, snapshot::matches))
+                : stamp == modificationStamp(doc);
+            return unchanged ? result : null;
+        }
+        catch (AssistSnapshotChanged changed)
+        {
+            return null;
+        }
+        finally
+        {
+            endModelSyncHold();
+        }
+    }
+
+    private static <T> T computeInitialAssistSnapshot(AssistSnapshot snapshot, java.util.function.Supplier<T> body)
+    {
+        IDocument doc = snapshot.document();
+        try (AssistPriority priority = AssistPriority.begin(doc))
+        {
+            // Монитор модели освобождён по выходе из tryReadOnly. Последующая обработка
+            // замечаний EDT может продолжаться параллельно с первым показом списка.
+            org.eclipse.core.runtime.jobs.Job validation = priority == null ? null : priority.validation.get();
+            boolean running = validation != null && validation.getState() == org.eclipse.core.runtime.jobs.Job.RUNNING;
+            boolean modelReadFinished = running && BslXtextDocumentHook.validationModelReadFinished(validation);
+            if (running && !modelReadFinished)
+            {
+                logAssistTiming(doc, "initialSnapshotValidation", System.nanoTime(), "outcome=yield modelReadFinished=false"); //$NON-NLS-1$ //$NON-NLS-2$
+                return null;
+            }
+            logAssistTiming(doc, "initialSnapshotValidation", System.nanoTime(), "outcome=read modelReadFinished=" //$NON-NLS-1$ //$NON-NLS-2$
+                + modelReadFinished);
+            return computeOnAssistSnapshot(snapshot, body);
+        }
+    }
+
+    private static <T> T computeOnAssistSnapshot(AssistSnapshot snapshot, java.util.function.Supplier<T> body)
+    {
+        if (snapshot == null)
+            return body.get();
+        AssistSnapshot previous = ASSIST_SNAPSHOT.get();
+        ASSIST_SNAPSHOT.set(snapshot);
+        try
+        {
+            return body.get();
+        }
+        finally
+        {
+            if (previous == null)
+                ASSIST_SNAPSHOT.remove();
+            else
+                ASSIST_SNAPSHOT.set(previous);
+        }
+    }
+
     /**
      * Дождаться модели, по которой штатный расчёт даст члены после точки. Замер 15.10.2026
      * 09:59: по модели без точки — только шаблон (1,2 с впустую, да ещё под удержанием,
@@ -3062,6 +4360,18 @@ boolean inLiteral = endCaret >= 0
     static <T> T withMemberModelReady(IXtextDocument doc, int end,
         java.util.function.BooleanSupplier abort, java.util.function.Supplier<T> body)
     {
+        return withCompletionModelReady(doc, end, false, abort, body);
+    }
+
+    static <T> T withWordModelReady(IXtextDocument doc, int end, boolean wordProbe,
+        java.util.function.BooleanSupplier abort, java.util.function.Supplier<T> body)
+    {
+        return withCompletionModelReady(doc, end, wordProbe, abort, body);
+    }
+
+    private static <T> T withCompletionModelReady(IXtextDocument doc, int end, boolean wordProbe,
+        java.util.function.BooleanSupplier abort, java.util.function.Supplier<T> body)
+    {
         if (!hasPeekRead(doc))
         {
             return waitModelReadyUpTo(doc, end, abort) ? body.get() : null;
@@ -3074,6 +4384,29 @@ boolean inLiteral = endCaret >= 0
         org.eclipse.core.runtime.jobs.Job job = assistSyncJob(doc);
         try (AssistPriority priority = AssistPriority.begin(doc))
         {
+            boolean snapshotWoven = supportsAssistSnapshot(doc);
+            AssistSnapshot snapshot = snapshotWoven ? new AssistSnapshot(doc, end, abort, null, wordProbe, false) : null;
+            if (snapshot != null && tryBeginAssistSnapshotHold(job))
+            {
+                try
+                {
+                    boolean ready = Boolean.TRUE.equals(readOnlyPeekAst(doc, snapshot::matches));
+                    logAssistTiming(doc, "snapshotCheck", System.nanoTime(), //$NON-NLS-1$
+                        "end=" + end + " ready=" + ready + " wordProbe=" + wordProbe); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                    if (ready)
+                    {
+                        outcome = "snapshot"; //$NON-NLS-1$
+                        return computeOnAssistSnapshot(snapshot, body);
+                    }
+                }
+                finally
+                {
+                    endModelSyncHold();
+                }
+            }
+            else
+                logAssistTiming(doc, "snapshotCheck", System.nanoTime(), //$NON-NLS-1$
+                    "end=" + end + " ready=false snapshotWoven=" + snapshotWoven); //$NON-NLS-1$ //$NON-NLS-2$
             while (abort == null || !abort.getAsBoolean())
             {
                 if ((System.nanoTime() - started) / 1_000_000L >= MODEL_READY_CAP_MS)
@@ -3088,6 +4421,7 @@ boolean inLiteral = endCaret >= 0
                     if (abort != null && abort.getAsBoolean())
                         return null;
                     long peekStarted = System.nanoTime();
+                    boolean[] batchLinked = { false };
                     Boolean ready = readOnlyPeekAst(doc, resource ->
                     {
                         if (!modelTextMatchesUpTo(doc, end))
@@ -3101,6 +4435,7 @@ boolean inLiteral = endCaret >= 0
                         boolean resolved = !Boolean.FALSE.equals(
                             Global.invoke(resource, "isLocalResolveCrossReference")); //$NON-NLS-1$
                         state[0] = resolved ? 2 : 1;
+                        batchLinked[0] = resource instanceof BslResource && ((BslResource)resource).isLinkedBatch();
                         return resolved || (System.nanoTime() - matchedAt[0]) / 1_000_000L
                             >= LOCAL_RESOLVE_GRACE_MS;
                     });
@@ -3114,7 +4449,13 @@ boolean inLiteral = endCaret >= 0
                             + " peekNs=" + (checkedAt - peekStarted)); //$NON-NLS-1$
                     if (!Boolean.TRUE.equals(ready))
                         return null;
-                    return new MemberModelResult<>(body.get());
+                    // При разрешённых ссылках этот расчёт уже допущен по префиксу.
+                    // Передаём ту же проверку в блокировщик EDT, чтобы он не ставил
+                    // принудительную синхронизацию из-за отличий после точки зонда.
+                    AssistSnapshot readSnapshot = snapshot != null && state[0] == 2 && batchLinked[0]
+                        && end != Integer.MAX_VALUE
+                        ? new AssistSnapshot(doc, end, abort, null, wordProbe, true) : snapshot;
+                    return new MemberModelResult<>(computeOnAssistSnapshot(readSnapshot, body));
                 });
                 if (result != null)
                 {
@@ -3249,9 +4590,17 @@ boolean inLiteral = endCaret >= 0
      */
     static boolean isModelCurrent(IDocument doc)
     {
+        return isModelCurrent(doc, false);
+    }
+
+    static boolean isModelCurrent(IDocument doc, boolean requireFullWordScope)
+    {
         if (assistSyncJob(doc) == null || isModelSyncBusy(doc))
             return false;
         if (!(Global.getField(doc, "resource") instanceof XtextResource resource)) //$NON-NLS-1$
+            return false;
+        if (requireFullWordScope && resource instanceof BslResource bsl
+            && (!bsl.isLinkedBatch() || !localNamesReady(resource)))
             return false;
         org.eclipse.xtext.parser.IParseResult parse = resource.getParseResult();
         ICompositeNode root = parse != null ? parse.getRootNode() : null;
@@ -3299,6 +4648,46 @@ boolean inLiteral = endCaret >= 0
         };
     }
 
+    private void closePopupValidationPriority()
+    {
+        AssistPriority priority = popupValidationPriority;
+        popupValidationPriority = null;
+        if (priority != null)
+            priority.closeValidationHold();
+    }
+
+    /** Откладывает пересчёт вызывающих методов и проверки до конца запроса, включая повторы. */
+    static void deferCallersAndValidationForAssistJob(IXtextDocument document, org.eclipse.core.runtime.jobs.Job job)
+    {
+        if (!supportsAssistSnapshot(document))
+            return;
+        AssistPriority priority = AssistPriority.beginValidationHold(document);
+        Runnable finishCallers = BslStructureInsertCommentTypes.deferCallersForAssist(document);
+        job.addJobChangeListener(new org.eclipse.core.runtime.jobs.JobChangeAdapter()
+        {
+            private final java.util.concurrent.atomic.AtomicBoolean released =
+                new java.util.concurrent.atomic.AtomicBoolean();
+
+            @Override
+            public void done(org.eclipse.core.runtime.jobs.IJobChangeEvent event)
+            {
+                // Eclipse переводит повторно поставленное задание в WAITING/SLEEPING до уведомления done.
+                if (job.getState() != org.eclipse.core.runtime.jobs.Job.NONE || !released.compareAndSet(false, true))
+                    return;
+                job.removeJobChangeListener(this);
+                try
+                {
+                    finishCallers.run();
+                }
+                finally
+                {
+                    if (priority != null)
+                        priority.closeValidationHold();
+                }
+            }
+        });
+    }
+
     static void deferredCallerTypesReady(IXtextDocument document)
     {
         AssistPriority state;
@@ -3308,7 +4697,7 @@ boolean inLiteral = endCaret >= 0
         }
         if (state != null)
         {
-            state.interrupted.set(true);
+            state.resumeRequest.set(new AssistPriority.ResumeRequest(System.nanoTime(), true));
             state.resume.schedule(VALIDATION_GUARD_DELAY_MS);
         }
     }
@@ -3320,9 +4709,13 @@ boolean inLiteral = endCaret >= 0
         private final java.lang.ref.WeakReference<IDocument> document;
         private final java.lang.ref.WeakReference<org.eclipse.core.runtime.jobs.Job> validation;
         private final AtomicInteger users = new AtomicInteger();
-        private final java.util.concurrent.atomic.AtomicBoolean interrupted =
-            new java.util.concurrent.atomic.AtomicBoolean();
+        private final AtomicInteger readers = new AtomicInteger();
+        private final java.util.concurrent.atomic.AtomicLong validationHandoffUntil =
+            new java.util.concurrent.atomic.AtomicLong(Long.MIN_VALUE);
+        private final AtomicReference<ResumeRequest> resumeRequest = new AtomicReference<>();
         private final org.eclipse.core.runtime.jobs.Job resume;
+
+        private record ResumeRequest(long requestedAt, boolean callerTypesChanged) {}
 
         private AssistPriority(IDocument doc, org.eclipse.core.runtime.jobs.Job job)
         {
@@ -3337,6 +4730,18 @@ boolean inLiteral = endCaret >= 0
 
         static AssistPriority begin(IDocument doc)
         {
+            return begin(doc, true);
+        }
+
+        static AssistPriority beginValidationHold(IDocument doc)
+        {
+            AssistPriority priority = begin(doc, false);
+            logAssistTiming(doc, "assistValidationHold", System.nanoTime(), "acquired=" + (priority != null)); //$NON-NLS-1$ //$NON-NLS-2$
+            return priority;
+        }
+
+        private static AssistPriority begin(IDocument doc, boolean reader)
+        {
             Object candidate = Global.invoke(doc, "getValidationJob"); //$NON-NLS-1$
             if (!(candidate instanceof org.eclipse.core.runtime.jobs.Job job))
                 return null;
@@ -3350,10 +4755,13 @@ boolean inLiteral = endCaret >= 0
                     STATES.put(doc, state);
                 }
                 state.users.incrementAndGet();
+                if (reader)
+                    state.readers.incrementAndGet();
             }
             state.deferValidation(job);
-            for (org.eclipse.core.runtime.IProgressMonitor holder : LOW_PRIORITY_HOLDERS)
-                holder.setCanceled(true);
+            if (reader)
+                for (org.eclipse.core.runtime.IProgressMonitor holder : LOW_PRIORITY_HOLDERS)
+                    holder.setCanceled(true);
             return state;
         }
 
@@ -3362,8 +4770,41 @@ boolean inLiteral = endCaret >= 0
             synchronized (STATES)
             {
                 AssistPriority state = STATES.get(doc);
-                return state != null && state.users.get() > 0;
+                return state != null && state.readers.get() > 0;
             }
+        }
+
+        private boolean blocksValidation()
+        {
+            return users.get() > 0 || System.nanoTime() < validationHandoffUntil.get();
+        }
+
+        static boolean hasPriorityOverOutline(IDocument doc)
+        {
+            synchronized (STATES)
+            {
+                AssistPriority state = STATES.get(doc);
+                return state != null && state.blocksValidation();
+            }
+        }
+
+        static boolean deferMissedValidation(IDocument doc, String source)
+        {
+            AssistPriority state;
+            synchronized (STATES)
+            {
+                state = STATES.get(doc);
+                if (state == null || !state.blocksValidation())
+                    return false;
+                state.requestInterruptedValidation();
+            }
+            // Последний читатель мог закрыться между проверкой users и записью запроса.
+            if (state.users.get() == 0)
+                state.resume.schedule(VALIDATION_GUARD_DELAY_MS);
+            Global.tempLog("bsl-assist-validation-resume", "deferred source=" + source //$NON-NLS-1$ //$NON-NLS-2$
+                + " module=" + (doc instanceof IXtextDocument xtext ? xtext.getResourceURI() : "-") //$NON-NLS-1$ //$NON-NLS-2$
+                + " stamp=" + modificationStamp(doc)); //$NON-NLS-1$
+            return true;
         }
 
         private void deferValidation(org.eclipse.core.runtime.jobs.Job job)
@@ -3371,21 +4812,27 @@ boolean inLiteral = endCaret >= 0
             int state = job.getState();
             if (state == org.eclipse.core.runtime.jobs.Job.NONE)
                 return;
-            interrupted.set(true);
+            requestInterruptedValidation();
             job.cancel();
+        }
+
+        private void requestInterruptedValidation()
+        {
+            var request = new ResumeRequest(System.nanoTime(), false);
+            resumeRequest.updateAndGet(current -> current != null && current.callerTypesChanged() ? current : request);
         }
 
         @Override
         public void scheduled(org.eclipse.core.runtime.jobs.IJobChangeEvent event)
         {
-            if (users.get() > 0 || BslStructureInsertCommentTypes.hasDeferredCallerTypes(document.get()))
+            if (blocksValidation() || BslStructureInsertCommentTypes.hasDeferredCallerTypes(document.get()))
                 deferValidation(event.getJob());
         }
 
         @Override
         public void aboutToRun(org.eclipse.core.runtime.jobs.IJobChangeEvent event)
         {
-            if (users.get() > 0 || BslStructureInsertCommentTypes.hasDeferredCallerTypes(document.get()))
+            if (blocksValidation() || BslStructureInsertCommentTypes.hasDeferredCallerTypes(document.get()))
                 deferValidation(event.getJob());
         }
 
@@ -3394,7 +4841,7 @@ boolean inLiteral = endCaret >= 0
         {
             // Отмена может завершиться уже ПОСЛЕ close() и первого resumeValidation().
             // В этом случае ждём фактического выхода проверки и восстанавливаем её.
-            if (users.get() == 0 && interrupted.get())
+            if (users.get() == 0 && resumeRequest.get() != null)
             {
                 resume.schedule(VALIDATION_GUARD_DELAY_MS);
             }
@@ -3403,14 +4850,30 @@ boolean inLiteral = endCaret >= 0
         @Override
         public void close()
         {
+            readers.decrementAndGet();
+            releaseValidation();
+        }
+
+        void closeValidationHold()
+        {
+            long now = System.nanoTime();
+            // JFace закрывает окно до proposal.apply(), а следующая точка приходит отдельным событием.
+            validationHandoffUntil.accumulateAndGet(now + VALIDATION_GUARD_DELAY_MS * 1_000_000L, Math::max);
+            logAssistTiming(document.get(), "assistValidationHold", now, "released=true"); //$NON-NLS-1$ //$NON-NLS-2$
+            releaseValidation();
+        }
+
+        private void releaseValidation()
+        {
             int remaining = users.decrementAndGet();
-            if (remaining == 0 && interrupted.get())
+            if (remaining == 0 && resumeRequest.get() != null)
                 resume.schedule(VALIDATION_GUARD_DELAY_MS);
         }
 
         private void resumeValidation()
         {
-            if (!interrupted.get())
+            ResumeRequest request = resumeRequest.get();
+            if (request == null)
                 return;
             IDocument doc = document.get();
             org.eclipse.core.runtime.jobs.Job job = validation.get();
@@ -3418,11 +4881,18 @@ boolean inLiteral = endCaret >= 0
             {
                 return;
             }
-            boolean pending = isPending(doc);
+            boolean pending = users.get() > 0;
             boolean skip = Boolean.TRUE.equals(Global.invoke(job, "isSkip")); //$NON-NLS-1$
             if (pending)
             {
                 return; // последний close() снова запланирует возобновление
+            }
+            long handoff = validationHandoffUntil.get();
+            long now = System.nanoTime();
+            if (handoff > now)
+            {
+                resume.schedule((handoff - now + 999_999L) / 1_000_000L);
+                return;
             }
             if (BslStructureInsertCommentTypes.hasDeferredCallerTypes(doc))
                 return; // deferredCallerTypesReady возобновит проверку после расчёта.
@@ -3432,9 +4902,15 @@ boolean inLiteral = endCaret >= 0
                 resume.schedule(VALIDATION_GUARD_DELAY_MS);
                 return;
             }
-            if (job.getState() == org.eclipse.core.runtime.jobs.Job.NONE && interrupted.compareAndSet(true, false))
+            boolean alreadyValidated = !request.callerTypesChanged() && isValidatedAndIdle(doc, request.requestedAt());
+            if (job.getState() == org.eclipse.core.runtime.jobs.Job.NONE && resumeRequest.compareAndSet(request, null))
             {
-                Global.invokeVoid(doc, "checkAndUpdateAnnotations"); //$NON-NLS-1$
+                Global.tempLog("bsl-assist-validation-resume", "module=" //$NON-NLS-1$ //$NON-NLS-2$
+                    + (doc instanceof IXtextDocument xtext ? xtext.getResourceURI() : "-") //$NON-NLS-1$
+                    + " stamp=" + modificationStamp(doc) + " callerTypesChanged=" + request.callerTypesChanged() //$NON-NLS-1$ //$NON-NLS-2$
+                    + " alreadyValidated=" + alreadyValidated); //$NON-NLS-1$
+                if (!alreadyValidated)
+                    Global.invokeVoid(doc, "checkAndUpdateAnnotations"); //$NON-NLS-1$
             }
         }
     }
@@ -3542,6 +5018,9 @@ boolean inLiteral = endCaret >= 0
     private static <T> T withModelSyncHeld(IDocument doc, java.util.function.BooleanSupplier abort,
         boolean queueDuringSync, java.util.function.Supplier<T> body)
     {
+        AssistSnapshot snapshot = ASSIST_SNAPSHOT.get();
+        if (snapshot != null && snapshot.document() == doc)
+            return abort != null && abort.getAsBoolean() ? null : body.get();
         try (AssistPriority priority = AssistPriority.begin(doc))
         {
             Boolean held = beginModelSyncHoldInternal(assistSyncJob(doc), abort, true, queueDuringSync);
@@ -3612,6 +5091,8 @@ boolean inLiteral = endCaret >= 0
             }
         }
         boolean held = false;
+        long acquireStarted = attachedAt;
+        long acquireFinished = 0L;
         try
         {
             // Встать в очередь на ближайшее освобождение правила, не ждать всей цепочки
@@ -3621,26 +5102,36 @@ boolean inLiteral = endCaret >= 0
                 {
                     @Override public boolean isCanceled() { return abort.getAsBoolean(); }
                 } : null;
-            org.eclipse.core.runtime.jobs.Job.getJobManager().beginRule(syncHoldRule(job), waitMonitor);
+            org.eclipse.core.runtime.jobs.ISchedulingRule rule = syncHoldRule(job);
+            acquireStarted = System.nanoTime();
+            org.eclipse.core.runtime.jobs.Job.getJobManager().beginRule(rule, waitMonitor);
+            acquireFinished = System.nanoTime();
             held = true;
             if (queueDuringSync)
             {
-                long acquiredAt = System.nanoTime();
                 Global.tempLog("assist-latency", "syncRuleAcquire job=" + System.identityHashCode(job) //$NON-NLS-1$ //$NON-NLS-2$
-                    + " atNs=" + acquiredAt + " thread=" + Thread.currentThread().getName() //$NON-NLS-1$ //$NON-NLS-2$
-                    + " elapsedNs=" + (acquiredAt - attachedAt)); //$NON-NLS-1$
+                    + " atNs=" + acquireFinished + " thread=" + Thread.currentThread().getName() //$NON-NLS-1$ //$NON-NLS-2$
+                    + " elapsedNs=" + (acquireFinished - attachedAt)); //$NON-NLS-1$
             }
-            traceHoldAcquired(t0, preemptLowPriority ? "assist" : "low", job); //$NON-NLS-1$ //$NON-NLS-2$
+            traceHoldAcquired(acquireFinished, preemptLowPriority ? "assist" : "low", job); //$NON-NLS-1$ //$NON-NLS-2$
         }
         catch (org.eclipse.core.runtime.OperationCanceledException e)
         {
+            acquireFinished = System.nanoTime();
             releaseCanceledHold(preemptLowPriority ? "assist" : "low", job); //$NON-NLS-1$ //$NON-NLS-2$
             return null;
         }
         catch (RuntimeException e)
         {
+            acquireFinished = System.nanoTime();
             // Поток уже держит чужое правило (beginRule не вкладывается в несовместимое).
             SmartContentAssistProcessor.uiBlockLogThrowable("modelSync.hold.err", e); //$NON-NLS-1$
+        }
+        finally
+        {
+            logSyncRuleTiming("acquire", System.identityHashCode(job), acquireFinished, //$NON-NLS-1$
+                "startNs=" + acquireStarted + " elapsedNs=" + (acquireFinished - acquireStarted) //$NON-NLS-1$ //$NON-NLS-2$
+                + " held=" + held + " queuedAssist=" + queueDuringSync); //$NON-NLS-1$ //$NON-NLS-2$
         }
         return Boolean.valueOf(held);
     }
@@ -3650,10 +5141,15 @@ boolean inLiteral = endCaret >= 0
     {
         java.util.ArrayDeque<ModelHold> traces = HOLD_TRACES.get();
         ModelHold trace = traces.getLast();
+        long releaseStarted = System.nanoTime();
         org.eclipse.core.runtime.jobs.Job.getJobManager().endRule(trace.rule());
+        long releasedAt = System.nanoTime();
         traces.removeLast();
         if (traces.isEmpty())
             HOLD_TRACES.remove();
+        logSyncRuleTiming("hold", trace.jobId(), releasedAt, //$NON-NLS-1$
+            "kind=" + trace.kind() + " startNs=" + trace.started() //$NON-NLS-1$ //$NON-NLS-2$
+            + " releaseStartNs=" + releaseStarted + " elapsedNs=" + (releaseStarted - trace.started())); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
     /**
@@ -3685,16 +5181,21 @@ boolean inLiteral = endCaret >= 0
             + " rule=" + rule + " thread=" + Thread.currentThread().getName()); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
-    private record ModelHold(long id, long started, org.eclipse.core.runtime.jobs.ISchedulingRule rule) {}
+    private record ModelHold(int jobId, long started, org.eclipse.core.runtime.jobs.ISchedulingRule rule,
+        String kind) {}
 
     private static final ThreadLocal<java.util.ArrayDeque<ModelHold>> HOLD_TRACES =
         ThreadLocal.withInitial(java.util.ArrayDeque::new);
 
-    private static void traceHoldAcquired(long id, String kind, org.eclipse.core.runtime.jobs.Job job)
+    private static void traceHoldAcquired(long started, String kind, org.eclipse.core.runtime.jobs.Job job)
     {
-        long now = System.nanoTime();
-        java.util.ArrayDeque<ModelHold> traces = HOLD_TRACES.get();
-        traces.addLast(new ModelHold(id, now, syncHoldRule(job)));
+        HOLD_TRACES.get().addLast(new ModelHold(System.identityHashCode(job), started, syncHoldRule(job), kind));
+    }
+
+    private static void logSyncRuleTiming(String phase, int jobId, long atNs, String detail)
+    {
+        Global.tempLog("assist-sync-rule-timing", phase + " job=" + jobId //$NON-NLS-1$ //$NON-NLS-2$
+            + " atNs=" + atNs + " thread=" + Thread.currentThread().getName() + " " + detail); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
     }
 
     private static final java.util.Map<IDocument, ValidationWatch> VALIDATION_WATCHES =
@@ -3723,6 +5224,8 @@ boolean inLiteral = endCaret >= 0
         Object candidate = Global.invoke(doc, "getValidationJob"); //$NON-NLS-1$
         if (candidate instanceof org.eclipse.core.runtime.jobs.Job job)
         {
+            if (BslXtextDocumentHook.continueSavedValidationAfterClose(doc, job))
+                return;
             CLOSED_EDITOR_VALIDATIONS.put(job, Boolean.TRUE);
             BackgroundJobsStatusLineHook.editorValidationClosed(job);
             job.cancel();
@@ -4041,11 +5544,13 @@ boolean inLiteral = endCaret >= 0
         if (!(jobObject instanceof org.eclipse.core.runtime.jobs.Job job)
             || job.getState() != org.eclipse.core.runtime.jobs.Job.NONE)
             return;
+        if (AssistPriority.deferMissedValidation(doc, "guard")) //$NON-NLS-1$
+            return;
         watch.guardChecks.incrementAndGet();
         boolean skip = Boolean.TRUE.equals(Global.invoke(job, "isSkip")); //$NON-NLS-1$
         Object indicator = Global.invoke(doc, "getCancelIndicator"); //$NON-NLS-1$
-        boolean outdated = indicator instanceof org.eclipse.xtext.util.CancelIndicator cancel
-            && cancel.isCanceled();
+        boolean outdated = isModelSyncBusy(doc)
+            || indicator instanceof org.eclipse.xtext.util.CancelIndicator cancel && cancel.isCanceled();
         boolean restart = !skip && !outdated
             && watch.guardRestarts.get() < VALIDATION_GUARD_MAX_RESTARTS;
         if (restart)
@@ -4073,17 +5578,53 @@ boolean inLiteral = endCaret >= 0
      * потом. Проверку после этого не запускает никто — до следующей правки текста.
      * Поэтому по завершении {@code ContentAssistResourceSync} запускаем её сами.
      */
+    private static boolean skipReconcileForOutline(Object document, Object monitor)
+    {
+        var job = org.eclipse.core.runtime.jobs.Job.getJobManager().currentJob();
+        if (job == null || !job.belongsTo(OUTLINE_LINK_JOB) || !(document instanceof IXtextDocument doc)
+            || !supportsAssistSnapshot(doc))
+            return false;
+        if (monitor instanceof org.eclipse.core.runtime.IProgressMonitor progress && progress.isCanceled())
+            throw new org.eclipse.core.runtime.OperationCanceledException();
+        Object needsReconcile = Global.invoke(doc, "needsReconciling"); //$NON-NLS-1$
+        if (!(needsReconcile instanceof Boolean dirty))
+            return false;
+        boolean assistPending = AssistPriority.hasPriorityOverOutline(doc);
+        logAssistTiming(doc, "outlineReconcile", System.nanoTime(), "dirty=" + dirty //$NON-NLS-1$ //$NON-NLS-2$
+            + " assistPending=" + assistPending); //$NON-NLS-1$
+        if (dirty || assistPending)
+        {
+            // Сохраняем последнее выделение в том же задании Handly. Модель обновляет reconciler редактора.
+            job.schedule(VALIDATION_GUARD_DELAY_MS);
+            throw new org.eclipse.core.runtime.OperationCanceledException();
+        }
+        // Для уже согласованной модели ensureReconciled не должен брать монитор документа.
+        return true;
+    }
+
     private static synchronized void installAssistSyncValidationRestart()
     {
         if (assistSyncValidationRestartInstalled)
             return;
         assistSyncValidationRestartInstalled = true;
+        System.getProperties().put(ASSIST_READ_SNAPSHOT,
+            (java.util.function.Predicate<Object>) ContentAssistSessionReloader::canReadAssistSnapshot);
+        System.getProperties().put(ASSIST_MODEL_BUSY,
+            (java.util.function.Consumer<Object>) ContentAssistSessionReloader::retryBusyAssistSnapshot);
+        System.getProperties().put(ASSIST_LOCAL_NAMES,
+            (java.util.function.Consumer<Object[]>) ContentAssistSessionReloader::completePreviousLocalNames);
+        System.getProperties().put("tormozit.outline.skipReconcile", //$NON-NLS-1$
+            (java.util.function.BiPredicate<Object, Object>) ContentAssistSessionReloader::skipReconcileForOutline);
+        System.getProperties().put(ASSIST_MEMBER_CONTEXT,
+            (java.util.function.UnaryOperator<Object[]>) ContentAssistSessionReloader::assistMemberContext);
         org.eclipse.core.runtime.jobs.Job.getJobManager().addJobChangeListener(
             new org.eclipse.core.runtime.jobs.JobChangeAdapter()
             {
                 @Override
                 public void scheduled(org.eclipse.core.runtime.jobs.IJobChangeEvent event)
                 {
+                    if (event.getJob().belongsTo(ASSIST_SYNC_JOB_FAMILY))
+                        logSyncRuleTiming("syncScheduled", System.identityHashCode(event.getJob()), System.nanoTime(), ""); //$NON-NLS-1$ //$NON-NLS-2$
                     cancelClosedValidation(event.getJob());
                 }
 
@@ -4094,10 +5635,21 @@ boolean inLiteral = endCaret >= 0
                 }
 
                 @Override
+                public void running(org.eclipse.core.runtime.jobs.IJobChangeEvent event)
+                {
+                    if (event.getJob().belongsTo(ASSIST_SYNC_JOB_FAMILY))
+                        logSyncRuleTiming("syncRunning", System.identityHashCode(event.getJob()), System.nanoTime(), ""); //$NON-NLS-1$ //$NON-NLS-2$
+                }
+
+                @Override
                 public void done(org.eclipse.core.runtime.jobs.IJobChangeEvent event)
                 {
                     if (event.getJob().belongsTo(ASSIST_SYNC_JOB_FAMILY))
+                    {
+                        logSyncRuleTiming("syncDone", System.identityHashCode(event.getJob()), System.nanoTime(), //$NON-NLS-1$
+                            "severity=" + (event.getResult() == null ? "-" : event.getResult().getSeverity())); //$NON-NLS-1$ //$NON-NLS-2$
                         restartMissedValidations();
+                    }
                 }
             });
     }
@@ -4179,7 +5731,7 @@ boolean inLiteral = endCaret >= 0
             boolean idle = job.getState() == org.eclipse.core.runtime.jobs.Job.NONE;
             boolean skip = Boolean.TRUE.equals(Global.invoke(job, "isSkip")); //$NON-NLS-1$
             // Задание уже запланировано или идёт — оно отработает само
-            if (idle && !skip)
+            if (idle && !skip && !AssistPriority.deferMissedValidation(doc, "sync")) //$NON-NLS-1$
                 Global.invokeVoid(doc, "checkAndUpdateAnnotations"); //$NON-NLS-1$
         }
     }
@@ -4274,6 +5826,13 @@ boolean inLiteral = endCaret >= 0
         static DataEventDiag missing()
         {
             return new DataEventDiag(false, -1, -1, -1, -1, -1);
+        }
+
+        @Override
+        public String toString()
+        {
+            return "[key=" + hasKey + " size=" + mapSize + " start=" + posStart + " length=" + length //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$ //$NON-NLS-4$
+                + " positions=" + allInfoSize + " objects=" + objectsSize + ']'; //$NON-NLS-1$ //$NON-NLS-2$
         }
     }
 
@@ -4666,7 +6225,7 @@ boolean inLiteral = endCaret >= 0
                     + " pending=" + pendingAutoOpen + " accepted=" + event.doit); //$NON-NLS-1$ //$NON-NLS-2$
     }
 
-    private static void logAssistTiming(IDocument doc, String phase, long atNs, String detail)
+    static void logAssistTiming(IDocument doc, String phase, long atNs, String detail)
     {
         Global.tempLog("assist-latency", phase + " doc=" + System.identityHashCode(doc) //$NON-NLS-1$ //$NON-NLS-2$
             + " atNs=" + atNs + " thread=" + Thread.currentThread().getName() + " " + detail); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
@@ -5613,6 +7172,8 @@ boolean inLiteral = endCaret >= 0
             "ms=" + ((System.nanoTime() - tShow) / 1_000_000L) //$NON-NLS-1$
                 + " caret=" + expectedCaret + " shown=" + shown //$NON-NLS-1$ //$NON-NLS-2$
                 + " cachedListOnly=" + cachedListOnly); //$NON-NLS-1$
+        if (shown && processor != null)
+            processor.refreshRestoredWordList(viewer, modelCaretOffset());
         // #endregion
 
         IDtProject dtProject = facade.getDtProject();

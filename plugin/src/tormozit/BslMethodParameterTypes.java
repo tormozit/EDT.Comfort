@@ -68,7 +68,8 @@ public final class BslMethodParameterTypes
             oldFormat = oldCommentFormat(resource);
             version = runtimeVersion(resource.getContents().get(0), resource);
             provider = typeProvider(version);
-            editorPass = SavedBslInputChecks.editorPass();
+            var active = SavedBslInputChecks.editorPass();
+            editorPass = active == null ? BslXtextDocumentHook.batchOpeningCalls(resource) : active;
         }
 
         public boolean accepts(URI source)
@@ -220,11 +221,6 @@ public final class BslMethodParameterTypes
         private final Map<Method, MethodComment> methods = new IdentityHashMap<>();
         private final Map<XtextResource, CommentEnvironment> environments = new IdentityHashMap<>();
         private final Map<Module, Map<URI, List<String>>> preparedReturns = new IdentityHashMap<>();
-        private long setupNanos;
-        private long parseNanos;
-        private long computeNanos;
-        private int parses;
-        private int computations;
 
         public List<TypeItem> types(Method method, FormalParam parameter)
         {
@@ -235,42 +231,11 @@ public final class BslMethodParameterTypes
                 List<TypeItem> saved = SavedBslInputChecks.documentedTypes(method, parameter);
                 if (saved != null)
                     return saved;
-                MethodComment source;
-                long started = System.nanoTime();
-                try
-                {
-                    source = methodComment(method, resource);
-                }
-                finally
-                {
-                    setupNanos += System.nanoTime() - started;
-                }
+                MethodComment source = methodComment(method, resource);
                 if (source.comment == null)
-                {
-                    started = System.nanoTime();
-                    try
-                    {
-                        source.parse();
-                    }
-                    finally
-                    {
-                        parseNanos += System.nanoTime() - started;
-                        parses++;
-                    }
-                }
+                    source.parse();
                 List<TypeSection> sections = source.sections(parameter);
-                if (sections == null)
-                    return null;
-                started = System.nanoTime();
-                try
-                {
-                    return source.compute(sections, method);
-                }
-                finally
-                {
-                    computeNanos += System.nanoTime() - started;
-                    computations++;
-                }
+                return sections == null ? null : source.compute(sections, method);
             }
             catch (RuntimeException error)
             {
@@ -297,13 +262,6 @@ public final class BslMethodParameterTypes
                     .getOrDefault(EcoreUtil.getURI(method), List.of())
                 : List.of();
             return source.signature(version, typeProvider(version), result, indexLinks);
-        }
-
-        public String timings()
-        {
-            return " parameterCommentParseUs=" + parseNanos / 1_000 + " parameterCommentParses=" + parses
-                + " parameterCommentComputeUs=" + computeNanos / 1_000 + " parameterCommentComputations=" + computations
-                + " parameterCommentSetupUs=" + setupNanos / 1_000;
         }
     }
 
@@ -523,69 +481,41 @@ public final class BslMethodParameterTypes
 
         LightParameter resolve(MethodComment origin, LinkPart link, IEObjectProvider provider)
         {
-            long started = System.nanoTime();
-            URI uri = null;
-            String status = "unresolved";
+            EObject target = link != null ? origin.resolveLink(link) : null;
+            FormalParam parameter = targetParameter(target, origin.method);
+            if (parameter == null || !(parameter.eContainer() instanceof Method owner)
+                || !(owner.eResource() instanceof XtextResource resource)
+                || !ForeignModuleModel.isBslResource(resource.getURI()))
+                return null;
+            URI uri = EcoreUtil.getURI(parameter);
+            var version = versions.computeIfAbsent(resource,
+                model -> Optional.ofNullable(BslLiteralValues.confirmedSignatureVersion(model)));
+            if (version.isEmpty())
+                return null;
+            var readyTypes = completed.computeIfAbsent(provider, unused -> new HashMap<>());
+            LightParameter ready = readyTypes.get(uri);
+            if (ready != null && version.get().equals(ready.dependencies().get(resource.getURI())))
+                return ready;
+            if (!active.add(uri))
+                return null;
             try
             {
-                EObject target = link != null ? origin.resolveLink(link) : null;
-                FormalParam parameter = targetParameter(target, origin.method);
-                if (parameter == null || !(parameter.eContainer() instanceof Method owner)
-                    || !(owner.eResource() instanceof XtextResource resource)
-                    || !ForeignModuleModel.isBslResource(resource.getURI()))
+                var description = comments.methodComment(owner, resource);
+                if (description.comment == null)
+                    description.parse();
+                LightParameter light = description.lightTypes(parameter, provider, this);
+                if (light == null || light.names().isEmpty())
                     return null;
-                uri = EcoreUtil.getURI(parameter);
-                var version = versions.computeIfAbsent(resource,
-                    model -> Optional.ofNullable(BslLiteralValues.confirmedSignatureVersion(model)));
-                if (version.isEmpty())
-                {
-                    status = "unconfirmed-source";
+                Map<URI, String> dependencies = new HashMap<>(light.dependencies());
+                if (!addDependencies(dependencies, Map.of(resource.getURI(), version.get())))
                     return null;
-                }
-                var readyTypes = completed.computeIfAbsent(provider, unused -> new HashMap<>());
-                LightParameter ready = readyTypes.get(uri);
-                if (ready != null && version.get().equals(ready.dependencies().get(resource.getURI())))
-                {
-                    status = "reused";
-                    return ready;
-                }
-                if (!active.add(uri))
-                {
-                    status = "cycle";
-                    return null;
-                }
-                try
-                {
-                    var description = comments.methodComment(owner, resource);
-                    if (description.comment == null)
-                        description.parse();
-                    LightParameter light = description.lightTypes(parameter, provider, this);
-                    if (light == null || light.names().isEmpty())
-                    {
-                        status = "unsupported-type";
-                        return null;
-                    }
-                    Map<URI, String> dependencies = new HashMap<>(light.dependencies());
-                    if (!addDependencies(dependencies, Map.of(resource.getURI(), version.get())))
-                    {
-                        status = "conflicting-versions";
-                        return null;
-                    }
-                    var result = new LightParameter(light.names(), Map.copyOf(dependencies));
-                    readyTypes.put(uri, result);
-                    status = "resolved";
-                    return result;
-                }
-                finally
-                {
-                    active.remove(uri);
-                }
+                var result = new LightParameter(light.names(), Map.copyOf(dependencies));
+                readyTypes.put(uri, result);
+                return result;
             }
             finally
             {
-                Global.tempLog("bsl-export-parameter-links", "method=" + EcoreUtil.getURI(origin.method)
-                    + " link=" + (link != null ? link.getLinkText() : null) + " target=" + uri
-                    + " status=" + status + " us=" + (System.nanoTime() - started) / 1_000);
+                active.remove(uri);
             }
         }
 

@@ -75,6 +75,7 @@ import com._1c.g5.v8.dt.md.ui.editor.base.DtGranularEditorXtextEditorPage;
  */
 public final class BslEditorHighlightingHook implements IStartup
 {
+    static final String SERVER_CALL_HIGHLIGHTING_JOB = "Комфорт: подсветка серверных вызовов";
     private static final String TAG = "ServerCallHL"; //$NON-NLS-1$
     private static final String COMMENT_STYLE_ID = "Comment"; //$NON-NLS-1$
     private static final AtomicBoolean installed = new AtomicBoolean();
@@ -186,7 +187,7 @@ public final class BslEditorHighlightingHook implements IStartup
                 if (previous != null)
                     previous.cancel();
 
-                Job job = new Job("Comfort: server-call highlighting apply") //$NON-NLS-1$
+                Job job = new Job(SERVER_CALL_HIGHLIGHTING_JOB)
                 {
                     @Override
                     protected IStatus run(IProgressMonitor monitor)
@@ -225,7 +226,8 @@ public final class BslEditorHighlightingHook implements IStartup
                 job.setSystem(true);
                 job.setPriority(Job.DECORATE);
                 pendingApplyJobs.put(hr, job);
-                job.schedule(APPLY_DEBOUNCE_MS);
+                BackgroundJobsStatusLineHook.showSlowTypeJob(job, BackgroundJobsStatusLineHook.editorDocumentUri(document))
+                    .schedule(APPLY_DEBOUNCE_MS);
             }
         }
         catch (Exception e)

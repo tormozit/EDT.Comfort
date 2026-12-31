@@ -51,6 +51,7 @@ import com._1c.g5.v8.dt.bsl.model.Module;
 import com._1c.g5.v8.dt.bsl.model.Expression;
 import com._1c.g5.v8.dt.bsl.model.ForEachStatement;
 import com._1c.g5.v8.dt.bsl.model.OperatorStyleCreator;
+import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.StringLiteral;
 import com._1c.g5.v8.dt.bsl.model.Variable;
@@ -105,15 +106,26 @@ public final class BslColumnDiagnosticsTest
     public static void main(String[] args) throws Exception
     {
         initializePlatform(Path.of(args[0]));
+        if (args.length > 1 && "attribute-key-definition".equals(args[1]))
+        {
+            verifyAttributeKeyDefinitions();
+            return;
+        }
         if (args.length > 1 && "column-alias".equals(args[1]))
         {
             verifyColumnCollectionAlias();
+            verifyUnknownColumnDefinitions();
             return;
         }
         if (args.length > 1 && "column-parameter-completeness".equals(args[1]))
         {
             verifyColumnParameterCompleteness();
             verifyGroupedColumnBounds();
+            return;
+        }
+        if (args.length > 1 && "platform-undefined".equals(args[1]))
+        {
+            verifyPlatformUndefinedFromTreeSearch();
             return;
         }
         if (args.length > 1 && "documented-column-removal".equals(args[1]))
@@ -174,10 +186,13 @@ public final class BslColumnDiagnosticsTest
             return;
         }
         verifyColumnParameterCompleteness();
+        verifyAttributeKeyDefinitions();
         verifyColumnParameterCompleteness(Path.of(args[0], "documented-column-removal.log"));
         verifyGroupedColumnBounds();
         verifyColumnCollectionAlias();
+        verifyUnknownColumnDefinitions();
         verifyDocumentedFormCollectionMembers();
+        verifyPlatformUndefinedFromTreeSearch();
         var parsed = parser().parse(new StringReader(BSL));
         if (parsed.hasSyntaxErrors())
             throw new AssertionError(parsed.getSyntaxErrors().iterator().next());
@@ -225,6 +240,82 @@ public final class BslColumnDiagnosticsTest
     private static void verifyColumnParameterCompleteness() throws Exception
     {
         verifyColumnParameterCompleteness(null);
+    }
+
+    private static void verifyAttributeKeyDefinitions() throws Exception
+    {
+        String text = """
+            Процедура Проверить()
+                СтарыеЗначения = ОбщегоНазначения.ЗначенияРеквизитовОбъекта(Ссылка,
+                    "Ссылка, Пользователи, Профиль.Наименование КАК ИмяПрофиля, "
+                    + "Атрибут.Представление, Пометка" + "Удаления");
+                Результат = СтарыеЗначения.Пользователи;
+            КонецПроцедуры
+            """;
+        IParseResult parsed = parser().parse(new StringReader(text));
+        var resource = new XtextResource(URI.createPlatformResourceURI("/ColumnDiagnostics/AttributeKeys.bsl", true));
+        resource.setParseResult(parsed);
+        resource.getContents().add(parsed.getRootASTElement());
+        Invocation call = org.eclipse.xtext.EcoreUtil2.getAllContentsOfType(parsed.getRootASTElement(),
+            Invocation.class).get(0);
+
+        Class<?> engine = Class.forName("tormozit.BslInvocationTypeRules$Call");
+        Map<String, String> spellings = Map.of("Ссылка", "Ссылка", "Пользователи", "Пользователи",
+            "ИмяПрофиля", "ИмяПрофиля", "АтрибутПредставление", "Атрибут.Представление",
+            "ПометкаУдаления", "Пометка\" + \"Удаления");
+        Map<String, List<TypeItem>> fields = new java.util.LinkedHashMap<>();
+        spellings.keySet().forEach(key -> fields.put(key, List.of(type("String"))));
+        var origin = engine.getDeclaredMethod("attributeStructureSource", Invocation.class);
+        origin.setAccessible(true);
+        var source = (com._1c.g5.v8.dt.bsl.model.BslDerivedPropertySource)origin.invoke(null, call);
+        if (source == null)
+            throw new AssertionError("Вычисленная структура должна хранить ссылку на вызов.");
+        var fill = engine.getDeclaredMethod("addStructureFields", Type.class, Map.class, Supplier.class);
+        fill.setAccessible(true);
+        Type result = type("Structure");
+        fill.invoke(null, result, fields, (Supplier<?>)() -> source);
+        var target = Class.forName("tormozit.BslStructureInsertCommentTypes")
+            .getDeclaredMethod("propertySourceUriFor", Property.class, Resource.class);
+        target.setAccessible(true);
+        int argumentOffset = NodeModelUtils.findActualNodeFor(call.getParams().get(1)).getOffset();
+        if (result.getContextDef().getProperties().size() != spellings.size())
+            throw new AssertionError("Не все ключи аргумента попали в тип структуры: " + fields.keySet());
+        for (Property property : result.getContextDef().getProperties())
+        {
+            if (!(property instanceof com._1c.g5.v8.dt.mcore.DerivedProperty derived) || derived.getSource() != source)
+                throw new AssertionError("Ключ должен ссылаться на общий источник вызова: " + property.getName());
+            var definition = target.invoke(null, property, resource);
+            String spelling = spellings.get(property.getName());
+            if (definition == null)
+                throw new AssertionError("У ключа нет определения: " + property.getName());
+            var offset = definition.getClass().getDeclaredMethod("offset");
+            var length = definition.getClass().getDeclaredMethod("length");
+            offset.setAccessible(true);
+            length.setAccessible(true);
+            int expected = text.indexOf(spelling, argumentOffset);
+            if (!Integer.valueOf(expected).equals(offset.invoke(definition))
+                || !Integer.valueOf(spelling.length()).equals(length.invoke(definition)))
+                throw new AssertionError("Неверный диапазон ключа " + property.getName() + ": " + definition);
+        }
+        String shift = "// Добавленная строка\n";
+        IParseResult edited = parser().parse(new StringReader(shift + text));
+        var current = new XtextResource(resource.getURI());
+        current.setParseResult(edited);
+        current.getContents().add(edited.getRootASTElement());
+        var revalidate = target.getDeclaringClass().getDeclaredMethod("currentPropertySources", Resource.class,
+            target.getReturnType());
+        revalidate.setAccessible(true);
+        Property users = result.getContextDef().getProperties().stream()
+            .filter(property -> "Пользователи".equals(property.getName())).findFirst().orElseThrow();
+        Object saved = target.invoke(null, users, resource);
+        List<?> updated = (List<?>)revalidate.invoke(null, current, saved);
+        var offset = saved.getClass().getDeclaredMethod("offset");
+        offset.setAccessible(true);
+        if (updated == null || updated.size() != 1
+            || !Integer.valueOf(text.indexOf("Пользователи", argumentOffset) + shift.length())
+                .equals(offset.invoke(updated.get(0))))
+            throw new AssertionError("Переход должен уточнить диапазон ключа в актуальном тексте.");
+        System.out.println("Все ключи структуры ведут в свои диапазоны аргумента.");
     }
 
     private static void verifyColumnParameterCompleteness(Path removalLog) throws Exception
@@ -560,6 +651,78 @@ public final class BslColumnDiagnosticsTest
         types.getTypes().add(type);
         property.setTypeContainer(types);
         return property;
+    }
+
+    private static void verifyUnknownColumnDefinitions() throws Exception
+    {
+        String add = "Таблица.Колонки.Добавить(Имя);";
+        String insert = "Таблица.Колонки.Вставить(0, ДругоеИмя);";
+        String alias = "Коллекция.Добавить(Имя);";
+        verifyUnknownColumnDefinition(add, add, false);
+        verifyUnknownColumnDefinition(insert, insert, true);
+        verifyUnknownColumnDefinition(add + "\n" + insert, null, false);
+        verifyUnknownColumnDefinition("Коллекция = Таблица.Колонки;\n" + alias, alias, false);
+        verifyUnknownColumnDefinition("Коллекция = Таблица.Колонки;\n" + alias + "\n" + insert, null, false);
+    }
+
+    private static void verifyUnknownColumnDefinition(String additions, String expected, boolean readRow) throws Exception
+    {
+        String read = readRow ? """
+            Для Каждого СтрокаТаблицы Из Таблица Цикл
+                Результат = СтрокаТаблицы.НеизвестнаяКолонка;
+            КонецЦикла;
+            """ : "Результат = Таблица.НеизвестнаяКолонка;";
+        String source = """
+            Процедура Проверить(Таблица, СтрокаТаблицы, Коллекция, Имя, ДругоеИмя)
+                Таблица = Новый ТаблицаЗначений;
+            %s
+            %s
+            КонецПроцедуры
+            """.formatted(additions, read);
+        var resource = parseLiteralFixture(source, "UnknownColumnDefinition");
+        var procedure = ((Module)resource.getParseResult().getRootASTElement()).allMethods().get(0);
+        Type table = type("ValueTable");
+        Type row = type("ValueTableRow");
+        var rows = McoreFactory.eINSTANCE.createTypeContainerRef();
+        rows.getTypes().add(row);
+        table.setCollectionElementTypes(rows);
+        installTypeServices(resource, table, row);
+        Expression receiver = null;
+        for (var nodes = procedure.eAllContents(); nodes.hasNext();)
+        {
+            EObject node = nodes.next();
+            if (node instanceof StaticFeatureAccess access)
+            {
+                for (var parameter : procedure.getFormalParams())
+                    if (parameter.getName().equalsIgnoreCase(access.getName()))
+                        UnknownLiteralBenchmark.bind(access, parameter);
+                if ("Таблица".equals(access.getName()))
+                    access.getTypes().add(table);
+                if ("СтрокаТаблицы".equals(access.getName()))
+                    access.getTypes().add(row);
+            }
+            if (node instanceof DynamicFeatureAccess access && "НеизвестнаяКолонка".equals(access.getName()))
+                receiver = access.getSource();
+        }
+        if (receiver == null)
+            throw new AssertionError("Обращение к неизвестной колонке отсутствует");
+        var describe = BslLiteralValues.class.getDeclaredMethod("describeDynamicColumns", Expression.class, List.class,
+            XtextResource.class, boolean.class, BooleanSupplier.class);
+        describe.setAccessible(true);
+        var composition = describe.invoke(null, receiver, List.of(readRow ? row : table), resource,
+            readRow, (BooleanSupplier)() -> false);
+        var sourceOf = composition.getClass().getDeclaredMethod("incompleteSource");
+        sourceOf.setAccessible(true);
+        var target = sourceOf.invoke(composition);
+        if (expected == null ? target != null : target == null || definitionOffset(target) != source.indexOf(expected))
+            throw new AssertionError("Место добавления неизвестных колонок для " + additions + ": " + target);
+    }
+
+    private static int definitionOffset(Object target) throws Exception
+    {
+        var offset = target.getClass().getDeclaredMethod("offset");
+        offset.setAccessible(true);
+        return (int)offset.invoke(target);
     }
 
     private static void verifyGroupedColumnBounds() throws Exception
@@ -1614,6 +1777,97 @@ public final class BslColumnDiagnosticsTest
         type.setName(name);
         type.setContextDef(McoreFactory.eINSTANCE.createContextDefWithRefItem());
         return type;
+    }
+
+    private static void verifyPlatformUndefinedFromTreeSearch() throws Exception
+    {
+        var parsed = parser().parse(new StringReader("""
+            Процедура Проверить()
+                СтрокаДерева = Дерево.Строки.Найти("Ключ", "Имя", Истина);
+                ЗаполнитьЗначенияСвойств(СтрокаДерева, Источник);
+                СтрокаДерева.Синоним2 = ПолучитьСиноним(СтрокаДерева);
+            КонецПроцедуры
+
+            Функция ПолучитьСиноним(Строка)
+                Возврат Строка.Синоним;
+            КонецФункции
+
+            Функция ПерезаписатьСтроку(Строка)
+                Строка = Неопределено;
+                Возврат "";
+            КонецФункции
+            """));
+        var resource = new XtextResource();
+        resource.setURI(URI.createURI("platform:/resource/ColumnDiagnostics/TreeSearch.bsl"));
+        resource.setParseResult(parsed);
+        var module = (Module)parsed.getRootASTElement();
+        resource.getContents().add(module);
+        var method = module.allMethods().get(0);
+        var rowVariable = BslFactory.eINSTANCE.createImplicitVariable();
+        rowVariable.setName("СтрокаДерева");
+        var statements = method.getStatements();
+        var firstAssignment = (SimpleStatement)statements.get(0);
+        ((StaticFeatureAccess)firstAssignment.getLeft()).setImplicitVariable(rowVariable);
+
+        var row = type("ValueTreeRow");
+        var synonym = McoreFactory.eINSTANCE.createProperty();
+        synonym.setName("Синоним");
+        synonym.setNameRu("Синоним");
+        synonym.setReadable(true);
+        synonym.setEnvironments(Environments.ALL);
+        row.getContextDef().getProperties().add(synonym);
+        var undefined = type("Undefined");
+        var collection = type("ValueTreeRowCollection");
+        var find = McoreFactory.eINSTANCE.createMethod();
+        find.setName("Find");
+        find.getRetValType().addAll(List.of(row, undefined));
+        collection.getContextDef().getMethods().add(find);
+        var fill = McoreFactory.eINSTANCE.createMethod();
+        fill.setName("FillPropertyValues");
+        fill.setCode(2304);
+        var signature = McoreFactory.eINSTANCE.createParamSet();
+        signature.setMinParams(2);
+        signature.setMaxParams(4);
+        var receiverParam = McoreFactory.eINSTANCE.createParameter();
+        receiverParam.setOut(true);
+        signature.getParams().add(receiverParam);
+        fill.getParamSet().add(signature);
+        new org.eclipse.emf.ecore.resource.impl.ResourceImpl(URI.createURI("platform:/plugin/Fixture/GlobalContext.type"))
+            .getContents().add(fill);
+
+        for (var nodes = method.eAllContents(); nodes.hasNext();)
+        {
+            var node = nodes.next();
+            if (node instanceof StaticFeatureAccess access && "СтрокаДерева".equals(access.getName()))
+                UnknownLiteralBenchmark.bind(access, rowVariable);
+        }
+        var search = (Invocation)firstAssignment.getRight();
+        UnknownLiteralBenchmark.bind(search.getMethodAccess(), find);
+        var fillCall = (Invocation)((SimpleStatement)statements.get(1)).getLeft();
+        UnknownLiteralBenchmark.bind(fillCall.getMethodAccess(), fill);
+        var assignment = (SimpleStatement)statements.get(2);
+        var typo = (DynamicFeatureAccess)assignment.getLeft();
+        var readCall = (StaticFeatureAccess)((Invocation)assignment.getRight()).getMethodAccess();
+        UnknownLiteralBenchmark.bind(readCall, module.allMethods().get(1));
+
+        var known = Class.forName("tormozit.BslUndefinedOrigin").getDeclaredMethod("isKnownColumnReceiverValue",
+            com._1c.g5.v8.dt.bsl.model.Expression.class);
+        known.setAccessible(true);
+        if (!(boolean)known.invoke(null, search))
+            throw new AssertionError("Копия платформенного Строки.Найти теряет происхождение Неопределено");
+        if (!(boolean)known.invoke(null, typo.getSource()))
+            throw new AssertionError("Заполнение свойств и чтение параметра не заменяют значение строки");
+        installTypeServices(resource, collection, row);
+        var types = List.<TypeItem>of(row, undefined);
+        if (DynamicFeatureAccessComputerHook.unknownDynamicPropertyDiagnostic(typo, Environments.ALL, types) == null)
+            throw new AssertionError("Проверка пропустила Синоним2 при строгом составе строки дерева");
+        readCall.getFeatureEntries().clear();
+        UnknownLiteralBenchmark.bind(readCall, module.allMethods().get(2));
+        if ((boolean)known.invoke(null, typo.getSource()))
+            throw new AssertionError("Перезапись параметра по ссылке должна сбросить происхождение значения");
+        if (DynamicFeatureAccessComputerHook.unknownDynamicPropertyDiagnostic(typo, Environments.ALL, types) != null)
+            throw new AssertionError("После перезаписи происхождение Неопределено не подтверждено");
+        System.out.println("OK: происхождение Неопределено из Строки.Найти");
     }
 
     private static void verifyDocumentedFormCollectionMembers() throws Exception

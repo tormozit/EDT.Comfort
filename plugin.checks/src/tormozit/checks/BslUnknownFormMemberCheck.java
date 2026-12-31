@@ -57,6 +57,7 @@ import tormozit.BslFormDynamicNames.Reference;
 import tormozit.BslLiteralValues;
 import tormozit.BslLiteralValues.ExternalFormAttribute;
 import tormozit.BslStructureInsertCommentTypes;
+import tormozit.BslXtextDocumentHook;
 import tormozit.ComfortCheckIds;
 import tormozit.ComfortCheckIds.FormMemberCollection;
 import tormozit.Global;
@@ -140,7 +141,7 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
         List<Reference> candidates = new ArrayList<>();
         List<DynamicFeatureAccess> childAccesses = new ArrayList<>();
         Set<String> unclassified = new HashSet<>();
-        var contents = module.eAllContents();
+        var contents = BslXtextDocumentHook.validationContents(module);
         while (contents.hasNext())
         {
             if (monitor.isCanceled())
@@ -266,7 +267,7 @@ public final class BslUnknownFormMemberCheck extends BasicCheck<Object>
         void check(Module module, IParseResult parsed, ResultAcceptor acceptor)
         {
             List<Candidate> candidates = new ArrayList<>();
-            var contents = module.eAllContents();
+            var contents = BslXtextDocumentHook.validationContents(module);
             while (contents.hasNext() && !monitor.isCanceled())
             {
                 EObject node = contents.next();

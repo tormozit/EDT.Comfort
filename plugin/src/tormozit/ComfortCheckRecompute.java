@@ -400,12 +400,13 @@ public final class ComfortCheckRecompute
 
     private static final class ModuleCheckOrder
     {
-        private static final int PRIORITY_LINES = 10_000;
+        private static final int PRIORITY_LINES = 5_000;
+        private static final int HEAVY_LINES = 10_000;
         private static final String LOG = "bsl-module-check-order"; //$NON-NLS-1$
 
         private record Size(String path, long stamp, int lines)
         {
-            boolean heavy()
+            boolean hasPriority()
             {
                 return lines > PRIORITY_LINES;
             }
@@ -414,7 +415,8 @@ public final class ComfortCheckRecompute
         private static final Map<String, Size> SIZES = new ConcurrentHashMap<>();
         private static final Comparator<Size> HEAVIEST_FIRST =
             Comparator.comparingInt(Size::lines).reversed().thenComparing(Size::path);
-        private static final Set<Size> HEAVY = new ConcurrentSkipListSet<>(HEAVIEST_FIRST);
+        // Descending size puts modules above HEAVY_LINES ahead of the intermediate group.
+        private static final Set<Size> PRIORITY = new ConcurrentSkipListSet<>(HEAVIEST_FIRST);
 
         private static boolean heavierThan(Size size, Size other)
         {
@@ -512,19 +514,21 @@ public final class ComfortCheckRecompute
             long start = System.nanoTime();
             int modules = 0;
             var heavy = new LinkedHashSet<String>();
-            var paths = new LinkedHashSet<String>();
+            var medium = new LinkedHashSet<String>();
             for (Object element : contexts)
             {
                 if (!(element instanceof IObjectDerivedDataContext context) || !languageSegment(context.getSegmentId())
                     || !(context.getObjectId() instanceof String path))
                     continue;
                 modules++;
-                paths.add(path);
                 try
                 {
                     Size size = SIZES.compute(path, ModuleCheckOrder::readSize);
-                    if (size != null && size.heavy())
-                        heavy.add(path + "=" + size.lines()); //$NON-NLS-1$
+                    if (size != null && size.hasPriority())
+                    {
+                        var category = size.lines() > HEAVY_LINES ? heavy : medium;
+                        category.add(path + "=" + size.lines()); //$NON-NLS-1$
+                    }
                 }
                 catch (RuntimeException error)
                 {
@@ -533,11 +537,8 @@ public final class ComfortCheckRecompute
             }
             if (modules != 0)
             {
-                var origin = StackWalker.getInstance().walk(frames -> frames.skip(1).limit(24)
-                    .map(frame -> frame.getClassName() + "." + frame.getMethodName()).toList());
                 Global.tempLog(LOG, "prepare modules=" + modules + " heavy=" + heavy //$NON-NLS-1$ //$NON-NLS-2$
-                    + " ms=" + (System.nanoTime() - start) / 1_000_000); //$NON-NLS-1$
-                Global.tempLog("bsl-module-check-enqueue", "paths=" + paths + " origin=" + origin);
+                    + " medium=" + medium + " ms=" + (System.nanoTime() - start) / 1_000_000); //$NON-NLS-1$
             }
         }
 
@@ -547,8 +548,8 @@ public final class ComfortCheckRecompute
             long stamp = file.getModificationStamp();
             if (previous != null && previous.stamp() == stamp)
                 return previous;
-            if (previous != null && previous.heavy())
-                HEAVY.remove(previous);
+            if (previous != null && previous.hasPriority())
+                PRIORITY.remove(previous);
             if (stamp == IResource.NULL_STAMP)
                 return null;
 
@@ -563,8 +564,8 @@ public final class ComfortCheckRecompute
                 if (stamp != file.getModificationStamp())
                     return null;
                 Size size = new Size(path, stamp, lines);
-                if (size.heavy())
-                    HEAVY.add(size);
+                if (size.hasPriority())
+                    PRIORITY.add(size);
                 return size;
             }
             catch (CoreException | IOException error)
@@ -580,7 +581,7 @@ public final class ComfortCheckRecompute
             if (languageSegment(args[1]))
             {
                 Map<?, ?> running = (Map<?, ?>) args[2];
-                for (Size module : HEAVY)
+                for (Size module : PRIORITY)
                 {
                     if (scheduled.contains(module.path()) && !running.containsKey(module.path()))
                     {
@@ -853,9 +854,6 @@ public final class ComfortCheckRecompute
                 (complex ? complexLanguageMarkers : languageMarkers).add(shortUid);
             }
         }
-        Global.tempLog("selected-project-checks", "project=" + project.getName() + " model=" + modelChecks
-            + " language=" + languageChecks + " complexLanguage=" + complexLanguageChecks);
-
         if (!languageChecks.isEmpty() || !complexLanguageChecks.isEmpty())
         {
             SelectedLanguageMarkers.requireWriter();
@@ -885,8 +883,6 @@ public final class ComfortCheckRecompute
                             marked[0]++;
                     }
                 }, 0L, "comfort-selected-project-checks");
-                Global.tempLog("selected-project-checks", "project=" + project.getName() + " modules=" + files.size()
-                    + " scheduled=" + scheduled + " marked=" + marked[0] + " expected=" + expected);
                 if (!scheduled || marked[0] != expected)
                     throw new IllegalStateException("Не удалось запланировать выбранные проверки модулей");
             }
@@ -915,8 +911,6 @@ public final class ComfortCheckRecompute
                             objects.add(ids.next());
                         }
                     }
-                    Global.tempLog("selected-project-checks", "project=" + project.getName() + " objects=" + objects.size()
-                        + " model=" + modelChecks);
                     // При пустом списке объектов EDT запускает полный пересчёт зависимых модулей.
                     if (!objects.isEmpty())
                         scheduler.scheduleValidation(project, modelChecks, objects, false, transaction, monitor);
@@ -982,21 +976,15 @@ public final class ComfortCheckRecompute
             Map<String, List<Marker>> byCheck = new HashMap<>();
             for (Object id : ids)
                 byCheck.put((String)id, new ArrayList<>());
-            int written = 0;
             for (Marker marker : markers)
             {
                 List<Marker> group = byCheck.get(marker.getCheckId());
                 if (group != null)
-                {
                     group.add(marker);
-                    written++;
-                }
             }
             var batch = new MarkerUpdateBatch(byCheck.size());
             byCheck.forEach((id, group) -> batch.addNewMarkers(null, objectId, id, group.toArray(Marker[]::new)));
             manager.setMarkers(project, batch);
-            Global.tempLog("selected-project-check-markers", "module=" + resource.getURI() + " checks=" + ids
-                + " replacements=" + written + " empty=" + byCheck.values().stream().filter(List::isEmpty).count());
             return true;
         }
     }
@@ -2306,18 +2294,18 @@ public final class ComfortCheckRecompute
         }
     }
 
-    /** Смена контекстов компиляции затрагивает все языковые проверки одного файла. */
-    static void invalidateModuleChecks(IFile moduleFile)
+    /** Ставит все языковые проверки одного файла в очередь штатной проверки EDT. */
+    static boolean invalidateModuleChecks(IFile moduleFile)
     {
         IProject project = moduleFile.getProject();
         IDerivedDataManagerProvider provider = Global.getOsgiService(IDerivedDataManagerProvider.class);
         IDerivedDataManager manager = provider == null ? null : provider.get(project);
         if (manager == null)
-            return;
+            return false;
         Set<String> checkIds = enabledCheckIds(project);
         if (checkIds.isEmpty())
-            return;
-        manager.updateDerivedData((session, model) ->
+            return false;
+        return manager.updateDerivedData((session, model) ->
         {
             markLanguageFullRebuild(session, moduleFile, L_CHECKS_SEGMENT, checkIds);
             markLanguageFullRebuild(session, moduleFile, CL_CHECKS_SEGMENT, checkIds);

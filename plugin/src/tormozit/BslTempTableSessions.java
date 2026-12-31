@@ -207,16 +207,20 @@ public final class BslTempTableSessions
         }
     }
 
+    static final String UNKNOWN_FIELD_CODE = "tormozit.comfort.unknownTempTableField"; //$NON-NLS-1$
+
     /** Чем заполнена таблица: повтор с тем же составом не трогает модель. */
     private static final class Applied extends AdapterImpl
     {
         final String fingerprint;
         final Table source;
+        final String[] columnIssueData;
 
-        Applied(String fingerprint, Table source)
+        Applied(String fingerprint, Table source, String[] columnIssueData)
         {
             this.fingerprint = fingerprint;
             this.source = source;
+            this.columnIssueData = columnIssueData;
         }
 
         @Override
@@ -493,8 +497,14 @@ public final class BslTempTableSessions
                 table.eAdapters().remove(applied);
             if (source == null)
                 return;
+            String[] columnIssueData = new String[2 * source.columns().size()];
+            int index = 0;
             for (Column column : source.columns())
             {
+                columnIssueData[index++] = column.name();
+                String typeLabel = column.type() == null ? null : MdTypeMapping.diagnosticTypeName(column.type().getTypes().stream()
+                    .filter(type -> !"Arbitrary".equals(McoreUtil.getTypeName(type))).toList()); //$NON-NLS-1$
+                columnIssueData[index++] = typeLabel == null ? "" : typeLabel; //$NON-NLS-1$
                 DbViewFieldDef existing = null;
                 for (DbViewFieldDef field : table.getFields())
                     if (column.name().equalsIgnoreCase(field.getName()) || column.name().equalsIgnoreCase(field.getNameRu()))
@@ -512,7 +522,7 @@ public final class BslTempTableSessions
                     addField(table, column.name(), type).eAdapters().add(new OwnField(true));
                 }
             }
-            table.eAdapters().add(new Applied(fingerprint, source));
+            table.eAdapters().add(new Applied(fingerprint, source, columnIssueData));
         }
         finally
         {
@@ -571,7 +581,8 @@ public final class BslTempTableSessions
                 Issue.IssueImpl issue = new Issue.IssueImpl();
                 issue.setSeverity(Severity.ERROR);
                 issue.setType(CheckType.FAST);
-                issue.setCode("tormozit.comfort.unknownTempTableField"); //$NON-NLS-1$
+                issue.setCode(UNKNOWN_FIELD_CODE);
+                issue.setData(applied.columnIssueData);
                 issue.setMessage("Поле «" + expression.getContent() + "» не найдено в таблице «" + applied.source.name() + "»");
                 issue.setOffset(node.getOffset());
                 issue.setLength(node.getLength());

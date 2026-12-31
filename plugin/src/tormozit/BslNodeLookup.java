@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 import org.eclipse.core.runtime.IProgressMonitor;
@@ -26,6 +27,7 @@ import org.eclipse.xtext.util.concurrent.IUnitOfWork;
 final class BslNodeLookup
 {
     private static final ThreadLocal<Session> CURRENT = new ThreadLocal<>();
+    private static final ThreadLocal<BooleanSupplier> CANCELLATION = new ThreadLocal<>();
 
     private BslNodeLookup() {}
 
@@ -106,10 +108,26 @@ final class BslNodeLookup
         }
     }
 
+    /** Передаёт отмену текущей проверки, сохраняя сессию индекса узлов. */
+    static Runnable withCancellation(BooleanSupplier canceled)
+    {
+        BooleanSupplier previous = CANCELLATION.get();
+        CANCELLATION.set(previous == null ? canceled : () -> previous.getAsBoolean() || canceled.getAsBoolean());
+        return () ->
+        {
+            if (previous == null)
+                CANCELLATION.remove();
+            else
+                CANCELLATION.set(previous);
+        };
+    }
+
     static void checkCanceled()
     {
         Session session = CURRENT.get();
-        if (session != null && session.monitor != null && session.monitor.isCanceled())
+        BooleanSupplier canceled = CANCELLATION.get();
+        if (session != null && session.monitor != null && session.monitor.isCanceled()
+            || canceled != null && canceled.getAsBoolean())
             throw new OperationCanceledException();
     }
 

@@ -3647,7 +3647,7 @@ final class BslQueryLiteralSupport
             return new ICompletionProposal[0];
         ICompletionProposal replacement = requestedQueryNameProposal(live);
         return replacement == null ? new ICompletionProposal[] { new SuppressHubProposal(live) }
-            : new ICompletionProposal[] { replacement, new SuppressHubProposal(live) };
+            : new ICompletionProposal[] { new SuppressHubProposal(live), replacement };
     }
 
     static boolean hasQueryNameCandidates(Annotation annotation)
@@ -3662,7 +3662,7 @@ final class BslQueryLiteralSupport
             return null;
         var candidates = live.candidates;
         String replacement = BslModuleSpellCheckHook.similarNameCorrection(candidates.names(), candidates.original());
-        return replacement == null ? null : new QueryNameProposal(live, replacement);
+        return replacement == null ? null : new QueryNameProposal(live, replacement, candidates.typeLabels().get(replacement));
     }
 
     /** Ошибка запроса в литерале, найденная проверкой скрытого редактора запроса. */
@@ -3683,23 +3683,38 @@ final class BslQueryLiteralSupport
         }
     }
 
-    private record QueryNameCandidates(String original, List<String> names) {}
+    private record QueryNameCandidates(String original, List<String> names, Map<String, String> typeLabels) {}
 
-    /** EDT передаёт допустимые поля в issueData ошибки CommonExpressionChecker «Field not found». */
+    /** Допустимые поля из штатной проверки QL или из исходной схемы внешней временной таблицы. */
     private static QueryNameCandidates queryNameCandidates(Issue issue, String query)
     {
-        if (!"Field not found".equals(issue.getCode())) //$NON-NLS-1$
+        boolean tempTableField = BslTempTableSessions.UNKNOWN_FIELD_CODE.equals(issue.getCode());
+        if (!tempTableField && !"Field not found".equals(issue.getCode())) //$NON-NLS-1$
             return null;
         Integer offset = issue.getOffset();
         Integer length = issue.getLength();
-        String[] names = issue.getData();
+        String[] data = issue.getData();
         String typed = offset == null || length == null || offset < 0 || length <= 0
             || offset > query.length() || length > query.length() - offset
                 ? "" : query.substring(offset, offset + length); //$NON-NLS-1$
         boolean identifier = !typed.isEmpty() && (Character.isLetter(typed.charAt(0)) || typed.charAt(0) == '_')
             && typed.chars().allMatch(c -> Character.isLetterOrDigit(c) || c == '_');
-        return !identifier || names == null || names.length == 0 ? null
-            : new QueryNameCandidates(typed, Arrays.asList(names));
+        if (!identifier || data == null || data.length == 0)
+            return null;
+        if (!tempTableField)
+            return new QueryNameCandidates(typed, Arrays.asList(data), Map.of());
+        // Для поля временной таблицы данные идут парами: имя колонки и подпись типа.
+        if (data.length % 2 != 0)
+            return null;
+        List<String> names = new ArrayList<>(data.length / 2);
+        Map<String, String> typeLabels = new HashMap<>();
+        for (int i = 0; i < data.length; i += 2)
+        {
+            names.add(data[i]);
+            if (data[i + 1] != null && !data[i + 1].isBlank())
+                typeLabels.put(data[i], data[i + 1]);
+        }
+        return new QueryNameCandidates(typed, List.copyOf(names), Map.copyOf(typeLabels));
     }
 
     /** Позиция сдвигается моделью аннотаций; устаревшее исправление не меняет уже другой текст. */
@@ -3709,16 +3724,19 @@ final class BslQueryLiteralSupport
         private final String replacement;
         private int selection = -1;
 
-        QueryNameProposal(QueryProblemAnnotation annotation, String replacement)
+        private final String title;
+
+        QueryNameProposal(QueryProblemAnnotation annotation, String replacement, String typeLabel)
         {
             this.annotation = annotation;
             this.replacement = replacement;
+            this.title = BslModuleSpellCheckHook.UnknownNameEdit.title(replacement, typeLabel);
         }
 
         @Override
         public String getDisplayString()
         {
-            return "Заменить на '" + replacement + "'"; //$NON-NLS-1$ //$NON-NLS-2$
+            return title;
         }
 
         @Override

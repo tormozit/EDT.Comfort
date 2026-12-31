@@ -36,6 +36,8 @@ early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.parser.antlr.BslParser	tormozit.
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.parser.antlr.BslPartialParsingHelper	tormozit.early.Activator$EarlyWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.parser.antlr.CustomBslParser	tormozit.early.Activator$EarlyWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.BslResource	tormozit.early.Activator$IncrementalEditorValidationWeaving
+early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.BslResource	tormozit.early.Activator$EarlyWeaving
+early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.typesystem.BslTreeTypeSystem	tormozit.early.Activator$BslDocTargetSearchWeaving
 early	com._1c.g5.v8.dt.bsl.bm.ui	com._1c.g5.v8.dt.internal.bsl.bm.ui.deepanalysis.BslDeepAnalisysService	tormozit.early.Activator$IncrementalEditorValidationWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer	tormozit.early.Activator$DynamicFeatureWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.TypesComputer	tormozit.early.Activator$ArrayElementTypesWeaving
@@ -59,6 +61,7 @@ early	com._1c.g5.v8.dt.bsl.bm.ui	com._1c.g5.v8.dt.bsl.bm.ui.refactoring.BslTextS
 early	com._1c.g5.v8.dt.bsl.bm.ui	com._1c.g5.v8.dt.bsl.bm.ui.refactoring.BslBmReferenceFinder$MethodLocalElementReferenceFinder	tormozit.early.Activator$LocalReferenceFinderWeaving
 early	com._1c.g5.v8.dt.bsl.comment	com._1c.g5.v8.dt.bsl.documentation.comment.BslDocumentationComment	tormozit.early.Activator$FormDataWeaving
 early	com._1c.g5.v8.dt.bsl.comment	com._1c.g5.v8.dt.bsl.documentation.comment.BslCommentUtils	tormozit.early.Activator$BslDocCommentWeaving
+early	com._1c.g5.v8.dt.bsl.comment	com._1c.g5.v8.dt.bsl.documentation.comment.BslCommentUtils	tormozit.early.Activator$BslDocTargetSearchWeaving
 early	com._1c.g5.v8.dt.bsl.comment	com._1c.g5.v8.dt.bsl.documentation.comment.BslDocumentationComment	tormozit.early.Activator$BslDocCommentWeaving
 early	com._1c.g5.v8.dt.bsl.comment	com._1c.g5.v8.dt.bsl.documentation.comment.LinkPart	tormozit.early.Activator$DocCommentLinkWeaving
 early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.bsl.ui.contentassist.antlr.BslParserBasedContentAssistContextFactory$StatefulFactory$CustomLeafNodeFinder	tormozit.early.Activator$AssistLeafLookupWeaving
@@ -109,6 +112,7 @@ early	com._1c.g5.v8.dt.debug.ui	com._1c.g5.v8.dt.debug.ui.viewers.BslWatchExpres
 early	com._1c.g5.v8.dt.debug.ui	com._1c.g5.v8.dt.debug.ui.viewers.BslWatchExpressionModelProxyContainer$WatchExpressionResultListener	tormozit.early.Activator$DebugValueWeaving
 early	com._1c.g5.v8.dt.debug.ui	com._1c.g5.v8.dt.internal.debug.ui.values.modify.BslValueEditorDialog	tormozit.early.Activator$DebugValueEditorDialogWeaving
 early	com._1c.g5.v8.dt.form	com._1c.g5.v8.dt.form.resource.FormImplicitRefInferrer|com._1c.g5.v8.dt.internal.form.resource.FormImplicitRefInferrer	tormozit.early.Activator$TypeComputationWeaving
+early	com._1c.g5.v8.dt.form	com._1c.g5.v8.dt.form.resource.FormItemPropertyContextDefInferrer|com._1c.g5.v8.dt.internal.form.resource.FormItemPropertyContextDefInferrer	tormozit.early.PlatformDocWeaving
 early	com._1c.g5.v8.dt.form.presentation	com._1c.g5.v8.dt.form.internal.presentation.wysiwyg.FormWysiwygRepresentation	tormozit.early.Activator$EarlyWeaving
 early	com._1c.g5.v8.dt.form.ui	com._1c.g5.v8.dt.form.ui.editor.FormEditorPage	tormozit.early.Activator$EarlyWeaving
 early	com._1c.g5.v8.dt.form.ui	com._1c.g5.v8.dt.form.ui.editor.FormEditorPage	tormozit.early.Activator$FormAttributeSelectionWeaving
@@ -187,6 +191,7 @@ early	org.eclipse.xtext.ui	org.eclipse.xtext.ui.editor.model.XtextDocument	tormo
 early	org.eclipse.xtext.ui	org.eclipse.xtext.ui.editor.validation.AnnotationIssueProcessor	tormozit.early.Activator$EarlyWeaving
 early	org.eclipse.emf.ecore	org.eclipse.emf.ecore.resource.impl.URIHandlerImpl	tormozit.early.Activator$LocalModelNetworkGuard
 early	org.eclipse.emf.ecore	org.eclipse.emf.ecore.util.EContentsEList$FeatureIteratorImpl	tormozit.early.Activator$DynamicFeatureEntriesWeaving
+early	com._1c.g5.modeling.xtext	com._1c.g5.modeling.xtext.scoping.CachedLightSimpleScope	tormozit.early.PlatformDocWeaving
 early	org.eclipse.emf.ecore.xmi	org.eclipse.emf.ecore.xmi.impl.XMLResourceImpl	tormozit.early.PlatformDocWeaving
 early	com.e1c.g5.dt.core.legacy	com.e1c.g5.dt.core.legacy.internal.platform.PlatformObjectManager	tormozit.early.Activator$LocalModelNetworkGuard
 early	com.e1c.g5.dt.core.legacy	com.e1c.g5.dt.core.legacy.internal.platform.PlatformObjectManager	tormozit.early.Activator$PlatformModelUriWeaving
@@ -213,6 +218,7 @@ early	com._1c.g5.v8.dt.platform	com._1c.g5.v8.dt.platform.resource.PlatformEleme
 early	com.e1c.g5.dt.applications.ui.editor	com.e1c.g5.dt.internal.applications.ui.editor.aef.views.SwtTreeView$SelectionListener	tormozit.early.Activator$ApplicationEditorTreeWeaving
 early	org.eclipse.jface.text	org.eclipse.jface.text.TextViewer	tormozit.early.Activator$BslEditorClipboardFoldingWeaving
 early	org.eclipse.jface.text	org.eclipse.jface.text.source.projection.ProjectionViewer	tormozit.early.Activator$BslEditorClipboardFoldingWeaving
+early	com._1c.g5.v8.dt.bsl.ui	com._1c.g5.v8.dt.bsl.ui.contentassist.InvocationParametersHoverHandler$CustomCaretListener	tormozit.early.Activator$BslParamHintCaretWeaving
 early	org.eclipse.ui.workbench	org.eclipse.ui.internal.NavigationHistoryEntry	tormozit.early.Activator$NavigationHistoryWeaving
 early	org.eclipse.ui.workbench	org.eclipse.ui.internal.progress.ProgressInfoItem	tormozit.early.Activator$ValidationPanelWeaving
 main	com.e1c.v8codestyle.bsl	com.e1c.v8codestyle.bsl.strict.check.AbstractTypeCheck	tormozit.BslDocCommentTypeMerge$InvocationIntersectWeaving

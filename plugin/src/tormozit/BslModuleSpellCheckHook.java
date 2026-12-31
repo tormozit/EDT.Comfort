@@ -3718,10 +3718,6 @@ public final class BslModuleSpellCheckHook implements IStartup
                 String fieldType = local || target.documentedFields() || calculateAssignment
                     ? fieldType(resource, document, leaf.getEndOffset(), access, calculateAssignment) : null;
                 CommentInsertions insertions = local ? commentInsertions(document, resource, target, member, fieldType) : null;
-                Global.tempLog("bsl-open-structure-fix", "module=" + resource.getURI() + " member=" + access.getName()
-                    + " method=" + target.method() + " constructorModule=" + target.module() + " local=" + local
-                    + " assignmentTarget=" + (access.eContainer() instanceof SimpleStatement s && s.getLeft() == access)
-                    + " calculateAssignment=" + calculateAssignment + " fieldType=" + fieldType + " insertions=" + insertions);
                 return local && insertions == null ? null : new ProposalTarget(target, member, fieldType, insertions);
             });
         }
@@ -3739,8 +3735,6 @@ public final class BslModuleSpellCheckHook implements IStartup
             }
             catch (Exception | LinkageError failure)
             {
-                Global.tempLog("bsl-open-structure-fix", "module=" + resource.getURI() + " offset=" + wordEnd
-                    + " fieldTypeError=" + failure);
                 return null;
             }
         }
@@ -3849,9 +3843,6 @@ public final class BslModuleSpellCheckHook implements IStartup
                 if (appendsField(lines, propertyLine, namedField, constructor, target, member, fieldType != null))
                     add = new CommentInsertion(offset, delimiter + indent + namedField, 0);
             }
-            Global.tempLog("bsl-open-structure-fix", "module=" + target.module() + " method=" + target.method()
-                + " path=" + target.path() + " insertAfterLine=" + last
-                + " open=" + (open != null) + " add=" + (add != null));
             return open == null && add == null ? null : new CommentInsertions(open, add);
         }
 
@@ -3915,27 +3906,19 @@ public final class BslModuleSpellCheckHook implements IStartup
                     else if (targetDocument != document)
                         insertions = null;
                     CommentInsertion insertion = insertions == null ? null : insertions.forKind(kind);
-                    Global.tempLog("bsl-open-structure-fix", "editor module=" + location.module() + " method=" + location.method()
-                        + " kind=" + kind + " insertion=" + (insertion == null ? "none" : insertion.offset()));
                     if (insertion != null && applyInsertion(targetDocument, insertion))
                     {
                         editor.setFocus();
                         editor.selectAndReveal(insertion.selectionOffset(), insertion.selectionLength());
-                        Global.tempLog("bsl-open-structure-fix", "selection module=" + location.module()
-                            + " offset=" + insertion.selectionOffset() + " length=" + insertion.selectionLength());
                     }
                     else
                         ToastNotification.show("Комфорт", "Не удалось изменить документирующий комментарий к " + location.method() + "()", 4_000);
                 }
                 catch (RuntimeException e)
                 {
-                    Global.tempLog("bsl-open-structure-fix", "editor module=" + location.module() + " method=" + location.method()
-                        + " error=" + e);
                     ToastNotification.show("Комфорт", "Не удалось прочитать документирующий комментарий к " + location.method() + "()", 4_000);
                 }
             });
-            Global.tempLog("bsl-open-structure-fix", "open module=" + location.module() + " method=" + location.method()
-                + " opened=" + opened);
             if (!opened)
                 moduleUnavailable();
         }
@@ -3944,13 +3927,11 @@ public final class BslModuleSpellCheckHook implements IStartup
         {
             try
             {
-                Global.tempLog("bsl-open-structure-fix", "method=" + target.location().method() + " apply=" + insertion.offset());
                 document.replace(insertion.offset(), 0, insertion.text());
                 return true;
             }
             catch (BadLocationException e)
             {
-                Global.tempLog("bsl-open-structure-fix", "method=" + target.location().method() + " apply error=" + e);
                 return false;
             }
         }
@@ -4303,6 +4284,11 @@ public final class BslModuleSpellCheckHook implements IStartup
         }
 
         String title()
+        {
+            return title(label, typeLabel);
+        }
+
+        static String title(String label, String typeLabel)
         {
             String suffix = typeLabel == null ? "" : " (" + typeLabel + ")"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             return "Заменить на \"" + label + "\"" + suffix; //$NON-NLS-1$ //$NON-NLS-2$

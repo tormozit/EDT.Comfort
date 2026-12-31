@@ -327,6 +327,9 @@ public final class ComfortSettings
     public static final String PREF_ECONOMICAL_METHOD_COMMENT = "comfort.methodComment.economical"; //$NON-NLS-1$
     public static final boolean DEFAULT_ECONOMICAL_METHOD_COMMENT = true;
 
+    public static final String PREF_OPENING_VALIDATION_MIN_LINES = "comfort.openingValidation.minLines"; //$NON-NLS-1$
+    public static final int DEFAULT_OPENING_VALIDATION_MIN_LINES = 10_000;
+
     // ---- Bracket content hint ----
 
     /** Ключ: включён ли показ содержимого открывающей конструкции у закрывающей. */
@@ -1665,6 +1668,14 @@ public final class ComfortSettings
         if (settings == null)
             return DEFAULT_BRACKET_CONTENT_HINT_MIN_LINES;
         return settings.preferenceStore.getInt(PREF_BRACKET_CONTENT_HINT_MIN_LINES);
+    }
+
+    static int getOpeningValidationMinLines()
+    {
+        ComfortSettings settings = instance;
+        if (settings == null)
+            return DEFAULT_OPENING_VALIDATION_MIN_LINES;
+        return Math.max(0, settings.preferenceStore.getInt(PREF_OPENING_VALIDATION_MIN_LINES));
     }
 
     /** Пауза перед обновлением боковой подсказки списка автодополнения при смене строки, мс. */

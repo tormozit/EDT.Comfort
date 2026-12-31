@@ -96,18 +96,18 @@ final class BslExpressionDetails
     }
 
     private record Details(String type, String footer, String subscriptions, String properties, String propertyHtml,
-        String unknownProperty, DeferredCompositionLink deferredLink)
+        String propertyHeading, DeferredCompositionLink deferredLink)
     {
         Details(String type, String footer, String subscriptions, String properties, String propertyHtml,
-            String unknownProperty)
+            String propertyHeading)
         {
-            this(type, footer, subscriptions, properties, propertyHtml, unknownProperty, null);
+            this(type, footer, subscriptions, properties, propertyHtml, propertyHeading, null);
         }
 
         boolean isEmpty()
         {
             return type.isEmpty() && footer.isEmpty() && subscriptions.isEmpty()
-                && (properties == null || properties.isEmpty()) && propertyHtml.isEmpty() && unknownProperty.isEmpty();
+                && (properties == null || properties.isEmpty()) && propertyHtml.isEmpty() && propertyHeading.isEmpty();
         }
     }
 
@@ -226,7 +226,7 @@ final class BslExpressionDetails
                         details = new Details("", "", "", "", "", ""); //$NON-NLS-1$
                     Details previous = request.details;
                     request.details = new Details(details.type(), details.footer(), previous.subscriptions(),
-                        details.properties(), details.propertyHtml(), details.unknownProperty());
+                        details.properties(), details.propertyHtml(), details.propertyHeading());
                     if (!request.details.isEmpty() || request.reserveProperties)
                         refresh();
                     if (details.deferredLink() != null && isCurrent(monitor))
@@ -283,7 +283,7 @@ final class BslExpressionDetails
                     if (isCurrent(monitor) && !subscriptions.equals(current.subscriptions()))
                     {
                         request.details = new Details(current.type(), current.footer(), subscriptions,
-                            current.properties(), current.propertyHtml(), current.unknownProperty());
+                            current.properties(), current.propertyHtml(), current.propertyHeading());
                         refresh();
                     }
                 }
@@ -341,7 +341,7 @@ final class BslExpressionDetails
                 String properties = PROPERTIES_LABEL + " " + nonStrictLink(source)
                     + details.properties().substring(plain.length());
                 request.details = new Details(details.type(), details.footer(), details.subscriptions(), properties,
-                    details.propertyHtml(), details.unknownProperty());
+                    details.propertyHtml(), details.propertyHeading());
                 refresh();
             }
 
@@ -544,8 +544,8 @@ final class BslExpressionDetails
             return html;
         if (!details.propertyHtml().isEmpty())
             html = withPropertyDocumentation(html, details.propertyHtml());
-        if (!details.unknownProperty().isEmpty())
-            html = withUnknownPropertyHeading(input, html, details.unknownProperty());
+        if (!details.propertyHeading().isEmpty())
+            html = withPropertyHeading(input, html, details.propertyHeading());
         html = BslValuePreview.insert(html, request.preview);
         if (!details.subscriptions().isEmpty() && !html.contains(SUBSCRIPTION_MARK))
             html = MetadataTypeMenu.style(insertAttributeBlock(html,
@@ -564,7 +564,7 @@ final class BslExpressionDetails
         return end < 0 ? html + block : html.substring(0, end) + block + html.substring(end);
     }
 
-    private static String withUnknownPropertyHeading(Object input, String html, String message)
+    private static String withPropertyHeading(Object input, String html, String message)
     {
         var heading = HEADING.matcher(html);
         Object nativeHeading = Global.invoke(input, "getHeadingContentHtml"); //$NON-NLS-1$
@@ -830,13 +830,14 @@ final class BslExpressionDetails
             html.append("<div><b>Описание</b>: ").append(source.htmlLink()).append("</div>"); //$NON-NLS-1$ //$NON-NLS-2$
         }
         String propertyHtml = recoverResolvedPropertyPage(input, request, resolvedProperties, resource);
-        String unknownProperty = !hasDocumentedColumn && propertyHtml.isEmpty() && members.size() == 1
+        String propertyHeading = !hasDocumentedColumn && propertyHtml.isEmpty() && members.size() == 1
             && members.get(0) instanceof DynamicFeatureAccess access
-            ? unknownPropertyHeading(input, resource, access) : ""; //$NON-NLS-1$
-        return new Details(type, html.toString(), "", properties, propertyHtml, unknownProperty, deferredLink); //$NON-NLS-1$
+            ? propertyHeading(input, resource, access, resolvedProperties) : ""; //$NON-NLS-1$
+        return new Details(type, html.toString(), "", properties, propertyHtml, propertyHeading, deferredLink); //$NON-NLS-1$
     }
 
-    private static String unknownPropertyHeading(Object input, XtextResource resource, DynamicFeatureAccess access)
+    private static String propertyHeading(Object input, XtextResource resource, DynamicFeatureAccess access,
+        List<Property> resolvedProperties)
     {
         String name = access.getName();
         Expression receiver = access.getSource();
@@ -848,12 +849,19 @@ final class BslExpressionDetails
         // У пустой страницы EDT уточняем вид свойства по типу получателя.
         List<TypeItem> types = BslStructureInsertCommentTypes.editorExpressionTypes(receiver).stream()
             .map(item -> ForeignModuleModel.resolveForHint(item, resource) instanceof TypeItem resolved ? resolved : item)
+            .toList();
+        List<TypeItem> dynamicOwners = types.stream()
             .filter(item -> DynamicFeatureAccessComputerHook.hasKnownDynamicProperties(item)
                 || item instanceof Type type && !type.eIsProxy()
                     && !DynamicFeatureAccessComputerHook.hasFixedMetadataProducer(type)
                     && DynamicFeatureAccessComputerHook.isRuntimePropertyModelOwner(type, access))
             .toList();
-        return types.isEmpty() ? "" : DynamicFeatureAccessComputerHook.formatUnknownDynamicProperty(access, types); //$NON-NLS-1$
+        if (dynamicOwners.isEmpty())
+            return ""; //$NON-NLS-1$
+        boolean resolved = resolvedProperties.stream().anyMatch(property -> !property.eIsProxy()
+            && (name.equalsIgnoreCase(property.getName()) || name.equalsIgnoreCase(property.getNameRu()))
+            && !BslLiteralValues.isPropertyNameTemplate(property));
+        return DynamicFeatureAccessComputerHook.dynamicPropertyHeading(access, types, dynamicOwners, resolved);
     }
 
     private static String recoverResolvedPropertyPage(Object input, Request request, List<Property> properties,

@@ -116,6 +116,13 @@ public class SmartContentAssistProcessor implements IContentAssistProcessor
     private final String activationChars;
 
     private ICompletionProposal[] fullListCache = EMPTY;
+    private ReadyWordList readyWordList;
+    private boolean restoredReadyWordList;
+
+    private record ReadyWordList(IDocument document, int key, List<String> surroundingText,
+        ICompletionProposal[] proposals, Map<Object, Object> dataEvents)
+    {
+    }
     /** Порядок элементов в {@link #fullListCache} для tie-break при равном рейтинге. */
     private IdentityHashMap<ICompletionProposal, Integer> delegateOrderMap;
     /** Последний алфавитный список при выключенном smart-фильтре. */
@@ -177,6 +184,7 @@ public class SmartContentAssistProcessor implements IContentAssistProcessor
      */
     private static final int MEMBER_STOCK_BG_ATTEMPTS = 3;
     private static final long MEMBER_STOCK_BG_RETRY_MS = MEMBER_STOCK_WAIT_STEP_MS;
+    private static final long ASSIST_SNAPSHOT_RETRY_MS = 100;
     /**
      * Поколение отмены {@link #scheduleMemberStockCapture}.
      * Инкремент в {@link #cancelDeferredDelegateComputes} — иначе отложенный
@@ -569,19 +577,28 @@ public class SmartContentAssistProcessor implements IContentAssistProcessor
                 || !(viewer.getDocument() instanceof IXtextDocument document))
                 return;
             prepared = true;
+            long started = System.nanoTime();
             if (memberDot >= 0)
             {
                 Expression receiver = resource == null ? null
                     : ReceiverTypeLabel.findReceiverExpression(resource, memberDot, offset);
                 BslStructureInsertCommentTypes.prepareMemberCompletionTypes(receiver);
             }
+            long memberReady = System.nanoTime();
             BslStructureInsertCommentTypes.refreshQueryTypesForAssist(resource, offset, status ->
             {
                 shown = true;
                 ContentAssistPopupUi.setRecomputeStatus(viewer, processor, status);
             });
+            long queriesReady = System.nanoTime();
             BslTempTableSessions.refreshDocument(document, resource, offset);
+            long tablesReady = System.nanoTime();
             BslExpectedTypePremiums.rememberInitialContext(document, offset, resource);
+            long finished = System.nanoTime();
+            ContentAssistSessionReloader.logAssistTiming(document, "assistContextPreparation", finished, //$NON-NLS-1$
+                "offset=" + offset + " memberNs=" + (memberReady - started) //$NON-NLS-1$ //$NON-NLS-2$
+                    + " queryNs=" + (queriesReady - memberReady) + " tempTableNs=" + (tablesReady - queriesReady) //$NON-NLS-1$ //$NON-NLS-2$
+                    + " expectedTypeNs=" + (finished - tablesReady)); //$NON-NLS-1$
         }
 
         @Override
@@ -608,11 +625,23 @@ public class SmartContentAssistProcessor implements IContentAssistProcessor
             processor.setContextFactory((viewer, offset, resource) ->
                 BslNodeLookup.assistRead(() ->
                 {
+                    long started = System.nanoTime();
                     QueryTypesPreparation preparation = QueryTypesPreparation.CURRENT.get();
                     if (preparation != null)
                         preparation.prepare(resource);
+                    long prepared = System.nanoTime();
                     var contexts = factory.create(viewer, offset, resource);
+                    long nativeReady = System.nanoTime();
+                    contexts = ContentAssistSessionReloader.ensureVirtualMemberContext(viewer, offset, resource,
+                        contexts);
+                    contexts = ContentAssistSessionReloader.ensureConstructorContext(viewer, offset, resource, contexts);
+                    contexts = ContentAssistSessionReloader.ensureWordSnapshotContext(viewer, offset, resource, contexts);
+                    long virtualReady = System.nanoTime();
                     traceDocLinkContexts(offset, resource, contexts);
+                    long finished = System.nanoTime();
+                    ContentAssistSessionReloader.logAssistTiming(viewer.getDocument(), "assistContextFactory", finished, //$NON-NLS-1$
+                        "offset=" + offset + " prepareNs=" + (prepared - started) + " factoryNs=" + (nativeReady - prepared) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                            + " virtualNs=" + (virtualReady - nativeReady) + " traceNs=" + (finished - virtualReady)); //$NON-NLS-1$ //$NON-NLS-2$
                     return contexts;
                 }));
         }
@@ -633,6 +662,26 @@ public class SmartContentAssistProcessor implements IContentAssistProcessor
                 message.append(" context=").append(Integer.toHexString(System.identityHashCode(context))); //$NON-NLS-1$
                 if (context == null)
                     continue;
+                var current = context.getCurrentModel();
+                var previous = context.getPreviousModel();
+                message.append(" current=").append(current == null ? "-" : current.eClass().getName()) //$NON-NLS-1$ //$NON-NLS-2$
+                    .append(" previous=").append(previous == null ? "-" : previous.eClass().getName()) //$NON-NLS-1$ //$NON-NLS-2$
+                    .append(" prefix=").append(ContentAssistDebug.jsonEscapeForLog(context.getPrefix())) //$NON-NLS-1$
+                    .append(" replace=").append(context.getReplaceRegion()) //$NON-NLS-1$
+                    .append(" firstSet=["); //$NON-NLS-1$
+                for (var element : context.getFirstSetGrammarElements())
+                {
+                    if (element instanceof org.eclipse.xtext.Keyword keyword)
+                        message.append('"').append(keyword.getValue()).append('"');
+                    else if (element instanceof org.eclipse.xtext.RuleCall call && call.getRule() != null)
+                        message.append(call.getRule().getName());
+                    else if (element instanceof org.eclipse.xtext.Assignment assignment)
+                        message.append(assignment.getFeature());
+                    else
+                        message.append(element.eClass().getName());
+                    message.append(' ');
+                }
+                message.append(']');
                 var node = context.getCurrentNode();
                 if (node != null)
                 {
@@ -1953,6 +2002,8 @@ return;
             return;
         }
         onAssistSessionContextReady(viewer, caret);
+        if (restoreReadyWordList(doc, caret))
+            return;
         // #region agent log
         uiBlockLog("wordList.kickDoc", "caret=" + caret //$NON-NLS-1$ //$NON-NLS-2$
             + " filter=" + computeIdentifierFilter(doc, caret) //$NON-NLS-1$
@@ -2031,6 +2082,8 @@ return;
         }
         if (ReceiverTypeLabel.findMemberAccessDot(doc, caret) >= 0)
             return false;
+        if (restoreReadyWordList(doc, caret))
+            return false;
         restoreCtorTypeCatalog(doc, caret);
         if (isCacheValidForCaret(doc, caret) && fullListCache.length > 0)
         {
@@ -2077,6 +2130,74 @@ return;
             + " filter=" + computeIdentifierFilter(doc, caret) //$NON-NLS-1$
             + " around=\"" + uiBlockAround(doc, caret) + "\""); //$NON-NLS-1$ //$NON-NLS-2$
         return true;
+    }
+
+    private boolean restoreReadyWordList(IDocument doc, int caret)
+    {
+        ReadyWordList saved = readyWordList;
+        if (saved == null || saved.document() != doc || isAfterNewKeyword(doc, caret)
+            || isAmpersandAnnotationFilter(doc, caret) || isStringLiteralAssistContext(doc, caret))
+            return false;
+        int key = computeFullListContextKey(doc, caret);
+        if (saved.key() != key || fullListContextKey != key && fullListContextKey != Integer.MIN_VALUE)
+            return false;
+        if (isCacheValidForCaret(doc, caret)
+            && (restoredReadyWordList || delegateListCache.length >= saved.proposals().length))
+            return restoredReadyWordList;
+        if (!saved.surroundingText().equals(wordListSurroundingText(doc, key)))
+        {
+            uiBlockLog("wordList.readySnapshot.skip", "key=" + key + " changedLine=true"); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+            return false;
+        }
+        rebaseProposalsToWord(doc, caret, saved.proposals());
+        BslDataEventGuard.mergeIntoReal(doc, saved.dataEvents());
+        fullListContextKey = key;
+        fullListContextReceiver = ""; //$NON-NLS-1$
+        assignFullListCache(saved.proposals());
+        fullListReady = true;
+        fullListComplete = true;
+        restoredReadyWordList = true;
+        ContentAssistPopupSync.invalidateSyncSnapshot();
+        uiBlockLog("wordList.readySnapshot.restore", "key=" + key + " n=" + fullListCache.length); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        return true;
+    }
+
+    void refreshRestoredWordList(ITextViewer viewer, int caret)
+    {
+        if (!restoredReadyWordList || !isCacheValidForCaret(viewer.getDocument(), caret))
+            return;
+        restoredReadyWordList = false;
+        scheduleWordListModelRefresh(viewer, fullListContextKey, memberStockContextGen, wordListEpoch);
+    }
+
+    private void rememberReadyWordList(IDocument doc, int caret, int key,
+        ICompletionProposal[] proposals, Map<Object, Object> events)
+    {
+        if (doc == null || key >= 0 || key == Integer.MIN_VALUE || proposals.length == 0
+            || key != computeFullListContextKey(doc, caret) || isAfterNewKeyword(doc, caret)
+            || isAmpersandAnnotationFilter(doc, caret) || isStringLiteralAssistContext(doc, caret))
+            return;
+        List<String> surroundings = wordListSurroundingText(doc, key);
+        if (surroundings == null)
+            return;
+        readyWordList = new ReadyWordList(doc, key, surroundings, unwrapProposals(proposals), events);
+        uiBlockLog("wordList.readySnapshot.store", "key=" + key + " n=" + proposals.length); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+    }
+
+    private static List<String> wordListSurroundingText(IDocument doc, int key)
+    {
+        int anchor = -key - 1;
+        try
+        {
+            var line = doc.getLineInformationOfOffset(anchor);
+            int right = computeIdentifierWordEnd(doc, anchor);
+            int lineEnd = line.getOffset() + line.getLength();
+            return List.of(doc.get(line.getOffset(), anchor - line.getOffset()), doc.get(right, lineEnd - right));
+        }
+        catch (BadLocationException ignored)
+        {
+            return null;
+        }
     }
 
     private ICompletionProposal[] unwrapStableDelegateBase()
@@ -3154,7 +3275,9 @@ return;
                 DELEGATE_STALE_CHECK.set(() -> epoch != wordListEpoch
                     || gen != memberStockContextGen);
                 BslExpectedTypePremiums.beginInitialContextRead();
-                Runnable resumeCallers = !inspectJob && ContentAssistSessionReloader.hasPeekRead(xtextDocument)
+                boolean passiveModel = ContentAssistSessionReloader.supportsAssistSnapshot(xtextDocument);
+                Runnable resumeCallers = !passiveModel && !inspectJob
+                    && ContentAssistSessionReloader.hasPeekRead(xtextDocument)
                     ? ContentAssistSessionReloader.deferCallersAndValidationForAssist(xtextDocument)
                     : () -> {};
                 try
@@ -3184,6 +3307,7 @@ return;
                     }
                     attempts++;
                     int probe = offset;
+                    boolean wordProbe = false;
                     IDocument live = viewer.getDocument();
                     if (live != null && key < 0)
                     {
@@ -3210,7 +3334,10 @@ return;
                             // имена, не типы. Этот список длиннее каталога и затирает его.
                             probe = ctorTypeProbeOffset(live, offset);
                         else
+                        {
                             probe = anchor;
+                            wordProbe = true;
+                        }
                     }
                     lastProbe = probe;
                     // Полный список типов для этого набора контекстов компиляции уже
@@ -3233,15 +3360,31 @@ return;
                     {
                         final int probeOffset = probe;
                         final int probeAttempt = attempts;
-                        provisionalModel |= !ContentAssistSessionReloader.isModelCurrent(doc);
+                        provisionalModel |= !ContentAssistSessionReloader.isModelCurrent(doc, wordProbe);
                         // Как у списка членов: достаточно готового префикса до зонда.
                         // Хвост набираемого слова не должен заставлять ждать всю очередь sync.
-                        raw = ContentAssistSessionReloader.withMemberModelReady(xtextDocument, probeOffset,
-                            () -> monitor.isCanceled() || epoch != wordListEpoch || gen != memberStockContextGen,
-                            () -> BslDataEventGuard.runIsolated(
-                                () -> computeMemberStockViaSelectionProxy(viewer, probeOffset)));
-                        provisionalModel |= !ContentAssistSessionReloader.isModelCurrent(doc);
+                        java.util.function.BooleanSupplier stale = () -> monitor.isCanceled()
+                            || epoch != wordListEpoch || gen != memberStockContextGen || display.isDisposed();
+                        java.util.function.Supplier<ICompletionProposal[]> calculate = () -> BslDataEventGuard.runIsolated(
+                            () -> computeMemberStockViaSelectionProxy(viewer, probeOffset));
+                        if (passiveModel && ctorProbe)
+                            raw = ContentAssistSessionReloader.tryComputeConstructorSnapshot(
+                                xtextDocument, probeOffset, -key - 1, stale, calculate);
+                        else if (passiveModel)
+                            raw = ContentAssistSessionReloader.tryComputeOnReadyAssistSnapshot(
+                                xtextDocument, probeOffset, wordProbe, stale, calculate);
+                        else
+                            raw = ContentAssistSessionReloader.withWordModelReady(
+                                xtextDocument, probeOffset, wordProbe, stale, calculate);
+                        provisionalModel |= !ContentAssistSessionReloader.isModelCurrent(doc, wordProbe);
                         events = BslDataEventGuard.drainIsolated(doc);
+                        if (passiveModel && raw == null)
+                        {
+                            if (stale.getAsBoolean() || wordListBackgroundJob != this)
+                                return Status.CANCEL_STATUS;
+                            schedule(ASSIST_SNAPSHOT_RETRY_MS);
+                            return Status.OK_STATUS;
+                        }
                         if (ctorKey != null && raw != null && countNoLinkModelProposals(raw) > 0)
                         {
                             ctorCatalogPut(ctorKey, unwrapProposals(raw), events);
@@ -3371,11 +3514,16 @@ return;
                 // в этом наборе, а не только набранному.
                 final String ctorEnvKey = ctorKey;
                 final boolean refreshOnCurrentModel = provisionalModel && !ctorProbe;
+                final boolean completeWordList = passiveModel && !provisionalModel && !ctorProbe
+                    && probeOffset == -key - 1;
                 runWordListOnUi(viewer, display, "word", //$NON-NLS-1$
                     () -> {
                         {
                             publishWordList(viewer, key, gen, epoch, result,
                                 dataEvents, popupList, popupFilterFinal, probeOffset, ctorEnvKey);
+                            if (completeWordList && epoch == wordListEpoch && gen == memberStockContextGen)
+                                rememberReadyWordList(viewer.getDocument(), resolveWidgetCaret(viewer), key,
+                                    result, dataEvents);
                             if (refreshOnCurrentModel && epoch == wordListEpoch && gen == memberStockContextGen)
                                 scheduleWordListModelRefresh(viewer, key, gen, epoch);
                         }
@@ -3400,6 +3548,7 @@ return;
         job.setSystem(true);
         job.setPriority(Job.INTERACTIVE);
         wordListBackgroundJob = job;
+        ContentAssistSessionReloader.deferCallersAndValidationForAssistJob(xtextDocument, job);
         job.schedule(Math.max(0L, delayMs));
         // #region agent log
         uiBlockLog("scheduleWordListInBackground", "key=" + key + " caret=" + caret //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
@@ -3439,8 +3588,6 @@ return;
     /** Идёт ли фоновый расчёт списка: ворота показа держат таймер, пока он не кончился. */
     boolean isAssistBackgroundInFlight()
     {
-        if (BareConstructorWarmup.inFlight())
-            return true;
         if (wordListModelRefreshJob != null && wordListModelRefreshJob.getState() != Job.NONE)
             return true;
         if (cacheOnlyRefetchJob != null && cacheOnlyRefetchJob.getState() != Job.NONE)
@@ -3890,10 +4037,6 @@ return;
             rescheduleWordListAfterEmpty(viewer, liveDoc, liveCaret, key);
             return;
         }
-        else if (!dataEvents.isEmpty())
-        {
-            BslDataEventGuard.mergeIntoReal(liveDoc, dataEvents);
-        }
         if (isTruncatedInspectRootList(inspectPublish, list, dataEvents))
         {
             uiBlockLog("wordList.dropTruncatedInspect", "n=" + list.length //$NON-NLS-1$ //$NON-NLS-2$
@@ -3922,6 +4065,8 @@ return;
             }
             return;
         }
+        if (!dataEvents.isEmpty())
+            BslDataEventGuard.mergeIntoReal(liveDoc, dataEvents);
         // Список мог прийти из кэша типов (посчитан в другом месте) — позиции замены
         // переносим на набранное сейчас слово, иначе штатная вставка уходит в откат
         // документа целиком (см. rebaseProposalsToWord).
@@ -4092,6 +4237,7 @@ return;
                             // Зонд в начале слова дал широкую базу. Фильтр берётся заново
                             // при обновлении popup, поэтому ввод во время ожидания сохраняется.
                             rememberRecoveredDelegateList(viewer, caret, "", raw); //$NON-NLS-1$
+                            rememberReadyWordList(doc, caret, key, raw, events);
                             ContentAssistPopupSync.recomputePopupList(assistant, source,
                                 SmartContentAssistProcessor.this);
                         });
@@ -5462,6 +5608,7 @@ return EMPTY;
         literalArgJobQuote = quote;
         literalArgJobDoc = doc;
         literalArgJobOutside = LiteralOutside.of(doc, quote);
+        final LiteralOutside outside = literalArgJobOutside;
         // Зонд на начале сегмента — как у списка слов (зонд на начале слова): у EDT пустой
         // префикс, список полный и годен всему сегменту, включая Backspace. Ключ набранного
         // поэтому пустой: кэш, «в полёте» и «заведомо пусто» относятся ко всему сегменту.
@@ -5503,6 +5650,7 @@ return EMPTY;
                         // сверяет набранное от replacementOffset до каретки.
                         raw = BslDataEventGuard.runIsolated(() -> computeLiteralListWithSourceModules(viewer,
                             doc, quote + 1, monitor, () -> monitor.isCanceled() || epoch != literalArgEpoch
+                                || !LiteralOutside.isCurrent(outside, doc, quote)
                                 || System.nanoTime() - tStart >= 15_000_000_000L));
                         events = BslDataEventGuard.drainIsolated(doc);
                         if (raw == null)
@@ -5801,13 +5949,37 @@ return EMPTY;
     }
 
     /**
-     * Штатный расчёт только в фоне, после готовности текущей модели. Если документ
-     * изменился во время чтения, ответ не подтверждён: ждём новый разбор в том же задании.
+     * Фоновый расчёт по текущей модели. Даём штатному редактору обновить её самостоятельно,
+     * пока запрос актуален: открытие списка в другом контексте не должно ждать разбора литерала.
      */
     private ICompletionProposal[] computeDelegateListOnReadyModel(ITextViewer viewer,
         int probeOffset, java.util.function.BooleanSupplier abort)
     {
         IDocument doc = viewer.getDocument();
+        if (doc instanceof IXtextDocument xtext && ContentAssistSessionReloader.supportsAssistSnapshot(doc))
+        {
+            long started = System.nanoTime();
+            ContentAssistSessionReloader.logAssistTiming(doc, "backgroundSnapshot", started, //$NON-NLS-1$
+                "offset=" + probeOffset); //$NON-NLS-1$
+            while (!abort.getAsBoolean() && System.nanoTime() - started < 15_000_000_000L)
+            {
+                ICompletionProposal[] result = ContentAssistSessionReloader.tryComputeOnCurrentAssistSnapshot(
+                    xtext, abort, () -> computeMemberStockViaSelectionProxy(viewer, probeOffset));
+                if (result != null)
+                    return result;
+                BslDataEventGuard.drainIsolated(doc);
+                try
+                {
+                    Thread.sleep(25);
+                }
+                catch (InterruptedException interrupted)
+                {
+                    Thread.currentThread().interrupt();
+                    return null;
+                }
+            }
+            return null;
+        }
         while (!abort.getAsBoolean())
         {
             if (!ContentAssistSessionReloader.waitModelReadyUpTo(doc, Integer.MAX_VALUE, abort))
@@ -6827,6 +6999,7 @@ return EMPTY;
 
     private void assignFullListCache(ICompletionProposal[] cache)
     {
+        restoredReadyWordList = false;
         fullListCachePrefix = ""; //$NON-NLS-1$
         ICompletionProposal[] stock = stripIrProposals(cache != null ? cache : EMPTY);
         if (irProposals.length > 0 && irSnapshotContextKey == fullListContextKey)
@@ -7436,8 +7609,7 @@ return stripEmptyPlaceholderProposals(result);
     /**
      * {@code Новый Тип} без скобок валиден, если хотя бы у одного конструктора типа
      * {@code getMinParams()==0} — источник модель типов EDT, не хардкод-список (issue 558).
-     * Результат кэшируется по имени типа на весь сеанс EDT: первый запрос под конкретное имя
-     * на UI ставит фоновую проверку, дальше — из кэша. Модель на UI не читаем.
+     * Первый запрос ставит фоновое чтение готовой модели, дальше результат берётся из кэша.
      */
     static boolean isBareConstructorTypeName(String name)
     {
@@ -7447,19 +7619,8 @@ return stripEmptyPlaceholderProposals(result);
         Boolean cached = BARE_CTOR_TYPE_CACHE.get(key);
         if (cached != null)
             return cached.booleanValue();
-        if (org.eclipse.swt.widgets.Display.getCurrent() != null)
-        {
-            BareConstructorWarmup.request(name);
-            return false;
-        }
-        boolean result = computeHasZeroMinParamsConstructor(name);
-        BARE_CTOR_TYPE_CACHE.put(key, Boolean.valueOf(result));
-        return result;
-    }
-
-    private static boolean computeHasZeroMinParamsConstructor(String typeName)
-    {
-        return hasZeroMinParamsConstructor(CtorMinParamsInsert.resolveType(typeName));
+        BareConstructorWarmup.request(name);
+        return false;
     }
 
     /** Конструктор типа: имена параметров (рус., англ.) и {@code getMinParams()}. */
@@ -7549,13 +7710,14 @@ return stripEmptyPlaceholderProposals(result);
             this.document = document;
             this.viewer = viewer;
             setSystem(true);
-            setPriority(Job.INTERACTIVE);
+            setPriority(Job.DECORATE);
         }
 
         static void request(String name)
         {
             SourceViewer viewer = ContentAssistSessionReloader.getActiveViewer();
-            if (viewer == null || !(viewer.getDocument() instanceof IXtextDocument document))
+            if (viewer == null || !(viewer.getDocument() instanceof IXtextDocument document)
+                || !ContentAssistSessionReloader.hasPeekRead(document))
                 return;
             String key = name.toLowerCase(java.util.Locale.ROOT);
             synchronized (JOBS)
@@ -7569,41 +7731,33 @@ return stripEmptyPlaceholderProposals(result);
                 }
                 job.pending.putIfAbsent(key, name);
                 if (fresh)
-                {
-                    ContentAssistSessionReloader.armShowGate(viewer);
                     job.schedule();
-                }
-            }
-        }
-
-        static boolean inFlight()
-        {
-            synchronized (JOBS)
-            {
-                return !JOBS.isEmpty();
             }
         }
 
         @Override
         protected IStatus run(IProgressMonitor monitor)
         {
+            long started = System.nanoTime();
+            boolean retryPending = false;
+            int resolvedCount = 0;
             try
             {
-                while (!monitor.isCanceled())
+                var widget = viewer.getTextWidget();
+                if (viewer.getDocument() != document || widget == null || widget.isDisposed())
+                    return Status.CANCEL_STATUS;
+                Map<String, String> batch;
+                synchronized (JOBS)
                 {
-                    Map<String, String> batch;
-                    synchronized (JOBS)
-                    {
-                        if (pending.isEmpty())
-                        {
-                            if (JOBS.get(document) == this)
-                                JOBS.remove(document);
-                            break;
-                        }
-                        batch = new LinkedHashMap<>(pending);
-                        pending.clear();
-                    }
-                    Map<String, Boolean> resolved = document.readOnly(resource -> {
+                    if (pending.isEmpty())
+                        return Status.OK_STATUS;
+                    batch = new LinkedHashMap<>(pending);
+                }
+                retryPending = true;
+                Map<String, Boolean> resolved = ContentAssistSessionReloader
+                    .readOnlyPeekAstLowPriority(document, monitor, resource -> {
+                        if (BslNodeLookup.rootAst(resource) == null)
+                            return null;
                         Map<String, Boolean> values = new HashMap<>();
                         for (Map.Entry<String, String> entry : batch.entrySet())
                         {
@@ -7615,8 +7769,13 @@ return stripEmptyPlaceholderProposals(result);
                         }
                         return values;
                     });
-                    if (resolved != null)
-                        BARE_CTOR_TYPE_CACHE.putAll(resolved);
+                if (resolved == null || resolved.isEmpty())
+                    return Status.OK_STATUS;
+                BARE_CTOR_TYPE_CACHE.putAll(resolved);
+                resolvedCount = resolved.size();
+                synchronized (JOBS)
+                {
+                    resolved.keySet().forEach(pending::remove);
                 }
                 ContentAssistSessionReloader.requestGatedShow(viewer, "bareConstructors", () -> {
                     if (viewer.getDocument() != document
@@ -7633,17 +7792,30 @@ return stripEmptyPlaceholderProposals(result);
                 });
                 return Status.OK_STATUS;
             }
+            catch (org.eclipse.core.runtime.OperationCanceledException canceled)
+            {
+                return Status.CANCEL_STATUS;
+            }
             catch (Exception | LinkageError | StackOverflowError e)
             {
+                retryPending = false;
+                uiBlockLogThrowable("bareConstructors.failure", e); //$NON-NLS-1$
                 return Status.CANCEL_STATUS;
             }
             finally
             {
+                int remaining;
                 synchronized (JOBS)
                 {
-                    if (JOBS.get(document) == this)
+                    remaining = pending.size();
+                    if (retryPending && remaining > 0)
+                        schedule(ASSIST_SNAPSHOT_RETRY_MS);
+                    else
                         JOBS.remove(document);
                 }
+                ContentAssistSessionReloader.logAssistTiming(document, "bareConstructorsSnapshot", System.nanoTime(), //$NON-NLS-1$
+                    "resolved=" + resolvedCount + " remaining=" + remaining + " retry=" + (retryPending && remaining > 0) //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                        + " canceled=" + monitor.isCanceled() + " elapsedNs=" + (System.nanoTime() - started)); //$NON-NLS-1$ //$NON-NLS-2$
             }
         }
     }
@@ -10179,6 +10351,9 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
             }
             finally
             {
+                long finished = System.nanoTime();
+                ContentAssistSessionReloader.logAssistTiming(completionDocument, "assistNativeDelegate", finished, //$NON-NLS-1$
+                    "offset=" + off + " startedNs=" + nativeStarted + " elapsedNs=" + (finished - nativeStarted)); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             }
             if (memberDot >= 0)
                 rememberMemberReceiverTypes(viewer, completionDocument, off);
@@ -10831,6 +11006,7 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
         memberStockBackgroundGen = contextGen;
         ContentAssistSessionReloader.armShowGate(viewer);
         final int probeOffset = dotContextKey + 1;
+        var insertedReceiver = ContentAssistSessionReloader.insertedReceiverAt(requestViewer, dotContextKey);
         var callingModules = new MemberCallingModules(doc, dotContextKey,
             java.util.concurrent.ConcurrentHashMap.newKeySet());
         memberCallingModules = callingModules;
@@ -10851,7 +11027,10 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                 // Дождавшись замка, считать уже незачем, если контекст сменился.
                 DELEGATE_STALE_CHECK.set(() -> contextGen != memberStockContextGen);
                 BslExpectedTypePremiums.beginInitialContextRead();
-                Runnable resumeCallers = ContentAssistSessionReloader.deferCallersAndValidationForAssist((IXtextDocument)doc);
+                boolean passiveModel = ContentAssistSessionReloader.supportsAssistSnapshot(doc);
+                Runnable resumeCallers = passiveModel ? () -> {}
+                    : ContentAssistSessionReloader.deferCallersAndValidationForAssist((IXtextDocument)doc);
+                boolean retryModel = false;
                 try (var external = new BslStructureInsertCommentTypes.ExportedMemberTypesPreparation(callingModules.pending()))
                 {
                     uiBlockLog("memberStock.bg.run", "dot=" + dotContextKey //$NON-NLS-1$ //$NON-NLS-2$
@@ -10872,32 +11051,47 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                         // (новое задание на другую точку), а не по смене поколения.
                         if (monitor.isCanceled() || memberStockBackgroundDot != dotContextKey)
                             return Status.CANCEL_STATUS;
-                        // Считать только по готовой модели: точка в ней есть, ссылки разрешены.
-                        // Иначе штатный расчёт отдаёт один шаблон, а держит удержание и не
-                        // пускает разбор (замер 15.10.2026 09:59: три попытки, 6 с).
-                        // Пока ждём, в списке и в «Ходе выполнения» видно, что идёт расчёт
-                        // модуля: на БСП после правки это 10–15 с, а пустое окно с
-                        // «Родитель: —» ничего не объясняло (18.10 10:55).
-                        ModelWaitProgress waitProgress = new ModelWaitProgress();
-                        ContentAssistPopupUi.setRecomputeStatus(viewer, SmartContentAssistProcessor.this,
-                            ModelWaitProgress.STATUS);
+                        // Сначала пробуем штатный список с новой точкой на готовой модели.
+                        ModelWaitProgress waitProgress = passiveModel ? null : new ModelWaitProgress();
+                        if (waitProgress != null)
+                            ContentAssistPopupUi.setRecomputeStatus(viewer, SmartContentAssistProcessor.this,
+                                ModelWaitProgress.STATUS);
                         attempts++;
                         try
                         {
                             java.util.function.BooleanSupplier stale = () -> monitor.isCanceled()
-                                || memberStockBackgroundDot != dotContextKey || contextGen != memberStockContextGen;
+                                || memberStockBackgroundDot != dotContextKey || contextGen != memberStockContextGen
+                                || display.isDisposed();
                             // Проверка модели, штатный список и его база — под одним удержанием.
                             // Хвост фильтра после точки не требует нового списка членов.
-                            raw = ContentAssistSessionReloader.withMemberModelReady(
-                                (IXtextDocument) doc, probeOffset, stale, () ->
-                                {
-                                    linkModuleIfNeeded(viewer, doc, stale);
-                                    ICompletionProposal[] list = BslDataEventGuard.runIsolated(
-                                        () -> computeMemberStockViaSelectionProxy(viewer, probeOffset));
-                                    return list;
-                                });
+                            java.util.function.Supplier<ICompletionProposal[]> calculate = () ->
+                                BslDataEventGuard.runIsolated(() -> computeMemberStockViaSelectionProxy(viewer, probeOffset));
+                            raw = ContentAssistSessionReloader.tryComputeWithVirtualMemberDot(
+                                (IXtextDocument)doc, probeOffset, insertedReceiver, stale, calculate,
+                                list -> list != null && list.length != 0 && !containsOnlyTemplateProposals(list));
+                            if (raw == null)
+                            {
+                                BslDataEventGuard.drainIsolated(doc);
+                                raw = passiveModel
+                                    ? ContentAssistSessionReloader.tryComputeOnReadyAssistSnapshot(
+                                        (IXtextDocument)doc, probeOffset, false, stale, calculate)
+                                    : ContentAssistSessionReloader.withMemberModelReady(
+                                        (IXtextDocument)doc, probeOffset, stale, () ->
+                                        {
+                                            linkModuleIfNeeded(viewer, doc, stale);
+                                            return calculate.get();
+                                        });
+                            }
                             rawParentTypes = external.receiverTypes();
                             dataEvents = BslDataEventGuard.drainIsolated(doc);
+                            if (passiveModel && raw == null)
+                            {
+                                if (stale.getAsBoolean() || memberStockBackgroundJob != this)
+                                    return Status.CANCEL_STATUS;
+                                schedule(ASSIST_SNAPSHOT_RETRY_MS);
+                                retryModel = true;
+                                return Status.OK_STATUS;
+                            }
                             if (raw == null)
                                 break;
                         }
@@ -10915,8 +11109,11 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                         }
                         finally
                         {
-                            waitProgress.finish();
-                            ContentAssistPopupUi.setRecomputeStatus(viewer, SmartContentAssistProcessor.this, null);
+                            if (waitProgress != null)
+                            {
+                                waitProgress.finish();
+                                ContentAssistPopupUi.setRecomputeStatus(viewer, SmartContentAssistProcessor.this, null);
+                            }
                         }
                         // Шаблон (например «кстр») не является членом получателя.
                         // Такой ответ не подтверждает готовность базы: используем те же
@@ -10960,9 +11157,14 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                             {
                                 if (stale.getAsBoolean())
                                     return Status.CANCEL_STATUS;
-                                ICompletionProposal[] enriched = ContentAssistSessionReloader.withMemberModelReady(
-                                    (IXtextDocument)doc, probeOffset, stale, () -> BslDataEventGuard.runIsolated(
-                                        () -> computeMemberStockViaSelectionProxy(viewer, probeOffset)));
+                                java.util.function.Supplier<ICompletionProposal[]> calculate =
+                                    () -> BslDataEventGuard.runIsolated(
+                                        () -> computeMemberStockViaSelectionProxy(viewer, probeOffset));
+                                ICompletionProposal[] enriched = passiveModel
+                                    ? ContentAssistSessionReloader.tryComputeOnReadyAssistSnapshot(
+                                        (IXtextDocument)doc, probeOffset, false, stale, calculate)
+                                    : ContentAssistSessionReloader.withMemberModelReady(
+                                        (IXtextDocument)doc, probeOffset, stale, calculate);
                                 List<String> enrichedParentTypes = external.receiverTypes();
                                 dataEvents = BslDataEventGuard.drainIsolated(doc);
                                 if (stale.getAsBoolean())
@@ -11014,7 +11216,7 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
                 }
                 finally
                 {
-                    if (memberStockBackgroundGen == contextGen && memberStockBackgroundDot == dotContextKey)
+                    if (!retryModel && memberStockBackgroundGen == contextGen && memberStockBackgroundDot == dotContextKey)
                         memberStockBackgroundDot = -1;
                     BslExpectedTypePremiums.endInitialContextRead();
                     DELEGATE_STALE_CHECK.remove();
@@ -11057,6 +11259,7 @@ if (dot >= 0 && fullListCache.length < MIN_STABLE_MEMBER_CACHE
         job.setSystem(true);
         job.setPriority(Job.INTERACTIVE);
         memberStockBackgroundJob = job;
+        ContentAssistSessionReloader.deferCallersAndValidationForAssistJob((IXtextDocument)doc, job);
         job.schedule();
         return true;
     }
@@ -14177,7 +14380,7 @@ private static int compareDelegateOrder(ICompletionProposal p1, ICompletionPropo
             if (Boolean.TRUE.equals(SmartCompletionProposal.IR_PROPOSAL_APPLY_IN_PROGRESS.get()))
                 return;
             rekeyDataEventForLeadingSpace(event);
-            rebaseEmptyCallDataEventForInsert(event);
+            prepareEmptyArgumentDataEventForInsert(event);
             EObject pending = PENDING_SIGNATURE.get();
             String text = event.getText();
             if (pending == null)
@@ -14271,61 +14474,83 @@ private static int compareDelegateOrder(ICompletionProposal p1, ICompletionPropo
         }
 
         /**
-         * Карта EDT индексируется текстом вставки, а координаты в DataEvent абсолютные.
-         * До завершения нового расчёта в ней может оставаться Метод() с другой строки.
-         * Для единственного пустого поля его точная позиция известна из самой вставки.
-         * Создаём новую модель, не меняя позиции в записи, общей с кэшем предложений.
+         * Кэш возвращает тот же DataEvent даже после использования его модели EDT.
+         * Для пустых аргументов строим одноразовый DataEvent по фактическому тексту
+         * вставки. EDT создаёт отдельную группу на каждую позицию аргумента.
          */
-        private static void rebaseEmptyCallDataEventForInsert(DocumentEvent event)
+        private static void prepareEmptyArgumentDataEventForInsert(DocumentEvent event)
         {
             String text = event.getText();
-
-            int oldStart = -1;
-            int desired = -1;
+            if (!text.matches(" ?[\\p{L}_][\\p{L}\\p{N}_]*\\((?:, *)*\\);?")) //$NON-NLS-1$
+                return;
+            IDocument doc = event.getDocument();
+            int open = text.indexOf('(');
+            int close = text.indexOf(')', open + 1);
+            int start = event.getOffset();
+            int desired = start + open + 1;
+            String trace = "freshArgumentModel doc=" + System.identityHashCode(doc) //$NON-NLS-1$
+                + " offset=" + start + " desired=" + desired; //$NON-NLS-1$ //$NON-NLS-2$
             try
             {
-                if (!text.matches(" ?[\\p{L}_][\\p{L}\\p{N}_]*\\(\\);?")) //$NON-NLS-1$
-                    return;
-                desired = event.getOffset() + text.indexOf('(') + 1;
-                IDocumentListener listener = findBslDocumentListener(event.getDocument());
+                IDocumentListener listener = findBslDocumentListener(doc);
                 if (listener == null)
+                {
+                    Global.tempLog("bsl-insert-caret", trace + " listener=missing"); //$NON-NLS-1$ //$NON-NLS-2$
                     return;
+                }
                 Field mapField = listener.getClass().getDeclaredField("map"); //$NON-NLS-1$
                 mapField.setAccessible(true);
                 if (!(mapField.get(listener) instanceof Map<?, ?> rawMap))
+                {
+                    Global.tempLog("bsl-insert-caret", trace + " map=missing"); //$NON-NLS-1$ //$NON-NLS-2$
                     return;
+                }
                 @SuppressWarnings("unchecked")
                 Map<Object, Object> map = (Map<Object, Object>) rawMap;
                 Object previous = map.get(text);
                 if (previous == null)
+                {
+                    Global.tempLog("bsl-insert-caret", trace + " event=missing"); //$NON-NLS-1$ //$NON-NLS-2$
                     return;
-                oldStart = readEventInt(previous, "posStart"); //$NON-NLS-1$
-                if (oldStart == desired)
-                    return;
+                }
+                int oldStart = readEventInt(previous, "posStart"); //$NON-NLS-1$
                 Object info = Global.getField(previous, "allInfo"); //$NON-NLS-1$
-
-                if (!(info instanceof List<?> positions) || positions.size() != 1
-                    || !(positions.get(0) instanceof LinkedPosition position)
-                    || position.getOffset() != oldStart || position.getLength() != 0
+                int slots = Math.max(1, countEmptySlots(text.substring(open + 1, close)));
+                if (!(info instanceof List<?> positions) || positions.size() != slots || oldStart < 0
                     || readEventInt(previous, "length") != 0) //$NON-NLS-1$
+                {
+                    Global.tempLog("bsl-insert-caret", trace + " shapeMismatch slots=" + slots //$NON-NLS-1$ //$NON-NLS-2$
+                        + " positions=" + (info instanceof List<?> list ? list.size() : -1)); //$NON-NLS-1$
                     return;
-                LinkedPosition rebased = new LinkedPosition(event.getDocument(), desired, 0);
-                LinkedPositionGroup group = new LinkedPositionGroup();
-                group.addPosition(rebased);
+                }
+                var freshPositions = new ArrayList<LinkedPosition>(slots);
                 LinkedModeModel model = new LinkedModeModel();
-                model.addGroup(group);
+                int relative = open + 1;
+                for (Object item : positions)
+                {
+                    if (!(item instanceof LinkedPosition position))
+                        throw new IllegalStateException("DataEvent argument is not a LinkedPosition"); //$NON-NLS-1$
+                    var fresh = new LinkedPosition(doc, start + relative, 0, position.getSequenceNumber());
+                    var group = new LinkedPositionGroup();
+                    group.addPosition(fresh);
+                    model.addGroup(group);
+                    freshPositions.add(fresh);
+                    relative = text.indexOf(',', relative) + 1;
+                    while (relative > 0 && relative < close && text.charAt(relative) == ' ')
+                        relative++;
+                }
                 int stop = readEventInt(previous, "stopPos"); //$NON-NLS-1$
                 Object replacement = newDataEvent(listener, previous.getClass(), desired, 0,
-                    stop < 0 ? stop : stop + desired - oldStart, model, List.of(rebased),
+                    stop < 0 ? stop : stop + desired - oldStart, model, freshPositions,
                     Global.getField(previous, "objects")); //$NON-NLS-1$
-
-                if (replacement == null)
-                    return;
-                map.put(text, replacement);
-
+                if (replacement != null)
+                    map.put(text, replacement);
+                Global.tempLog("bsl-insert-caret", trace + " rebuilt=" + (replacement != null) //$NON-NLS-1$ //$NON-NLS-2$
+                    + " oldStart=" + oldStart + " slots=" + slots); //$NON-NLS-1$ //$NON-NLS-2$
             }
-            catch (Exception ex)
+            catch (Exception failure)
             {
+                Global.tempLogException("bsl-insert-caret", trace, failure); //$NON-NLS-1$
             }
         }
 
@@ -14915,13 +15140,13 @@ private static int compareDelegateOrder(ICompletionProposal p1, ICompletionPropo
 
         private static Type resolveTypeInResource(XtextResource resource, String typeName)
         {
-            if (resource == null || resource.getContents().isEmpty())
+            EObject model = BslNodeLookup.rootAst(resource);
+            if (model == null)
                 return null;
             IScopeProvider scopes = resource.getResourceServiceProvider()
                 .get(IScopeProvider.class);
             if (scopes == null)
                 return null;
-            EObject model = resource.getContents().get(0);
             IScope scope = scopes.getScope(model,
                 McorePackage.Literals.TYPE_DESCRIPTION__TYPES);
             if (scope == null)

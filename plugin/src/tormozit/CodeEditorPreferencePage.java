@@ -174,6 +174,25 @@ public final class CodeEditorPreferencePage extends ComfortPreferencePage
                 ProblemViewHook.openCheckSettings(queryCheckLink.getShell(), project, "bsl-ql-hub"); //$NON-NLS-1$
         });
 
+        IntegerFieldEditor openingValidationMinLinesField = new IntegerFieldEditor(
+            ComfortSettings.PREF_OPENING_VALIDATION_MIN_LINES,
+            ComfortVisibleSettings.label(ComfortSettings.PREF_OPENING_VALIDATION_MIN_LINES),
+            parent,
+            10);
+        openingValidationMinLinesField.setValidRange(0, Integer.MAX_VALUE);
+        addField(openingValidationMinLinesField);
+        String openingValidationTooltip =
+            "Порог в строках. При открытии модуля с бОльшим числом строк полная проверка пропускается, "
+            + "если сохранённые проблемы соответствуют версии модуля, его зависимостям и настройкам проверок. "
+            + "Результаты сохраняются после завершения полной проверки модуля. "
+            + "Они доступны и после перезапуска EDT. Значение 0 применяет этот режим к модулям любого размера."; //$NON-NLS-1$
+        setFieldTooltip(openingValidationMinLinesField, openingValidationTooltip, parent);
+        Text openingValidationMinLinesText = openingValidationMinLinesField.getTextControl(parent);
+        openingValidationMinLinesText.setToolTipText(TooltipText.wrap(openingValidationMinLinesText, openingValidationTooltip));
+        GridData openingValidationMinLinesTextData = new GridData(SWT.LEFT, SWT.CENTER, false, false);
+        openingValidationMinLinesTextData.widthHint = 90;
+        openingValidationMinLinesText.setLayoutData(openingValidationMinLinesTextData);
+
         boolean stickyScrollingAvailable = BslStickyScrollingHook.isAvailable();
         Composite bracketHintHost = parent;
         if (stickyScrollingAvailable)

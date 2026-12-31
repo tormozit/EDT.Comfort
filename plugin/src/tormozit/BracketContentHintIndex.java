@@ -11,6 +11,7 @@ import org.eclipse.emf.common.util.TreeIterator;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.jface.text.BadLocationException;
 import org.eclipse.jface.text.IDocument;
+import org.eclipse.xtext.Keyword;
 import org.eclipse.xtext.RuleCall;
 import org.eclipse.xtext.nodemodel.ICompositeNode;
 import org.eclipse.xtext.nodemodel.ILeafNode;
@@ -52,13 +53,23 @@ final class BracketContentHintIndex
         /** Офсет документа сразу после последнего символа закрывающего ключевого слова. */
         final int endOffset;
         final String hintText;
+        final List<AlternativeBranch> alternatives;
 
-        Entry(int startLine, int endLine, int endOffset, String hintText)
+        Entry(int startLine, int endLine, int endOffset, String hintText, List<AlternativeBranch> alternatives)
         {
             this.startLine = startLine;
             this.endLine = endLine;
             this.endOffset = endOffset;
             this.hintText = hintText;
+            this.alternatives = alternatives;
+        }
+    }
+
+    record AlternativeBranch(int line, String keyword, boolean conditional)
+    {
+        AlternativeBranch shift(int lineShift)
+        {
+            return lineShift == 0 ? this : new AlternativeBranch(line + lineShift, keyword, conditional);
         }
     }
 
@@ -138,12 +149,34 @@ final class BracketContentHintIndex
             if (hintText.length() > MAX_HINT_LENGTH)
                 hintText = hintText.substring(0, MAX_HINT_LENGTH) + "…"; //$NON-NLS-1$
 
-            return new Entry(startLine, endLine, endOffset, hintText);
+            List<AlternativeBranch> alternatives = element instanceof IfStatement
+                ? findAlternatives(document, node, monitor) : List.of();
+            return new Entry(startLine, endLine, endOffset, hintText, alternatives);
         }
         catch (BadLocationException e)
         {
             return null;
         }
+    }
+
+    /** Иначе есть в дереве разбора даже у пустой ветки. Вложенные Если находятся в дочерних узлах. */
+    private static List<AlternativeBranch> findAlternatives(IDocument document, ICompositeNode node,
+        IProgressMonitor monitor) throws BadLocationException
+    {
+        List<AlternativeBranch> alternatives = new ArrayList<>();
+        for (INode child : node.getChildren())
+        {
+            checkCanceled(monitor);
+            if (child instanceof ILeafNode leaf && leaf.getGrammarElement() instanceof Keyword keyword)
+            {
+                String value = keyword.getValue();
+                boolean conditional = value.equals("ИначеЕсли") || value.equals("ElsIf"); //$NON-NLS-1$ //$NON-NLS-2$
+                if (conditional || value.equals("Иначе") || value.equals("Else")) //$NON-NLS-1$ //$NON-NLS-2$
+                    alternatives.add(new AlternativeBranch(document.getLineOfOffset(leaf.getOffset()),
+                        leaf.getText(), conditional));
+            }
+        }
+        return alternatives;
     }
 
     /**

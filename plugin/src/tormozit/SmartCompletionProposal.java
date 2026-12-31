@@ -74,6 +74,8 @@ public class SmartCompletionProposal implements
 
     /** Флаг: мы внутри {@link #apply} — document-listener не должен запускать авто-открытие. */
     static final ThreadLocal<Boolean> PROPOSAL_APPLY_IN_PROGRESS = new ThreadLocal<>();
+    private record AppliedProposal(IDocument document, ICompletionProposal proposal) { }
+    private static final ThreadLocal<AppliedProposal> APPLIED_PROPOSAL = new ThreadLocal<>();
 
     /**
      * Apply идёт для {@link IrCompletionProposal}: не цеплять EDT {@code DataEvent}/LinkedMode
@@ -1119,6 +1121,7 @@ public class SmartCompletionProposal implements
     private void beginProposalApply(IDocument document, boolean irApply, boolean replaceParentOverlap)
     {
         PROPOSAL_APPLY_IN_PROGRESS.set(Boolean.TRUE);
+        APPLIED_PROPOSAL.set(new AppliedProposal(document, delegate));
         if (irApply || replaceParentOverlap)
             IR_PROPOSAL_APPLY_IN_PROGRESS.set(Boolean.TRUE);
         boolean replaceParent = replaceParentOverlap
@@ -1146,6 +1149,13 @@ public class SmartCompletionProposal implements
         IR_REPLACE_PARENT_APPLY.remove();
         IR_PROPOSAL_APPLY_IN_PROGRESS.remove();
         PROPOSAL_APPLY_IN_PROGRESS.remove();
+        APPLIED_PROPOSAL.remove();
+    }
+
+    static ICompletionProposal proposalBeingApplied(IDocument document)
+    {
+        AppliedProposal apply = APPLIED_PROPOSAL.get();
+        return apply != null && apply.document() == document ? apply.proposal() : null;
     }
 
     /** Сейчас выполняется {@link #apply}. */
@@ -1962,7 +1972,8 @@ public class SmartCompletionProposal implements
 
     private boolean tryApplyTemplate(IDocument document, ITextViewer viewer, int caret, Integer stateMask)
     {
-        templateSelection = BslCompletionTemplates.applyByValueKeyword(delegate, document, viewer, caret, stateMask);
+        templateSelection = BslCompletionTemplates.applyKeywordWithTrailingSpace(
+            delegate, document, viewer, caret, stateMask);
         if (templateSelection != null)
             return true;
         templateSelection = BslCompletionTemplates.applyIdleHandler(delegate, document, viewer, caret, stateMask);

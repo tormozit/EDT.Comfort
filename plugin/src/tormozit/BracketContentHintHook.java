@@ -440,7 +440,8 @@ public final class BracketContentHintHook implements IStartup
          * номерам строк документа и на секунду «съезжали» на соседние строки.
          *
          * <p>Гасятся ({@link #mapEntry} → {@code null}) только записи, у которых
-         * правка задела само закрывающее слово или стёрла строку начала —
+         * правка задела само закрывающее слово, строку альтернативной ветки
+         * или стёрла строку начала —
          * их геометрию надёжно пересчитать нельзя, их вернёт пересчёт.
          */
         private void applyIndexShift(int editOffset, int editOldLength, String inserted, int oldDelims)
@@ -482,7 +483,7 @@ public final class BracketContentHintHook implements IStartup
          * <li>целиком выше → сдвиг строк и офсетов на дельту;
          * <li>правка после закрывающего слова (в т.ч. ENTER в конце его
          * строки) → конструкция не сдвинулась, запись без изменений;
-         * <li>правка задела само закрывающее слово или строку начала →
+         * <li>правка задела само закрывающее слово, строку начала или альтернативной ветки →
          * {@code null} до пересчёта;
          * <li>иначе (правка выше закрывающего слова: тело, вставка/удаление
          * строк) → офсет сдвигается на дельту, строка конца — точно из
@@ -494,18 +495,26 @@ public final class BracketContentHintHook implements IStartup
         {
             if (editStartLine > entry.endLine)
                 return entry; // правка целиком ниже конструкции
-            if (editOldEndLine < entry.startLine)
-                return new BracketContentHintIndex.Entry(entry.startLine + lineShift, entry.endLine + lineShift,
-                    entry.endOffset + charShift, entry.hintText);
-
-            // правка задела полосу строк конструкции — точный разбор по офсетам
             int closingChar = entry.endOffset - 1; // последний символ закрывающего слова
             if (editOffset > closingChar)
                 return entry; // правка после закрывающего слова — конструкция не сдвинулась
             if (editOffset + editOldLength > closingChar)
                 return null; // правка задела само закрывающее слово — ждём пересчёта
-            if (editStartLine < entry.startLine)
+            boolean editBeforeEntry = editOldEndLine < entry.startLine;
+            if (!editBeforeEntry && editStartLine < entry.startLine)
                 return null; // правка переписала строку начала конструкции
+
+            List<BracketContentHintIndex.AlternativeBranch> alternatives = entry.alternatives;
+            if (!alternatives.isEmpty() && editStartLine <= alternatives.get(alternatives.size() - 1).line())
+            {
+                alternatives = new ArrayList<>(entry.alternatives.size());
+                for (BracketContentHintIndex.AlternativeBranch branch : entry.alternatives)
+                {
+                    if (editStartLine <= branch.line() && branch.line() <= editOldEndLine)
+                        return null; // правка затронула строку альтернативной ветки
+                    alternatives.add(editOldEndLine < branch.line() ? branch.shift(lineShift) : branch);
+                }
+            }
 
             int newEndOffset = entry.endOffset + charShift;
             int newEndLine;
@@ -517,7 +526,9 @@ public final class BracketContentHintHook implements IStartup
             {
                 return null;
             }
-            return new BracketContentHintIndex.Entry(entry.startLine, newEndLine, newEndOffset, entry.hintText);
+            int newStartLine = editBeforeEntry ? entry.startLine + lineShift : entry.startLine;
+            return new BracketContentHintIndex.Entry(newStartLine, newEndLine, newEndOffset, entry.hintText,
+                alternatives);
         }
 
         private int safeGetLineOfOffset(int offset)

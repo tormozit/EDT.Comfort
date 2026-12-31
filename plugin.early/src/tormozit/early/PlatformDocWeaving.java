@@ -3,11 +3,14 @@ package tormozit.early;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.invoke.MethodHandle;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -20,6 +23,8 @@ import java.util.regex.Pattern;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.FieldVisitor;
+import org.objectweb.asm.Handle;
 import org.objectweb.asm.Label;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
@@ -33,8 +38,12 @@ import tormozit.early.Activator.WeavingFailures;
 public final class PlatformDocWeaving implements WeavingHook
 {
     private static final String MODEL = "org.eclipse.emf.ecore.xmi.impl.XMLResourceImpl";
+    private static final String CACHED_SCOPE = "com._1c.g5.modeling.xtext.scoping.CachedLightSimpleScope";
     private static final String DOCUMENTATION = "com._1c.g5.v8.dt.internal.platform.doc.PlatformDocLoader";
     private static final String BSL_DOCUMENTATION = "com._1c.g5.v8.dt.internal.bsl.ui.documentation.BslDocumentationProvider";
+    private static final String FORM_CONTEXT = "com._1c.g5.v8.dt.form.resource.FormItemPropertyContextDefInferrer";
+    private static final String INTERNAL_FORM_CONTEXT =
+        "com._1c.g5.v8.dt.internal.form.resource.FormItemPropertyContextDefInferrer";
     private static final String PLATFORM_DOC_NODE_ID = "com/_1c/g5/v8/dt/platform/doc/PlatformDocTreeNodeId";
     private static final String SYNTAX_SEARCH =
         "com._1c.g5.v8.dt.internal.bsl.ui.syntaxassist.navigation.search.SearchResultsPageDescriptor";
@@ -158,8 +167,8 @@ public final class PlatformDocWeaving implements WeavingHook
     {
         String name = woven.getClassName();
         if (woven.getState() != WovenClass.TRANSFORMING
-            || (!MODEL.equals(name) && !DOCUMENTATION.equals(name) && !BSL_DOCUMENTATION.equals(name)
-                && !SYNTAX_SEARCH_JOB.equals(name)))
+            || (!MODEL.equals(name) && !CACHED_SCOPE.equals(name) && !DOCUMENTATION.equals(name) && !BSL_DOCUMENTATION.equals(name)
+                && !SYNTAX_SEARCH_JOB.equals(name) && !FORM_CONTEXT.equals(name) && !INTERNAL_FORM_CONTEXT.equals(name)))
             return;
 
         try
@@ -170,7 +179,8 @@ public final class PlatformDocWeaving implements WeavingHook
                 WeavingFailures.unmatched(woven, getClass());
                 return;
             }
-            woven.getDynamicImports().add("tormozit.early");
+            if (!CACHED_SCOPE.equals(name))
+                woven.getDynamicImports().add("tormozit.early");
             woven.setBytes(transformed);
         }
         catch (RuntimeException | LinkageError failure)
@@ -179,10 +189,87 @@ public final class PlatformDocWeaving implements WeavingHook
         }
     }
 
+    private static byte[] transformCachedScope(byte[] bytes)
+    {
+        String owner = CACHED_SCOPE.replace('.', '/');
+        String names = "allElementsByName";
+        String map = "Ljava/util/Map;";
+        String elements = "[Lorg/eclipse/xtext/resource/IEObjectDescription;";
+        ClassReader reader = new ClassReader(bytes);
+        ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+        boolean[] volatileNames = { false };
+        int[] stores = { 0, 0 };
+        boolean[] straightLine = { true };
+        reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+        {
+            @Override public FieldVisitor visitField(int access, String name, String descriptor, String signature, Object value)
+            {
+                if (names.equals(name) && map.equals(descriptor))
+                    volatileNames[0] = (access & Opcodes.ACC_VOLATILE) != 0;
+                return super.visitField(access, name, descriptor, signature, value);
+            }
+
+            @Override public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions)
+            {
+                MethodVisitor method = super.visitMethod(access, name, descriptor, signature, exceptions);
+                if (!"initializeAllElementsNames".equals(name) || !"()V".equals(descriptor))
+                    return method;
+                return new MethodVisitor(Opcodes.ASM9, method)
+                {
+                    private boolean publishPending;
+
+                    @Override public void visitFieldInsn(int opcode, String fieldOwner, String field, String type)
+                    {
+                        boolean store = opcode == Opcodes.PUTFIELD && owner.equals(fieldOwner);
+                        if (store && names.equals(field) && map.equals(type))
+                        {
+                            stores[0]++;
+                            // Оставляем получатель и индекс на стеке до записи массива элементов.
+                            publishPending = true;
+                            return;
+                        }
+                        super.visitFieldInsn(opcode, fieldOwner, field, type);
+                        if (store && "elements".equals(field) && elements.equals(type))
+                        {
+                            stores[1]++;
+                            if (!publishPending)
+                                straightLine[0] = false;
+                            else
+                            {
+                                // Volatile-запись публикует и массив для читателей, которые обходят монитор.
+                                super.visitFieldInsn(Opcodes.PUTFIELD, owner, names, map);
+                                publishPending = false;
+                            }
+                        }
+                    }
+
+                    @Override public void visitJumpInsn(int opcode, Label label)
+                    {
+                        if (publishPending)
+                            straightLine[0] = false;
+                        super.visitJumpInsn(opcode, label);
+                    }
+
+                    @Override public void visitFrame(int type, int localCount, Object[] locals, int stackCount, Object[] stack)
+                    {
+                        if (publishPending)
+                            straightLine[0] = false;
+                        super.visitFrame(type, localCount, locals, stackCount, stack);
+                    }
+                };
+            }
+        }, 0);
+        return volatileNames[0] && straightLine[0] && stores[0] == 1 && stores[1] == 1 ? writer.toByteArray() : null;
+    }
+
     static byte[] transform(String className, byte[] bytes)
     {
+        if (CACHED_SCOPE.equals(className))
+            return transformCachedScope(bytes);
         if (SYNTAX_SEARCH_JOB.equals(className))
             return transformSearchJob(bytes);
+        if (FORM_CONTEXT.equals(className) || INTERNAL_FORM_CONTEXT.equals(className))
+            return TableCommandBars.transform(className, bytes);
         boolean model = MODEL.equals(className);
         boolean bsl = BSL_DOCUMENTATION.equals(className);
         String owner = className.replace('.', '/');
@@ -447,6 +534,7 @@ public final class PlatformDocWeaving implements WeavingHook
         boolean usersSeparation = file.equals("CommonAttributeUsersSeparation.type")
             || file.equals("$Enum$CommonAttributeUsersSeparation.type");
         boolean domModel = file.endsWith(".type") && (file.startsWith("DOM") || file.startsWith("XPath"));
+        boolean xmlReaderModel = file.equals("XMLReader.type");
         boolean xdtoFactory = file.equals("XDTOFactory.type");
         boolean valueTree = file.equals("ValueTree.type");
         boolean cellAppearances = file.equals("DynamicListCellAppearances.type");
@@ -454,7 +542,8 @@ public final class PlatformDocWeaving implements WeavingHook
         boolean formattedDocument = file.equals("FormattedDocument.type");
         List<String> clientEnvironments = formattedDocument ? SET_HTML_CLIENTS : CLIENT_ENVIRONMENTS.get(file);
         boolean model = (nodeType != null || pointInTimeModel || markedForDeletionArray || selection || choiceParameterLink || usersSeparation
-            || domModel || xdtoFactory || valueTree || cellAppearances || dynamicListRowPair || clientEnvironments != null
+            || domModel || xmlReaderModel || xdtoFactory || valueTree || cellAppearances || dynamicListRowPair
+            || clientEnvironments != null
             || resource.endsWith("/ExchangePlansManager.type"))
             && resource.startsWith(PLATFORM_MODEL_PREFIX + "v");
         boolean russian = resource.startsWith("nl/ru/html/");
@@ -463,6 +552,7 @@ public final class PlatformDocWeaving implements WeavingHook
         boolean pointInTime = pointInTimeModel && model;
         boolean markedForDeletion = markedForDeletionArray && model;
         boolean domMemberPage = false;
+        boolean xmlReaderPage = false;
         if (!model)
         {
             if (!russian && !resource.startsWith("nl/en/html/"))
@@ -478,12 +568,14 @@ public final class PlatformDocWeaving implements WeavingHook
                 default -> null;
             };
             domMemberPage = DOM_MEMBER_PAGE.matcher(resource).matches();
+            xmlReaderPage = resource.endsWith(XmlReaderNamespaceLookup.TYPE_PAGE);
             var clientPage = CLIENT_ENVIRONMENT_PAGE.matcher(resource);
             if (resource.endsWith(SET_HTML_PAGE))
                 clientEnvironments = SET_HTML_CLIENTS;
             else
                 clientEnvironments = clientPage.matches() ? CLIENT_ENVIRONMENTS.get(clientPage.group(1) + ".type") : null;
-            if (!pointInTime && !markedForDeletion && collectionNode == null && !domMemberPage && clientEnvironments == null)
+            if (!pointInTime && !markedForDeletion && collectionNode == null && !domMemberPage && !xmlReaderPage
+                && clientEnvironments == null)
             {
                 code = DATA_PARAMETERS.get(file);
                 if (code == null || !resource.endsWith("/ExchangePlansManager/methods/" + file))
@@ -527,6 +619,10 @@ public final class PlatformDocWeaving implements WeavingHook
             if (usersSeparation)
                 logPlatformCorrection("temp-logs/common-attribute-users-separation.log", resource, !content.equals(corrected));
         }
+        else if (model && xmlReaderModel)
+            corrected = XmlReaderNamespaceLookup.addToModel(content, resource.substring(0, fileStart));
+        else if (xmlReaderPage)
+            corrected = XmlReaderNamespaceLookup.addTypePageLink(content, russian);
         else if (clientEnvironments != null)
         {
             var modelAvailability = formattedDocument ? SET_HTML_ENVIRONMENTS : TYPE_AND_MEMBER_ENVIRONMENTS;
@@ -578,6 +674,8 @@ public final class PlatformDocWeaving implements WeavingHook
             return null;
         boolean russian = resource.startsWith("nl/ru/html/");
         String prefix = russian ? "nl/ru/html/" : "nl/en/html/";
+        if (resource.equals(prefix + XmlReaderNamespaceLookup.METHOD_PAGE))
+            return XmlReaderNamespaceLookup.methodPage(russian);
         if (!resource.startsWith(prefix + VirtualTypeDocumentation.DIRECTORY))
             return null;
         String path = resource.substring(prefix.length() + VirtualTypeDocumentation.DIRECTORY.length());
@@ -806,14 +904,16 @@ public final class PlatformDocWeaving implements WeavingHook
             {
                 original = stream.readAllBytes();
             }
-            String content = new String(original, StandardCharsets.UTF_8);
+            String originalContent = new String(original, StandardCharsets.UTF_8);
+            // EDT 2026.1 читает href. Прежние версии читают v8uri.
+            String pathAttribute = originalContent.contains(" v8uri=\"") ? "v8uri" : "href";
+            String content = XmlReaderNamespaceLookup.addToTree(originalContent, pathAttribute);
             int closing = content.lastIndexOf("</root>");
             boolean added = closing >= 0 && !content.contains(DIRECTORY);
-            // EDT 2026.1 читает href. Прежние версии читают v8uri.
-            String pathAttribute = content.contains(" v8uri=\"") ? "v8uri" : "href";
             log("satree.xml added=" + added + " pathAttribute=" + pathAttribute);
             if (!added)
-                return new ByteArrayInputStream(original);
+                return new ByteArrayInputStream(content.equals(originalContent) ? original
+                    : content.getBytes(StandardCharsets.UTF_8));
             var nodes = new StringBuilder("<node ru-name=\"Типы Комфорта\" en-name=\"Comfort types\">");
             for (var page : PAGES)
                 nodes.append(page.treeNode(pathAttribute));
@@ -837,6 +937,135 @@ public final class PlatformDocWeaving implements WeavingHook
             {
                 // Ошибка записи диагностики не должна прерывать загрузку справки.
             }
+        }
+    }
+
+    private static final class XmlReaderNamespaceLookup
+    {
+        private static final String LOG = "temp-logs/xml-reader-lookup-namespace.log";
+        private static final String DIRECTORY = "SyntaxHelperContext/objects/catalog63/catalog565/";
+        private static final String EN = "LookupNamespaceURI";
+        private static final String RU = "НайтиURIПространстваИмен";
+        private static final String CODE = "2628";
+        private static final String PARAMETER_CODE = "2482";
+        private static final String TYPE_PAGE = DIRECTORY + "XMLReader.html";
+        private static final String METHOD_LINK = "XMLReader/methods/" + EN + CODE + ".html";
+        private static final String METHOD_PAGE = DIRECTORY + METHOD_LINK;
+        private static final Pattern ENVIRONMENTS = Pattern.compile("<contextDef environments=\"([^\"]+)\"");
+        private static final Pattern READER_METHOD_ID = Pattern.compile("<node id=\"(\\d{5})O00566M\\d{5}\"");
+        private static final Pattern METHOD_LINK_ID = Pattern.compile("id=\"method-(\\d+)\">");
+
+        private static String addToModel(String content, String typeDirectory)
+        {
+            if (content.contains("name=\"" + EN + "\""))
+            {
+                writePlatformCorrectionLog(LOG, "model=" + typeDirectory + " result=already-present");
+                return content;
+            }
+            var environments = ENVIRONMENTS.matcher(content);
+            int contextEnd = content.lastIndexOf("  </contextDef>");
+            if (!environments.find() || contextEnd < 0)
+            {
+                writePlatformCorrectionLog(LOG, "model=" + typeDirectory + " result=context-not-found");
+                return content;
+            }
+
+            String stringType = "core:Type " + typeDirectory + "String.type#/0";
+            // Сигнатура по образцу DOMDocument и XMLNamespaceContext. Код метода в справке привязан к типу-владельцу.
+            String method = """
+                    <methods name="%s" nameRu="%s" code="%s" retVal="true" retValType="%s core:Type %sUndefined.type#/0" environments="%s">
+                      <paramSet minParams="1" maxParams="1">
+                        <params name="Prefix" nameRu="Префикс" code="%s" type="%s" out="true"/>
+                      </paramSet>
+                    </methods>
+                """.formatted(EN, RU, CODE, stringType, typeDirectory, environments.group(1), PARAMETER_CODE, stringType);
+            writePlatformCorrectionLog(LOG, "model=" + typeDirectory + " result=added environments=" + environments.group(1));
+            return content.substring(0, contextEnd) + method + content.substring(contextEnd);
+        }
+
+        private static String addToTree(String content, String pathAttribute)
+        {
+            var firstMethod = READER_METHOD_ID.matcher(content);
+            if (content.contains(METHOD_PAGE) || !firstMethod.find())
+            {
+                writePlatformCorrectionLog(LOG, "satree.xml result=" + (content.contains(METHOD_PAGE)
+                    ? "already-present" : "reader-methods-not-found"));
+                return content;
+            }
+            String id = firstMethod.group(1) + "O00566M0" + CODE;
+            String node = """
+                <node id="%s" ru-name="%s" en-name="%s" ru-element="%s" en-element="%s" %s="%s" catalog="false"></node>
+                """.formatted(id, RU, EN, RU, EN, pathAttribute, METHOD_PAGE).stripTrailing();
+            writePlatformCorrectionLog(LOG, "satree.xml result=added id=" + id + " pathAttribute=" + pathAttribute);
+            return content.substring(0, firstMethod.start()) + node + content.substring(firstMethod.start());
+        }
+
+        private static String addTypePageLink(String content, boolean russian)
+        {
+            var matches = METHOD_LINK_ID.matcher(content);
+            int maxId = -1;
+            int lastLink = -1;
+            while (matches.find())
+            {
+                maxId = Math.max(maxId, Integer.parseInt(matches.group(1)));
+                lastLink = matches.end();
+            }
+            int linkEnd = lastLink < 0 ? -1 : content.indexOf("</a>", lastLink);
+            boolean alreadyPresent = content.contains(EN);
+            writePlatformCorrectionLog(LOG, "type-page russian=" + russian + " result="
+                + (alreadyPresent ? "already-present" : linkEnd < 0 ? "method-link-not-found" : "added"));
+            if (alreadyPresent || linkEnd < 0)
+                return content;
+
+            String id = "method-" + (maxId + 1);
+            String label = russian ? "<span id=\"" + id + ":1\">" + RU + "</span> (<span id=\"" + id + ":2\">"
+                + EN + "</span>)" : EN;
+            String link = "<br><a href=\"" + METHOD_LINK + "\" id=\"" + id + "\">" + label + "</a>";
+            int insertAt = linkEnd + "</a>".length();
+            return content.substring(0, insertAt) + link + content.substring(insertAt);
+        }
+
+        private static InputStream methodPage(boolean russian)
+        {
+            String namespaceMethod = russian ? RU : EN;
+            String type = russian ? "ЧтениеXML" : "XMLReader";
+            String title = type + "." + namespaceMethod + (russian ? " (XMLReader." + EN + ")" : "");
+            String prefix = russian ? "Префикс" : "Prefix";
+            String page = """
+                <!DOCTYPE html><html lang="%s"><head><meta charset="utf-8">
+                <link href="../../../../../../style.css" rel="stylesheet"><title>%s</title></head><body>
+                <div class="pagetitle">%s</div>
+                <div id="title" class="title">%s</div>
+                <div id="heading" class="heading">%s</div>
+                <div id="content" class="content" data-type="function">
+                <div class="chapter"><div class="chapter-title">%s</div>
+                <div class="chapter-content">%s(&lt;%s&gt;)</div></div>
+                <div class="chapter"><div class="chapter-title">%s</div><div class="chapter-content">
+                <div class="parameter"><div class="parameter-title"><span id="parameter-0" data-optional="0" data-code="%s">%s</span> (%s)</div>
+                <div class="parameter-content"><div class="types">%s <a href="../../../../../../SyntaxHelperLanguage/def_String.html" id="parameter-0-type-0">%s</a>.</div>
+                <div class="description" id="parameter-0-description">%s</div></div></div></div></div>
+                <div class="chapter"><div class="chapter-title">%s</div><div class="chapter-content">
+                <div class="types">%s <a href="../../../../../../SyntaxHelperLanguage/def_String.html" id="type-0">%s</a>,
+                <a href="../../../../../../SyntaxHelperLanguage/def_Undefined.html" id="type-1">%s</a>.</div>
+                <div class="description" id="return">%s</div></div></div>
+                <div class="chapter"><div class="chapter-title">%s</div>
+                <div class="chapter-content" id="description">%s</div></div></div></body></html>
+                """.formatted(russian ? "ru" : "en", title, title,
+                    russian ? "<span id=\"title:1\">ЧтениеXML</span> (<span id=\"title:2\">XMLReader</span>)" : type,
+                    russian ? "<span id=\"heading:1\">" + RU + "</span> (<span id=\"heading:2\">" + EN + "</span>)"
+                        : namespaceMethod,
+                    russian ? "Синтаксис:" : "Syntax:", namespaceMethod, prefix, russian ? "Параметры:" : "Parameters:",
+                    PARAMETER_CODE, prefix, russian ? "обязательный" : "required", russian ? "Тип:" : "Type:",
+                    russian ? "Строка" : "String", russian ? "Префикс пространства имён." : "The namespace prefix.",
+                    russian ? "Возвращаемое значение:" : "Return value:", russian ? "Тип:" : "Type:",
+                    russian ? "Строка" : "String", russian ? "Неопределено" : "Undefined",
+                    russian ? "URI пространства имён. Если префикс не найден, возвращается Неопределено."
+                        : "The namespace URI, or Undefined if the prefix is not found.",
+                    russian ? "Описание:" : "Description:",
+                    russian ? "Ищет URI пространства имён по префиксу в текущем контексте чтения XML."
+                        : "Looks up the namespace URI for the prefix in the current XML reader context.");
+            writePlatformCorrectionLog(LOG, "method-page russian=" + russian + " result=generated");
+            return new ByteArrayInputStream(page.getBytes(StandardCharsets.UTF_8));
         }
     }
 
@@ -1077,6 +1306,155 @@ public final class PlatformDocWeaving implements WeavingHook
     }
 
     /** Состав виртуальных наборов метаданных берётся из индекса типов проекта. */
+    public static String tableCommandBarName(String tableName, Enum<?> location, Boolean showCommandBar)
+    {
+        return tableName == null || tableName.isBlank() || Boolean.FALSE.equals(showCommandBar)
+            || (location != null && "NONE".equals(location.name())) ? null : tableName + "КоманднаяПанель";
+    }
+
+    public static void addTableCommandBars(Object items, Object inferrer, Object form, Object creator,
+        Object provider, Object version, MethodHandle resolveType, MethodHandle createProperty)
+    {
+        try
+        {
+            // Ранний бандл не импортирует модель формы. Методы модели берём из загрузчика EDT.
+            var itemProperties = (Map<?, ?>) creator.getClass()
+                .getMethod("getPropertiesOfFormItemWithChildrenItems").invoke(creator);
+            if (itemProperties.isEmpty())
+                return;
+            var panelContexts = (Map<?, ?>) creator.getClass().getMethod("formItemCommandBarContextDef").invoke(creator);
+            ClassLoader loader = resolveType.type().parameterType(0).getClassLoader();
+            Class<?> tableClass = loader.loadClass("com._1c.g5.v8.dt.form.model.Table");
+            Class<?> propertyClass = loader.loadClass("com._1c.g5.v8.dt.mcore.Property");
+            Method getName = propertyClass.getMethod("getName");
+            Method getNameRu = propertyClass.getMethod("getNameRu");
+            var names = new HashSet<String>();
+            for (Object property : itemProperties.values())
+            {
+                for (Method getter : List.of(getName, getNameRu))
+                    if (getter.invoke(property) instanceof String name)
+                        names.add(name.toLowerCase(Locale.ROOT));
+            }
+
+            var typeClass = loader.loadClass("com._1c.g5.v8.dt.mcore.Type");
+            var contextClass = loader.loadClass("com._1c.g5.v8.dt.mcore.ContextDef");
+            var types = (List<?>) propertyClass.getMethod("getTypes").invoke(items);
+            Object itemsContext = typeClass.getMethod("getContextDef").invoke(types.get(0));
+            @SuppressWarnings("unchecked")
+            var properties = (List<Object>) contextClass.getMethod("getProperties").invoke(itemsContext);
+
+            var formClass = loader.loadClass("com._1c.g5.v8.dt.form.model.Form");
+            Object resource = formClass.getMethod("eResource").invoke(form);
+            var eObjectClass = loader.loadClass("org.eclipse.emf.ecore.EObject");
+            Method setSource = loader.loadClass("com._1c.g5.v8.dt.mcore.DerivedProperty")
+                .getMethod("setSource", eObjectClass);
+            Method getLocation = tableClass.getMethod("getCommandBarLocation");
+            Method getShowCommandBar = tableClass.getMethod("getShowCommandBar");
+            Method getAutoCommandBar = tableClass.getMethod("getAutoCommandBar");
+            Object panelType = null;
+            var additions = new ArrayList<>();
+            for (var entry : itemProperties.entrySet())
+            {
+                Object table = entry.getKey();
+                if (!tableClass.isInstance(table))
+                    continue;
+                String tableName = (String) getName.invoke(entry.getValue());
+                var location = (Enum<?>) getLocation.invoke(table);
+                var show = (Boolean) getShowCommandBar.invoke(table);
+                String name = tableCommandBarName(tableName, location, show);
+                if (name == null || !names.add(name.toLowerCase(Locale.ROOT)))
+                    continue;
+                if (panelType == null)
+                    panelType = resolveType.invoke(inferrer, "FormGroupExtensionForACommandBar", provider, version, resource);
+                Object panelContext = panelContexts.get(table);
+                if (panelContext == null)
+                {
+                    Class<?> factory = loader.loadClass("com._1c.g5.v8.dt.mcore.McoreFactory");
+                    panelContext = factory.getMethod("createContextDef").invoke(factory.getField("eINSTANCE").get(null));
+                }
+                Object property = createProperty.invoke(inferrer, resource, panelType, name, name, panelContext,
+                    provider, version);
+                Object panel = getAutoCommandBar.invoke(table);
+                if (panel != null)
+                    setSource.invoke(property, panel);
+                additions.add(property);
+            }
+            properties.addAll(additions);
+        }
+        catch (Throwable failure)
+        {
+            if (failure instanceof Error error && !(error instanceof LinkageError))
+                throw error;
+            // При отсутствии совместимой модели сохраняем штатные элементы формы.
+        }
+    }
+
+    private static final class TableCommandBars
+    {
+        private static final String TYPE = "Lcom/_1c/g5/v8/dt/mcore/Type;";
+        private static final String PROPERTY = "Lcom/_1c/g5/v8/dt/mcore/Property;";
+        private static final String CONTEXT = "Lcom/_1c/g5/v8/dt/mcore/ContextDef;";
+        private static final String RESOURCE = "Lorg/eclipse/emf/ecore/resource/Resource;";
+        private static final String PROVIDER = "Lcom/_1c/g5/v8/dt/platform/IEObjectProvider;";
+        private static final String VERSION = "Lcom/_1c/g5/v8/dt/platform/version/Version;";
+        private static final String STRING = "Ljava/lang/String;";
+        private static final String CREATE_ITEMS =
+            "(" + TYPE + STRING + STRING + CONTEXT + "Ljava/util/Collection;)" + PROPERTY;
+
+        private static byte[] transform(String className, byte[] bytes)
+        {
+            String owner = className.replace('.', '/');
+            var reader = new ClassReader(bytes);
+            var writer = new ClassWriter(reader, ClassWriter.COMPUTE_MAXS);
+            var matched = new AtomicBoolean();
+            reader.accept(new ClassVisitor(Opcodes.ASM9, writer)
+            {
+                @Override
+                public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
+                    String[] exceptions)
+                {
+                    var original = super.visitMethod(access, name, descriptor, signature, exceptions);
+                    String arguments = "(Lcom/_1c/g5/v8/dt/form/model/Form;" + TYPE
+                        + "Lcom/_1c/g5/v8/dt/internal/form/item/command/ContextDefPropertyByFormItemCreator;"
+                        + PROVIDER + VERSION + ")";
+                    if (!"addDynamicPropertyToForm".equals(name)
+                        || !(descriptor.equals(arguments + "Z") || descriptor.equals(arguments + "V")))
+                        return original;
+                    return new MethodVisitor(Opcodes.ASM9, original)
+                    {
+                        @Override
+                        public void visitMethodInsn(int opcode, String target, String method, String desc,
+                            boolean isInterface)
+                        {
+                            super.visitMethodInsn(opcode, target, method, desc, isInterface);
+                            if (!owner.equals(target) || !"createDynamicProperties".equals(method)
+                                || !CREATE_ITEMS.equals(desc))
+                                return;
+                            // На стеке уже готовое свойство Items, которое EDT затем добавит в контекст формы.
+                            super.visitInsn(Opcodes.DUP);
+                            super.visitVarInsn(Opcodes.ALOAD, 0);
+                            super.visitVarInsn(Opcodes.ALOAD, 1);
+                            super.visitVarInsn(Opcodes.ALOAD, 3);
+                            super.visitVarInsn(Opcodes.ALOAD, 4);
+                            super.visitVarInsn(Opcodes.ALOAD, 5);
+                            super.visitLdcInsn(new Handle(Opcodes.H_INVOKESPECIAL, owner, "getResolvedType",
+                                "(" + STRING + PROVIDER + VERSION + RESOURCE + ")" + TYPE, false));
+                            super.visitLdcInsn(new Handle(Opcodes.H_INVOKESPECIAL, owner, "createDynamicPropertyWithName",
+                                "(" + RESOURCE + TYPE + STRING + STRING + CONTEXT + PROVIDER + VERSION + ")"
+                                    + PROPERTY, false));
+                            super.visitMethodInsn(Opcodes.INVOKESTATIC, BRIDGE, "addTableCommandBars",
+                                "(" + "Ljava/lang/Object;".repeat(6) + "Ljava/lang/invoke/MethodHandle;".repeat(2)
+                                    + ")V", false);
+                            matched.set(true);
+                        }
+                    };
+                }
+            }, 0);
+            return matched.get() ? writer.toByteArray() : null;
+        }
+
+    }
+
     private static final class ReferenceObjectWeaving implements WeavingHook
     {
         private static final String RESOURCE = "com._1c.g5.v8.dt.platform.resource.PlatformElementResource";

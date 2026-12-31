@@ -285,6 +285,9 @@ public class Activator extends AbstractUIPlugin
             ComfortSettings.PREF_ECONOMICAL_METHOD_COMMENT,
             ComfortSettings.DEFAULT_ECONOMICAL_METHOD_COMMENT);
         settings.getPreferenceStore().setDefault(
+            ComfortSettings.PREF_OPENING_VALIDATION_MIN_LINES,
+            ComfortSettings.DEFAULT_OPENING_VALIDATION_MIN_LINES);
+        settings.getPreferenceStore().setDefault(
             ComfortSettings.PREF_BRACKET_CONTENT_HINT_ENABLED,
             ComfortSettings.DEFAULT_BRACKET_CONTENT_HINT_ENABLED);
         settings.getPreferenceStore().setDefault(
@@ -1580,14 +1583,10 @@ public class Activator extends AbstractUIPlugin
     static PreparedBslModule prepareBslModule(URI uri, org.eclipse.core.resources.IFile file, boolean loadMissing)
     {
         URI module = uri.trimFragment();
-        Resource nativeResource = BslStructureInsertCommentTypes.measureDependencyPhase(
-            BslStructureInsertCommentTypes.DynamicPropertyPhase.DEPENDENCY_MODEL_CACHE,
-            () -> DocCommentLinks.peekNativeResource(module));
+        Resource nativeResource = DocCommentLinks.peekNativeResource(module);
         if (DocCommentLinks.ready(nativeResource))
             return new PreparedBslModule((XtextResource)nativeResource, "edt");
-        PreparedBslModule cached = BslStructureInsertCommentTypes.measureDependencyPhase(
-            BslStructureInsertCommentTypes.DynamicPropertyPhase.DEPENDENCY_MODEL_CACHE,
-            () -> DocCommentLinks.findCached(module, file, nativeResource, false));
+        PreparedBslModule cached = DocCommentLinks.findCached(module, file, nativeResource, false);
         if (cached != null)
             return cached;
         if (!loadMissing || Display.getCurrent() != null || isPreparingBslModule())
@@ -1607,8 +1606,13 @@ public class Activator extends AbstractUIPlugin
 
     static boolean isPreparingBslModule()
     {
-        return Boolean.TRUE.equals(DocCommentLinks.PREPARING.get())
+        return DocCommentLinks.PREPARING.get() != null
             || Thread.currentThread() instanceof com._1c.g5.v8.dt.bsl.resource.BslInnerProcessorThread;
+    }
+
+    static boolean isLoadingSavedBslModule(URI module)
+    {
+        return module != null && module.equals(DocCommentLinks.PREPARING.get());
     }
 
     /** Для уже инвалидированного контекста компиляции нужна свежая связанная модель. */
@@ -1631,6 +1635,7 @@ public class Activator extends AbstractUIPlugin
     private static final class DocCommentLinks
     {
         private static final String CALLBACK = "tormozit.docCommentLink.resolve"; //$NON-NLS-1$
+        private static final String SOURCE_METHOD = "tormozit.docCommentLink.sourceMethod"; //$NON-NLS-1$
         private static final String PROPOSALS = "tormozit.docCommentLink.proposals"; //$NON-NLS-1$
         private static final String PROPOSAL_TRACE = "tormozit.docCommentLink.proposalTrace"; //$NON-NLS-1$
         private static final String PROPOSAL_LOG = "bsl-doc-link-proposals"; //$NON-NLS-1$
@@ -1664,7 +1669,7 @@ public class Activator extends AbstractUIPlugin
             });
         private static final java.util.Set<URI> PENDING = java.util.concurrent.ConcurrentHashMap.newKeySet();
         private static final Map<URI, CompletableFuture<SharedLoad>> SHARED_LOADS = new ConcurrentHashMap<>();
-        private static final ThreadLocal<Boolean> PREPARING = new ThreadLocal<>();
+        private static final ThreadLocal<URI> PREPARING = new ThreadLocal<>();
         private static long modelsRevision;
 
         private record Model(long stamp, long revision, IBmModel projectModel, XtextResource resource,
@@ -1862,6 +1867,8 @@ public class Activator extends AbstractUIPlugin
         {
             System.getProperties().put(CALLBACK,
                 (java.util.function.Function<Object[], Object>)DocCommentLinks::resolve);
+            System.getProperties().put(SOURCE_METHOD,
+                (BiFunction<Object, Class<?>, Object>)DocCommentLinks::sourceMethodOrNull);
             System.getProperties().put(PROPOSALS, (Consumer<Object[]>)DocCommentLinks::complete);
             System.getProperties().put(PROPOSAL_TRACE, (Consumer<Object[]>)DocCommentLinks::traceProposal);
             Global.tempLog(PROPOSAL_LOG, "trace-start proposals=" + System.getProperty(PROPOSALS + ".status")); //$NON-NLS-1$ //$NON-NLS-2$
@@ -1872,10 +1879,22 @@ public class Activator extends AbstractUIPlugin
         static void stop()
         {
             System.getProperties().put(CALLBACK, (java.util.function.Function<Object[], Object>)args -> args[0]);
+            System.getProperties().put(SOURCE_METHOD,
+                (BiFunction<Object, Class<?>, Object>)(target, type) -> type.isInstance(target) ? target : null);
             System.getProperties().put(PROPOSALS, (Consumer<Object[]>)args -> {});
             System.getProperties().put(PROPOSAL_TRACE, (Consumer<Object[]>)args -> {});
             System.getProperties().put(DOCUMENTATION_NODE, (java.util.function.Function<Object[], Object>)args -> args[0]);
             invalidateModels();
+        }
+
+        private static Object sourceMethodOrNull(Object target, Class<?> type)
+        {
+            if (target == null || type.isInstance(target))
+                return target;
+            URI proxy = target instanceof org.eclipse.emf.ecore.InternalEObject object ? object.eProxyURI() : null;
+            Global.tempLog("bsl-doc-link-source-method", "expected=" + type.getName() //$NON-NLS-1$ //$NON-NLS-2$
+                + " actual=" + target.getClass().getName() + " proxy=" + proxy); //$NON-NLS-1$ //$NON-NLS-2$
+            return null;
         }
 
         private static void traceProposal(Object[] args)
@@ -2409,7 +2428,7 @@ public class Activator extends AbstractUIPlugin
                     instanceof com._1c.g5.v8.dt.bsl.resource.BslInnerProcessorThread;
                 // BslResource.linkBatched явно пропускает BslInnerProcessorThread.
                 // В нём повторная загрузка цели не может подготовить её типы.
-                if (peek || inner || Boolean.TRUE.equals(PREPARING.get()))
+                if (peek || inner || PREPARING.get() != null)
                 {
                     request(uri, source);
                     return null;
@@ -2525,29 +2544,32 @@ public class Activator extends AbstractUIPlugin
             String savedVersion = BslModuleVersion.synchronizedFile(file);
             long revision = modelsRevision();
             var services = IResourceServiceProvider.Registry.INSTANCE.getResourceServiceProvider(resourceUri);
-            var set = services == null ? null : BslStructureInsertCommentTypes.measureDependencyPhase(
-                BslStructureInsertCommentTypes.DynamicPropertyPhase.DEPENDENCY_RESOURCE_SET,
-                () -> BslOccurrenceContextResolver.newLiveResourceSet(services, file.getProject()));
+            var set = services == null ? null : BslOccurrenceContextResolver.newLiveResourceSet(services, file.getProject());
             if (set == null)
                 return null;
-            Boolean previous = PREPARING.get();
-            PREPARING.set(Boolean.TRUE);
+            URI previous = PREPARING.get();
+            PREPARING.set(resourceUri);
             try
             {
                 // Готовая модель с живым индексом — тот же путь, что ForeignModuleModel.
                 // Не создаём модель из снимка текста открытого редактора (#877).
-                XtextResource resource = BslOccurrenceContextResolver.loadLinkedResource(resourceUri, set);
-                if (!ready(resource) || stamp != file.getModificationStamp() || activeProjectModel(file) != projectModel)
+                XtextResource resource = BslOccurrenceContextResolver.loadLinkedResource(resourceUri, set, true);
+                boolean ready = ready(resource);
+                boolean sameStamp = stamp == file.getModificationStamp();
+                boolean sameProjectModel = activeProjectModel(file) == projectModel;
+                if (!ready || !sameStamp || !sameProjectModel)
+                {
+                    Global.tempLog("bsl-saved-model-publication", "module=" + resourceUri + " published=false"
+                        + " ready=" + ready + " sameStamp=" + sameStamp + " sameProjectModel=" + sameProjectModel);
                     return null;
+                }
                 BslModuleVersion.rememberDiskLoad(resource, file, savedVersion);
-                BslStructureInsertCommentTypes.measureDependencyPhase(
-                    BslStructureInsertCommentTypes.DynamicPropertyPhase.DEPENDENCY_PUBLISH, () ->
-                    {
-                        publishReturnTypes(resource);
-                        return null;
-                    });
                 Model model = new Model(stamp, revision, projectModel, resource, true);
                 boolean remembered = rememberModel(resourceUri, file, model);
+                Global.tempLog("bsl-saved-model-publication", "module=" + resourceUri + " accepted=" + remembered
+                    + " stamp=" + stamp + " revision=" + revision + " currentRevision=" + modelsRevision());
+                if (remembered)
+                    publishReturnTypes(resource);
                 return remembered ? model : null;
             }
             finally

@@ -4,12 +4,14 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IResource;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.emf.common.util.URI;
+import org.eclipse.emf.ecore.EObject;
 import org.eclipse.jface.text.BadLocationException;
 import org.eclipse.jface.text.IDocument;
 import org.eclipse.xtext.EcoreUtil2;
@@ -17,10 +19,13 @@ import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.resource.XtextResource;
 
 import com._1c.g5.v8.dt.bsl.documentation.comment.BslMultiLineCommentDocumentationProvider;
+import com._1c.g5.v8.dt.bsl.model.Expression;
 import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.Method;
 import com._1c.g5.v8.dt.bsl.model.Module;
-import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
+import com._1c.g5.v8.dt.mcore.TypeItem;
+import com._1c.g5.v8.dt.mcore.util.Environments;
+import com._1c.g5.v8.dt.mcore.util.McoreUtil;
 
 /** Раздел «Вызывающие модули»: общий разбор для Ctrl+наведения и расчёта типов параметров. */
 final class BslCallingModules
@@ -29,11 +34,41 @@ final class BslCallingModules
     private static final Pattern MODULE_NAME = Pattern.compile(
         "[\\p{L}_][\\p{L}\\p{N}_]*(?:\\.[\\p{L}_][\\p{L}\\p{N}_]*)*");
     private static final java.util.Map<URI, List<IFile>> DEPENDENCIES = new java.util.concurrent.ConcurrentHashMap<>();
-    private record ReadyTypes(String stamp, List<List<com._1c.g5.v8.dt.mcore.TypeItem>> parameters) {}
+    private record ReadyTypes(String stamp, List<List<com._1c.g5.v8.dt.mcore.TypeItem>> parameters,
+        List<String> shapes, List<List<CallSource>> sources) {}
+
+    record CallSource(URI argument, int offset, int length, int line, URI callerMethodUri, String callerMethod,
+        String argumentText, String argumentType)
+    {
+        static CallSource of(Invocation call, Expression argument, String type)
+        {
+            var argumentNode = argument == null ? null : NodeModelUtils.findActualNodeFor(argument);
+            if (argumentNode == null || argumentNode.getLength() == 0)
+                return null;
+            Method caller = EcoreUtil2.getContainerOfType(call, Method.class);
+            String text = argumentNode.getText().strip().replaceAll("\\R\\h*", " ");
+            return new CallSource(org.eclipse.emf.ecore.util.EcoreUtil.getURI(argument),
+                argumentNode.getOffset(), argumentNode.getLength(), argumentNode.getStartLine(),
+                caller == null ? null : org.eclipse.emf.ecore.util.EcoreUtil.getURI(caller),
+                caller == null ? null : caller.getName(), text, type);
+        }
+    }
+
+    record CallSources(URI target, String stamp, int index, List<List<CallSource>> parameters)
+    {
+        List<CallSource> forParameter()
+        {
+            return index < parameters.size() ? parameters.get(index) : List.of();
+        }
+
+        boolean isCurrent()
+        {
+            String currentStamp = typesStamp(target);
+            return java.util.Objects.equals(stamp, currentStamp)
+                && parameters.equals(sourcesAt(target, currentStamp));
+        }
+    }
     private static final java.util.Map<URI, ReadyTypes> READY_TYPES = new java.util.concurrent.ConcurrentHashMap<>();
-    private record ReadyLocalCalls(String stamp, java.lang.ref.WeakReference<IDocument> document,
-        Set<String> blockedMethods) {}
-    private static final java.util.Map<URI, ReadyLocalCalls> LOCAL_CALLS = new java.util.concurrent.ConcurrentHashMap<>();
 
     private BslCallingModules() {}
 
@@ -74,99 +109,46 @@ final class BslCallingModules
         return text.startsWith("//") ? text.substring(2).strip() : text;
     }
 
-    /** method и document должны принадлежать одной актуальной модели редактора. */
-    static boolean canAdd(Method method, IDocument document)
+    static boolean hasKnownType(List<TypeItem> types)
+    {
+        return types != null && types.stream().map(McoreUtil::getTypeName)
+            .anyMatch(type -> type != null && !"Undefined".equals(type) && !"Arbitrary".equals(type));
+    }
+
+    /** Тот же расчёт, что у подсказки параметра, с обработкой уже указанных вызывающих модулей. */
+    static boolean canAdd(Method method, List<Integer> knownArguments, Consumer<EObject> observe)
     {
         Module module = EcoreUtil2.getContainerOfType(method, Module.class);
         if (module == null)
             return false;
-        var comment = BslStructureInsertCommentTypes.parseMethodComment(method, module);
-        if (comment != null && (comment.getParametersSection() != null || comment.getReturnSection() != null))
+        var parameters = method.getFormalParams();
+        var statements = method.getStatements();
+        var firstStatement = statements.isEmpty() ? null : NodeModelUtils.findActualNodeFor(statements.get(0));
+        Environments environments = method.environments() == null ? Environments.ALL : method.environments();
+        var session = new BslStructureInsertCommentTypes.InteractiveTypesSession(
+            module, () -> Thread.currentThread().isInterrupted(), observe);
+        try (var scope = session.open())
         {
-            return false;
-        }
-        // ResourceSet вызывающего редактора может хранить старый AST чужого модуля.
-        // Для локальных вызовов нужен только свежий синтаксис, без связывания и расчёта типов.
-        try
-        {
-            IFile file = ForeignModuleModel.fileOf(method.eResource().getURI());
-            if (file == null)
+            for (int index : knownArguments)
             {
-                return false;
+                BslNodeLookup.checkCanceled();
+                if (index >= parameters.size())
+                    continue;
+                var parameter = parameters.get(index);
+                var declaration = NodeModelUtils.findActualNodeFor(parameter);
+                int offset = firstStatement != null ? firstStatement.getOffset()
+                    : declaration == null ? -1 : declaration.getEndOffset();
+                List<TypeItem> types = BslStructureInsertCommentTypes.interactiveVariableTypes(
+                    parameter, offset, environments);
+                boolean known = hasKnownType(types);
+                Global.tempLog("bsl-add-calling-module", "method=" + method.getName() + " parameter=" + parameter.getName()
+                    + " types=" + (types == null ? List.of() : types.stream().map(McoreUtil::getTypeName).toList())
+                    + " known=" + known);
+                if (!known)
+                    return true;
             }
-            URI uri = method.eResource().getURI().trimFragment();
-            String stamp = localCallsStamp(file, document);
-            ReadyLocalCalls cached = LOCAL_CALLS.get(uri);
-            if (stamp != null && cached != null && stamp.equals(cached.stamp())
-                && cached.document().get() == document)
-            {
-                boolean blocked = cached.blockedMethods().contains(method.getName().toLowerCase(java.util.Locale.ROOT));
-                return !blocked;
-            }
-            Set<String> blocked;
-            if (document != null)
-            {
-                var resource = method.eResource() instanceof XtextResource xtext ? xtext : null;
-                var parsed = resource == null ? null : resource.getParseResult();
-                boolean current = parsed != null && parsed.getRootNode().getText().equals(document.get());
-                blocked = current ? blockingLocalCalls(module) : null;
-            }
-            else
-            {
-                String text;
-                try (var stream = file.getContents();
-                    var reader = new java.io.InputStreamReader(stream, file.getCharset()))
-                {
-                    var content = new java.io.StringWriter();
-                    reader.transferTo(content);
-                    text = content.toString();
-                }
-                Object parsed = BslModuleStructureParser.parseBslModuleContent(text);
-                var result = parsed instanceof org.eclipse.xtext.parser.IParseResult parse ? parse : null;
-                blocked = result != null && result.getRootASTElement() instanceof Module fresh
-                    ? blockingLocalCalls(fresh) : null;
-            }
-            if (blocked == null || stamp == null || !stamp.equals(localCallsStamp(file, document)))
-            {
-                return false;
-            }
-            LOCAL_CALLS.put(uri, new ReadyLocalCalls(stamp, new java.lang.ref.WeakReference<>(document), blocked));
-            return !blocked.contains(method.getName().toLowerCase(java.util.Locale.ROOT));
         }
-        catch (org.eclipse.core.runtime.OperationCanceledException error)
-        {
-            throw error;
-        }
-        catch (Exception error)
-        {
-            return false;
-        }
-    }
-
-    private static String localCallsStamp(IFile file, IDocument document)
-    {
-        return document instanceof org.eclipse.jface.text.IDocumentExtension4 extension
-            ? "d" + extension.getModificationStamp() : document == null ? "f" + file.getModificationStamp() : null;
-    }
-
-    private static Set<String> blockingLocalCalls(Module module)
-    {
-        Set<String> blocked = new java.util.HashSet<>();
-        for (var iterator = module.eAllContents(); iterator.hasNext();)
-        {
-            BslNodeLookup.checkCanceled();
-            if (!(iterator.next() instanceof Invocation call))
-                continue;
-            // Локальный вызов определяется синтаксисом, как в MoveMethodToModuleHandler.
-            if (!(call.getMethodAccess() instanceof StaticFeatureAccess access) || access.getName() == null)
-                continue;
-            boolean arguments = call.getParams().stream().anyMatch(java.util.Objects::nonNull);
-            Method owner = EcoreUtil2.getContainerOfType(call, Method.class);
-            boolean recursive = owner != null && access.getName().equalsIgnoreCase(owner.getName());
-            if (arguments && !recursive)
-                blocked.add(access.getName().toLowerCase(java.util.Locale.ROOT));
-        }
-        return Set.copyOf(blocked);
+        return false;
     }
 
     /** Общий модуль — короткое имя; остальные — однозначное полное имя с видом модуля. */
@@ -242,7 +224,12 @@ final class BslCallingModules
 
     static String typesStamp(Method method)
     {
-        URI uri = method.eResource().getURI().trimFragment();
+        return typesStamp(method.eResource().getURI());
+    }
+
+    private static String typesStamp(URI target)
+    {
+        URI uri = target.trimFragment();
         IFile file = ForeignModuleModel.fileOf(uri);
         if (file == null)
             return null;
@@ -275,18 +262,46 @@ final class BslCallingModules
         return List.of();
     }
 
-    static void rememberTypes(Method method, String stamp, List<List<com._1c.g5.v8.dt.mcore.TypeItem>> parameters)
+    static CallSources callSources(Method method, int index, boolean requestIfMissing)
     {
+        if (names(method).isEmpty())
+            return null;
+        URI target = org.eclipse.emf.ecore.util.EcoreUtil.getURI(method);
+        String stamp = typesStamp(method);
+        List<List<CallSource>> sources = sourcesAt(target, stamp);
+        if (requestIfMissing && sources.isEmpty())
+            ParamHintHtmlModifier.expectedParameterTypes(method, method.getFormalParams().get(index).getName());
+        return new CallSources(target, stamp, index, sources);
+    }
+
+    private static List<List<CallSource>> sourcesAt(URI target, String stamp)
+    {
+        ReadyTypes ready = READY_TYPES.get(target);
+        return ready != null && ready.stamp().equals(stamp) ? ready.sources() : List.of();
+    }
+
+    static void rememberTypes(Method method, String stamp, List<List<TypeItem>> parameters,
+        List<List<CallSource>> sources)
+    {
+        URI target = org.eclipse.emf.ecore.util.EcoreUtil.getURI(method);
+        var typeShape = BslDocCommentComputedTypes.typeShapeSignatureReader();
+        var published = new ReadyTypes(stamp, parameters.stream().map(BslCallingModules::copyTypes).toList(),
+            parameters.stream().map(typeShape).toList(), sources.stream().map(List::copyOf).toList());
         String currentStamp = typesStamp(method);
-        if (stamp != null && stamp.equals(currentStamp))
-        {
-            URI target = org.eclipse.emf.ecore.util.EcoreUtil.getURI(method);
-            READY_TYPES.put(target,
-                new ReadyTypes(stamp, parameters.stream().map(BslCallingModules::copyTypes).toList()));
-            BslExpressionDetails.callingModuleTypesReady(target);
-            if (parameters.stream().anyMatch(types -> !types.isEmpty()))
-                SmartContentAssistProcessor.callingModuleTypesReady(target);
-        }
+        if (stamp == null || !stamp.equals(currentStamp))
+            return;
+
+        ReadyTypes previous = READY_TYPES.put(target, published);
+        if (previous == null || !stamp.equals(previous.stamp()) || !published.sources().equals(previous.sources()))
+            BslEditorHyperlinkHook.callingModuleTypesReady(target);
+        boolean changed = previous == null || !stamp.equals(previous.stamp()) || !published.shapes().equals(previous.shapes());
+        if (!changed)
+            return;
+
+        // Повторный показ должен заново рассчитать выражения, запомнившие типы до публикации.
+        FunctionReturnTypes.invalidatePublishedReturnContext(target.trimFragment());
+        BslExpressionDetails.callingModuleTypesReady(target);
+        SmartContentAssistProcessor.callingModuleTypesReady(target);
     }
 
     /** Свободные структурные типы копируются; типы ресурсов сохраняются ссылками, как в memo комментариев. */
@@ -312,10 +327,6 @@ final class BslCallingModules
     /** Планируется по актуальному документу цели, не по модели, сохранённой при наведении. */
     static Edit addition(Method method, IDocument document, String moduleName) throws BadLocationException
     {
-        if (!canAdd(method, document))
-        {
-            return null;
-        }
         if (names(method).stream().anyMatch(moduleName::equalsIgnoreCase))
         {
             return null;

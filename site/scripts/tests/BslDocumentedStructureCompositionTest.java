@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 
 import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
@@ -16,10 +17,13 @@ import org.eclipse.xtext.parser.IParser;
 
 import com._1c.g5.v8.dt.bsl.model.BslFactory;
 import com._1c.g5.v8.dt.bsl.model.BslPackage;
+import com._1c.g5.v8.dt.bsl.model.DynamicFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.Expression;
+import com._1c.g5.v8.dt.bsl.model.ForEachStatement;
 import com._1c.g5.v8.dt.bsl.model.IfStatement;
 import com._1c.g5.v8.dt.bsl.model.Invocation;
 import com._1c.g5.v8.dt.bsl.model.Module;
+import com._1c.g5.v8.dt.bsl.model.OperatorStyleCreator;
 import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
 import com._1c.g5.v8.dt.bsl.model.Statement;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
@@ -82,6 +86,9 @@ public final class BslDocumentedStructureCompositionTest
             false, "утечка ссылки в другую переменную сбрасывает полноту");
         test.check(FIXTURE.replace(LOOKUP, "Условие.Вставить(ИмяКлюча, 1);\n    " + LOOKUP),
             false, "вставка ключа с неизвестным именем сбрасывает полноту");
+        test.checkUnknownInsertionSource();
+        test.checkIterationCollection("", true);
+        test.checkIterationCollection("Пара = Неопределено;", false);
     }
 
     private BslDocumentedStructureCompositionTest(Path logDirectory) throws Exception
@@ -116,6 +123,137 @@ public final class BslDocumentedStructureCompositionTest
         Method result = flow.getDeclaredMethod(name, types);
         result.setAccessible(true);
         return result;
+    }
+
+    private void checkUnknownInsertionSource() throws Exception
+    {
+        String literal = "СтруктураДанных.Вставить(\"ИзвестныйКлюч\", 0);";
+        String insertion = "СтруктураДанных.Вставить(ИмяКлюча, 1);";
+        checkUnknownInsertionSource(literal, true, null);
+        checkUnknownInsertionSource(literal + "\n" + insertion, false, insertion);
+        checkUnknownInsertionSource(insertion + "\nСтруктураДанных.Insert(ДругоеИмя, 2);", false, null);
+        String constructor = "Новый Структура(ИменаКлючей)";
+        checkUnknownInsertionSource("СтруктураДанных = " + constructor + ";", false, constructor);
+        checkUnknownInsertionSource("СтруктураДанных = " + constructor + ";\n" + insertion, false, null);
+        checkUnknownInsertionSource("СтруктураДанных = Новый Структура(\"ИзвестныйКлюч\");", true, null);
+    }
+
+    private void checkUnknownInsertionSource(String statements, boolean strict, String expected) throws Exception
+    {
+        String source = """
+            Процедура Проверить(ИменаКлючей)
+                СтруктураДанных = Новый Структура;
+            %s
+            КонецПроцедуры
+            """.formatted(statements);
+        var ordinary = applyStructureWrites(source);
+        if (strict ? ordinary == null || !complete(ordinary) : ordinary != null)
+            throw new AssertionError("Обычный расчёт строгости для " + statements + ": " + ordinary);
+
+        var lookup = Class.forName("tormozit.BslStructureInsertCommentTypes")
+            .getDeclaredMethod("insertionSourceTypes", BooleanSupplier.class);
+        lookup.setAccessible(true);
+        try (var scope = (AutoCloseable)lookup.invoke(null, (BooleanSupplier)() -> false))
+        {
+            var composition = applyStructureWrites(source);
+            if (composition == null || complete(composition) != strict)
+                throw new AssertionError("Строгость состава при поиске вставки для " + statements + ": " + composition);
+            var sourceOf = shape.getDeclaredMethod("unknownInsertion");
+            sourceOf.setAccessible(true);
+            var target = sourceOf.invoke(composition);
+            if (expected == null ? target != null : target == null || sourceOffset(target) != source.indexOf(expected))
+                throw new AssertionError("Цель перехода для " + statements + ": " + target);
+        }
+    }
+
+    private Object applyStructureWrites(String source) throws Exception
+    {
+        var parsed = parser.parse(new StringReader(source));
+        var module = (Module)parsed.getRootASTElement();
+        new ResourceImpl(URI.createURI("platform:/resource/Fixture/Module.bsl")).getContents().add(module);
+        var environments = module.allMethods().get(0).environments();
+        var constructor = flow.getDeclaredConstructor(Module.class, Environments.class, Statement.class, Statement.class, Map.class);
+        constructor.setAccessible(true);
+        var analysis = constructor.newInstance(module, environments, null, null, null);
+        var compositionOf = method("constructorComposition", Expression.class, int.class, Environments.class);
+        var applyWrite = method("applyWrite", shape, Invocation.class, boolean.class, int.class);
+        Object composition = null;
+        for (var nodes = module.eAllContents(); nodes.hasNext();)
+        {
+            var node = nodes.next();
+            if (node instanceof OperatorStyleCreator creator)
+            {
+                creator.eSet(BslPackage.Literals.OPERATOR_STYLE_CREATOR__TYPE, structure(Set.of()));
+                composition = compositionOf.invoke(null, creator, 0, environments);
+                if (composition == null)
+                    return null;
+            }
+            if (node instanceof Invocation invocation)
+            {
+                composition = applyWrite.invoke(analysis, composition, invocation, false, 0);
+                if (composition == null)
+                    return null;
+            }
+        }
+        return composition;
+    }
+
+    private boolean complete(Object composition) throws Exception
+    {
+        var method = shape.getDeclaredMethod("complete");
+        method.setAccessible(true);
+        return (boolean)method.invoke(composition);
+    }
+
+    private static int sourceOffset(Object target) throws Exception
+    {
+        var offset = target.getClass().getDeclaredMethod("offset");
+        offset.setAccessible(true);
+        return (int)offset.invoke(target);
+    }
+
+    private void checkIterationCollection(String overwrite, boolean expectCollection) throws Exception
+    {
+        var parsed = parser.parse(new StringReader("""
+            Процедура Проверить(Пара)
+                Для Каждого Пара Из ТабличныеЧастиСХранилищем Цикл
+                    Для Каждого СтрокаТабличнойЧасти Из Объект[Пара.Ключ] Цикл
+                        %s
+                        Результат = Пара.Значение;
+                    КонецЦикла;
+                КонецЦикла;
+            КонецПроцедуры
+            """.formatted(overwrite)));
+        var module = (Module)parsed.getRootASTElement();
+        var procedure = module.allMethods().get(0);
+        var pair = procedure.getFormalParams().get(0);
+        Expression collection = null;
+        StaticFeatureAccess receiver = null;
+        for (var nodes = procedure.eAllContents(); nodes.hasNext();)
+        {
+            var node = nodes.next();
+            if (node instanceof ForEachStatement loop && "Пара".equals(loop.getVariableAccess().getName()))
+                collection = loop.getCollection();
+            if (node instanceof StaticFeatureAccess access && "Пара".equals(access.getName()))
+            {
+                var entry = BslFactory.eINSTANCE.createFeatureEntry();
+                entry.setFeature(pair);
+                entry.setEnvironments(Environments.ALL);
+                access.getFeatureEntries().add(entry);
+                if (access.eContainer() instanceof DynamicFeatureAccess property && "Значение".equals(property.getName()))
+                    receiver = access;
+            }
+        }
+        if (collection == null || receiver == null)
+            throw new AssertionError("Коллекция цикла или обращение к значению отсутствует");
+        var engine = Class.forName("tormozit.BslStructureInsertCommentTypes$InteractiveTypes");
+        var constructor = engine.getDeclaredConstructor(BooleanSupplier.class);
+        constructor.setAccessible(true);
+        var find = engine.getDeclaredMethod("iterationCollection", StaticFeatureAccess.class);
+        find.setAccessible(true);
+        var result = find.invoke(constructor.newInstance((BooleanSupplier)() -> false), receiver);
+        if (result != (expectCollection ? collection : null))
+            throw new AssertionError("Коллекция для Пара.Значение: " + result);
     }
 
     private void check(String source, boolean strict, String label) throws Exception

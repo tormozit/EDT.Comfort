@@ -132,11 +132,10 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             return;
         if (OpenModulesOnly.skip(module, parameters))
             return;
-        long started = System.nanoTime();
         boolean queryScopeOwner = BslQueryResultTypes.beginOpenModuleCalculation(module);
         try
         {
-            new Session(resource, acceptor, monitor::isCanceled).check(module, monitor, started);
+            new Session(resource, acceptor, monitor::isCanceled).check(module, monitor);
         }
         finally
         {
@@ -147,132 +146,6 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
     private static final class Session
     {
         private enum ImplicitConversions { ALLOWED, DISALLOWED }
-
-        private enum InvocationPhase
-        {
-            SIGNATURE("signature"), SIGNATURE_BINDING("signatureBinding"),
-            SOURCE_METHOD("sourceMethod"), PREPARED_SOURCE("preparedSource"),
-            LOADED_SOURCE("loadedSourceResolve"), COLD_SOURCE("coldSourceResolve"),
-            INDEXED_INPUTS("indexedInputs"),
-            PARAMETER_COMMENT("parameterComment"), SIGNATURE_EXPECTED("signatureExpected"),
-            ARGUMENT_EXPECTED("argumentExpected"), VALUE_CHECK("valueCheck"),
-            ACTUAL_TYPES("actualTypes"), COMPATIBILITY("compatibility");
-
-            private final String label;
-
-            InvocationPhase(String label)
-            {
-                this.label = label;
-            }
-        }
-
-        private static final class InvocationProfile
-        {
-            private final long[] nanos = new long[InvocationPhase.values().length];
-            private final int[] calls = new int[nanos.length];
-            private final Set<TypeItem> previousTypes = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-            private final Set<TypeItem> callTypes = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-            private final Set<TypeItem> signatureTypes = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-            private final Map<EObject, Set<TypeItem>> contextTypes = new IdentityHashMap<>();
-            private final Map<URI, Integer> coldSourceModules = new HashMap<>();
-            private final Map<URI, Integer> loadedBySourceModules = new HashMap<>();
-            private boolean active;
-            private int indexedInputHits;
-            private int sourceCacheHits;
-            private int preparedSourceHits;
-            private long expectedItemNanos;
-            private int expectedItems;
-            private long sameContextNanos;
-            private int sameContextItems;
-            private long otherContextInCallNanos;
-            private int otherContextInCallItems;
-            private long earlierCallNanos;
-            private int earlierCallItems;
-            private long signatureToArgumentNanos;
-            private int signatureToArgumentItems;
-
-            void begin()
-            {
-                active = true;
-                callTypes.clear();
-                signatureTypes.clear();
-                contextTypes.clear();
-            }
-
-            <T> T measure(InvocationPhase phase, java.util.function.Supplier<T> action)
-            {
-                long started = System.nanoTime();
-                try
-                {
-                    return action.get();
-                }
-                finally
-                {
-                    nanos[phase.ordinal()] += System.nanoTime() - started;
-                    calls[phase.ordinal()]++;
-                }
-            }
-
-            void expected(TypeItem item, EObject context, InvocationPhase phase, long elapsed)
-            {
-                expectedItems++;
-                expectedItemNanos += elapsed;
-                boolean seenEarlier = !previousTypes.add(item);
-                boolean seenInCall = !callTypes.add(item);
-                Set<TypeItem> atContext = contextTypes.computeIfAbsent(context,
-                    ignored -> java.util.Collections.newSetFromMap(new IdentityHashMap<>()));
-                if (!atContext.add(item))
-                {
-                    sameContextItems++;
-                    sameContextNanos += elapsed;
-                }
-                else if (seenInCall)
-                {
-                    otherContextInCallItems++;
-                    otherContextInCallNanos += elapsed;
-                }
-                else if (seenEarlier)
-                {
-                    earlierCallItems++;
-                    earlierCallNanos += elapsed;
-                }
-                // Эта выборка пересекается с повторами в другом контексте вызова.
-                if (phase == InvocationPhase.SIGNATURE_EXPECTED)
-                    signatureTypes.add(item);
-                else if (signatureTypes.contains(item))
-                {
-                    signatureToArgumentItems++;
-                    signatureToArgumentNanos += elapsed;
-                }
-            }
-
-            void log(String scope, long invocationNanos, int invocationCalls, String commentTimings)
-            {
-                StringBuilder row = new StringBuilder(scope).append(" invocationUs=").append(invocationNanos / 1_000)
-                    .append(" invocationCalls=").append(invocationCalls);
-                for (InvocationPhase phase : InvocationPhase.values())
-                    row.append(' ').append(phase.label).append("Us=").append(nanos[phase.ordinal()] / 1_000)
-                        .append(' ').append(phase.label).append("Calls=").append(calls[phase.ordinal()]);
-                Global.tempLog("bsl-value-type-invocation", row.append(" indexedInputHits=").append(indexedInputHits)
-                    .append(" sourceCacheHits=").append(sourceCacheHits)
-                    .append(" preparedSourceHits=").append(preparedSourceHits)
-                    .append(" coldSourceModules=").append(coldSourceModules.size())
-                    .append(" loadedBySourceModules=").append(loadedBySourceModules.size())
-                    .append(" expectedItemUs=").append(expectedItemNanos / 1_000).append(" expectedItems=").append(expectedItems)
-                    .append(" sameContextRepeatUs=").append(sameContextNanos / 1_000)
-                    .append(" sameContextRepeats=").append(sameContextItems)
-                    .append(" otherContextInCallUs=").append(otherContextInCallNanos / 1_000)
-                    .append(" otherContextInCallRepeats=").append(otherContextInCallItems)
-                    .append(" earlierCallOrEnvironmentUs=").append(earlierCallNanos / 1_000)
-                    .append(" earlierCallOrEnvironmentRepeats=").append(earlierCallItems)
-                    .append(" signatureToArgumentUs=").append(signatureToArgumentNanos / 1_000)
-                    .append(" signatureToArgumentRepeats=").append(signatureToArgumentItems)
-                    .append(commentTimings).toString());
-                coldSourceModules.forEach((source, count) -> Global.tempLog("bsl-value-type-source-modules",
-                    scope + " source=" + source + " coldResolves=" + count
-                        + " loadsIntoCallerResourceSet=" + loadedBySourceModules.getOrDefault(source, 0)));
-            }
-        }
 
         private final TypesChecker legacy;
         private final DynamicFeatureAccessComputer dynamic;
@@ -294,22 +167,6 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
         /** Исходные BSL-методы экспортных методов модулей по URI: разрешение грузит модуль вызываемого метода. */
         private final Map<URI, com._1c.g5.v8.dt.bsl.model.Method> sourceMethods = new HashMap<>();
         private BslMethodParameterTypes.IndexedTypes indexedTypes;
-        private final InvocationProfile invocationProfile = new InvocationProfile();
-        private long legacyPassNanos;
-        private long legacyTypesNanos;
-        private long supplementalPassNanos;
-        private long invocationNanos;
-        private long assignmentNanos;
-        private long expressionTypesNanos;
-        private long queryParameterNanos;
-        private int legacyCalls;
-        private int invocationCalls;
-        private int assignmentCalls;
-        private int expressionTypeCalls;
-        private int queryParameterCalls;
-        private int parameterlessCalls;
-        private int skippedActualTypes;
-
         Session(XtextResource resource, ResultAcceptor acceptor, CancelIndicator cancellation)
         {
             var services = resource.getResourceServiceProvider();
@@ -330,62 +187,30 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
 
         private List<TypeItem> expressionTypes(EObject expression, Environments environments, boolean withoutNested)
         {
-            long started = System.nanoTime();
-            expressionTypeCalls++;
-            try
-            {
-                return BslStructureInsertCommentTypes.expressionTypes(expression, environments, cancellation::isCanceled, withoutNested);
-            }
-            finally
-            {
-                expressionTypesNanos += System.nanoTime() - started;
-            }
+            return BslStructureInsertCommentTypes.expressionTypes(expression, environments, cancellation::isCanceled, withoutNested);
         }
 
-        void check(Module module, IProgressMonitor monitor, long started)
+        void check(Module module, IProgressMonitor monitor)
         {
-            boolean finished = false;
-            try
+            if (projectValidation)
             {
-                if (projectValidation)
+                BslLiteralValues.loadExportedMethodIndex();
+                try
                 {
-                    BslLiteralValues.loadExportedMethodIndex();
-                    try
-                    {
-                        indexedTypes = new BslMethodParameterTypes.IndexedTypes((XtextResource)module.eResource());
-                    }
-                    catch (RuntimeException failure)
-                    {
-                        Global.tempLogException("bsl-export-method-types", "caller " + module.eResource().getURI(), failure);
-                    }
+                    indexedTypes = new BslMethodParameterTypes.IndexedTypes((XtextResource)module.eResource());
                 }
-                checkLegacy(module, monitor);
-                checkSupplemental(module, monitor);
-                if (indexedTypes != null && !monitor.isCanceled())
+                catch (RuntimeException ignored)
                 {
-                    BslLiteralValues.indexReadExportedMethods(module.eResource().getURI(), sourceMethods,
-                        parameterComments, monitor::isCanceled);
-                    BslLiteralValues.indexExportedMethodTypes(module, monitor::isCanceled);
+                    // Проверяем вызовы по исходным моделям.
                 }
-                finished = true;
             }
-            finally
+            checkLegacy(module, monitor);
+            checkSupplemental(module, monitor);
+            if (indexedTypes != null && !monitor.isCanceled())
             {
-                long elapsed = System.nanoTime() - started;
-                String scope = "module=" + module.eResource().getURI() + " projectValidation=" + projectValidation
-                    + " complete=" + (finished && !monitor.isCanceled());
-                Global.tempLog("bsl-value-type-performance", scope
-                    + " totalUs=" + elapsed / 1000
-                    + " legacyPassUs=" + legacyPassNanos / 1000
-                    + " legacyTypesUs=" + legacyTypesNanos / 1000 + " legacyCalls=" + legacyCalls
-                    + " supplementalPassUs=" + supplementalPassNanos / 1000
-                    + " invocationUs=" + invocationNanos / 1000 + " invocationCalls=" + invocationCalls
-                    + " assignmentUs=" + assignmentNanos / 1000 + " assignmentCalls=" + assignmentCalls
-                    + " expressionTypesUs=" + expressionTypesNanos / 1000 + " expressionTypeCalls=" + expressionTypeCalls
-                    + " queryParameterUs=" + queryParameterNanos / 1000 + " queryParameterCalls=" + queryParameterCalls
-                    + " parameterlessCalls=" + parameterlessCalls + " skippedActualTypes=" + skippedActualTypes
-                    + " issues=" + reported.size());
-                invocationProfile.log(scope, invocationNanos, invocationCalls, parameterComments.timings());
+                BslLiteralValues.indexReadExportedMethods(module.eResource().getURI(), sourceMethods,
+                    parameterComments, monitor::isCanceled);
+                BslLiteralValues.indexExportedMethodTypes(module, monitor::isCanceled);
             }
         }
 
@@ -401,7 +226,6 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                     + " contextHolder=" + holder + " requestedChecks=" + Global.invoke(context, "getCheckIds"));
             }
             // Сохраняем арифметику, условия, возврат, передачу клиент/сервер и остальные ветки EDT.
-            long passStarted = System.nanoTime();
             TreeIterator<EObject> all = tormozit.BslXtextDocumentHook.validationContents(module);
             while (all.hasNext() && !monitor.isCanceled())
             {
@@ -415,8 +239,6 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 {
                     Environments current = new Environments(environment);
                     List<ErrorDescr> errors;
-                    long typesStarted = System.nanoTime();
-                    legacyCalls++;
                     try
                     {
                         errors = BslStructureInsertCommentTypes.withValidationTypes(module, monitor::isCanceled,
@@ -426,10 +248,6 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                     {
                         var node = NodeModelUtils.getNode(next);
                         throw failure;
-                    }
-                    finally
-                    {
-                        legacyTypesNanos += System.nanoTime() - typesStarted;
                     }
                     for (var error : errors)
                     {
@@ -448,12 +266,10 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                     }
                 }
             }
-            legacyPassNanos = System.nanoTime() - passStarted;
         }
 
         private void checkSupplemental(Module module, IProgressMonitor monitor)
         {
-            long passStarted = System.nanoTime();
             TreeIterator<EObject> all = tormozit.BslXtextDocumentHook.validationContents(module);
             while (all.hasNext() && !monitor.isCanceled())
             {
@@ -461,46 +277,18 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 if (next instanceof Invocation invocation)
                 {
                     if (invocation.getParams().isEmpty())
-                    {
-                        parameterlessCalls++;
                         continue;
-                    }
                     // Не смешиваем сигнатуры и типы из разных контекстов выполнения.
                     for (Environment environment : environments(next).toArray())
-                    {
-                        long started = System.nanoTime();
-                        invocationCalls++;
-                        invocationProfile.begin();
-                        try
-                        {
-                            checkInvocation(invocation, new Environments(environment));
-                        }
-                        finally
-                        {
-                            invocationNanos += System.nanoTime() - started;
-                            invocationProfile.active = false;
-                        }
-                    }
+                        checkInvocation(invocation, new Environments(environment));
                     continue;
                 }
                 if (!(next instanceof SimpleStatement assignment)
                     || !(assignment.getLeft() instanceof FeatureAccess access) || assignment.getRight() == null)
                     continue;
                 for (Environment environment : environments(next).toArray())
-                {
-                    long started = System.nanoTime();
-                    assignmentCalls++;
-                    try
-                    {
-                        checkAssignment(access, assignment.getRight(), new Environments(environment));
-                    }
-                    finally
-                    {
-                        assignmentNanos += System.nanoTime() - started;
-                    }
-                }
+                    checkAssignment(access, assignment.getRight(), new Environments(environment));
             }
-            supplementalPassNanos = System.nanoTime() - passStarted;
             if (traceManagerAssignment && !monitor.isCanceled())
                 traceManagerSources(module);
         }
@@ -689,10 +477,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 return null;
             Resource contextResource = context.eResource();
             if (sourceMethods.containsKey(uri))
-            {
-                invocationProfile.sourceCacheHits++;
                 return sourceMethods.get(uri);
-            }
             com._1c.g5.v8.dt.bsl.model.Method method = null;
             ResourceSet set = contextResource == null ? null : contextResource.getResourceSet();
             URI sourceModule = uri.trimFragment();
@@ -703,12 +488,8 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 {
                     try
                     {
-                        URI sourceUri = uri;
-                        method = invocationProfile.measure(InvocationPhase.PREPARED_SOURCE,
-                            () -> BslMethodParameterTypes.peekPreparedSourceMethod(sourceUri, contextResource.getURI(),
-                                exported.getName()));
-                        if (method != null)
-                            invocationProfile.preparedSourceHits++;
+                        method = BslMethodParameterTypes.peekPreparedSourceMethod(uri, contextResource.getURI(),
+                            exported.getName());
                     }
                     catch (RuntimeException ignored)
                     {
@@ -719,20 +500,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 {
                     EObject proxy = EcoreFactory.eINSTANCE.createEObject();
                     ((InternalEObject)proxy).eSetProxyURI(uri);
-                    if (!loaded)
-                        invocationProfile.coldSourceModules.merge(sourceModule, 1, Integer::sum);
-                    EObject candidate;
-                    try
-                    {
-                        candidate = invocationProfile.measure(
-                            loaded ? InvocationPhase.LOADED_SOURCE : InvocationPhase.COLD_SOURCE,
-                            () -> EcoreUtil.resolve(proxy, context));
-                    }
-                    finally
-                    {
-                        if (!loaded && set != null)
-                            recordSourceLoad(set, sourceModule);
-                    }
+                    EObject candidate = EcoreUtil.resolve(proxy, context);
                     if (candidate instanceof com._1c.g5.v8.dt.bsl.model.Method resolved
                         && !resolved.eIsProxy())
                         method = resolved;
@@ -744,20 +512,6 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             }
             sourceMethods.put(uri, method);
             return method;
-        }
-
-        private void recordSourceLoad(ResourceSet set, URI module)
-        {
-            try
-            {
-                Resource after = set.getResource(module, false);
-                if (after != null && after.isLoaded())
-                    invocationProfile.loadedBySourceModules.merge(module, 1, Integer::sum);
-            }
-            catch (RuntimeException failure)
-            {
-                Global.tempLogException("bsl-value-type-source-modules", "load observation module=" + module, failure);
-            }
         }
 
         private static URI sourceUri(BslContextDefMethod exported, EObject caller)
@@ -777,9 +531,8 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 if (uri != null && indexedTypes.accepts(uri))
                     result = indexedTypes.inputs(uri, exported.getName(), caller.getParams().size());
             }
-            catch (RuntimeException failure)
+            catch (RuntimeException ignored)
             {
-                Global.tempLogException("bsl-export-method-types", "lookup " + uri, failure);
                 result = new InputLookup("error", 0, null);
             }
             return result;
@@ -789,7 +542,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             List<TypeItem> declared, Invocation invocation)
         {
             List<TypeItem> resolved = declared != null
-                ? resolveExpected(declared, invocation, InvocationPhase.SIGNATURE_EXPECTED) : null;
+                ? resolve(declared, invocation) : null;
             unrestricted[index] |= resolved == null || resolved.isEmpty()
                 || resolved.stream().allMatch(item -> "Undefined".equals(McoreUtil.getTypeName(item))); //$NON-NLS-1$
             if (declared != null)
@@ -807,27 +560,23 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 expected.add(new ArrayList<>());
             boolean[] unrestricted = new boolean[invocation.getParams().size()];
             boolean methodFound = false;
-            for (FeatureEntry entry : invocationProfile.measure(InvocationPhase.SIGNATURE, () -> entries(access, envs)))
+            for (FeatureEntry entry : entries(access, envs))
             {
                 if (!envs.containsAny(entry.getEnvironments()))
                     continue;
-                EObject feature = invocationProfile.measure(InvocationPhase.SIGNATURE_BINDING, entry::getFeature);
+                EObject feature = entry.getFeature();
                 if (feature instanceof BslContextDefMethod exported)
                 {
-                    InputLookup lookup = indexedTypes != null
-                        ? invocationProfile.measure(InvocationPhase.INDEXED_INPUTS, () -> indexedInputs(exported, invocation))
-                        : null;
+                    InputLookup lookup = indexedTypes != null ? indexedInputs(exported, invocation) : null;
                     List<List<TypeItem>> inputs = lookup != null ? lookup.types() : null;
                     if (inputs != null)
                     {
-                        invocationProfile.indexedInputHits++;
                         methodFound = true;
                         for (int i = 0; i < inputs.size(); i++)
                             addExpectedParameter(expected, unrestricted, i, inputs.get(i), invocation);
                         continue;
                     }
-                    com._1c.g5.v8.dt.bsl.model.Method source = invocationProfile.measure(InvocationPhase.SOURCE_METHOD,
-                        () -> sourceMethod(exported, invocation));
+                    com._1c.g5.v8.dt.bsl.model.Method source = sourceMethod(exported, invocation);
                     if (source != null)
                         feature = source;
                 }
@@ -843,8 +592,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                     for (int i = 0; i < count; i++)
                     {
                         var parameter = local.getFormalParams().get(i);
-                        List<TypeItem> declared = invocationProfile.measure(InvocationPhase.PARAMETER_COMMENT,
-                            () -> documentedParameterTypes(local, parameter));
+                        List<TypeItem> declared = documentedParameterTypes(local, parameter);
                         addExpectedParameter(expected, unrestricted, i, declared, invocation);
                     }
                     continue;
@@ -865,8 +613,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                     {
                         var parameter = set.getParams().get(i);
                         List<TypeItem> declaredTypes = catalogSearchParameterTypes(method, parameter, invocation);
-                        List<TypeItem> parameterTypes = resolveExpected(declaredTypes, invocation,
-                            InvocationPhase.SIGNATURE_EXPECTED);
+                        List<TypeItem> parameterTypes = resolve(declaredTypes, invocation);
                         // В модели платформы out=true у всех параметров, включая входные,
                         // поэтому направление не учитываем: иначе аргументы платформы
                         // не проверяются вовсе.
@@ -903,7 +650,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             if (!"Owner".equals(parameter.getName())
                 || (method.getCode() != 250 && method.getCode() != 251 && method.getCode() != 252))
                 return declared;
-            List<TypeItem> results = resolveExpected(method.getRetValType(), invocation, InvocationPhase.SIGNATURE_EXPECTED);
+            List<TypeItem> results = resolve(method.getRetValType(), invocation);
             Catalog catalog = null;
             if (results != null)
                 for (TypeItem item : results)
@@ -934,17 +681,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 || !(invocation.getParams().get(0) instanceof StringLiteral literal))
                 return;
             String name = new DefaultStringLiteralTextProvider(literal).getText();
-            long started = System.nanoTime();
-            queryParameterCalls++;
-            List<TypeItem> expected;
-            try
-            {
-                expected = queryParameters.types(invocation, name, cancellation);
-            }
-            finally
-            {
-                queryParameterNanos += System.nanoTime() - started;
-            }
+            List<TypeItem> expected = queryParameters.types(invocation, name, cancellation);
             Expression value = invocation.getParams().get(1);
             checkValue(value, expected, envs, ImplicitConversions.DISALLOWED);
         }
@@ -1010,29 +747,10 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
         private void checkValue(Expression value, List<TypeItem> expected, Environments envs,
             ImplicitConversions conversions)
         {
-            long started = invocationProfile.active ? System.nanoTime() : 0;
-            try
-            {
-                compareValue(value, expected, envs, conversions);
-            }
-            finally
-            {
-                if (invocationProfile.active)
-                {
-                    invocationProfile.nanos[InvocationPhase.VALUE_CHECK.ordinal()] += System.nanoTime() - started;
-                    invocationProfile.calls[InvocationPhase.VALUE_CHECK.ordinal()]++;
-                }
-            }
-        }
-
-        private void compareValue(Expression value, List<TypeItem> expected, Environments envs,
-            ImplicitConversions conversions)
-        {
             if (value == null || value instanceof EmptyExpression || expected.isEmpty()
                 || typeIssues.getOrDefault(value, Environments.EMPTY).containsAny(envs))
                 return;
-            List<TypeItem> resolvedExpected = invocationProfile.active
-                ? resolveExpected(expected, value, InvocationPhase.ARGUMENT_EXPECTED) : resolve(expected, value);
+            List<TypeItem> resolvedExpected = resolve(expected, value);
             // Голый Undefined в сигнатуре — неизвестный (произвольный) ожидаемый тип.
             // Повторения при объединении сигнатур не добавляют конкретного ограничения.
             if (resolvedExpected != null && resolvedExpected.stream()
@@ -1040,10 +758,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 return;
             if (!traceManagerAssignment && (resolvedExpected == null || hasType(resolvedExpected, "Arbitrary") //$NON-NLS-1$
                 || conversions == ImplicitConversions.ALLOWED && hasType(resolvedExpected, "String"))) //$NON-NLS-1$
-            {
-                skippedActualTypes++;
                 return;
-            }
             boolean withoutNested = !traceManagerAssignment && resolvedExpected != null
                 && resolvedExpected.stream().noneMatch(item -> isValueCollection(McoreUtil.getTypeName(item)));
             compareValue(value, resolvedExpected, envs, conversions, withoutNested);
@@ -1052,10 +767,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
         private void compareValue(Expression value, List<TypeItem> resolvedExpected, Environments envs,
             ImplicitConversions conversions, boolean withoutNested)
         {
-            List<TypeItem> actual = invocationProfile.active
-                ? invocationProfile.measure(InvocationPhase.ACTUAL_TYPES,
-                    () -> formObjectTypes(value, resolve(expressionTypes(value, envs, withoutNested), value)))
-                : formObjectTypes(value, resolve(expressionTypes(value, envs, withoutNested), value));
+            List<TypeItem> actual = formObjectTypes(value, resolve(expressionTypes(value, envs, withoutNested), value));
             if (withoutNested && (actual == null || actual.isEmpty()
                 || hasType(actual, "Arbitrary") || hasType(actual, "Undefined")))
             {
@@ -1088,10 +800,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 return;
             if (!concreteExpected.isEmpty() && !concreteActual.isEmpty())
             {
-                boolean compatible = invocationProfile.active
-                    ? invocationProfile.measure(InvocationPhase.COMPATIBILITY,
-                        () -> compatibleTypes(concreteExpected, concreteActual, value, conversions, new IdentityHashMap<>()))
-                    : compatibleTypes(concreteExpected, concreteActual, value, conversions, new IdentityHashMap<>());
+                boolean compatible = compatibleTypes(concreteExpected, concreteActual, value, conversions, new IdentityHashMap<>());
                 if (compatible)
                     return;
             }
@@ -1290,10 +999,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             if (name == null)
                 return false;
             if (reference instanceof Type && ANY_REF_TEMPLATES.contains(name))
-            {
-                Global.tempLog("bsl-value-type-anyref", "AnyRef accepted platform template " + name); //$NON-NLS-1$ //$NON-NLS-2$
                 return true;
-            }
             return (reference instanceof TypeSet || name.indexOf('.') > 0)
                 && McoreUtil.getTypeCategory(reference).endsWith("Ref"); //$NON-NLS-1$
         }
@@ -1431,35 +1137,13 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                     || McoreUtil.getTypeCategory(type).endsWith("Object")); //$NON-NLS-1$
         }
 
-        private List<TypeItem> resolveExpected(List<TypeItem> items, EObject context, InvocationPhase phase)
-        {
-            return invocationProfile.measure(phase, () -> resolve(items, context, invocationProfile, phase));
-        }
-
         /** Неразрешённая ссылка — неполное знание, а не доказанная несовместимость. */
         private static List<TypeItem> resolve(List<TypeItem> items, EObject context)
         {
-            return resolve(items, context, null, null);
-        }
-
-        private static List<TypeItem> resolve(List<TypeItem> items, EObject context,
-            InvocationProfile profile, InvocationPhase phase)
-        {
             List<TypeItem> result = new ArrayList<>();
             for (TypeItem item : items)
-            {
-                long started = profile != null ? System.nanoTime() : 0;
-                try
-                {
-                    if (!resolveItem(item, context, result))
-                        return null;
-                }
-                finally
-                {
-                    if (profile != null)
-                        profile.expected(item, context, phase, System.nanoTime() - started);
-                }
-            }
+                if (!resolveItem(item, context, result))
+                    return null;
             return result;
         }
 

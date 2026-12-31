@@ -1915,6 +1915,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             super("Комфорт: типы результатов запросов"); //$NON-NLS-1$
             this.document = document;
             setSystem(true);
+            BackgroundJobsStatusLineHook.showSlowTypeJob(this, document.getResourceURI());
         }
 
         @Override

@@ -2802,9 +2802,12 @@ final class BslExpectedTypePremiums
         if (signature == null && !(info instanceof com._1c.g5.v8.dt.bsl.model.Method)
             && !(info instanceof BslContextDefMethod))
             return null;
-        return ContentAssistSessionReloader.readOnlyForContentAssist(xtextDocument, resource ->
+        return ContentAssistSessionReloader.readOnlyPeekAst(xtextDocument, resource ->
         {
-            if (resource == null || resource.getContents().isEmpty()
+            boolean ready = ContentAssistSessionReloader.isAssistModelReadyUpTo(document, resource, offset);
+            ContentAssistSessionReloader.logAssistTiming(document, "pickCallArguments", System.nanoTime(), //$NON-NLS-1$
+                "offset=" + offset + " ready=" + ready); //$NON-NLS-1$ //$NON-NLS-2$
+            if (!ready || resource.getContents().isEmpty()
                 || !(resource.getContents().get(0) instanceof Module module))
                 return null;
             var method = methodAt(resource, offset);

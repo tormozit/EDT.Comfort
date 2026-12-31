@@ -73,6 +73,7 @@ public final class BslExternalFormMemberCheckTest
             Ф = Форма.Элементы.Куон;
             Ф = Форма.Элементы.Поле1;
             Ф = Форма.Элементы.ФормаОстановить;
+            Ф = Форма.Элементы.ПроверитьСтатусыДоставки;
         КонецПроцедуры
         """;
 
@@ -106,6 +107,14 @@ public final class BslExternalFormMemberCheckTest
         var stopButton = FormFactory.eINSTANCE.createButton();
         stopButton.setName("ФормаОстановить");
         autoCommandBar.getItems().add(stopButton);
+        var table = FormFactory.eINSTANCE.createTable();
+        table.setName("Адресаты");
+        form.getItems().add(table);
+        var tableCommandBar = FormFactory.eINSTANCE.createAutoCommandBar();
+        table.setAutoCommandBar(tableCommandBar);
+        var deliveryButton = FormFactory.eINSTANCE.createButton();
+        deliveryButton.setName("ПроверитьСтатусыДоставки");
+        tableCommandBar.getItems().add(deliveryButton);
         var nativeModule = module(parser, "", FORM_MODULE);
         nativeModule.setOwner(form);
         form.setModule(nativeModule);

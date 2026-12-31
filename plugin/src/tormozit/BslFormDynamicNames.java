@@ -72,6 +72,7 @@ import com._1c.g5.v8.dt.core.platform.IResourceLookup;
 import com._1c.g5.v8.dt.form.model.Form;
 import com._1c.g5.v8.dt.form.model.FormAttribute;
 import com._1c.g5.v8.dt.form.model.FormItemContainer;
+import com._1c.g5.v8.dt.form.model.Table;
 import com._1c.g5.v8.dt.metadata.mdclass.ObjectBelonging;
 import com._1c.g5.v8.dt.mcore.ContextDef;
 import com._1c.g5.v8.dt.mcore.DerivedProperty;
@@ -83,6 +84,7 @@ import com._1c.g5.v8.dt.mcore.util.McoreUtil;
 import tormozit.ComfortCheckIds.FormMemberCollection;
 import tormozit.DynamicFeatureAccessComputerHook.CompositionSource;
 import tormozit.early.BslSyntaxErrors;
+import tormozit.early.PlatformDocWeaving;
 
 /** Накопительный индекс неизвестных имён по проекту и коллекции формы. */
 public final class BslFormDynamicNames
@@ -587,6 +589,16 @@ public final class BslFormDynamicNames
             for (var item : container.getItems())
             {
                 addName(names, item.getName());
+                if (item instanceof Table table)
+                {
+                    String panelName = PlatformDocWeaving.tableCommandBarName(table.getName(),
+                        table.getCommandBarLocation(), table.getShowCommandBar());
+                    if (panelName != null)
+                        addName(names, panelName);
+                    var panel = table.getAutoCommandBar();
+                    if (panel != null)
+                        addItems(panel, names);
+                }
                 if (item instanceof FormItemContainer nested)
                     addItems(nested, names);
             }

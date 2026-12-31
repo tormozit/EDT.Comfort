@@ -1,5 +1,6 @@
 package tormozit;
 
+import java.lang.invoke.MethodHandle;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -11,6 +12,7 @@ import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
 import org.eclipse.core.resources.IProject;
@@ -18,6 +20,9 @@ import org.eclipse.core.resources.IResourceChangeEvent;
 import org.eclipse.core.resources.IResourceChangeListener;
 import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.emf.ecore.EObject;
+import org.eclipse.jface.text.contentassist.ICompletionProposal;
+import org.eclipse.jface.text.link.LinkedPosition;
+import org.eclipse.jface.text.link.ProposalPosition;
 import org.eclipse.xtext.EcoreUtil2;
 import org.eclipse.xtext.naming.QualifiedName;
 import org.eclipse.xtext.resource.IEObjectDescription;
@@ -53,11 +58,10 @@ import com._1c.g5.v8.dt.metadata.mdclass.ScriptVariant;
 final class BslTypeCatalog
 {
     private static final boolean ENABLED = true;
-    // Подключение к списку после «Новый» сохранено, но временно отключено.
-    private static final boolean CONSTRUCTOR_CACHE_ENABLED = false;
     private static final String CALLBACK = "tormozit.stringLiteralTypeNames.proposals";
     private static final String FORM_CALLBACK = "tormozit.stringLiteralFormNames.proposals";
-    private static final String CONSTRUCTOR_CALLBACK = "tormozit.constructorTypeNames.descriptions";
+    private static final String CONSTRUCTOR_TIMING = "tormozit.constructorTypeNames.timing";
+    private static final String CONSTRUCTOR_ARGUMENTS = "tormozit.constructorTypeNames.arguments";
     private static final String PROVIDERS = "com._1c.g5.v8.dt.bsl.ui.internal.contentassist.stringliteral.";
     private static final Set<String> CONTEXTUAL_FORM_ROOTS =
         Set.of("внешняяобработка", "внешнийотчет", "externaldataprocessor", "externalreport");
@@ -198,8 +202,14 @@ final class BslTypeCatalog
         running = ENABLED;
         System.getProperties().put(CALLBACK, (java.util.function.Function<Object[], Object>)BslTypeCatalog::proposals);
         System.getProperties().put(FORM_CALLBACK, (java.util.function.Function<Object[], Object>)BslTypeCatalog::formProposals);
-        System.getProperties().put(CONSTRUCTOR_CALLBACK,
-            (java.util.function.Function<Object[], Object>)BslTypeCatalog::constructorDescriptions);
+        System.getProperties().put(CONSTRUCTOR_ARGUMENTS,
+            (BiFunction<MethodHandle, Object[], Integer>)BslTypeCatalog::deferConstructorArguments);
+        System.getProperties().put(CONSTRUCTOR_TIMING, (java.util.function.BiConsumer<Object, String>)(context, timing) ->
+        {
+            var assist = (org.eclipse.xtext.ui.editor.contentassist.ContentAssistContext)context;
+            ContentAssistSessionReloader.logAssistTiming(assist.getDocument(), "constructorNative",
+                System.nanoTime(), "offset=" + assist.getOffset() + " " + timing);
+        });
         ResourcesPlugin.getWorkspace().addResourceChangeListener(WORKSPACE_LISTENER,
             IResourceChangeEvent.POST_CHANGE | IResourceChangeEvent.PRE_CLOSE | IResourceChangeEvent.PRE_DELETE);
     }
@@ -215,7 +225,8 @@ final class BslTypeCatalog
         }
         System.getProperties().put(CALLBACK, (java.util.function.Function<Object[], Object>)args -> null);
         System.getProperties().put(FORM_CALLBACK, (java.util.function.Function<Object[], Object>)args -> null);
-        System.getProperties().put(CONSTRUCTOR_CALLBACK, (java.util.function.Function<Object[], Object>)args -> null);
+        System.getProperties().remove(CONSTRUCTOR_TIMING);
+        System.getProperties().remove(CONSTRUCTOR_ARGUMENTS);
         ResourcesPlugin.getWorkspace().removeResourceChangeListener(WORKSPACE_LISTENER);
         List<ProjectCatalog> catalogs;
         synchronized (PROJECTS)
@@ -224,6 +235,93 @@ final class BslTypeCatalog
             PROJECTS.clear();
         }
         catalogs.forEach(ProjectCatalog::close);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static int deferConstructorArguments(MethodHandle method, Object[] arguments)
+    {
+        var positions = (List<LinkedPosition>)arguments[8];
+        int first = positions.size();
+        int end = tormozit.early.Activator.invokeConstructorArguments(method, arguments, true);
+        if (positions.size() == first)
+            return end;
+
+        // Сохраняем те же входные данные EDT для выбранной перегрузки. Убираем ссылки
+        // на исходные буферы строк и список позиций, чтобы не удерживать их через замыкание.
+        Object[] deferred = arguments.clone();
+        deferred[5] = null;
+        deferred[6] = null;
+        deferred[8] = null;
+        var choices = new ConstructorArgumentChoices(method, deferred);
+        for (int i = first; i < positions.size(); i++)
+            positions.set(i, new DeferredConstructorPosition((ProposalPosition)positions.get(i), choices, i - first));
+        return end;
+    }
+
+    static boolean suppressDeferredConstructorChoices(ProposalPosition position)
+    {
+        if (!(position instanceof DeferredConstructorPosition deferred))
+            return false;
+        deferred.suppressed = true;
+        return true;
+    }
+
+    private static final class ConstructorArgumentChoices
+    {
+        private MethodHandle method;
+        private Object[] arguments;
+        private List<LinkedPosition> positions;
+
+        ConstructorArgumentChoices(MethodHandle method, Object[] arguments)
+        {
+            this.method = method;
+            this.arguments = arguments;
+        }
+
+        synchronized ICompletionProposal[] forPosition(int index, int shift)
+        {
+            if (positions == null)
+            {
+                long started = System.nanoTime();
+                var result = new ArrayList<LinkedPosition>();
+                Object[] request = arguments.clone();
+                request[4] = (Integer)request[4] + shift;
+                request[5] = new StringBuilder();
+                request[6] = new StringBuilder();
+                request[8] = result;
+                tormozit.early.Activator.invokeConstructorArguments(method, request, false);
+                var context = (org.eclipse.xtext.ui.editor.contentassist.ContentAssistContext)request[9];
+                ContentAssistSessionReloader.logAssistTiming(context.getDocument(), "constructorArgumentChoices",
+                    System.nanoTime(), "positions=" + result.size() + " elapsedNs=" + (System.nanoTime() - started));
+                positions = result;
+                arguments = null;
+                method = null;
+            }
+            return ((ProposalPosition)positions.get(index)).getChoices();
+        }
+    }
+
+    private static final class DeferredConstructorPosition extends ProposalPosition
+    {
+        private final ConstructorArgumentChoices choices;
+        private final int index;
+        private final int originalOffset;
+        private boolean suppressed;
+
+        DeferredConstructorPosition(ProposalPosition position, ConstructorArgumentChoices choices, int index)
+        {
+            super(position.getDocument(), position.getOffset(), position.getLength(), position.getSequenceNumber(),
+                new ICompletionProposal[0]);
+            this.choices = choices;
+            this.index = index;
+            originalOffset = position.getOffset();
+        }
+
+        @Override
+        public ICompletionProposal[] getChoices()
+        {
+            return suppressed ? super.getChoices() : choices.forPosition(index, getOffset() - originalOffset);
+        }
     }
 
     private static Object proposals(Object[] args)
@@ -506,81 +604,10 @@ final class BslTypeCatalog
         return method != null ? method.environments() : module != null ? module.environments() : null;
     }
 
-    private static Object constructorDescriptions(Object[] args)
-    {
-        long started = System.nanoTime();
-        try
-        {
-            EObject context = (EObject)args[0];
-            if (!(context.eResource() instanceof XtextResource resource))
-                return null;
-            Environments environments = environments(context);
-            if (environments == null)
-                return null;
-            var services = resource.getResourceServiceProvider();
-            // Штатный провайдер сам проверяет TYPE и no_ctor. Передаём полный
-            // перечень описаний типов, не применяя фильтр строковых предложений.
-            Iterable<IEObjectDescription> descriptions;
-            int typeCount;
-            if (ENABLED && CONSTRUCTOR_CACHE_ENABLED)
-            {
-                NameIndex index = catalog(resource, environments, (Boolean)args[2], false,
-                    () -> (IScope)args[1], services.get(IIndexSlicePredicateService.class));
-                if (index == null)
-                    return null;
-                descriptions = index.types();
-                typeCount = index.types().size();
-            }
-            else
-            {
-                var slices = services.get(IIndexSlicePredicateService.class);
-                var filter = slices.getPredicate((Boolean)args[2] ? "indexSliceScriptRu" : "indexSliceScriptIntnl");
-                descriptions = ((ISlicedScope)args[1]).getAllElements(List.of(filter));
-                typeCount = -1;
-            }
-            // Измеряем штатный цикл обработки готовых описаний без изменения его порядка.
-            return (Iterable<IEObjectDescription>)() -> new java.util.Iterator<IEObjectDescription>()
-            {
-                final java.util.Iterator<IEObjectDescription> iterator = descriptions.iterator();
-                final long loopStarted = System.nanoTime();
-                int visited;
-                boolean logged;
-
-                @Override
-                public boolean hasNext()
-                {
-                    boolean more = iterator.hasNext();
-                    if (!more && !logged)
-                    {
-                        logged = true;
-                    }
-                    return more;
-                }
-
-                @Override
-                public IEObjectDescription next()
-                {
-                    IEObjectDescription result = iterator.next();
-                    visited++;
-                    return result;
-                }
-            };
-        }
-        catch (org.eclipse.core.runtime.OperationCanceledException canceled)
-        {
-            throw canceled;
-        }
-        catch (RuntimeException | LinkageError failure)
-        {
-            return null;
-        }
-    }
-
     private static NameIndex build(IScope scope, IIndexSlicePredicateService slices,
         boolean russian, boolean constructor)
     {
         var filter = slices.getPredicate(russian ? "indexSliceScriptRu" : "indexSliceScriptIntnl");
-        List<IEObjectDescription> types = new ArrayList<>();
         Map<String, Map<String, NameOption>> ordinary = new java.util.TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         Map<String, Map<String, NameOption>> description = new java.util.TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         for (IEObjectDescription item : ((ISlicedScope)scope).getAllElements(List.of(filter)))
@@ -589,8 +616,6 @@ final class BslTypeCatalog
                 || (WARM_MONITOR.get() != null && WARM_MONITOR.get().isCanceled()))
                 throw new org.eclipse.core.runtime.OperationCanceledException();
             boolean plainType = item.getEClass() == McorePackage.Literals.TYPE;
-            if (plainType)
-                types.add(item);
             if (item.getUserData("MetaType") != null || item.getEClass() == McorePackage.Literals.TYPE_SET)
                 continue;
             if (constructor && (!plainType || !((Type)item.getEObjectOrProxy()).isCreatedByNewOperator()))
@@ -610,7 +635,7 @@ final class BslTypeCatalog
                 parent = text;
             }
         }
-        return new NameIndex(freeze(ordinary), freeze(description), List.copyOf(types));
+        return new NameIndex(freeze(ordinary), freeze(description));
     }
 
     private static Map<String, List<NameOption>> freeze(Map<String, Map<String, NameOption>> source)
@@ -665,7 +690,7 @@ final class BslTypeCatalog
     }
 
     private static record NameIndex(Map<String, List<NameOption>> ordinary,
-        Map<String, List<NameOption>> description, List<IEObjectDescription> types)
+        Map<String, List<NameOption>> description)
     {
     }
 

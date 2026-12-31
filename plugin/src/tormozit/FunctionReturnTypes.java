@@ -241,11 +241,17 @@ final class FunctionReturnTypes
                         return Status.CANCEL_STATUS;
                     try
                     {
-                        document.readOnly(resource ->
+                        // Тип возврата обновился без правки текста. Синхронизация документа здесь
+                        // может заменить результат частичного разбора и сбросить базу автопроверки.
+                        Boolean refreshed = ContentAssistSessionReloader.readOnlyPeekAst(document, resource ->
                         {
+                            if (!ContentAssistSessionReloader.isAssistModelReadyUpTo(document, resource, Integer.MAX_VALUE))
+                                return Boolean.FALSE;
                             BslStructureInsertCommentTypes.refreshExternalFunctionTypes(resource, -1);
-                            return null;
+                            return Boolean.TRUE;
                         });
+                        Global.tempLog("bsl-external-return-refresh", "module=" + document.getResourceURI()
+                            + " source=" + target.key() + " modelReady=" + refreshed);
                     }
                     catch (RuntimeException error)
                     {
@@ -1046,28 +1052,22 @@ final class FunctionReturnTypes
         var input = editor.getEditorInput();
         IFile file = input != null ? input.getAdapter(IFile.class) : null;
         var document = editor.getDocument();
-        if (file != null && document != null)
-            LocalContextInvalidation.observe(URI.createPlatformResourceURI(file.getFullPath().toString(), true), document);
+        var viewer = editor.getInternalSourceViewer();
+        var widget = viewer == null ? null : viewer.getTextWidget();
+        if (file != null && document != null && widget != null && !widget.isDisposed())
+            LocalContextInvalidation.observeEditor(file, document, widget);
     }
 
     /** Только результаты, перенесённые через правку той же строки, теряют актуальность. */
     private static void otherModuleChanged(URI changedModule)
     {
         int[] invalidated = { 0 };
-        Map<URI, Long> newRevisions = new java.util.LinkedHashMap<>();
         for (URI module : CONTEXT_REVISIONS.keySet())
         {
             if (module.equals(changedModule))
                 continue;
             long revision = CONTEXT_REVISIONS.merge(module, 1L, Long::sum);
-            newRevisions.put(module, revision);
             invalidatePreservedResults(module, revision, invalidated);
-        }
-        if (!newRevisions.isEmpty())
-        {
-            String initiator = StackWalker.getInstance().walk(frames -> frames.skip(1).limit(12).toList().toString());
-            Global.tempLog("bsl-type-cache-lifecycle", "event=advance-context-revision changedModule=" + changedModule
-                + " revisions=" + newRevisions + " thread=" + Thread.currentThread().getName() + " initiator=" + initiator);
         }
         if (invalidated[0] > 0)
             publish();
@@ -1078,8 +1078,6 @@ final class FunctionReturnTypes
         long revision = CONTEXT_REVISIONS.merge(module, 1L, Long::sum);
         int[] invalidated = { 0 };
         invalidatePreservedResults(module, revision, invalidated);
-        Global.tempLog("bsl-export-index-editor-refresh", "cache caller=" + module + " revision=" + revision
-            + " invalidated=" + invalidated[0]);
         if (invalidated[0] > 0)
             publish();
     }
@@ -1116,6 +1114,8 @@ final class FunctionReturnTypes
         private static final Map<org.eclipse.jface.text.IDocument, org.eclipse.jface.text.IDocumentListener> documents =
             java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
         private static final Map<org.eclipse.jface.text.IDocument, URI> modules = new java.util.WeakHashMap<>();
+        private static final Map<org.eclipse.jface.text.IDocument, Set<org.eclipse.swt.custom.StyledText>> widgets =
+            new java.util.WeakHashMap<>();
 
         static void install()
         {
@@ -1140,6 +1140,7 @@ final class FunctionReturnTypes
                 documents.forEach((document, listener) -> document.removeDocumentListener(listener));
                 documents.clear();
                 modules.clear();
+                widgets.clear();
             }
         }
 
@@ -1184,6 +1185,43 @@ final class FunctionReturnTypes
             }
         }
 
+        static void observeEditor(IFile file, org.eclipse.jface.text.IDocument document,
+            org.eclipse.swt.custom.StyledText widget)
+        {
+            URI module = URI.createPlatformResourceURI(file.getFullPath().toString(), true);
+            synchronized (documents)
+            {
+                observe(module, document);
+                if (!widgets.computeIfAbsent(document, ignored -> new java.util.HashSet<>()).add(widget))
+                    return;
+                widget.addDisposeListener(event ->
+                {
+                    var buffer = org.eclipse.core.filebuffers.FileBuffers.getTextFileBufferManager()
+                        .getTextFileBuffer(file.getFullPath(), org.eclipse.core.filebuffers.LocationKind.IFILE);
+                    synchronized (documents)
+                    {
+                        var active = widgets.get(document);
+                        if (active == null || !active.remove(widget) || !active.isEmpty())
+                            return;
+                        widgets.remove(document);
+                        if (buffer == null || buffer.getDocument() != document)
+                        {
+                            removeDocument(document);
+                            Global.tempLog("bsl-module-version", "module=" + module + " status=editor-detached");
+                        }
+                    }
+                });
+            }
+        }
+
+        private static void removeDocument(org.eclipse.jface.text.IDocument document)
+        {
+            var listener = documents.remove(document);
+            modules.remove(document);
+            if (listener != null)
+                document.removeDocumentListener(listener);
+        }
+
         @Override
         public void bufferDisposed(org.eclipse.core.filebuffers.IFileBuffer buffer)
         {
@@ -1191,10 +1229,8 @@ final class FunctionReturnTypes
             {
                 synchronized (documents)
                 {
-                    var listener = documents.remove(text.getDocument());
-                    modules.remove(text.getDocument());
-                    if (listener != null)
-                        text.getDocument().removeDocumentListener(listener);
+                    if (!widgets.containsKey(text.getDocument()))
+                        removeDocument(text.getDocument());
                 }
             }
         }

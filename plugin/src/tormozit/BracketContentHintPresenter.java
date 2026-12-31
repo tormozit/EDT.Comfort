@@ -90,9 +90,23 @@ final class BracketContentHintPresenter
                 continue;
 
             int widgetColorOffset = lineMapper.modelOffset2WidgetOffset(entry.endOffset - 1);
-            result.add(new VisibleHint(endWidgetLine, widgetColorOffset, entry.hintText));
+            String text = entry.hintText
+                + hiddenAlternativeSuffix(lineMapper, entry.alternatives, widgetTopLine, widgetBottomLine);
+            result.add(new VisibleHint(endWidgetLine, widgetColorOffset, text));
         }
         return result;
+    }
+
+    private static String hiddenAlternativeSuffix(ITextViewerExtension5 lineMapper,
+        List<BracketContentHintIndex.AlternativeBranch> alternatives, int widgetTopLine, int widgetBottomLine)
+    {
+        for (BracketContentHintIndex.AlternativeBranch branch : alternatives)
+        {
+            int widgetLine = resolveVisibleWidgetLine(lineMapper, branch.line());
+            if (widgetLine < widgetTopLine || widgetLine > widgetBottomLine)
+                return " " + branch.keyword() + (branch.conditional() ? "..." : ""); //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+        }
+        return ""; //$NON-NLS-1$
     }
 
     /**

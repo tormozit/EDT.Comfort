@@ -500,9 +500,8 @@ public final class DeclareExpressionTypeHandler
         }
 
         /**
-         * Только новый полный комментарий: типы сохраняем, описания из имён не переносим.
-         * Для {@code target} оставляем только его (команда сейчас объявит ему тип), иначе — параметры
-         * с рассчитанным типом; опустевший раздел «Параметры:» убираем.
+         * Сокращает новый комментарий и очищает сгенерированные описания.
+         * Для {@code target} оставляет только его тип, иначе — тип результата и типизированные параметры.
          */
         private static String emptyGeneratedDescriptions(String template, Method method, FormalParam target,
             String separator, String parameterIndent, boolean old, boolean russian)
@@ -530,7 +529,9 @@ public final class DeclareExpressionTypeHandler
                 if (fields.isEmpty())
                     comment.setParametersSection(null);
             }
-            if (comment.getReturnSection() != null)
+            if (target != null)
+                comment.setReturnSection(null);
+            else if (comment.getReturnSection() != null)
                 emptyGeneratedTypeDescriptions(comment.getReturnSection().getReturnTypes());
             String delimiter = separator.startsWith("\r\n") ? "\r\n" : separator.substring(0, 1);
             String text = BslDocCommentSerializer.newBuilder().setOldFormat(old).setScriptVariant(russian)

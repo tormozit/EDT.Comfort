@@ -439,8 +439,6 @@ final class ForeignModuleModel
                         else if (batch.complete(dependency, ready && current) && allowed)
                             rechecks.add(batch);
                     }
-                    Global.tempLog("bsl-structure-composition-recheck", "prepared=" + uri + " ready=" + ready
-                        + " current=" + current + " subscribers=" + subscribers.size() + " rechecks=" + rechecks.size());
                 }
                 if (sharedPreparation != null)
                     sharedPreparation.schedule();
@@ -451,8 +449,6 @@ final class ForeignModuleModel
                         var documents = BslQueryResultTypes.openDocuments(batch.consumer);
                         boolean currentRevision = !documents.isEmpty()
                             && batch.revision.equals(stamp(batch.file, documents.get(0)));
-                        Global.tempLog("bsl-structure-composition-recheck", "module=" + batch.consumer + " dependency=" + uri
-                            + " currentRevision=" + currentRevision + " editors=" + documents.size());
                         if (currentRevision)
                             documents.forEach(ContentAssistSessionReloader::restartEditorValidation);
                     }
@@ -466,7 +462,7 @@ final class ForeignModuleModel
         });
         job.setRule(SERIAL);
         job.setSystem(true);
-        return job;
+        return BackgroundJobsStatusLineHook.showSlowTypeJob(job, uri);
     }
 
     /** Документ уже открытого редактора модуля или {@code null}. Только UI-поток. */
@@ -539,15 +535,18 @@ final class ForeignModuleModel
         return readPrepared(Activator.rebuildBslModule(uri, file), reader);
     }
 
+    static <T> Read<T> readShared(URI uri, IFile file, Runnable checkCanceled, Function<Resource, T> reader)
+    {
+        return readPrepared(Activator.prepareSharedBslModule(uri, file, checkCanceled), reader);
+    }
+
     private static <T> Read<T> readPrepared(Activator.PreparedBslModule prepared, Function<Resource, T> reader)
     {
         XtextResource resource = prepared.resource();
         if (resource instanceof BslResource bsl && bsl.getLock() != null)
         {
-            long waiting = BslStructureInsertCommentTypes.dependencyWaitStarted();
             synchronized (bsl.getLock())
             {
-                BslStructureInsertCommentTypes.recordDependencyModelWait(waiting);
                 return new Read<>(reader.apply(resource), prepared.source());
             }
         }
