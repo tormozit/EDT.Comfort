@@ -259,7 +259,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
             {
                 if (cancellation.isCanceled())
                     throw new org.eclipse.core.runtime.OperationCanceledException();
-                List<Invocation> invocations = EcoreUtil2.getAllContentsOfType(method, Invocation.class);
+                List<Invocation> invocations = BslIndexTimings.collect(method, "initial-query-types", Invocation.class);
                 if (invocations.stream().noneMatch(BslQueryResultTypes::mayHaveQueryType))
                     continue;
                 Plan plan = new Plan(method, ""); //$NON-NLS-1$
@@ -2940,7 +2940,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
 
         Plan(Method method, String text)
         {
-            this(method, text, EcoreUtil2.getAllContentsOfType(method, SimpleStatement.class));
+            this(method, text, BslIndexTimings.collect(method, "query-types", SimpleStatement.class));
         }
 
         Plan(Method method, String text, List<SimpleStatement> assignments)
@@ -2963,7 +2963,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         private List<Invocation> invocations()
         {
             if (methodInvocations == null)
-                methodInvocations = EcoreUtil2.getAllContentsOfType(method, Invocation.class);
+                methodInvocations = BslIndexTimings.collect(method, "query-types", Invocation.class);
             return methodInvocations;
         }
 
@@ -3131,11 +3131,23 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
                         ? List.of(new Result(List.of(), true, false, List.of(), false)) : query(literal);
                     if (results.isEmpty())
                         return null;
-                    if (results.stream().anyMatch(Result::singleAutomaticColumn) && (replacedText != null
-                        || hasQueryTextReplacement(access.getSource(), invocation, end(text), position)))
-                        results = results.stream().map(result -> result.singleAutomaticColumn
+                    // При строковой замене выше разобран исходный шаблон. Даже явно названное
+                    // поле шаблона может быть заменено целым списком колонок.
+                    boolean templateProjection = replacedText != null;
+                    boolean automaticProjection = !templateProjection && results.stream().anyMatch(Result::singleAutomaticColumn)
+                        && hasQueryTextReplacement(access.getSource(), invocation, end(text), position);
+                    if (templateProjection || automaticProjection)
+                        results = results.stream().map(result -> result.columnsComplete()
+                            && (templateProjection || result.singleAutomaticColumn())
                             ? new Result(result.fields, result.ordinary, result.dropped, result.totals, false) : result)
                             .toList();
+                    if ("ИзменитьЯзыкВНезависимыхРегистрахСведений".equals(method.getName())
+                        && literal.eResource() != null && literal.eResource().getURI() != null
+                        && literal.eResource().getURI().toString().endsWith("/CommonModules/МультиязычностьСервер/Module.bsl"))
+                        Global.tempLog("bsl-unstable-query-columns", "module=" + literal.eResource().getURI()
+                            + " executeOffset=" + position + " templateProjection=" + templateProjection
+                            + " automaticProjection=" + automaticProjection
+                            + " columnsComplete=" + results.stream().map(Result::columnsComplete).toList());
                     if (name.equals("execute") || name.equals("выполнить")) //$NON-NLS-1$ //$NON-NLS-2$
                     {
                         Result result = results.get(results.size() - 1);
@@ -3577,7 +3589,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
         private boolean escaped(Variable target, SimpleStatement creation, int position, boolean strictQueryText)
         {
             if (staticAccesses == null)
-                staticAccesses = EcoreUtil2.getAllContentsOfType(method, StaticFeatureAccess.class);
+                staticAccesses = BslIndexTimings.collect(method, "query-types", StaticFeatureAccess.class);
             for (StaticFeatureAccess access : staticAccesses)
             {
                 if (variable(access) != target || start(access) <= end(creation) || end(access) >= position)

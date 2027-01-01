@@ -216,7 +216,7 @@ final class BslModuleVersion
             && firstParse.getRootNode().getText().equals(secondParse.getRootNode().getText());
     }
 
-    private static String readyModelFile(XtextResource resource)
+    static String readyModelFile(XtextResource resource)
     {
         String disk = diskVersion(resource);
         if (disk != null)

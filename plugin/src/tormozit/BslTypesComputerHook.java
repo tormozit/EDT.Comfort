@@ -40,6 +40,7 @@ import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.util.EcoreUtil;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.jobs.Job;
+import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.util.CancelIndicator;
 import org.eclipse.xtext.util.Triple;
 import org.eclipse.xtext.util.Tuples;
@@ -55,6 +56,7 @@ import com._1c.g5.v8.dt.bsl.model.BinaryOperation;
 import com._1c.g5.v8.dt.bsl.model.BslContextDef;
 import com._1c.g5.v8.dt.bsl.model.BslContextDefMethod;
 import com._1c.g5.v8.dt.bsl.model.BslDerivedPropertySource;
+import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
 import com._1c.g5.v8.dt.bsl.model.typesytem.TypeSystemMode;
 import com._1c.g5.v8.dt.bsl.resource.BslResource;
 import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
@@ -86,6 +88,9 @@ final class BslTypesComputerHook
     private static final String EXPORT_INDEX_STORE = "tormozit.export.indexStore";
     private static final String INDEX_TRACE_MODULE = "/CommonModules/УправлениеДоступомСлужебный/Module.bsl";
     private static final String RETURN_TRACE_LOG = "bsl-export-return-origin";
+    private static final Set<String> FORM_ASSIGNMENT_RETURNS = Set.of("ПрочитатьДанныеИзБезопасногоХранилища",
+        "АдресВнешнегоАнонимногоИнтерфейсаУСП", "АдресПочтыАбонентаДляИнтеграцииСУСП", "КодРегистрацииВУСП",
+        "ДанныеНастроекИнтеграцииСУСП", "ЭтоПланОбменаXDTO", "КонтактнаяИнформацияВJSON");
     private static final Set<String> TRACED_RETURNS = Set.of("СинтаксисЯзыка", "СимволыЯзыка", "СимволыЦифр",
         "ОперацииЯзыка", "СловаЯзыка", "ТипыТаблиц", "РазобранноеОграничение", "СтруктураОграничения",
         "ПостоянныеВидыОграниченийПравОбъектовМетаданных");
@@ -146,6 +151,8 @@ final class BslTypesComputerHook
         System.getProperties().put(EXPORT_INDEX_PUBLISHED, (BiConsumer<Object, Object>) PublishedReturns::accept);
         System.getProperties().put(EXPORT_INDEX_DELTA, (Function<Object[], Object>) PublishedReturns::indexDelta);
         System.getProperties().put(EXPORT_INDEX_STORE, (Function<Object[], Object>) PublishedReturns::storeIndex);
+        System.getProperties().put("tormozit.formAttributeAssignment.traceRightTypes",
+            (BiConsumer<Object, Object>) BslTypesComputerHook::traceFormAttributeAssignment);
         registerIndexPublicationHook();
         if (Boolean.TRUE.equals(System.getProperties().get("tormozit.typeComputation.early"))) //$NON-NLS-1$
         {
@@ -154,6 +161,48 @@ final class BslTypesComputerHook
         boolean ok = BslDocCommentDescriptionFix.registerExtraTransformer(new ComputerTransformer(), TARGET);
         if (!ok)
             installed.set(false);
+    }
+
+    private static void traceFormAttributeAssignment(Object statement, Object valueTypes)
+    {
+        if (!(statement instanceof SimpleStatement assignment) || !(assignment.eResource() instanceof BslResource resource)
+            || resource.getURI() == null || !resource.getURI().isPlatformResource())
+            return;
+        var uri = resource.getURI();
+        int segments = uri.segmentCount();
+        if (segments < 4 || !"Module.bsl".equals(uri.lastSegment()))
+            return;
+        String form = URI.decode(uri.segment(segments - 2));
+        int targetLine = switch (form)
+        {
+            case "ФормаВводаКодаПользователя", "ФормаПодключенияКСлужбеПоддержки" -> 0;
+            case "НастройкаДоступаКСервисуMorpher" -> 16;
+            case "СведенияОВладельцеСертификата" -> 466;
+            case "НастройкаПодключения" -> 1733;
+            case "НастройкаСинхронизации" -> 821;
+            case "Форма" -> segments > 4 && "ГрупповоеИзменениеРеквизитов".equals(URI.decode(uri.segment(segments - 4)))
+                ? 888 : -1;
+            default -> -1;
+        };
+        if (targetLine < 0)
+            return;
+        try
+        {
+            var node = NodeModelUtils.findActualNodeFor(assignment);
+            int line = node == null ? -1 : node.getStartLine();
+            if (targetLine > 0 && targetLine != line)
+                return;
+            var names = valueTypes instanceof List<?> list
+                ? list.stream().filter(TypeItem.class::isInstance).map(TypeItem.class::cast).map(McoreUtil::getTypeName).toList()
+                : List.of();
+            Global.tempLog("bsl-form-attribute-assignment", "module=" + uri + " line=" + line
+                + " projectValidation=" + BslLiteralValues.isProjectValidation(resource) + " linkedBatch=" + resource.isLinkedBatch()
+                + " types=" + names + " thread=" + Thread.currentThread().getName());
+        }
+        catch (RuntimeException | LinkageError failure)
+        {
+            Global.tempLogException("bsl-form-attribute-assignment", "module=" + uri, failure);
+        }
     }
 
     static byte[] exportIndexSignature(ExportMethodTypeProvider provider, URI module, InputStream index,
@@ -181,6 +230,13 @@ final class BslTypesComputerHook
         }, target);
     }
 
+    static void refreshEditorExportPresence(Map<URI, String> changed)
+    {
+        Map<URI, String> names = new LinkedHashMap<>();
+        changed.forEach((uri, name) -> names.put(uri, name.toLowerCase(Locale.ROOT)));
+        PublishedReturns.enqueue(names);
+    }
+
     private static final class PublishedReturns
     {
         private static final Map<URI, Map<URI, Export>> KNOWN = new HashMap<>();
@@ -204,15 +260,32 @@ final class BslTypesComputerHook
 
         private static IndexDelta storeIndex(Object[] args)
         {
+            long compareStarted = System.nanoTime();
             IndexDelta delta = indexDelta(args);
+            long compareNs = System.nanoTime() - compareStarted;
             boolean write = delta == null || !delta.identical();
             URI module = args[2] instanceof BslContextDef context ? context.getModuleUri() : null;
             Global.tempLog("bsl-export-index-store", "module=" + module
                 + " write=" + write + " compared=" + (delta != null)
+                + " compareUs=" + compareNs / 1_000 + " thread=" + Thread.currentThread().getName()
                 + " cacheByDepth=" + System.getProperties().get("tormozit.export.typeCacheByDepth")
                 + " changedReturnKeys=" + (delta == null ? "-" : delta.changedKeys()));
             if (write)
-                ((IBmBlob)args[1]).setContent((String)args[5], (InputStream)args[3]);
+            {
+                long writeStarted = System.nanoTime();
+                boolean written = false;
+                try
+                {
+                    ((IBmBlob)args[1]).setContent((String)args[5], (InputStream)args[3]);
+                    written = true;
+                }
+                finally
+                {
+                    Global.tempLog("bsl-export-index-store", "module=" + module + " phase=write"
+                        + " elapsedUs=" + (System.nanoTime() - writeStarted) / 1_000 + " written=" + written
+                        + " thread=" + Thread.currentThread().getName());
+                }
+            }
             if (module != null && delta != null && delta.draftBaseline() != null)
                 BslXtextDocumentHook.openingDraftIndexCompared(module.trimFragment(), delta.draftBaseline(),
                     delta.draftRestored());
@@ -736,6 +809,7 @@ final class BslTypesComputerHook
                 || BslQueryResultTypes.openDocuments().isEmpty())
                 return;
             URI module = exported.getModuleUri().trimFragment();
+            long started = System.nanoTime();
             try
             {
                 Map<URI, Export> current = new HashMap<>();
@@ -760,15 +834,33 @@ final class BslTypesComputerHook
                         {
                             reused++;
                             if (delta.changedKeys().contains(key))
+                            {
                                 indexedChanges.put(method.getSourceUri(), delta.previousReturnSignatures().get(key));
+                                Global.tempLog("bsl-export-type-comparison", "method=" + method.getSourceUri()
+                                    + " types=" + types.stream().map(type -> typeShape.apply(List.of(type))
+                                        + "=" + type.eClass().getName() + "/" + type.getName()).toList());
+                            }
                         }
                         else
                             calculated++;
                     }
                 Global.tempLog("bsl-export-publication-signatures", "module=" + module
-                    + " reused=" + reused + " calculated=" + calculated + " hasIndex=" + (delta != null));
+                    + " reused=" + reused + " calculated=" + calculated + " hasIndex=" + (delta != null)
+                    + " collectUs=" + (System.nanoTime() - started) / 1_000);
                 if (!monitor.isCanceled())
-                    published(module, current, indexedChanges);
+                {
+                    long publishStarted = System.nanoTime();
+                    try
+                    {
+                        published(module, current, indexedChanges);
+                    }
+                    finally
+                    {
+                        Global.tempLog("bsl-export-publication-signatures", "module=" + module + " phase=publish"
+                            + " elapsedUs=" + (System.nanoTime() - publishStarted) / 1_000
+                            + " thread=" + Thread.currentThread().getName());
+                    }
+                }
             }
             catch (RuntimeException | LinkageError ignored)
             {
@@ -793,7 +885,13 @@ final class BslTypesComputerHook
                 // с предыдущим графом допустимо, только если он относится к прочитанной версии индекса.
                 if (indexedChanges.containsKey(uri))
                 {
-                    if (sameReturnedTypes(entry, old, indexedChanges.get(uri)))
+                    String previousWire = indexedChanges.get(uri);
+                    boolean same = sameReturnedTypes(entry, old, previousWire);
+                    Global.tempLog("bsl-export-type-comparison", "method=" + uri + " same=" + same
+                        + " previousIndex=" + previousWire + " cachedIndex=" + (old == null ? null : old.indexSignature())
+                        + " currentIndex=" + entry.indexSignature()
+                        + " oldShape=" + (old == null ? null : old.typeShape()) + " newShape=" + entry.typeShape());
+                    if (same)
                         sameTypes.add(uri);
                     else
                         changed.put(uri, entry.name());
@@ -809,6 +907,11 @@ final class BslTypesComputerHook
                 });
             Global.tempLog("bsl-export-publication-signatures", "module=" + module + " sameTypes=" + sameTypes
                 + " notify=" + changed.keySet());
+            enqueue(changed);
+        }
+
+        private static synchronized void enqueue(Map<URI, String> changed)
+        {
             PENDING.putAll(changed);
             if (!scheduled && !PENDING.isEmpty())
             {
@@ -892,6 +995,11 @@ final class BslTypesComputerHook
             if (BslDocCommentComputedTypes.traceExchangeReturn(exported.getName()))
                 logIndexedExchangeReturn(indexed, exported);
             refineExportedTypes(indexed, exported);
+            if (exported.getName() != null && FORM_ASSIGNMENT_RETURNS.contains(exported.getName()))
+                Global.tempLog("bsl-form-assignment-export-types", "method=" + exported.getSourceUri() + " names="
+                    + indexed.stream().filter(TypeItem.class::isInstance).map(TypeItem.class::cast)
+                        .map(McoreUtil::getTypeName).toList()
+                    + " thread=" + Thread.currentThread().getName());
             return args[0];
         }
         catch (RuntimeException ignored)

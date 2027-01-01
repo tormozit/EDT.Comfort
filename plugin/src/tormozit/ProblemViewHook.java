@@ -64,6 +64,8 @@ import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.core.runtime.jobs.JobChangeAdapter;
 import org.eclipse.emf.ecore.EStructuralFeature;
 import org.eclipse.emf.ecore.EObject;
+import org.eclipse.emf.ecore.InternalEObject;
+import org.eclipse.emf.common.util.URI;
 import org.eclipse.e4.ui.model.application.MApplication;
 import org.eclipse.e4.ui.model.application.descriptor.basic.MPartDescriptor;
 import org.eclipse.e4.ui.model.application.ui.basic.MPart;
@@ -982,6 +984,50 @@ public final class ProblemViewHook implements IStartup
         catch (PartInitException | RuntimeException e)
         {
             ToastNotification.show("Найти проблемы", "Не удалось установить отбор: " + e.getMessage(), 8_000); //$NON-NLS-1$ //$NON-NLS-2$
+        }
+    }
+
+    static void showAutomaticModuleChecks(IProject project, IFile module)
+    {
+        IWorkbenchPage page = Global.getActivePage();
+        if (page == null || !project.isAccessible())
+            return;
+        try
+        {
+            IViewPart view = page.showView(ProblemViewMarkers.PROBLEM_VIEW_ID);
+            ClassLoader loader = view.getClass().getClassLoader();
+            Object filters = problemFilters(loader);
+            Object selection;
+            if (module == null)
+                selection = newProjectScopeSelection(loader, project);
+            else
+            {
+                Set<EObject> objects = new LinkedHashSet<>();
+                for (String id : ComfortCheckRecompute.moduleMarkerIds(module))
+                {
+                    // «Текущий элемент» преобразует URI объекта без фрагмента в OBJECT_ID.
+                    var target = com._1c.g5.v8.dt.bsl.model.BslFactory.eINSTANCE.createModule();
+                    ((InternalEObject)target).eSetProxyURI(URI.createURI(id));
+                    objects.add(target);
+                }
+                selection = newObjectsScopeSelection(loader, Map.of(project, objects), project);
+            }
+            if (filters == null || selection == null)
+                throw new IllegalStateException("Отбор панели недоступен");
+            ProblemViewComfortScope.setMode(ProblemViewComfortScope.Mode.NONE);
+            clearComfortScope(view, filters, loader);
+            UpdateWaitIndicator.clearCheckCodeForReset(view);
+            Global.setField(view, "scopeSelection", selection); //$NON-NLS-1$
+            forceComfortScope(filters, loader, module == null ? SCOPE_CURRENT_PROJECT : SCOPE_CURRENT_ELEMENT);
+            CreationDateSorting.sortNewestFirst(view);
+            Global.invokeVoid(filters, "update"); //$NON-NLS-1$
+            Global.tempLog("bsl-partial-validation-notification", "panel project=" + project.getName()
+                + " module=" + module + " filter=" + ProblemViewMarkers.currentFilter(view));
+        }
+        catch (Exception | LinkageError failure)
+        {
+            Global.tempLogException("bsl-partial-validation-notification", "panel project=" + project.getName(), failure);
+            ToastNotification.show("Автопроверка модулей", "Не удалось настроить панель проблем.", 5_000);
         }
     }
 
@@ -3447,6 +3493,44 @@ public final class ProblemViewHook implements IStartup
             return null;
         }
 
+        static void sortNewestFirst(IViewPart view) throws ReflectiveOperationException
+        {
+            enable(view);
+            Class<?> plugin = view.getClass().getClassLoader().loadClass(PLUGIN_CLASS);
+            Object settings = plugin.getMethod("getProblemSettings").invoke(null); //$NON-NLS-1$
+            Object field = creationDateField(settings);
+            if (field == null)
+                throw new IllegalStateException("Колонка «Создано» недоступна");
+            if (Global.invoke(settings, "getColumnSettings") instanceof List<?> columns) //$NON-NLS-1$
+            {
+                for (int i = 0; i < columns.size(); i++)
+                {
+                    Object column = columns.get(i);
+                    if (Global.invoke(column, "getField") == field //$NON-NLS-1$
+                        && !Boolean.TRUE.equals(Global.invoke(column, "isEnabled"))) //$NON-NLS-1$
+                    {
+                        var enabledColumns = new java.util.ArrayList<Object>(columns);
+                        enabledColumns.set(i, withEnabled(column, true));
+                        Global.invokeVoid(settings, "setColumnSettings", enabledColumns); //$NON-NLS-1$
+                        break;
+                    }
+                }
+            }
+            Global.invokeVoid(settings, "setSortingField", field); //$NON-NLS-1$
+            Global.invokeVoid(settings, "setReverseSortingOrder", Boolean.TRUE); //$NON-NLS-1$
+            Global.invokeVoid(settings, "update"); //$NON-NLS-1$
+            if (Global.invoke(settings, "getSortingField") != field //$NON-NLS-1$
+                || !Boolean.TRUE.equals(Global.invoke(settings, "isEffectiveReverseSortingOrder"))) //$NON-NLS-1$
+                throw new IllegalStateException("Не удалось отсортировать проблемы по дате создания");
+        }
+
+        private static Object withEnabled(Object original, boolean enabled) throws ReflectiveOperationException
+        {
+            Object copy = original.getClass().getConstructor(original.getClass()).newInstance(original);
+            Global.invokeVoid(copy, "setEnabled", enabled); //$NON-NLS-1$
+            return copy;
+        }
+
         /** Идентификатор поля сортировки, как его записал штатный {@code ProblemSettings.save}. */
         private static String savedSortingField(Class<?> pluginClass, Object settings) throws Exception
         {
@@ -4362,7 +4446,7 @@ public final class ProblemViewHook implements IStartup
         IProject scopeProject;
         if (!data.isEmpty())
         {
-            selection = newObjectsScopeSelection(loader, data);
+            selection = newObjectsScopeSelection(loader, data, null);
             scopeName = SCOPE_CURRENT_ELEMENT;
             scopeProject = data.keySet().iterator().next();
         }
@@ -4488,9 +4572,9 @@ public final class ProblemViewHook implements IStartup
     }
 
     /** Синтетическая область с объектами по проектам ({@code CURRENT_ELEMENT}). */
-    private static Object newObjectsScopeSelection(ClassLoader loader, Map<IProject, Set<EObject>> data)
+    private static Object newObjectsScopeSelection(ClassLoader loader, Map<IProject, Set<EObject>> data, IProject project)
     {
-        Object selection = newEmptyScopeSelection(loader);
+        Object selection = newProjectScopeSelection(loader, project);
         if (selection != null && data != null && !data.isEmpty()
             && Global.invoke(selection, "getSelectedObjects") instanceof Map<?, ?> mapObj) //$NON-NLS-1$
         {

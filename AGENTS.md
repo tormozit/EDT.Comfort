@@ -246,7 +246,7 @@ powershell -NoProfile -File "C:\VC\EDT.Comfort\.cursor\scripts\repair-double-eol
 
 ## EDT workspace
 
-Правки модели платформы по возможности вносить в [`PlatformDocWeaving`](plugin.early/src/tormozit/early/PlatformDocWeaving.java).
+Правки модели платформы по возможности вносить в [`PlatformDocWeaving`](plugin.early/src/tormozit/early/PlatformDocWeaving.java). Правки должны поддерживать версии платформы 8.3.25 и новее. Тестировать правки только на этих версиях.
 
 ### Бандлы EDT
 

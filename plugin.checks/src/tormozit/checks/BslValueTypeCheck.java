@@ -153,6 +153,8 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
         private final ResultAcceptor acceptor;
         private final boolean projectValidation;
         private final boolean traceManagerAssignment;
+        private final URI moduleUri;
+        private final Set<Integer> unstableTypeLines;
         private final CancelIndicator cancellation;
         private final BslQueryResultTypes.ParameterCheckPass queryParameters = new BslQueryResultTypes.ParameterCheckPass();
         private final Set<IssueKey> reported = new HashSet<>();
@@ -176,8 +178,24 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             this.acceptor = acceptor;
             this.cancellation = cancellation;
             projectValidation = BslLiteralValues.isProjectValidation(resource);
-            traceManagerAssignment = resource.getURI().toString()
+            moduleUri = resource.getURI();
+            traceManagerAssignment = moduleUri.toString()
                 .endsWith("/DataProcessors/ВыгрузкаЗагрузкаДанныхXML/ObjectModule.bsl"); //$NON-NLS-1$
+            String path = moduleUri.toPlatformString(true);
+            if (path == null)
+                unstableTypeLines = Set.of();
+            else if (path.endsWith("/CommonModules/ВариантыОтчетов/Module.bsl"))
+                unstableTypeLines = Set.of(7354, 7364, 9134);
+            else if (path.endsWith("/CommonModules/ИнформационныйЦентрСервер/Module.bsl"))
+                unstableTypeLines = Set.of(197, 562);
+            else if (path.endsWith("/CommonModules/УправлениеКонтактнойИнформацией/Module.bsl"))
+                unstableTypeLines = Set.of(317);
+            else if (path.endsWith("/DataProcessors/СкрытиеКонфиденциальнойИнформации/ObjectModule.bsl"))
+                unstableTypeLines = Set.of(699);
+            else if (path.endsWith("/InformationRegisters/КалендарныеГрафики/ManagerModule.bsl"))
+                unstableTypeLines = Set.of(475);
+            else
+                unstableTypeLines = Set.of();
         }
 
         private List<TypeItem> expressionTypes(EObject expression, Environments environments)
@@ -768,6 +786,11 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             ImplicitConversions conversions, boolean withoutNested)
         {
             List<TypeItem> actual = formObjectTypes(value, resolve(expressionTypes(value, envs, withoutNested), value));
+            int traceLine = unstableTypeLine(value);
+            if (traceLine > 0)
+                Global.tempLog("bsl-unstable-value-types", "module=" + moduleUri + " line=" + traceLine
+                    + " projectValidation=" + projectValidation + " env=" + envs + " withoutNested=" + withoutNested
+                    + " expected=" + traceTypeNames(resolvedExpected) + " actual=" + traceTypeNames(actual));
             if (withoutNested && (actual == null || actual.isEmpty()
                 || hasType(actual, "Arbitrary") || hasType(actual, "Undefined")))
             {
@@ -814,6 +837,14 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             String message = mismatchMessage(typesLine(withKnownExtensions(resolvedExpected), value),
                 typesLine(withKnownExtensions(actual), value), envs);
             issue(message, value, null, WRONG_TYPE, envs, false);
+        }
+
+        private int unstableTypeLine(EObject value)
+        {
+            if (unstableTypeLines.isEmpty())
+                return -1;
+            var node = NodeModelUtils.getNode(value);
+            return node != null && unstableTypeLines.contains(node.getStartLine()) ? node.getStartLine() : -1;
         }
 
         /**
@@ -1203,6 +1234,10 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             if (WRONG_TYPE.equals(code))
                 typeIssues.merge(source, envs, Environments::add);
             String text = appendEnvironments ? message + " [" + environmentsText(envs) + "]" : message; //$NON-NLS-1$ //$NON-NLS-2$
+            int traceLine = unstableTypeLine(source);
+            if (traceLine > 0)
+                Global.tempLog("bsl-unstable-value-types", "module=" + moduleUri + " line=" + traceLine
+                    + " projectValidation=" + projectValidation + " env=" + envs + " emitted=" + text.replace('\n', ' '));
             if (traceManagerAssignment)
             {
                 var node = NodeModelUtils.getNode(source);

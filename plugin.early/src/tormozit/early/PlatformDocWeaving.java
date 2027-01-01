@@ -71,6 +71,13 @@ public final class PlatformDocWeaving implements WeavingHook
     private static final Pattern XDTO_CREATE_RESULT = Pattern.compile(
         "(<methods\\s[^>]*?\\bcode=\"2390\"[^>]*?\\bretValType=\")([^\"]+)(\")");
     private static final String CHOICE_PARAMETER_LINK_MODEL = "/types/DataCompositionChoiceParameterLink.type";
+    private static final String USER_SETTINGS_ITEMS_MODEL = "DataCompositionUserSettingsItemCollection.type";
+    private static final String USER_SETTINGS_DELETE_PAGE =
+        "/DataCompositionUserSettingsItemCollection/methods/Delete3731.html";
+    private static final Pattern USER_SETTINGS_DELETE_PARAMETER = Pattern.compile(
+        "(<params name=\"Item\"[^>]* code=\"3438\" type=\")([^\"]+)(\")");
+    private static final Pattern USER_SETTINGS_DELETE_DOC_TYPES = Pattern.compile(
+        "(id=\"parameter-0-type-14\">[^<]+</a>)\\.(</div><div class=\"description\" id=\"parameter-0-description\">)");
     private static final Pattern SERVER_ENVIRONMENTS = Pattern.compile(
         "(<(?:core:Type|contextDef|properties|methods)\\s[^>]*?\\benvironments=\"\\[)(?![^\\]]*\\bSERVER\\b)([^\\]]*)(\\]\")");
     private static final List<String> THIN_AND_WEB_CLIENTS = List.of("THIN_CLIENT", "WEB_CLIENT");
@@ -84,7 +91,7 @@ public final class PlatformDocWeaving implements WeavingHook
         Map.entry("DataCompositionSettingStructureItemCollection.type", THIN_AND_WEB_CLIENTS),
         Map.entry("DataCompositionTableGroup.type", THIN_AND_WEB_CLIENTS),
         Map.entry("DataCompositionTableStructureItemCollection.type", THIN_AND_WEB_CLIENTS),
-        Map.entry("DataCompositionUserSettingsItemCollection.type", THIN_AND_WEB_CLIENTS),
+        Map.entry(USER_SETTINGS_ITEMS_MODEL, THIN_AND_WEB_CLIENTS),
         Map.entry("JobSchedule.type", THIN_AND_WEB_CLIENTS));
     private static final Pattern CLIENT_ENVIRONMENT_PAGE = Pattern.compile(
         "nl/(?:ru|en)/html/SyntaxHelperContext/objects/(?:catalog\\d+/)+"
@@ -553,12 +560,14 @@ public final class PlatformDocWeaving implements WeavingHook
         boolean markedForDeletion = markedForDeletionArray && model;
         boolean domMemberPage = false;
         boolean xmlReaderPage = false;
+        boolean userSettingsDeletePage = false;
         if (!model)
         {
             if (!russian && !resource.startsWith("nl/en/html/"))
                 return stream;
             pointInTime = resource.endsWith(POINT_IN_TIME_REF_PAGE);
             markedForDeletion = resource.endsWith(MARKED_FOR_DELETION_PAGE);
+            userSettingsDeletePage = resource.endsWith(USER_SETTINGS_DELETE_PAGE);
             collectionNode = switch (resource.substring("nl/ru/html/".length()))
             {
                 case "SyntaxHelperContext/objects/catalog63/catalog1781/HTMLCollection.html" ->
@@ -575,7 +584,7 @@ public final class PlatformDocWeaving implements WeavingHook
             else
                 clientEnvironments = clientPage.matches() ? CLIENT_ENVIRONMENTS.get(clientPage.group(1) + ".type") : null;
             if (!pointInTime && !markedForDeletion && collectionNode == null && !domMemberPage && !xmlReaderPage
-                && clientEnvironments == null)
+                && !userSettingsDeletePage && clientEnvironments == null)
             {
                 code = DATA_PARAMETERS.get(file);
                 if (code == null || !resource.endsWith("/ExchangePlansManager/methods/" + file))
@@ -623,11 +632,20 @@ public final class PlatformDocWeaving implements WeavingHook
             corrected = XmlReaderNamespaceLookup.addToModel(content, resource.substring(0, fileStart));
         else if (xmlReaderPage)
             corrected = XmlReaderNamespaceLookup.addTypePageLink(content, russian);
+        else if (userSettingsDeletePage)
+        {
+            String numberLink = "<a href=\"../../../../../../../SyntaxHelperLanguage/def_Number.html\""
+                + " id=\"parameter-0-type-15\">" + (russian ? "Число" : "Number") + "</a>";
+            corrected = USER_SETTINGS_DELETE_DOC_TYPES.matcher(content).replaceFirst("$1, " + numberLink + ".$2");
+        }
         else if (clientEnvironments != null)
         {
             var modelAvailability = formattedDocument ? SET_HTML_ENVIRONMENTS : TYPE_AND_MEMBER_ENVIRONMENTS;
             corrected = model ? addClientEnvironments(modelAvailability, content, clientEnvironments)
                 : correctClientAvailability(content, russian, clientEnvironments);
+            if (model && file.equals(USER_SETTINGS_ITEMS_MODEL))
+                corrected = appendModelTypeReference(USER_SETTINGS_DELETE_PARAMETER, corrected,
+                    resource.substring(0, fileStart), "Number");
         }
         else if (model && xdtoFactory)
             corrected = appendModelTypeReference(XDTO_CREATE_RESULT, content, resource.substring(0, fileStart),

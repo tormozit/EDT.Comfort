@@ -6,10 +6,12 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -672,8 +674,12 @@ public final class BslDocCommentComputedTypes
         private final boolean buildResourceSet;
         private final BslResource shallowBuild;
         private final Map<URI, Input> inputs = new LinkedHashMap<>();
+        private final Set<URI> secondPassOnly = new HashSet<>();
         private final ReturnTypeShape inputShape = new ReturnTypeShape();
         private Map<URI, List<?>> snapshot;
+        private java.util.function.Function<URI, List<?>> orderedReturns;
+        private final Set<URI> unorderedTargets = new HashSet<>();
+        private int orderedRequests;
         private int localPrivate;
         private int missingCacheVersion;
         private int missingCacheContext;
@@ -700,10 +706,36 @@ public final class BslDocCommentComputedTypes
             return pass != null && uri != null && pass.moduleUri.equals(uri.trimFragment()) ? pass : null;
         }
 
+        static ModuleDocReturnPass active(Resource resource)
+        {
+            ModuleDocReturnPass pass = MODULE_DOC_RETURN_PASS.get();
+            return pass != null && pass.resource == resource ? pass : null;
+        }
+
+        void useOrderedReturns(java.util.function.Function<URI, List<?>> returns)
+        {
+            orderedReturns = returns;
+        }
+
         private List<?> types(URI method, EObject source)
         {
             if (snapshot != null)
-                return snapshot.get(method);
+            {
+                List<?> types = snapshot.get(method);
+                if (!inputs.containsKey(method) && secondPassOnly.add(method))
+                    Global.tempLog("bsl-full-doc-return-detail", "module=" + moduleUri
+                        + " event=new-target method=" + method.fragment() + " available=" + (types != null)
+                        + " thread=" + Thread.currentThread().getName());
+                return types;
+            }
+            if (orderedReturns != null)
+            {
+                orderedRequests++;
+                List<?> ready = orderedReturns.apply(method);
+                if (ready != null)
+                    return ready;
+                unorderedTargets.add(method);
+            }
             // Сравниваем с типом, который использовал первый проход этой ссылки.
             return inputs.computeIfAbsent(method, uri ->
             {
@@ -731,6 +763,7 @@ public final class BslDocCommentComputedTypes
 
         boolean capture(Module module, org.eclipse.xtext.util.CancelIndicator monitor)
         {
+            long started = System.nanoTime();
             Map<URI, List<?>> types = new HashMap<>();
             if (!inputs.isEmpty() && !monitor.isCanceled() && resource instanceof XtextResource xtext)
             {
@@ -751,6 +784,11 @@ public final class BslDocCommentComputedTypes
                     }
                 }
             }
+            long captured = System.nanoTime();
+            long shapeNs = 0;
+            long equalityNs = 0;
+            long diffLogNs = 0;
+            int compared = 0;
             int first = 0;
             int changed = 0;
             if (!monitor.isCanceled())
@@ -765,14 +803,36 @@ public final class BslDocCommentComputedTypes
                     String before = entry.getValue().shape();
                     if (before == null)
                         first++;
-                    else if (!before.equals(outputShape.types(ready)))
-                        changed++;
+                    else
+                    {
+                        long shapeStarted = System.nanoTime();
+                        String after = outputShape.types(ready);
+                        long equalityStarted = System.nanoTime();
+                        shapeNs += equalityStarted - shapeStarted;
+                        boolean same = before.equals(after);
+                        equalityNs += System.nanoTime() - equalityStarted;
+                        compared++;
+                        if (!same)
+                        {
+                            changed++;
+                            long diffLogStarted = System.nanoTime();
+                            Global.tempLog("bsl-full-doc-return-detail", "module=" + moduleUri
+                                + " event=shape-changed method=" + entry.getKey().fragment()
+                                + " before=" + before + " after=" + after
+                                + " thread=" + Thread.currentThread().getName());
+                            diffLogNs += System.nanoTime() - diffLogStarted;
+                        }
+                    }
                 }
             }
-            boolean repeat = first != 0 || changed != 0;
+            boolean repeat = !unorderedTargets.isEmpty() || first != 0 || changed != 0;
             Global.tempLog("bsl-full-doc-return-pass", "module=" + moduleUri
                 + " requests=" + inputs.size() + " snapshot=" + (snapshot == null ? 0 : snapshot.size())
+                + " orderedRequests=" + orderedRequests + " unorderedTargets=" + unorderedTargets
                 + " first=" + first + " changed=" + changed
+                + " compared=" + compared + " snapshotUs=" + (captured - started) / 1_000
+                + " shapeUs=" + shapeNs / 1_000 + " equalityUs=" + equalityNs / 1_000
+                + " diffLogUs=" + diffLogNs / 1_000 + " elapsedUs=" + (System.nanoTime() - started) / 1_000
                 + " repeat=" + repeat + " canceled=" + monitor.isCanceled() + " deepBuild=" + promotedBuild
                 + " buildThread=" + buildThread + " buildResourceSet=" + buildResourceSet
                 + " localPrivate=" + localPrivate + " missingCacheVersion=" + missingCacheVersion
@@ -858,7 +918,12 @@ public final class BslDocCommentComputedTypes
     }
 
     private record EditorSignatures(long stamp, Map<URI, SignatureComment> comments,
-        Map<URI, BslStructureInsertCommentTypes.DocumentedStructureReturn> structureReturns) {}
+        Map<URI, BslStructureInsertCommentTypes.DocumentedStructureReturn> structureReturns,
+        Map<URI, String> completeExports, Map<URI, String> removedExports, boolean syntaxComplete,
+        URI commonModuleOwner, Map<String, List<DraftExport>> qualifiedExports) {}
+
+    record DraftExport(URI source, String name, Environments environments, boolean function, boolean serverCall,
+        boolean deprecated, int minParameters, int maxParameters, List<Boolean> outParameters) {}
 
     private static final Map<IXtextDocument, EditorSignatures> EDITOR_SIGNATURES =
         java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
@@ -894,7 +959,60 @@ public final class BslDocCommentComputedTypes
         }
         if (stamp != stamped.getModificationStamp())
             return;
-        EDITOR_SIGNATURES.put(document, new EditorSignatures(stamp, Map.copyOf(comments), new ConcurrentHashMap<>()));
+        var parse = resource.getParseResult();
+        boolean syntaxComplete = !BslAstCompleteness.isTruncated(parse)
+            && !tormozit.early.BslSyntaxErrors.hasErrors(parse);
+        Map<URI, String> completeExports = new LinkedHashMap<>();
+        Map<URI, String> removed = new LinkedHashMap<>();
+        Map<URI, String> presenceChanged = new LinkedHashMap<>();
+        if (previous != null)
+        {
+            completeExports.putAll(previous.completeExports());
+            removed.putAll(previous.removedExports());
+        }
+        if (syntaxComplete)
+        {
+            Set<String> names = new HashSet<>();
+            comments.values().forEach(comment -> names.add(comment.method().toLowerCase(Locale.ROOT)));
+            for (var entry : completeExports.entrySet())
+                if (!names.contains(entry.getValue().toLowerCase(Locale.ROOT)))
+                {
+                    removed.put(entry.getKey(), entry.getValue());
+                    presenceChanged.put(entry.getKey(), entry.getValue());
+                }
+            removed.entrySet().removeIf(entry ->
+            {
+                if (!names.contains(entry.getValue().toLowerCase(Locale.ROOT)))
+                    return false;
+                presenceChanged.put(entry.getKey(), entry.getValue());
+                return true;
+            });
+            if (previous != null)
+            {
+                Set<String> previousNames = new HashSet<>();
+                completeExports.values().forEach(name -> previousNames.add(name.toLowerCase(Locale.ROOT)));
+                comments.forEach((uri, comment) ->
+                {
+                    if (!previousNames.contains(comment.method().toLowerCase(Locale.ROOT)))
+                        presenceChanged.put(uri, comment.method());
+                });
+            }
+            completeExports.clear();
+            comments.forEach((uri, comment) -> completeExports.put(uri, comment.method()));
+        }
+        URI owner = module.getOwner() instanceof com._1c.g5.v8.dt.metadata.mdclass.CommonModule common
+            ? EcoreUtil.getURI(common).trimFragment() : null;
+        var qualifiedExports = owner == null || !syntaxComplete || module.getContextDef() == null
+            ? Map.<String, List<DraftExport>>of() : captureQualifiedExports(module, comments.keySet());
+        if (stamp != stamped.getModificationStamp())
+            return;
+        EDITOR_SIGNATURES.put(document, new EditorSignatures(stamp, Map.copyOf(comments), new ConcurrentHashMap<>(),
+            Map.copyOf(completeExports), Map.copyOf(removed), syntaxComplete, owner, qualifiedExports));
+        if (!presenceChanged.isEmpty())
+            BslTypesComputerHook.refreshEditorExportPresence(presenceChanged);
+        Global.tempLog("bsl-draft-export-validation", "snapshot module=" + resource.getURI() + " stamp=" + stamp
+            + " complete=" + syntaxComplete + " changed=" + presenceChanged.keySet() + " removed=" + removed.keySet()
+            + " owner=" + owner + " qualifiedExports=" + qualifiedExports.size());
         Set<URI> changed = new LinkedHashSet<>();
         if (previous != null)
         {
@@ -920,6 +1038,75 @@ public final class BslDocCommentComputedTypes
             }
             DocReturnDependencies.signaturesChanged(resource, changed);
         }
+    }
+
+    private static Map<String, List<DraftExport>> captureQualifiedExports(Module module, Set<URI> exportedSources)
+    {
+        Map<String, List<DraftExport>> methods = new LinkedHashMap<>();
+        for (var candidate : module.getContextDef().getMethods())
+        {
+            if (!(candidate instanceof BslContextDefMethod method) || method.getSourceUri() == null
+                || method.getName() == null || method.environments() == null || method.getParamSet().isEmpty())
+                continue;
+            URI source = method.getSourceUri().resolve(module.eResource().getURI());
+            if (!exportedSources.contains(source))
+                continue;
+            var parameters = method.getParamSet().get(0);
+            var export = new DraftExport(source, method.getName(), new Environments(method.environments().toArray()),
+                method.isRetVal(), method.isServerCall(), method.isDeprecated(), parameters.getMinParams(),
+                parameters.getMaxParams(), parameters.getParams().stream().map(parameter -> parameter.isOut()).toList());
+            methods.computeIfAbsent(method.getName().toLowerCase(Locale.ROOT), key -> new ArrayList<>()).add(export);
+        }
+        methods.replaceAll((name, overloads) -> List.copyOf(overloads));
+        return Map.copyOf(methods);
+    }
+
+    static List<DraftExport> qualifiedEditorExports(DynamicFeatureAccess access)
+    {
+        if (!(access.getSource() instanceof StaticFeatureAccess receiver) || access.getName() == null
+            || receiver.getFeatureEntries().size() != 1
+            || !(receiver.getFeatureEntries().get(0).getFeature() instanceof com._1c.g5.v8.dt.mcore.DerivedProperty property)
+            || property.eIsProxy())
+            return List.of();
+        URI feature = EcoreUtil.getURI(property);
+        URI owner = feature.trimFragment();
+        if (!"bm".equals(owner.scheme()) || owner.segmentCount() != 1 || !owner.segment(0).startsWith("CommonModule."))
+            return List.of();
+        for (var document : BslQueryResultTypes.openDocuments())
+        {
+            var snapshot = EDITOR_SIGNATURES.get(document);
+            if (snapshot == null || !owner.equals(snapshot.commonModuleOwner()))
+                continue;
+            boolean current = snapshot.syntaxComplete() && snapshot.stamp() == document.getModificationStamp();
+            List<DraftExport> matches = current
+                ? snapshot.qualifiedExports().getOrDefault(access.getName().toLowerCase(Locale.ROOT), List.of()) : List.of();
+            Global.tempLog("bsl-draft-export-validation", "qualified caller=" + access.eResource().getURI()
+                + " owner=" + owner + " method=" + access.getName() + " current=" + current + " matches=" + matches.size());
+            return matches;
+        }
+        return List.of();
+    }
+
+    static boolean removedFromEditorExports(URI source, Resource consumer)
+    {
+        if (source == null || !source.hasFragment() || consumer.getURI() == null)
+            return false;
+        URI target = source.isRelative() ? source.resolve(consumer.getURI()) : source;
+        if (!ForeignModuleModel.isBslResource(target) || target.trimFragment().equals(consumer.getURI()))
+            return false;
+        for (var document : BslQueryResultTypes.openDocuments(target.trimFragment()))
+        {
+            var snapshot = EDITOR_SIGNATURES.get(document);
+            if (snapshot != null && snapshot.syntaxComplete() && snapshot.stamp() == document.getModificationStamp()
+                && !snapshot.removedExports().isEmpty())
+            {
+                boolean removed = snapshot.removedExports().containsKey(target);
+                Global.tempLog("bsl-draft-export-validation", "lookup caller=" + consumer.getURI() + " target=" + target
+                    + " sourceStamp=" + snapshot.stamp() + " removed=" + removed);
+                return removed;
+            }
+        }
+        return false;
     }
 
     private static BslStructureInsertCommentTypes.DocumentedStructureReturn editorStructureReturn(URI source, EObject context)
@@ -3489,6 +3676,9 @@ public final class BslDocCommentComputedTypes
         long keyNs = 0;
         long readNs = 0;
         long writeNs = 0;
+        long signatureNs = 0;
+        long dependentScanNs = 0;
+        long dependentQueueNs = 0;
         int functions = 0;
         int readyFunctions = 0;
         java.util.Set<String> changed = new java.util.HashSet<>();
@@ -3558,6 +3748,7 @@ public final class BslDocCommentComputedTypes
                 long writeStarted = System.nanoTime();
                 String signature = typeSignature(types);
                 long hash = signatureHash(signature);
+                signatureNs += System.nanoTime() - writeStarted;
                 if (editor != null)
                     nextTypes.put(methodId, hash);
                 boolean switchedType = lastHash != null && lastHash.longValue() != hash;
@@ -3584,11 +3775,15 @@ public final class BslDocCommentComputedTypes
                 editor.types = nextTypes;
             if (!changed.isEmpty())
             {
+                long dependentScanStarted = System.nanoTime();
                 var node = org.eclipse.xtext.nodemodel.util.NodeModelUtils.getNode(module);
                 selfReferenced = node != null && referencesAny(node.getText(), changed);
+                long dependentQueueStarted = System.nanoTime();
+                dependentScanNs = dependentQueueStarted - dependentScanStarted;
                 // Тип функции сменился — запасы членов автодополнения у точек могут держать прежний.
                 bumpTypesGeneration();
                 DocReturnDependencies.changed(resource, changedSources);
+                dependentQueueNs = System.nanoTime() - dependentQueueStarted;
             }
         }
         catch (Throwable failure)
@@ -3606,7 +3801,9 @@ public final class BslDocCommentComputedTypes
                 + " partial=" + (resource instanceof BslResource bsl && bsl.isOnlyMethodReparse())
                 + " startedNs=" + started + " elapsedNs=" + (finished - started)
                 + " functions=" + functions + " ready=" + readyFunctions + " changed=" + changed.size()
-                + " keyNs=" + keyNs + " readNs=" + readNs + " writeNs=" + writeNs);
+                + " keyNs=" + keyNs + " readNs=" + readNs + " writeNs=" + writeNs
+                + " signatureNs=" + signatureNs + " dependentScanNs=" + dependentScanNs
+                + " dependentQueueNs=" + dependentQueueNs + " localSeeReferences=" + selfReferenced);
         }
         return selfReferenced ? changed : java.util.Set.of();
     }
@@ -4087,7 +4284,7 @@ public final class BslDocCommentComputedTypes
      * Готовые типы возврата функции: {@code TypesComputer.computeTypes}, затем NORMAL/LIGHT из
      * {@code getFinalReturnState} (TypesComputer может выбрать пустой LIGHT при готовом NORMAL).
      */
-    private static List<?> readyReturnTypes(Object computer, EObject function)
+    static List<?> readyReturnTypes(Object computer, EObject function)
     {
         Object envs = BslDocCommentDescriptionFix.invokeCommentGetter(function, "environments"); //$NON-NLS-1$
         if (envs == null)

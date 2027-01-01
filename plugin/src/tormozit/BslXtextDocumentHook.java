@@ -19,6 +19,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -78,6 +79,8 @@ import org.eclipse.xtext.nodemodel.INode;
 import org.eclipse.xtext.nodemodel.util.NodeModelUtils;
 import org.eclipse.xtext.parser.IParseResult;
 import org.eclipse.xtext.resource.XtextResource;
+import org.eclipse.xtext.resource.IResourceDescription;
+import org.eclipse.xtext.resource.IResourceServiceProvider;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 import org.eclipse.xtext.ui.editor.model.XtextDocument;
 import org.eclipse.xtext.ui.editor.validation.AnnotationIssueProcessor;
@@ -253,6 +256,9 @@ public final class BslXtextDocumentHook implements IStartup
             (BiFunction<Object, Object, Object>) BslXtextDocumentHook::normalizeGlobalExportUri);
         IncrementalEditorValidation.install();
         SavedModuleValidation.install();
+        DocumentedTypeChecks.install();
+        System.getProperties().put("tormozit.bsl.documentedTypeImports", //$NON-NLS-1$
+            (java.util.function.Consumer<Object[]>) IncrementalEditorValidation.DocumentationCalls::indexTypeLinks);
         System.getProperties().put(PROP_SKIP_WAIT,
             (BooleanSupplier) BslXtextDocumentHook::skipWaitUpdatingDataModel);
         // #region agent log
@@ -266,6 +272,8 @@ public final class BslXtextDocumentHook implements IStartup
     {
         var contents = module.eAllContents();
         var methods = IncrementalEditorValidation.methods(module);
+        if (methods == null)
+            methods = DocumentedTypeChecks.scopedTraversal(module);
         var scoped = methods == null ? contents : new IncrementalEditorValidation.ScopedContents(contents, methods);
         return BackgroundJobsStatusLineHook.trackValidationContents(module, scoped);
     }
@@ -288,6 +296,16 @@ public final class BslXtextDocumentHook implements IStartup
         var scope = IncrementalEditorValidation.CHECK_SCOPE.get();
         var session = scope == null ? null : scope.get();
         return session != null && session.resource() == resource && session.parse() == resource.getParseResult()
+            && IncrementalEditorValidation.activeSession(resource) == session;
+    }
+
+    static boolean isCurrentEditorValidation(Resource resource)
+    {
+        if (!(resource instanceof BslResource bsl) || bsl.getContextHolder() == null
+            || !(bsl.getContextHolder().getContext().get(IncrementalEditorValidation.SESSION)
+                instanceof IncrementalEditorValidation.Session session))
+            return false;
+        return session.resource() == bsl && session.parse() == bsl.getParseResult()
             && IncrementalEditorValidation.activeSession(resource) == session;
     }
 
@@ -1767,6 +1785,8 @@ public final class BslXtextDocumentHook implements IStartup
                     && plan[2] instanceof List<?> blocks)
                 {
                     Session session = activeSession(module.eResource());
+                    if (session == null)
+                        DocumentedTypeChecks.restrict(module, blocks);
                     if (session != null && session.restrictNativeScope())
                         blocks.removeIf(block -> block instanceof Method && !session.methods().contains(block));
                     else if (session != null && !session.unchangedTypes().isEmpty())
@@ -1909,6 +1929,7 @@ public final class BslXtextDocumentHook implements IStartup
                 {
                     if (event[1] instanceof com.e1c.g5.v8.dt.check.ICheck<?> check)
                     {
+                        DocumentedTypeChecks.moduleCheck(module, check.getCheckId(), entering);
                         Session session = validationSession(module);
                         if (session != null)
                             Global.tempLog(TIMING_LOG, "phase=" + (entering ? "check.begin" : "check.end")
@@ -2128,6 +2149,11 @@ public final class BslXtextDocumentHook implements IStartup
             int changed = 0;
             int unknown = 0;
             int documentationBaselines = 0;
+            long snapshotNs = 0;
+            long equalityNs = 0;
+            long callerLookupNs = 0;
+            long diffLogNs = 0;
+            int snapshotsRead = 0;
             for (Method method : methods)
             {
                 if (cancellation.isCanceled())
@@ -2135,11 +2161,13 @@ public final class BslXtextDocumentHook implements IStartup
                 String key = methodKey(method);
                 boolean canBeRemoved = filterUnchanged && !preserved.contains(method)
                     && (state.edits == 0 || method != primary && !state.editedMethods.containsKey(key));
+                long callerLookupStarted = System.nanoTime();
                 List<Method> callers = method instanceof Function && method.eResource() == resource
                     ? method.getCallers().stream().filter(Method.class::isInstance).map(Method.class::cast)
                         .filter(caller -> caller.eResource() == resource && (filterUnchanged || !methods.contains(caller)))
                         .toList()
                     : List.of();
+                callerLookupNs += System.nanoTime() - callerLookupStarted;
                 if (!canBeRemoved && callers.isEmpty())
                     continue;
                 MethodTypes before = null;
@@ -2152,10 +2180,21 @@ public final class BslXtextDocumentHook implements IStartup
                     before = combinedTypeRefresh || documentationBaseline ? state.validatedTypes.get(key)
                         : state.previousTypes.getOrDefault(key, state.validatedTypes.get(key));
                 }
-                MethodTypes after = before == null ? null : snapshot.read(method);
+                MethodTypes after = null;
+                if (before != null)
+                {
+                    long readStarted = System.nanoTime();
+                    after = snapshot.read(method);
+                    snapshotNs += System.nanoTime() - readStarted;
+                    snapshotsRead++;
+                }
+                long equalityStarted = System.nanoTime();
+                boolean sameTypes = after != null && before.equals(after);
+                boolean sameReturn = sameTypes || after != null && before.result().equals(after.result());
+                equalityNs += System.nanoTime() - equalityStarted;
                 if (after == null)
                     unknown++;
-                else if (before.equals(after))
+                else if (sameTypes)
                 {
                     if (canBeRemoved)
                         unchanged.add(method);
@@ -2163,12 +2202,14 @@ public final class BslXtextDocumentHook implements IStartup
                 else
                 {
                     changed++;
-                    if (!before.result().equals(after.result()))
+                    if (!sameReturn)
                         returnTypeCallers.addAll(callers);
+                    long diffLogStarted = System.nanoTime();
                     Global.tempLog("bsl-validation-type-difference", "module=" + resource.getURI() + " method=" + key
                         + " input=" + changedParameters(before.input(), after.input())
                         + " output=" + changedParameters(before.output(), after.output())
-                        + " return=" + (before.result().equals(after.result()) ? "=" : before.result() + " -> " + after.result()));
+                        + " return=" + (sameReturn ? "=" : before.result() + " -> " + after.result()));
+                    diffLogNs += System.nanoTime() - diffLogStarted;
                 }
             }
             // Сначала проверяем всю область, поскольку вызывающий может встретиться раньше функции.
@@ -2181,6 +2222,9 @@ public final class BslXtextDocumentHook implements IStartup
                 + " documentationBaselines=" + documentationBaselines
                 + " unchanged=" + unchanged.size() + " changed=" + changed + " unknown=" + unknown
                 + " returnTypeCallers=" + returnTypeCallers.size() + " selected=" + methods.size()
+                + " snapshotsRead=" + snapshotsRead + " snapshotUs=" + snapshotNs / 1_000
+                + " equalityUs=" + equalityNs / 1_000 + " callerLookupUs=" + callerLookupNs / 1_000
+                + " diffLogUs=" + diffLogNs / 1_000 + " canceled=" + cancellation.isCanceled()
                 + " elapsedUs=" + (System.nanoTime() - started) / 1_000 + snapshot.diagnostics());
             return unchanged;
         }
@@ -3020,6 +3064,100 @@ public final class BslXtextDocumentHook implements IStartup
         private record DocumentationCalls(Map<String, Set<String>> callers, Map<String, Set<String>> callees)
         {
             static final DocumentationCalls EMPTY = new DocumentationCalls(Map.of(), Map.of());
+            private static final String INDEX_LOG = "bsl-documented-type-imports"; //$NON-NLS-1$
+            private static final java.util.regex.Pattern SEE_WORD =
+                java.util.regex.Pattern.compile("\\b(?:см|see)\\b",
+                    java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.UNICODE_CASE);
+
+            private static void indexTypeLinks(Object[] arguments)
+            {
+                if (!(arguments[1] instanceof Module module) || !(module.eResource() instanceof BslResource resource)
+                    || !(arguments[0] instanceof List<?> imports) || resource.getURI() == null)
+                    return;
+                CancelIndicator cancel = arguments[2] instanceof CancelIndicator indicator ? indicator : CancelIndicator.NullImpl;
+                var services = resource.getResourceServiceProvider();
+                var provider = services == null ? null : services.get(BslMultiLineCommentDocumentationProvider.class);
+                var found = new LinkedHashSet<org.eclipse.xtext.naming.QualifiedName>();
+                try
+                {
+                    if (provider == null || !resource.getURI().isPlatformResource())
+                        return;
+                    boolean oldFormat = BslStructureInsertCommentTypes.oldCommentFormat(module);
+                    for (Method method : module.allMethods())
+                    {
+                        if (cancel.isCanceled())
+                            return;
+                        if (provider.getDocumentationNodes(method).stream()
+                            .noneMatch(node -> SEE_WORD.matcher(node.getText()).find()))
+                            continue;
+                        var links = new LinkedHashSet<LinkPart>();
+                        collectTypeLinks(BslCommentUtils.parseTemplateComment(method, oldFormat, provider), links);
+                        if (!oldFormat)
+                            collectTypeLinks(BslCommentUtils.parseTemplateComment(method, true, provider), links);
+                        var seen = new LinkedHashSet<String>();
+                        String consumer = EcoreUtil.getURI(method).fragment();
+                        for (LinkPart link : links)
+                        {
+                            if (cancel.isCanceled())
+                                return;
+                            if (!seen.add(link.getInitialContent()))
+                                continue;
+                            EObject target = ParamHintHtmlModifier.ParameterSeeLinks.resolveIndexedTarget(link, method, services);
+                            URI targetUri = target instanceof BslContextDefMethod exported && exported.isRetVal()
+                                ? exported.getSourceUri() : target instanceof Function function && function.isExport()
+                                    ? EcoreUtil.getURI(function) : null;
+                            if (targetUri == null || !targetUri.hasFragment())
+                                continue;
+                            if (targetUri.isRelative())
+                                targetUri = targetUri.resolve(resource.getURI());
+                            String name = target instanceof BslContextDefMethod exported ? exported.getName()
+                                : ((Function)target).getName();
+                            if (name != null && consumer != null && targetUri.isPlatformResource()
+                                && !targetUri.trimFragment().equals(resource.getURI()))
+                                found.add(org.eclipse.xtext.naming.QualifiedName.create(DocumentedTypeChecks.TYPE_IMPORT,
+                                    targetUri.trimFragment().toPlatformString(true).toLowerCase(Locale.ROOT),
+                                    name.toLowerCase(Locale.ROOT), consumer.toLowerCase(Locale.ROOT)));
+                        }
+                    }
+                    if (!cancel.isCanceled())
+                    {
+                        @SuppressWarnings("unchecked")
+                        var names = (List<org.eclipse.xtext.naming.QualifiedName>)imports;
+                        names.addAll(found);
+                    }
+                }
+                catch (RuntimeException | LinkageError failure)
+                {
+                    if (failure instanceof org.eclipse.core.runtime.OperationCanceledException)
+                        throw failure;
+                    Global.tempLogException(INDEX_LOG, "module=" + resource.getURI(), failure);
+                }
+                finally
+                {
+                    Global.tempLog(INDEX_LOG, "module=" + resource.getURI() + " canceled=" + cancel.isCanceled()
+                        + " dependencies=" + found);
+                }
+            }
+
+            private static void collectTypeLinks(BslDocumentationComment comment, Set<LinkPart> links)
+            {
+                if (comment == null)
+                    return;
+                LinkPart signature = BslStructureInsertCommentTypes.inheritedDocumentationLink(comment);
+                if (signature != null)
+                    links.add(signature);
+                var parameters = comment.getParametersSection();
+                if (parameters != null)
+                    for (var field : parameters.getParameterDefinitions())
+                        field.getTypeSections().forEach(section -> collectLinks(section, links));
+                var returns = comment.getReturnSection();
+                if (returns != null)
+                {
+                    returns.getReturnTypes().forEach(section -> collectLinks(section, links));
+                    if (returns.getReturnTypes().isEmpty())
+                        collectLinks(returns.getDescription(), links);
+                }
+            }
 
             static DocumentationCalls read(Module module, BslResource resource, boolean includeAssignmentLinks)
             {
@@ -6870,6 +7008,500 @@ public final class BslXtextDocumentHook implements IStartup
         @Override public void elementMoved(Object originalElement, Object movedElement) {}
         @Override public void elementStateChanging(Object element) {}
         @Override public void elementStateChangeFailed(Object element) {}
+    }
+
+    private static final class DocumentedTypeChecks
+    {
+        private static final String TYPE_IMPORT = "tormozit:documented-type"; //$NON-NLS-1$
+        private static final String SCOPE = "tormozit.bsl.documentedMethodScope"; //$NON-NLS-1$
+        private static final String DEFER_FAST = "tormozit.bsl.deferDocumentedTypeFastChecks"; //$NON-NLS-1$
+        private static final String LOG = "bsl-documented-type-checks"; //$NON-NLS-1$
+        private static final Map<Job, Build> BUILDS =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+        private static final ThreadLocal<Boolean> NATIVE_ONLY = new ThreadLocal<>();
+        private static final Map<Resource, Pass> PASSES =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+        private static final ThreadLocal<String> CURRENT_CHECK = new ThreadLocal<>();
+
+        private record Span(int start, int end)
+        {
+            boolean contains(int offset)
+            {
+                return start <= offset && offset < end;
+            }
+        }
+
+        private record Pass(Set<java.lang.ref.WeakReference<Method>> methods, java.util.NavigableMap<Integer, Span> retained,
+            Set<String> moduleChecks, long stamp) {}
+
+        private static final class Build
+        {
+            final Map<URI, Set<String>> queued = new ConcurrentHashMap<>();
+            final Set<URI> nativeAffected = ConcurrentHashMap.newKeySet();
+            final Map<IResourceDescription.Delta, Set<String>> changes = new ConcurrentHashMap<>();
+        }
+
+        static void install()
+        {
+            var properties = System.getProperties();
+            properties.put("tormozit.bsl.documentedTypeAffected", (Predicate<Object[]>) DocumentedTypeChecks::affected);
+            properties.put(DEFER_FAST, (Predicate<Object>) DocumentedTypeChecks::deferFast);
+            properties.put("tormozit.editorValidation.documentedTypeChecks",
+                (BiFunction<Object, Object, Object>) DocumentedTypeChecks::schedule);
+            try
+            {
+                var builder = org.eclipse.core.runtime.Platform.getBundle("org.eclipse.xtext.builder");
+                if (builder != null)
+                    builder.loadClass("org.eclipse.xtext.builder.builderState.MarkerUpdaterImpl");
+                Global.tempLog(LOG, "before-gateway marker hook=" + Boolean.getBoolean(DEFER_FAST + ".woven"));
+            }
+            catch (ClassNotFoundException | LinkageError failure)
+            {
+                Global.tempLogException(LOG, "before-gateway marker hook", failure);
+            }
+        }
+
+        private static boolean deferFast(Object value)
+        {
+            if (!(value instanceof IResourceDescription.Delta delta) || delta.getOld() == null || delta.getNew() == null)
+                return false;
+            var build = BUILDS.get(Job.getJobManager().currentJob());
+            boolean defer = build != null && build.queued.containsKey(delta.getUri());
+            if (defer)
+                Global.tempLog(LOG, "defer fast checks to gateway module=" + delta.getUri());
+            return defer;
+        }
+
+        private static boolean affected(Object[] arguments)
+        {
+            if (Boolean.TRUE.equals(NATIVE_ONLY.get()) || !(arguments[2] instanceof IResourceDescription candidate))
+                return false;
+            Job job = Job.getJobManager().currentJob();
+            if (job == null || !ForeignModuleModel.isBslResource(candidate.getURI()))
+                return false;
+            if (Boolean.TRUE.equals(arguments[0]))
+            {
+                var build = BUILDS.computeIfAbsent(job, key -> new Build());
+                build.nativeAffected.add(candidate.getURI());
+                build.queued.remove(candidate.getURI());
+                return false;
+            }
+            if (!Boolean.getBoolean(DEFER_FAST + ".woven") || !(arguments[1] instanceof Collection<?> deltas))
+                return false;
+            var documented = typeImports(candidate);
+            if (documented.isEmpty())
+                return false;
+            Build build = BUILDS.computeIfAbsent(job, key -> new Build());
+            Set<String> methods = consumers(documented, changes(deltas, candidate.getURI(), build));
+            if (methods.isEmpty())
+                return false;
+            build.queued.merge(candidate.getURI(), methods, (previous, next) ->
+            {
+                var merged = new LinkedHashSet<>(previous);
+                merged.addAll(next);
+                return merged;
+            });
+            Global.tempLog(LOG, "select module=" + candidate.getURI() + " methods=" + methods);
+            return true;
+        }
+
+        private static Map<String, Set<String>> changes(Collection<?> deltas, URI consumer, Build build)
+        {
+            Map<String, Set<String>> changes = new LinkedHashMap<>();
+            for (Object value : deltas)
+                if (value instanceof IResourceDescription.Delta delta && delta.haveEObjectDescriptionsChanged()
+                    && ForeignModuleModel.isBslResource(delta.getUri()) && !consumer.equals(delta.getUri()))
+                {
+                    Set<String> names = build.changes.computeIfAbsent(delta, DocumentedTypeChecks::changedExports);
+                    if (!names.isEmpty())
+                        changes.computeIfAbsent(delta.getUri().toPlatformString(true).toLowerCase(Locale.ROOT),
+                            key -> new LinkedHashSet<>()).addAll(names);
+                }
+            return changes;
+        }
+
+        private static Set<String> changedExports(IResourceDescription.Delta delta)
+        {
+            Map<String, String> before = exports(delta.getOld());
+            Map<String, String> after = exports(delta.getNew());
+            Set<String> names = new LinkedHashSet<>(before.keySet());
+            names.addAll(after.keySet());
+            names.removeIf(name -> before.containsKey(name) && after.containsKey(name)
+                && before.get(name).equalsIgnoreCase(after.get(name)));
+            return names;
+        }
+
+        private static Map<String, String> exports(IResourceDescription resource)
+        {
+            Map<String, String> exports = new LinkedHashMap<>();
+            if (resource != null)
+                for (var object : resource.getExportedObjects())
+                {
+                    if (!"Module".equals(object.getEClass().getName()))
+                        continue;
+                    String signature = object.getUserData("ContextDefInformation"); //$NON-NLS-1$
+                    if (signature == null)
+                        continue;
+                    for (String item : signature.split("\\$"))
+                    {
+                        int hash = item.indexOf('#');
+                        if (hash > 2 && item.startsWith("f_"))
+                            exports.put(item.substring(2, hash).toLowerCase(Locale.ROOT), item.substring(hash + 1));
+                    }
+                }
+            return exports;
+        }
+
+        private static List<org.eclipse.xtext.naming.QualifiedName> typeImports(IResourceDescription description)
+        {
+            var imports = new ArrayList<org.eclipse.xtext.naming.QualifiedName>();
+            for (var name : description.getImportedNames())
+                if (name.getSegmentCount() == 4 && TYPE_IMPORT.equals(name.getFirstSegment()))
+                    imports.add(name);
+            return imports;
+        }
+
+        private static Set<String> consumers(List<org.eclipse.xtext.naming.QualifiedName> imports,
+            Map<String, Set<String>> changes)
+        {
+            Set<String> methods = new LinkedHashSet<>();
+            for (var name : imports)
+                if (changes.getOrDefault(name.getSegment(1).toLowerCase(Locale.ROOT), Set.of())
+                    .contains(name.getSegment(2).toLowerCase(Locale.ROOT)))
+                    methods.add(name.getLastSegment().toLowerCase(Locale.ROOT));
+            return methods;
+        }
+
+        private static Object schedule(Object original, Object batch)
+        {
+            if (!(original instanceof Collection<?> modules) || !(batch instanceof Object[] context)
+                || !(context[0] instanceof List<?> deltas))
+                return original;
+            var build = BUILDS.remove(Job.getJobManager().currentJob());
+            if (build == null || build.queued.isEmpty() && build.nativeAffected.isEmpty()
+                || !(context[1] instanceof Enum<?> type) || !"INCREMENTAL".equals(type.name()))
+                return original;
+            List<IResourceDescription.Delta> changes = deltas.stream()
+                .filter(IResourceDescription.Delta.class::isInstance).map(IResourceDescription.Delta.class::cast).toList();
+            List<IResourceDescription.Delta> otherChanges = new ArrayList<>();
+            Set<URI> savedSources = new LinkedHashSet<>();
+            for (var delta : changes)
+            {
+                IFile source = delta.getNew() != null && ForeignModuleModel.isBslResource(delta.getUri())
+                    ? ForeignModuleModel.fileOf(delta.getUri()) : null;
+                if (source != null && SavedModuleValidation.matchesSaveStamp(source))
+                    savedSources.add(delta.getUri());
+                else
+                    otherChanges.add(delta);
+            }
+            // Изменения описаний зависимых модулей могут сами повлечь дальнейшую перепроверку.
+            // Отдельное изменение исходника или удаление ресурса оставляет штатную очередь без сужения.
+            boolean saveOnly = !savedSources.isEmpty() && otherChanges.stream().noneMatch(delta ->
+                delta.getOld() == null || delta.getNew() == null || delta.haveEObjectDescriptionsChanged()
+                    && !build.nativeAffected.contains(delta.getUri()) && !build.queued.containsKey(delta.getUri()));
+            Map<IFile, Set<String>> requested = new LinkedHashMap<>();
+            Map<IProject, Map<IFile, ComfortCheckRecompute.DocumentedTypeCheckScope>> byProject = new LinkedHashMap<>();
+            for (Object module : modules)
+            {
+                if (module instanceof URI uri && build.queued.containsKey(uri))
+                {
+                    IFile file = ForeignModuleModel.fileOf(uri);
+                    if (file == null)
+                        continue;
+                    Set<String> methods = checkScope(uri, file, changes, build);
+                    if (methods.isEmpty())
+                        continue;
+                    if (saveOnly || !savedSources.isEmpty()
+                        && !hasOtherDocumentedTypeChanges(uri, changes, otherChanges, build))
+                        requested.put(file, methods);
+                    else
+                        byProject.computeIfAbsent(file.getProject(), key -> new LinkedHashMap<>())
+                            .put(file, new ComfortCheckRecompute.DocumentedTypeCheckScope(methods, Integer.MAX_VALUE));
+                }
+            }
+            int moduleLimit = ComfortSettings.getSaveValidationMaxRelatedModules();
+            int methodLimit = ComfortSettings.getSaveValidationMaxRelatedMethods();
+            int remaining = methodLimit;
+            Set<IFile> handled = new LinkedHashSet<>();
+            Map<IFile, Set<String>> selected = new LinkedHashMap<>();
+            for (IFile file : requested.keySet().stream()
+                .sorted(java.util.Comparator.comparing(file -> file.getFullPath().toPortableString())).toList())
+            {
+                Set<String> methods = requested.get(file);
+                if (remaining == 0 || selected.size() >= moduleLimit)
+                    handled.add(file);
+                else
+                {
+                    List<String> roots = methods.stream().sorted().limit(remaining).toList();
+                    selected.put(file, new LinkedHashSet<>(roots));
+                    remaining -= roots.size();
+                }
+            }
+
+            // Сначала резервируем места для прямых зависимостей, остаток делим между модулями.
+            int modulesLeft = selected.size();
+            int selectedMethods = methodLimit - remaining;
+            for (var entry : selected.entrySet())
+            {
+                int extra = remaining / modulesLeft;
+                remaining -= extra;
+                modulesLeft--;
+                var scope = new ComfortCheckRecompute.DocumentedTypeCheckScope(
+                    entry.getValue(), entry.getValue().size() + extra);
+                byProject.computeIfAbsent(entry.getKey().getProject(), key -> new LinkedHashMap<>())
+                    .put(entry.getKey(), scope);
+            }
+            int nativeCandidates = 0;
+            int nativeSelected = 0;
+            if (saveOnly)
+            {
+                int nativeLimit = methodLimit == 0 ? 0 : moduleLimit - selected.size();
+                Set<IFile> nativeFiles = new LinkedHashSet<>();
+                for (Object module : modules)
+                {
+                    if (module instanceof URI uri && !savedSources.contains(uri)
+                        && (build.nativeAffected.contains(uri) || build.queued.containsKey(uri)))
+                    {
+                        IFile file = ForeignModuleModel.fileOf(uri);
+                        if (file != null && !requested.containsKey(file))
+                            nativeFiles.add(file);
+                    }
+                }
+                nativeCandidates = nativeFiles.size();
+                for (IFile file : nativeFiles)
+                {
+                    if (nativeSelected < nativeLimit)
+                        nativeSelected++;
+                    else
+                        handled.add(file);
+                }
+            }
+            Global.tempLog(LOG, "save moduleLimit=" + moduleLimit + " methodLimit=" + methodLimit
+                + " savedSources=" + savedSources + " saveOnly=" + saveOnly
+                + " originalModules=" + modules.size() + " recordedNativeAffected=" + build.nativeAffected.size()
+                + " candidateModules=" + requested.size()
+                + " selectedModules=" + selected.size() + " selectedRoots=" + selectedMethods
+                + " nativeCandidates=" + nativeCandidates + " nativeSelected=" + nativeSelected
+                + " otherChanged=" + otherChanges.stream().filter(IResourceDescription.Delta::haveEObjectDescriptionsChanged)
+                    .map(IResourceDescription.Delta::getUri).toList());
+            for (var scopes : byProject.values())
+            {
+                try
+                {
+                    if (ComfortCheckRecompute.scheduleDocumentedTypeChecks(scopes))
+                        handled.addAll(scopes.keySet());
+                }
+                catch (RuntimeException | LinkageError failure)
+                {
+                    if (failure instanceof org.eclipse.core.runtime.OperationCanceledException)
+                        throw failure;
+                    Global.tempLogException(LOG, "schedule modules=" + scopes.keySet(), failure);
+                }
+            }
+            var nativeQueue = modules.stream().filter(module -> !(module instanceof URI uri)
+                || !handled.contains(ForeignModuleModel.fileOf(uri))).toList();
+            Global.tempLog(LOG, "remaining native queue modules=" + nativeQueue.size()
+                + " original=" + modules.size());
+            return nativeQueue;
+        }
+
+        private static boolean hasOtherDocumentedTypeChanges(URI uri, List<IResourceDescription.Delta> deltas,
+            List<IResourceDescription.Delta> otherChanges, Build build)
+        {
+            var changes = changes(otherChanges, uri, build);
+            return !changes.isEmpty() && deltas.stream().filter(delta -> uri.equals(delta.getUri()))
+                .map(IResourceDescription.Delta::getOld).filter(Objects::nonNull).findFirst()
+                .map(candidate -> !consumers(typeImports(candidate), changes).isEmpty()).orElse(false);
+        }
+
+        private static Set<String> checkScope(URI uri, IFile file, List<IResourceDescription.Delta> deltas, Build build)
+        {
+            if (!file.isAccessible() || !BslQueryResultTypes.openDocuments(uri).isEmpty())
+                return Set.of();
+            IResourceDescription candidate = deltas.stream().filter(delta -> uri.equals(delta.getUri()))
+                .map(IResourceDescription.Delta::getOld).filter(Objects::nonNull).findFirst().orElse(null);
+            if (candidate == null)
+                return Set.of();
+            Set<String> methods = consumers(typeImports(candidate), changes(deltas, uri, build));
+            if (methods.isEmpty())
+                return Set.of();
+            // Если в той же сборке появился другой повод проверить модуль, не сужаем штатный проход.
+            var provider = IResourceServiceProvider.Registry.INSTANCE.getResourceServiceProvider(uri);
+            var manager = provider == null ? null : provider.get(IResourceDescription.Manager.class);
+            var descriptions = provider == null ? null : provider.get(org.eclipse.xtext.resource.IResourceDescriptions.class);
+            if (manager == null || descriptions == null)
+                return Set.of();
+            try
+            {
+                NATIVE_ONLY.set(Boolean.TRUE);
+                if (manager.isAffected(deltas.stream().filter(delta -> !uri.equals(delta.getUri())).toList(),
+                    candidate, descriptions))
+                    return Set.of();
+                return methods;
+            }
+            catch (RuntimeException | LinkageError failure)
+            {
+                if (failure instanceof org.eclipse.core.runtime.OperationCanceledException)
+                    throw failure;
+                Global.tempLogException(LOG, "schedule module=" + uri, failure);
+                return Set.of();
+            }
+            finally
+            {
+                NATIVE_ONLY.remove();
+            }
+        }
+
+        static void restrict(Module module, List<?> blocks)
+        {
+            if (!(module.eResource() instanceof BslResource resource))
+                return;
+            PASSES.remove(resource);
+            if (resource.getParseResult() == null || BslAstCompleteness.isTruncated(resource.getParseResult()))
+                return;
+            var holder = resource.getContextHolder();
+            Set<String> fragments;
+            int maxMethods = 0;
+            long stamp;
+            if (holder != null && holder.getContext().get(SCOPE) instanceof Set<?> requested)
+            {
+                IFile file = ForeignModuleModel.fileOf(resource.getURI());
+                if (file == null || (stamp = file.getModificationStamp()) == IResource.NULL_STAMP)
+                    return;
+                String prefix = stamp + ":";
+                fragments = new LinkedHashSet<>();
+                for (Object value : requested)
+                {
+                    if (!(value instanceof String text) || !text.startsWith(prefix))
+                        return;
+                    String scope = text.substring(prefix.length());
+                    int separator = scope.indexOf(':');
+                    if (!scope.startsWith("limit=") || separator < "limit=".length())
+                    {
+                        // Ранее поставленные задания содержат только штамп и фрагмент.
+                        fragments.add(scope);
+                        maxMethods = Integer.MAX_VALUE;
+                    }
+                    else
+                    {
+                        int limit = Integer.parseInt(scope.substring("limit=".length(), separator));
+                        fragments.add(scope.substring(separator + 1));
+                        maxMethods = Math.max(maxMethods, limit);
+                    }
+                }
+            }
+            else
+                return;
+            var methods = new LinkedHashSet<Method>();
+            for (Method method : module.allMethods())
+                if (fragments.contains(Objects.toString(EcoreUtil.getURI(method).fragment(), "").toLowerCase(Locale.ROOT)))
+                    methods.add(method);
+            if (methods.size() != fragments.size() || methods.isEmpty())
+                return;
+            int roots = methods.size();
+            if (roots > maxMethods)
+            {
+                var iterator = methods.iterator();
+                for (int i = 0; iterator.hasNext(); i++)
+                {
+                    iterator.next();
+                    if (i >= maxMethods)
+                        iterator.remove();
+                }
+            }
+            if (methods.size() < maxMethods)
+            {
+                var documentation = IncrementalEditorValidation.DocumentationCalls.read(module, resource, false);
+                var pending = new ArrayDeque<>(methods);
+                while (!pending.isEmpty() && methods.size() < maxMethods)
+                {
+                    Method method = pending.removeFirst();
+                    for (Method related : documentation.relatedMethods(method, BslUtil.getDependMethodsTree(method), false))
+                    {
+                        if (methods.size() == maxMethods)
+                            break;
+                        if (related.eResource() == resource && methods.add(related))
+                            pending.addLast(related);
+                    }
+                }
+            }
+            var retained = new TreeMap<Integer, Span>();
+            for (Method method : module.allMethods())
+                if (!methods.contains(method))
+                {
+                    ICompositeNode node = NodeModelUtils.getNode(method);
+                    if (node == null)
+                        return;
+                    retained.put(node.getTotalOffset(), new Span(node.getTotalOffset(), node.getTotalEndOffset()));
+                }
+            Set<String> names = new LinkedHashSet<>();
+            methods.forEach(method -> names.add(method.getName()));
+            Set<java.lang.ref.WeakReference<Method>> selected = new LinkedHashSet<>();
+            methods.forEach(method -> selected.add(new java.lang.ref.WeakReference<>(method)));
+            PASSES.put(resource, new Pass(selected, retained, ConcurrentHashMap.newKeySet(), stamp));
+            blocks.removeIf(block -> block instanceof Method method && !methods.contains(method));
+            Global.tempLog(LOG, "validate module=" + resource.getURI() + " methods=" + names
+                + " roots=" + roots + " limit=" + maxMethods + " retained=" + retained.size() + " moduleChecks=true");
+        }
+
+        static void moduleCheck(Module module, String check, boolean entering)
+        {
+            Pass pass = PASSES.get(module.eResource());
+            if (entering && pass != null)
+            {
+                pass.moduleChecks().add(check);
+                CURRENT_CHECK.set(check);
+            }
+            else
+                CURRENT_CHECK.remove();
+        }
+
+        static Set<Method> scopedTraversal(Module module)
+        {
+            Pass pass = PASSES.get(module.eResource());
+            String check = CURRENT_CHECK.get();
+            if (pass == null || check == null)
+                return null;
+            // Только проверки с явным вызовом validationContents поддерживают частичный обход.
+            Set<Method> methods = new LinkedHashSet<>();
+            for (var reference : pass.methods())
+            {
+                Method method = reference.get();
+                if (method == null)
+                    return null;
+                methods.add(method);
+            }
+            pass.moduleChecks().remove(check);
+            return methods;
+        }
+    }
+
+    static boolean keepDocumentedTypeMarker(BslResource resource, Marker marker, Set<String> moduleCheckMarkers)
+    {
+        var pass = DocumentedTypeChecks.PASSES.get(resource);
+        if (pass == null || pass.stamp() == IResource.NULL_STAMP || moduleCheckMarkers.contains(marker.getCheckId()))
+            return false;
+        Integer offset = StandardExtraInfo.TEXT_OFFSET.get(marker);
+        var method = offset == null ? null : pass.retained().floorEntry(offset);
+        return method != null && method.getValue().contains(offset);
+    }
+
+    static Set<String> documentedTypeModuleChecks(BslResource resource)
+    {
+        var pass = DocumentedTypeChecks.PASSES.get(resource);
+        return pass == null ? Set.of() : Set.copyOf(pass.moduleChecks());
+    }
+
+    static boolean isDocumentedTypeCheck(BslResource resource)
+    {
+        var pass = DocumentedTypeChecks.PASSES.get(resource);
+        return pass != null && pass.stamp() != IResource.NULL_STAMP;
+    }
+
+    static boolean documentedTypeCheckIsCurrent(BslResource resource, IFile file)
+    {
+        var pass = DocumentedTypeChecks.PASSES.get(resource);
+        return pass != null && file != null && file.isAccessible() && pass.stamp() == file.getModificationStamp();
     }
 
     private static final class SavedModuleValidation

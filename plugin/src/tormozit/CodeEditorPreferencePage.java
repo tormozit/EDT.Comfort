@@ -11,6 +11,7 @@ import org.eclipse.swt.graphics.Point;
 import org.eclipse.swt.layout.GridData;
 import org.eclipse.swt.layout.GridLayout;
 import org.eclipse.swt.widgets.Composite;
+import org.eclipse.swt.widgets.Group;
 import org.eclipse.swt.widgets.Label;
 import org.eclipse.swt.widgets.Link;
 import org.eclipse.swt.widgets.Text;
@@ -174,25 +175,6 @@ public final class CodeEditorPreferencePage extends ComfortPreferencePage
                 ProblemViewHook.openCheckSettings(queryCheckLink.getShell(), project, "bsl-ql-hub"); //$NON-NLS-1$
         });
 
-        IntegerFieldEditor openingValidationMinLinesField = new IntegerFieldEditor(
-            ComfortSettings.PREF_OPENING_VALIDATION_MIN_LINES,
-            ComfortVisibleSettings.label(ComfortSettings.PREF_OPENING_VALIDATION_MIN_LINES),
-            parent,
-            10);
-        openingValidationMinLinesField.setValidRange(0, Integer.MAX_VALUE);
-        addField(openingValidationMinLinesField);
-        String openingValidationTooltip =
-            "Порог в строках. При открытии модуля с бОльшим числом строк полная проверка пропускается, "
-            + "если сохранённые проблемы соответствуют версии модуля, его зависимостям и настройкам проверок. "
-            + "Результаты сохраняются после завершения полной проверки модуля. "
-            + "Они доступны и после перезапуска EDT. Значение 0 применяет этот режим к модулям любого размера."; //$NON-NLS-1$
-        setFieldTooltip(openingValidationMinLinesField, openingValidationTooltip, parent);
-        Text openingValidationMinLinesText = openingValidationMinLinesField.getTextControl(parent);
-        openingValidationMinLinesText.setToolTipText(TooltipText.wrap(openingValidationMinLinesText, openingValidationTooltip));
-        GridData openingValidationMinLinesTextData = new GridData(SWT.LEFT, SWT.CENTER, false, false);
-        openingValidationMinLinesTextData.widthHint = 90;
-        openingValidationMinLinesText.setLayoutData(openingValidationMinLinesTextData);
-
         boolean stickyScrollingAvailable = BslStickyScrollingHook.isAvailable();
         Composite bracketHintHost = parent;
         if (stickyScrollingAvailable)
@@ -322,7 +304,63 @@ public final class CodeEditorPreferencePage extends ComfortPreferencePage
         setFieldTooltip(economicalCommentField,
             "В этом режиме добавляется минимально необходимый комментарий для указания типа функции или параметра.", //$NON-NLS-1$
             parent);
+        createValidationGroup(parent);
         createTypeCalculationInfo(parent);
+    }
+
+    private void createValidationGroup(Composite parent)
+    {
+        Group group = new Group(parent, SWT.NONE);
+        group.setText("Проверки"); //$NON-NLS-1$
+        GridData groupData = new GridData(SWT.FILL, SWT.TOP, true, false, 2, 1);
+        groupData.verticalIndent = 8;
+        group.setLayoutData(groupData);
+
+        addValidationLimitField(group, ComfortSettings.PREF_OPENING_VALIDATION_MIN_LINES,
+            "Порог в строках. При открытии модуля с большим числом строк полная проверка пропускается, " //$NON-NLS-1$
+            + "если сохранённые проблемы соответствуют версии модуля, его зависимостям и настройкам проверок. " //$NON-NLS-1$
+            + "Результаты сохраняются после завершения полной проверки модуля. " //$NON-NLS-1$
+            + "Они доступны и после перезапуска EDT. Значение 0 применяет этот режим к модулям любого размера."); //$NON-NLS-1$
+        addValidationLimitField(group, ComfortSettings.PREF_SAVE_VALIDATION_MAX_RELATED_MODULES,
+            "Сколько других модулей можно поставить в очередь фоновой проверки при записи. " //$NON-NLS-1$
+            + "Значение 0 отключает эту проверку. Результаты проверок пропущенных модулей могут устареть."); //$NON-NLS-1$
+        addValidationLimitField(group, ComfortSettings.PREF_SAVE_VALIDATION_MAX_RELATED_METHODS,
+            "Общий лимит фоновой проверки связанных методов во всех отобранных модулях при записи. " //$NON-NLS-1$
+            + "Значение 0 отключает эту проверку. Результаты проверок пропущенных методов могут устареть."); //$NON-NLS-1$
+
+        BooleanFieldEditor problemNotificationField = new BooleanFieldEditor(
+            ComfortSettings.PREF_AUTOMATIC_VALIDATION_PROBLEM_NOTIFICATION,
+            ComfortVisibleSettings.label(ComfortSettings.PREF_AUTOMATIC_VALIDATION_PROBLEM_NOTIFICATION),
+            group);
+        addField(problemNotificationField);
+        setFieldTooltip(problemNotificationField,
+            "Сообщать о добавленных и устранённых значительных проблемах после автоматической частичной проверки модулей.", //$NON-NLS-1$
+            group);
+
+        // FieldEditor.createControl заменяет GridLayout родителя при создании каждого поля.
+        int editorColumns = ((GridLayout) group.getLayout()).numColumns;
+        GridLayout layout = new GridLayout(2, false);
+        layout.marginWidth = 10;
+        layout.marginHeight = 8;
+        layout.marginTop = 6;
+        layout.horizontalSpacing = 8;
+        layout.verticalSpacing = 4;
+        group.setLayout(layout);
+        Global.tempLog("code-editor-validation-preferences", "fieldEditorColumns=" + editorColumns
+            + " groupColumns=" + layout.numColumns + " controls=" + group.getChildren().length);
+    }
+
+    private void addValidationLimitField(Composite parent, String key, String tooltip)
+    {
+        IntegerFieldEditor field = new IntegerFieldEditor(key, ComfortVisibleSettings.label(key), parent, 10);
+        field.setValidRange(0, Integer.MAX_VALUE);
+        addField(field);
+        setFieldTooltip(field, tooltip, parent);
+        Text text = field.getTextControl(parent);
+        text.setToolTipText(TooltipText.wrap(text, tooltip));
+        GridData textData = new GridData(SWT.LEFT, SWT.CENTER, false, false);
+        textData.widthHint = 90;
+        text.setLayoutData(textData);
     }
 
     private void createTypeCalculationInfo(Composite parent)

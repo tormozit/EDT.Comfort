@@ -54,12 +54,14 @@ import com._1c.g5.v8.dt.bsl.model.ReturnStatement;
 import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
 import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.StringLiteral;
+import com._1c.g5.v8.dt.bsl.resource.BslResource;
 import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
 import com._1c.g5.v8.dt.mcore.Property;
 import com._1c.g5.v8.dt.mcore.Type;
 import com._1c.g5.v8.dt.mcore.TypeContainerRef;
 import com._1c.g5.v8.dt.mcore.TypeDescription;
 import com._1c.g5.v8.dt.mcore.TypeItem;
+import com._1c.g5.v8.dt.mcore.TypeSet;
 import com._1c.g5.v8.dt.mcore.McoreFactory;
 import com._1c.g5.v8.dt.mcore.util.McoreUtil;
 import com._1c.g5.v8.dt.metadata.dbview.DbViewDef;
@@ -142,7 +144,8 @@ public final class BslTempTableSessions
     record Column(String name, TypeDescription type, BslStructureInsertCommentTypes.PropertySourceTarget target) {}
 
     /** Временная таблица или таблица-параметр; {@code target} — имя после {@code ПОМЕСТИТЬ}. */
-    record Table(String name, List<Column> columns, BslStructureInsertCommentTypes.PropertySourceTarget target) {}
+    record Table(String name, List<Column> columns, boolean columnsComplete,
+        BslStructureInsertCommentTypes.PropertySourceTarget target) {}
 
     /**
      * Временные таблицы предыдущих пакетов менеджера и таблицы-параметры запроса; ключи — имя в нижнем регистре
@@ -171,7 +174,7 @@ public final class BslTempTableSessions
             fingerprint.append('|');
             for (Table table : group.values())
             {
-                fingerprint.append(table.name()).append('(');
+                fingerprint.append(table.name()).append(table.columnsComplete() ? "!(" : "?("); //$NON-NLS-1$ //$NON-NLS-2$
                 for (Column column : table.columns())
                 {
                     fingerprint.append(column.name()).append(':');
@@ -426,7 +429,7 @@ public final class BslTempTableSessions
         for (DbViewElement candidate : source.fields())
             if (candidate instanceof DbViewFieldDef field && !field.eIsProxy()
                 && (name.equalsIgnoreCase(field.getName()) || name.equalsIgnoreCase(field.getNameRu()))
-                && !isUnknownField(field))
+                && (source.dynamicTable() != null || !isUnknownField(field)))
                 return field;
         DbViewDescriptionTempTable table = source.dynamicTable();
         if (table == null)
@@ -572,9 +575,11 @@ public final class BslTempTableSessions
             Applied applied = (Applied)EcoreUtil.getExistingAdapter(table, Applied.class);
             if (applied == null)
                 continue;
-            boolean known = applied.source.columns().stream().anyMatch(column ->
-                column.name().equalsIgnoreCase(field.getName()) || column.name().equalsIgnoreCase(field.getNameRu()));
-            if (known)
+            boolean known = containsField(applied.source, field);
+            if (table instanceof DbViewOuterParamTable)
+                Global.tempLog("query-parameter-columns", "query=" + resource.getURI() + " parameter=" + applied.source.name()
+                    + " field=" + expression.getContent() + " known=" + known + " complete=" + applied.source.columnsComplete());
+            if (known || !applied.source.columnsComplete())
                 continue;
             for (INode node : NodeModelUtils.findNodesForFeature(expression, QlPackage.Literals.COMMON_EXPRESSION__CONTENT))
             {
@@ -762,10 +767,11 @@ public final class BslTempTableSessions
         return null;
     }
 
-    /** Колонки временной таблицы получены из сеанса, а не созданы EDT по отдельным обращениям. */
+    /** Из сеанса получен полный состав колонок внешней временной таблицы или таблицы-параметра. */
     static boolean hasKnownColumns(DbViewDescriptionTempTable table)
     {
-        return EcoreUtil.getExistingAdapter(table, Applied.class) != null;
+        Applied applied = (Applied)EcoreUtil.getExistingAdapter(table, Applied.class);
+        return applied != null && applied.source.columnsComplete();
     }
 
     /** Поле создано EDT по обращению, но отсутствует в известной схеме источника. */
@@ -775,7 +781,12 @@ public final class BslTempTableSessions
             || !(field.eContainer() instanceof DbViewDescriptionTempTable table))
             return false;
         Applied applied = (Applied)EcoreUtil.getExistingAdapter(table, Applied.class);
-        return applied != null && applied.source.columns().stream().noneMatch(column ->
+        return applied != null && !containsField(applied.source, field);
+    }
+
+    private static boolean containsField(Table source, DbViewFieldDef field)
+    {
+        return source.columns().stream().anyMatch(column ->
             column.name().equalsIgnoreCase(field.getName()) || column.name().equalsIgnoreCase(field.getNameRu()));
     }
 
@@ -811,7 +822,11 @@ public final class BslTempTableSessions
     // ---- Расчёт сеанса литерала ------------------------------------------------------------------------
 
     /** Расчёт с фактическими параметрами также зависит от текста вызывающего кода. */
-    private record Cached(Map<Method, Integer> dependencies, long generation, Object sourceStamp, Session session) {}
+    private record Cached(Map<Method, Integer> dependencies, long generation, long typeRevision, Object sourceStamp,
+        Session session, boolean parameterTypesPending) {}
+
+    private static final ThreadLocal<Set<StringLiteral>> COMPUTING_SESSIONS =
+        ThreadLocal.withInitial(() -> Collections.newSetFromMap(new IdentityHashMap<>()));
 
     /**
      * Кэш принадлежит самому литералу, без статического корня. Cached.dependencies держит методы
@@ -848,11 +863,15 @@ public final class BslTempTableSessions
             return EMPTY;
         Cached cached = cachedSession(literal);
         long generation = BslQueryResultTypes.metadataGeneration();
-        Object sourceStamp = BslStructureInsertCommentTypes.interactiveTypesActive()
-            ? BslSourceModelCache.stamp(literal.eResource()) : null;
-        if (cached != null && cached.generation == generation && current(cached, literal.eResource())
-            && (sourceStamp == null || cached.sourceStamp == sourceStamp))
+        Resource resource = literal.eResource();
+        if (cached != null && !cached.parameterTypesPending && cached.generation == generation && current(cached, resource))
             return cached.session;
+        Object sourceStamp = resource == null ? null : BslSourceModelCache.stamp(resource);
+        long typeRevision = resource == null ? 0 : FunctionReturnTypes.knownContextRevision(resource.getURI());
+        // Вычисление параметра может запросить тип результата запроса из того же литерала.
+        Set<StringLiteral> computing = COMPUTING_SESSIONS.get();
+        if (!computing.add(literal))
+            return EMPTY;
         Analysis analysis = new Analysis(literal, cancellation);
         Session result;
         try
@@ -865,16 +884,26 @@ public final class BslTempTableSessions
         }
         catch (RuntimeException | LinkageError e)
         {
+            Global.tempLog("query-parameter-columns", "module=" + (resource == null ? null : resource.getURI())
+                + " queryOffset=" + start(literal) + " failure=" + e);
             result = EMPTY;
         }
-        Cached computed = new Cached(Map.copyOf(analysis.dependencies), generation, sourceStamp, result);
+        finally
+        {
+            computing.remove(literal);
+            if (computing.isEmpty())
+                COMPUTING_SESSIONS.remove();
+        }
+        Cached computed = new Cached(Map.copyOf(analysis.dependencies), generation, typeRevision, sourceStamp, result,
+            analysis.parameterTypesPending);
         sessionCache(literal, true).value = computed;
         return result;
     }
 
     private static boolean current(Cached cached, Resource resource)
     {
-        if (cached.sourceStamp != null && (resource == null || cached.sourceStamp != BslSourceModelCache.stamp(resource)))
+        if (resource != null && (cached.sourceStamp != BslSourceModelCache.stamp(resource)
+            || cached.typeRevision != FunctionReturnTypes.knownContextRevision(resource.getURI())))
             return false;
         for (var entry : cached.dependencies.entrySet())
             if (entry.getKey().eResource() == null || entry.getValue() != textHash(entry.getKey()))
@@ -1032,6 +1061,7 @@ public final class BslTempTableSessions
     {
         final StringLiteral current;
         final CancelIndicator cancellation;
+        boolean parameterTypesPending;
         final Map<Method, Integer> dependencies = new IdentityHashMap<>();
         final Map<Method, List<SimpleStatement>> statements = new IdentityHashMap<>();
         final Set<String> visiting = new HashSet<>();
@@ -1120,7 +1150,7 @@ public final class BslTempTableSessions
                             BslQueryResultTypes.queryFieldTarget(batch.literal(), selected, select, resource)));
                     }
                     INode placement = NodeModelUtils.findActualNodeFor(select.getPlacementTable());
-                    tables.put(lower(name), new Table(name, List.copyOf(columns), placement == null ? null
+                    tables.put(lower(name), new Table(name, List.copyOf(columns), true, placement == null ? null
                         : BslQueryResultTypes.literalTarget(batch.literal(), placement.getOffset(), placement.getEndOffset())));
                 }
             }
@@ -1178,7 +1208,7 @@ public final class BslTempTableSessions
                 return null;
             // ИР: тип переменной запроса — в позиции её «.Выполнить» после литерала
             int execute = -1;
-            for (Invocation invocation : EcoreUtil2.getAllContentsOfType(method, Invocation.class))
+            for (Invocation invocation : BslIndexTimings.collect(method, "temp-tables", Invocation.class))
                 if (invocation.getMethodAccess() instanceof DynamicFeatureAccess access
                     && isQueryExecution(access.getName()) && query.equals(key(access.getSource()))
                     && start(invocation) > at && (execute < 0 || start(invocation) < execute))
@@ -1369,7 +1399,7 @@ public final class BslTempTableSessions
             if (query == null)
                 return tables;
             TypesComputer types = null;
-            for (Invocation invocation : EcoreUtil2.getAllContentsOfType(method, Invocation.class))
+            for (Invocation invocation : BslIndexTimings.collect(method, "temp-tables", Invocation.class))
             {
                 if (start(invocation) <= from || end(invocation) > to || invocation.getParams().size() < 2
                     || !(invocation.getMethodAccess() instanceof DynamicFeatureAccess access)
@@ -1387,50 +1417,134 @@ public final class BslTempTableSessions
                 if (types == null)
                     types = IResourceServiceProvider.Registry.INSTANCE
                         .getResourceServiceProvider(method.eResource().getURI()).get(TypesComputer.class);
-                List<Column> columns = valueTableColumns(types, method, invocation.getParams().get(1), parameter);
-                if (!columns.isEmpty())
-                    tables.put(lower(parameter), new Table(parameter, columns, null));
+                Table table = valueTableParameter(types, method, invocation.getParams().get(1), parameter);
+                if (table == null)
+                    tables.remove(lower(parameter));
+                else
+                    tables.put(lower(parameter), table);
             }
             return tables;
         }
 
-        /** {@code ТаблицаИзОписанияПараметраЗапроса}: колонки таблицы значений — значения параметра. */
-        private static List<Column> valueTableColumns(TypesComputer types, Method method, Expression value, String parameter)
+        /** Колонки значения к позиции передачи параметра, включая изменения состава в BSL. */
+        private Table valueTableParameter(TypesComputer types, Method method, Expression value, String parameter)
         {
-            List<Column> columns = new ArrayList<>();
-            List<TypeItem> valueTypes = types.computeTypes(value, method.environments());
-            if (valueTypes.isEmpty() && BslStructureInsertCommentTypes.interactiveTypesActive())
-                valueTypes = BslStructureInsertCommentTypes.interactiveExpressionTypes(value, method.environments());
-            for (TypeItem item : valueTypes)
+            if (!(value.eResource() instanceof XtextResource resource))
+                return null;
+            checkCanceled();
+            var environments = method.environments();
+            List<TypeItem> nativeTypes = parameterAlternatives(types.computeTypes(value, environments), value);
+            if (!nativeTypes.isEmpty() && nativeTypes.stream().noneMatch(type -> isValueTable(type) || type.eIsProxy()
+                || "Arbitrary".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
+                return null;
+            List<TypeItem> valueTypes = nativeTypes;
+            boolean refined = false;
+            boolean modelReady = !(resource instanceof BslResource bsl) || bsl.isLinkedBatch() || bsl.getContextHolder() != null;
+            boolean pending = !modelReady;
+            List<TypeItem> calculated = List.of();
+            try
             {
-                EObject resolved = EcoreUtil.resolve(item, value);
-                if (!(resolved instanceof Type table) || table.eIsProxy()
-                    || !"ValueTable".equals(McoreUtil.getTypeName(table)) || table.getCollectionElementTypes() == null) //$NON-NLS-1$
+                calculated = parameterAlternatives(BslStructureInsertCommentTypes.editorExpressionTypes(value), value);
+                if (calculated.isEmpty() && BslStructureInsertCommentTypes.interactiveTypesActive())
+                    calculated = parameterAlternatives(
+                        BslStructureInsertCommentTypes.interactiveExpressionTypes(value, environments), value);
+                if (calculated.stream().anyMatch(Analysis::isValueTable))
+                {
+                    valueTypes = calculated;
+                    refined = true;
+                }
+                else if (Display.getCurrent() != null)
+                    pending = true;
+            }
+            catch (BslStructureInsertCommentTypes.ExpressionTypesPending unavailable)
+            {
+                pending = true;
+            }
+            parameterTypesPending |= pending;
+            List<TypeItem> tableTypes = valueTypes.stream().filter(Analysis::isValueTable).toList();
+            String trace = "module=" + resource.getURI() + " offset=" + start(value) + " parameter=" + parameter
+                + " thread=" + Thread.currentThread().getName() + " environments=" + environments + " pending=" + pending
+                + " nativeTypes=" + nativeTypes.stream().map(McoreUtil::getTypeName).toList()
+                + " refinedTypes=" + calculated.stream().map(McoreUtil::getTypeName).toList();
+            if (tableTypes.isEmpty())
+            {
+                Global.tempLog("query-parameter-columns", trace + " columns=[]");
+                return null;
+            }
+            var composition = BslLiteralValues.describeDynamicColumns(value, tableTypes, resource, false);
+            Map<String, TypeDescription> columnTypes = readColumnTypes(tableTypes, value);
+            if (refined)
+                readColumnTypes(nativeTypes.stream().filter(Analysis::isValueTable).toList(), value)
+                    .forEach((name, type) -> columnTypes.merge(name, type,
+                        (current, fallback) -> current.getTypes().isEmpty() ? fallback : current));
+            List<Column> columns = composition.names().stream().map(name -> new Column(name, columnTypes.get(lower(name)), null))
+                .toList();
+            boolean complete = refined && !pending && composition.complete()
+                && BslLiteralValues.withoutUndefined(valueTypes).size() == tableTypes.size();
+            Global.tempLog("query-parameter-columns", trace + " complete=" + complete + " columns=" + columns.stream()
+                .map(column -> column.name() + "=" + (column.type() == null ? List.of()
+                    : column.type().getTypes().stream().map(McoreUtil::getTypeName).toList())).toList());
+            return new Table(parameter, columns, complete, null);
+        }
+
+        private static Map<String, TypeDescription> readColumnTypes(List<TypeItem> tableTypes, Expression value)
+        {
+            Map<String, TypeDescription> columnTypes = new HashMap<>();
+            for (TypeItem item : tableTypes)
+            {
+                Type table = (Type)item;
+                if (table.getCollectionElementTypes() == null)
                     continue;
                 for (TypeItem rowItem : table.getCollectionElementTypes().allTypes())
                 {
-                    if (!(rowItem instanceof Type row) || row.getContextDef() == null)
+                    if (!(EcoreUtil.resolve(rowItem, value) instanceof Type row) || row.eIsProxy() || row.getContextDef() == null)
                         continue;
                     for (Property property : row.getContextDef().allProperties())
                     {
-                        if (property.isDependsOnMetadata())
+                        if (property.eIsProxy() || property.isDependsOnMetadata() || BslLiteralValues.isPropertyNameTemplate(property))
                             continue;
                         String name = property.getNameRu() != null && !property.getNameRu().isBlank()
                             ? property.getNameRu() : property.getName();
                         if (name == null || name.isBlank())
                             continue;
-                        TypeDescription type = McoreFactory.eINSTANCE.createTypeDescription();
                         var propertyTypes = property.getTypeContainer() instanceof TypeContainerRef ref
                             ? ref.getTypes() : property.getTypes();
                         if (propertyTypes != null)
+                        {
+                            TypeDescription type = columnTypes.computeIfAbsent(lower(name),
+                                key -> McoreFactory.eINSTANCE.createTypeDescription());
                             type.getTypes().addAll(propertyTypes);
-                        columns.add(new Column(name, type, null));
+                        }
                     }
-                    if (!columns.isEmpty())
-                        return columns;
                 }
             }
-            return columns;
+            return columnTypes;
+        }
+
+        private static List<TypeItem> parameterAlternatives(List<TypeItem> types, Expression value)
+        {
+            List<TypeItem> alternatives = new ArrayList<>();
+            for (TypeItem item : types)
+            {
+                if (!(EcoreUtil.resolve(item, value) instanceof TypeItem resolved))
+                    continue;
+                if (resolved instanceof TypeSet set && !set.eIsProxy())
+                {
+                    var expanded = set.types(value);
+                    if (!expanded.isEmpty())
+                    {
+                        alternatives.addAll(expanded);
+                        continue;
+                    }
+                }
+                alternatives.add(resolved);
+            }
+            return alternatives;
+        }
+
+        private static boolean isValueTable(TypeItem item)
+        {
+            return item instanceof Type && !item.eIsProxy() && "ValueTable".equals(McoreUtil.getTypeName(item)); //$NON-NLS-1$
         }
 
         private void addBatch(List<Batch> batches, StringLiteral literal, Method method, String query, int from, int to)
@@ -1474,7 +1588,7 @@ public final class BslTempTableSessions
             return statements.computeIfAbsent(method, key ->
             {
                 dependencies.put(key, textHash(key));
-                return EcoreUtil2.getAllContentsOfType(key, SimpleStatement.class);
+                return BslIndexTimings.collect(key, "temp-tables", SimpleStatement.class);
             });
         }
 
@@ -1611,7 +1725,7 @@ public final class BslTempTableSessions
         ICompositeNode node = NodeModelUtils.findActualNodeFor(method);
         if (node == null)
             continue;
-        // Считается только метод под кареткой; остальные — из готового кэша, если он ещё действителен
+        // Пересчитываем запросы под кареткой и те, для которых типы ещё не были готовы.
         boolean caretMethod = false;
         int start = node.getOffset();
         int end = node.getEndOffset();
@@ -1635,13 +1749,13 @@ public final class BslTempTableSessions
             if (cancellation.isCanceled())
                 throw new org.eclipse.core.runtime.OperationCanceledException();
             Cached cached = cachedSession(literal);
-            if (!caretMethod && (cached == null || !current(cached, resource))
+            if (!caretMethod && (cached == null || !cached.parameterTypesPending && !current(cached, resource))
                 || caretMethod && Analysis.queryOf(literal, probe) == null)
                 continue;
             var lines = NodeModelUtils.findNodesForFeature(literal, BslPackage.Literals.STRING_LITERAL__LINES);
             if (!lines.isEmpty())
-                found.put(lines.get(0).getOffset(), caretMethod ? compute(literal, cancellation)
-                    : cached.session);
+                found.put(lines.get(0).getOffset(),
+                    caretMethod || cached.parameterTypesPending ? compute(literal, cancellation) : cached.session);
         }
         }
         if (!PlatformUI.isWorkbenchRunning())

@@ -3316,11 +3316,11 @@ public final class ValidationChecksFilterHook implements IStartup
             MassiveChecksExemptionHook.openManualWindow(project);
             MassiveChecksExemptionHook.openAllModulesWindow(project);
             Display display = table.getDisplay();
-            var notifyCompletion = ComfortCheckRecompute.selectedProjectCompletion(project, selected);
             org.eclipse.core.runtime.jobs.Job.create("Перепроверка выбранных проверок: " + project.getName(), monitor ->
             {
                 try
                 {
+                    var notifyCompletion = ComfortCheckRecompute.selectedProjectCompletion(project, selected);
                     ComfortCheckRecompute.scheduleSelectedProjectChecks(project, selected, repository, scheduler, manager, monitor);
                     long deadline = System.currentTimeMillis() + 60 * 60_000L;
                     boolean completed = false;

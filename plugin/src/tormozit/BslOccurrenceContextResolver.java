@@ -970,38 +970,70 @@ public final class BslOccurrenceContextResolver
     /** То же для указанного набора ресурсов (например, нового из {@link #newLiveResourceSet}). */
     static XtextResource loadLinkedResource(URI uri, ResourceSet resourceSet)
     {
-        return loadLinkedResource(uri, resourceSet, false);
+        return loadLinkedResource(uri, resourceSet, 0);
     }
 
-    static XtextResource loadLinkedResource(URI uri, ResourceSet resourceSet, boolean prepareForeignModule)
+    static XtextResource loadLinkedResource(URI uri, ResourceSet resourceSet, long loadId)
     {
-        Resource resource = resourceSet.getResource(uri, true);
-        if (!(resource instanceof XtextResource xtextResource))
-            return null;
-        // Конвейер редактора/сборщика, без которого TypesComputer даёт пустоту: пакетное
-        // связывание и производное состояние ресурса (окружения операторов, контекст модуля
-        // его объектом-владельцем, установки обращений) — BslDerivedStateComputer.
-        if (resource instanceof BslResource bslResource)
+        boolean prepareForeignModule = loadId != 0;
+        long started = prepareForeignModule ? System.nanoTime() : 0;
+        long resourceEnded = 0;
+        long derivedStarted = 0;
+        boolean finished = false;
+        DocTargetSearchCache searchCache = null;
+        try
         {
-            // Этот набор ресурсов готовится для чтения. Его расчёт типов не должен
-            // замещать экспортный индекс EDT, которым пользуются другие модули.
-            bslResource.setSaveContextDefMethodType(false);
-            bslResource.setDeepAnalysis(true);
-            if (!bslResource.isLinkedBatch())
+            Resource resource = resourceSet.getResource(uri, true);
+            if (prepareForeignModule)
+                resourceEnded = System.nanoTime();
+            if (!(resource instanceof XtextResource xtextResource))
+                return null;
+            // Конвейер редактора/сборщика, без которого TypesComputer даёт пустоту: пакетное
+            // связывание и производное состояние ресурса (окружения операторов, контекст модуля
+            // его объектом-владельцем, установки обращений) — BslDerivedStateComputer.
+            if (resource instanceof BslResource bslResource)
             {
-                var parse = bslResource.getParseResult();
-                if (prepareForeignModule
-                    && uri.toString().endsWith("/CommonModules/УправлениеДоступомСлужебный/Module.bsl")
-                    && DocTargetSearchCache.ENABLED && parse != null
-                    && parse.getRootASTElement() instanceof Module module)
-                    tormozit.early.Activator.withBslDocTargetSearchCache(module, new DocTargetSearchCache(),
-                        () -> bslResource.linkBatched(null));
-                else
-                    bslResource.linkBatched(null);
+                // Этот набор ресурсов готовится для чтения. Его расчёт типов не должен
+                // замещать экспортный индекс EDT, которым пользуются другие модули.
+                bslResource.setSaveContextDefMethodType(false);
+                bslResource.setDeepAnalysis(true);
+                if (!bslResource.isLinkedBatch())
+                {
+                    var parse = bslResource.getParseResult();
+                    if (prepareForeignModule
+                        && uri.toString().endsWith("/CommonModules/УправлениеДоступомСлужебный/Module.bsl")
+                        && DocTargetSearchCache.ENABLED && parse != null
+                        && parse.getRootASTElement() instanceof Module module)
+                    {
+                        searchCache = new DocTargetSearchCache();
+                        tormozit.early.Activator.withBslDocTargetSearchCache(module, searchCache,
+                            () -> bslResource.linkBatched(null));
+                    }
+                    else
+                        bslResource.linkBatched(null);
+                }
+                if (prepareForeignModule)
+                    derivedStarted = System.nanoTime();
+                bslResource.installDerivedState(false);
             }
-            bslResource.installDerivedState(false);
+            finished = true;
+            return xtextResource;
         }
-        return xtextResource;
+        finally
+        {
+            if (prepareForeignModule)
+            {
+                long ended = System.nanoTime();
+                long loadUs = ((resourceEnded == 0 ? ended : resourceEnded) - started) / 1_000;
+                long linkUs = resourceEnded == 0 ? 0
+                    : ((derivedStarted == 0 ? ended : derivedStarted) - resourceEnded) / 1_000;
+                long derivedUs = derivedStarted == 0 ? 0 : (ended - derivedStarted) / 1_000;
+                Global.tempLog("bsl-foreign-module-stages", "module=" + uri + " thread=" + Thread.currentThread().getName()
+                    + " loadId=" + loadId + " threadId=" + Thread.currentThread().getId()
+                    + " complete=" + finished + " resourceUs=" + loadUs + " linkUs=" + linkUs + " derivedUs=" + derivedUs
+                    + (searchCache != null ? searchCache.summary() : " docCache=false"));
+            }
+        }
     }
 
     private static final class DocTargetSearchCache implements tormozit.early.Activator.BslDocTargetSearchCache
@@ -1016,6 +1048,9 @@ public final class BslOccurrenceContextResolver
 
         private final Map<Object, Integer> identities = new IdentityHashMap<>();
         private final Map<SearchKey, EObject> targets = new LinkedHashMap<>(128, 0.75f, true);
+        private int lookups;
+        private int hits;
+        private int bypassed;
 
         private static boolean enabled()
         {
@@ -1037,13 +1072,20 @@ public final class BslOccurrenceContextResolver
         public synchronized tormozit.early.Activator.BslDocTargetLookup lookup(Object request, Object source,
             Object scopes, Object projects, Object context)
         {
+            lookups++;
             if (!(request instanceof LinkPart link) || !(source instanceof EObject object) || scopes == null
                 || projects == null || context == null)
+            {
+                bypassed++;
                 return UNCACHED;
+            }
             Resource resource = object.eResource();
             ResourceSet resourceSet = resource == null ? null : resource.getResourceSet();
             if (resourceSet == null)
+            {
+                bypassed++;
                 return UNCACHED;
+            }
             String initial = link.getInitialContent();
             var key = new SearchKey(id(source), id(resourceSet), id(scopes), id(projects), id(context),
                 link.getLinkText(), initial != null && initial.startsWith("("),
@@ -1054,6 +1096,8 @@ public final class BslOccurrenceContextResolver
                 targets.remove(key);
                 target = null;
             }
+            if (target != null)
+                hits++;
             return new tormozit.early.Activator.BslDocTargetLookup(key, target);
         }
 
@@ -1071,6 +1115,12 @@ public final class BslOccurrenceContextResolver
         private int id(Object value)
         {
             return identities.computeIfAbsent(value, key -> identities.size() + 1);
+        }
+
+        synchronized String summary()
+        {
+            return " docCache=true docLookups=" + lookups + " docHits=" + hits
+                + " docMisses=" + (lookups - hits - bypassed) + " docBypasses=" + bypassed;
         }
     }
 

@@ -25,11 +25,14 @@ import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.emf.ecore.resource.Resource;
 import org.eclipse.emf.ecore.util.EcoreUtil;
+import org.eclipse.jface.text.IDocument;
+import org.eclipse.jface.text.IDocumentExtension4;
 import org.eclipse.ui.IEditorPart;
 import org.eclipse.ui.IEditorReference;
 import org.eclipse.ui.IWorkbenchPage;
 import org.eclipse.ui.IWorkbenchWindow;
 import org.eclipse.ui.PlatformUI;
+import org.eclipse.xtext.parser.IParseResult;
 import org.eclipse.xtext.resource.XtextResource;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
 
@@ -241,6 +244,97 @@ final class ForeignModuleModel
             && resource.getParseResult() != null;
     }
 
+    static boolean isOpenEditorResource(Resource resource)
+    {
+        return resource != null && isBslResource(resource.getURI())
+            && BslQueryResultTypes.openDocuments(resource.getURI()).stream()
+                .anyMatch(document -> Global.getField(document, "resource") == resource); //$NON-NLS-1$
+    }
+
+    /** Снимок версий заёмной модели. Живёт только до конца проверки редактора. */
+    record CleanEditorModel(IFile file, URI uri, IDocumentExtension4 document, BslResource resource,
+        IParseResult parse, String fileVersion, long documentStamp, long modelStamp)
+    {
+        String versionProblem()
+        {
+            if (!uri.equals(resource.getURI()) || Global.getField(document, "resource") != resource //$NON-NLS-1$
+                || BslQueryResultTypes.openDocuments(uri).stream().noneMatch(open -> open == document))
+                return "editor-detached"; //$NON-NLS-1$
+            if (documentStamp != document.getModificationStamp())
+                return "document-stamp"; //$NON-NLS-1$
+            if (!fileVersion.equals(BslModuleVersion.synchronizedFile(file)))
+                return "file-version"; //$NON-NLS-1$
+            // Повторная перевязка того же сохранённого текста допустима. При замене AST
+            // ещё раз удостоверяемся, что редактор по-прежнему представляет этот файл.
+            if ((parse != resource.getParseResult() || modelStamp != resource.getModificationStamp())
+                && !fileVersion.equals(BslModuleVersion.ofModel(resource)))
+                return "model-source"; //$NON-NLS-1$
+            return null;
+        }
+    }
+
+    static CleanEditorModel cleanEditorModel(URI uri)
+    {
+        long start = System.nanoTime();
+        String outcome = "no-editor"; //$NON-NLS-1$
+        try
+        {
+            if (!isBslResource(uri))
+                return null;
+            var documents = BslQueryResultTypes.openDocuments(uri);
+            if (documents.size() != 1)
+            {
+                if (!documents.isEmpty())
+                    outcome = "multiple-editors"; //$NON-NLS-1$
+                return null;
+            }
+            IDocument editor = documents.get(0);
+            if (!(editor instanceof IDocumentExtension4 document)
+                || !(Global.getField(document, "resource") instanceof BslResource resource) //$NON-NLS-1$
+                || !uri.equals(resource.getURI()))
+            {
+                outcome = "no-editor-resource"; //$NON-NLS-1$
+                return null;
+            }
+            var parse = resource.getParseResult();
+            boolean batch = resource.isLinkedBatch();
+            boolean busy = ContentAssistSessionReloader.isModelSyncBusy(editor);
+            if (parse == null || !batch || busy)
+            {
+                outcome = "editor-not-ready parse=" + (parse != null) + " batch=" + batch //$NON-NLS-1$ //$NON-NLS-2$
+                    + " initialized=" + resource.isFullyInitialized() + " busy=" + busy; //$NON-NLS-1$ //$NON-NLS-2$
+                return null;
+            }
+            long documentStamp = document.getModificationStamp();
+            long modelStamp = resource.getModificationStamp();
+            String saved = BslModuleVersion.savedFile(uri);
+            if (saved == null || documentStamp == IDocumentExtension4.UNKNOWN_MODIFICATION_STAMP
+                || !saved.equals(BslModuleVersion.ofModel(resource)))
+            {
+                outcome = "editor-version-unverified"; //$NON-NLS-1$
+                return null;
+            }
+            IFile file = fileOf(uri);
+            if (file == null)
+                return null;
+            var model = new CleanEditorModel(file, uri, document, resource, parse, saved, documentStamp, modelStamp);
+            String problem = parse != resource.getParseResult() || modelStamp != resource.getModificationStamp()
+                || !resource.isLinkedBatch() ? "linking" : model.versionProblem(); //$NON-NLS-1$
+            if (problem != null)
+            {
+                outcome = "editor-changed reason=" + problem; //$NON-NLS-1$
+                return null;
+            }
+            outcome = "reused"; //$NON-NLS-1$
+            return model;
+        }
+        finally
+        {
+            Global.tempLog("bsl-literal-editor-model", "dependency=" + uri + " status=" + outcome //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
+                + " elapsedUs=" + (System.nanoTime() - start) / 1000); //$NON-NLS-1$
+        }
+    }
+
     /** Во время связывания редактора откладываем запуск подготовки без ожидания под SERIAL. */
     private static void scheduleAfterEditorLinking(Job preparation, BslResource resource)
     {
@@ -360,6 +454,9 @@ final class ForeignModuleModel
         {
             if (consumer != null)
                 consumers.add(consumer);
+            Global.tempLog("bsl-prepared-model-cache", "event=queue-joined module=" + dependency.uri()
+                + " stamp=" + dependency.stamp() + " subscribers=" + consumers.size()
+                + " consumer=" + (consumer == null ? null : consumer.consumer));
             return null;
         }
         Set<LiteralValidationBatch> subscribers = new HashSet<>();
@@ -367,6 +464,11 @@ final class ForeignModuleModel
             subscribers.add(consumer);
         PENDING.put(dependency, subscribers);
         URI uri = dependency.uri();
+        long queuedAt = System.nanoTime();
+        Global.tempLog("bsl-prepared-model-cache", "event=queued module=" + uri + " stamp=" + dependency.stamp()
+            + " queueId=" + queuedAt
+            + " origin=" + (consumer == null ? "ready-model-request" : "editor-validation")
+            + " consumer=" + (consumer == null ? null : consumer.consumer));
         Job job = new Job("Комфорт: подготовка модели модуля")
         {
             @Override public boolean belongsTo(Object family)
@@ -376,6 +478,9 @@ final class ForeignModuleModel
 
             @Override protected IStatus run(IProgressMonitor monitor)
             {
+                Global.tempLog("bsl-prepared-model-cache", "event=queue-start module=" + uri
+                    + " stamp=" + dependency.stamp() + " queueId=" + queuedAt
+                    + " queuedUs=" + (System.nanoTime() - queuedAt) / 1000 + " threadId=" + Thread.currentThread().getId());
                 if (monitor.isCanceled() || !preparationsAllowed() || file.getModificationStamp() != dependency.stamp())
                     return Status.CANCEL_STATUS;
                 try
@@ -422,6 +527,10 @@ final class ForeignModuleModel
                 boolean editorReady = event.getResult() == EDITOR_MODEL_READY;
                 boolean ready = allowed && (editorReady || event.getResult().isOK());
                 boolean current = allowed && file.getModificationStamp() == dependency.stamp();
+                Global.tempLog("bsl-prepared-model-cache", "event=queue-end module=" + uri
+                    + " stamp=" + dependency.stamp() + " queueId=" + queuedAt
+                    + " elapsedUs=" + (System.nanoTime() - queuedAt) / 1000
+                    + " ready=" + ready + " current=" + current + " editor=" + editorReady);
                 List<LiteralValidationBatch> rechecks = new ArrayList<>();
                 Job sharedPreparation = null;
                 synchronized (PENDING)

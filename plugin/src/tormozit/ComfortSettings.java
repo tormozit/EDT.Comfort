@@ -330,6 +330,14 @@ public final class ComfortSettings
     public static final String PREF_OPENING_VALIDATION_MIN_LINES = "comfort.openingValidation.minLines"; //$NON-NLS-1$
     public static final int DEFAULT_OPENING_VALIDATION_MIN_LINES = 10_000;
 
+    public static final String PREF_SAVE_VALIDATION_MAX_RELATED_METHODS = "comfort.saveValidation.maxRelatedMethods"; //$NON-NLS-1$
+    public static final int DEFAULT_SAVE_VALIDATION_MAX_RELATED_METHODS = 50;
+    public static final String PREF_SAVE_VALIDATION_MAX_RELATED_MODULES = "comfort.saveValidation.maxRelatedModules"; //$NON-NLS-1$
+    public static final int DEFAULT_SAVE_VALIDATION_MAX_RELATED_MODULES = 10;
+    public static final String PREF_AUTOMATIC_VALIDATION_PROBLEM_NOTIFICATION =
+        "comfort.automaticValidation.problemNotification"; //$NON-NLS-1$
+    public static final boolean DEFAULT_AUTOMATIC_VALIDATION_PROBLEM_NOTIFICATION = true;
+
     // ---- Bracket content hint ----
 
     /** Ключ: включён ли показ содержимого открывающей конструкции у закрывающей. */
@@ -1676,6 +1684,29 @@ public final class ComfortSettings
         if (settings == null)
             return DEFAULT_OPENING_VALIDATION_MIN_LINES;
         return Math.max(0, settings.preferenceStore.getInt(PREF_OPENING_VALIDATION_MIN_LINES));
+    }
+
+    static boolean isAutomaticValidationProblemNotificationEnabled()
+    {
+        ComfortSettings settings = instance;
+        return settings == null ? DEFAULT_AUTOMATIC_VALIDATION_PROBLEM_NOTIFICATION
+            : settings.preferenceStore.getBoolean(PREF_AUTOMATIC_VALIDATION_PROBLEM_NOTIFICATION);
+    }
+
+    static int getSaveValidationMaxRelatedModules()
+    {
+        ComfortSettings settings = instance;
+        if (settings == null)
+            return DEFAULT_SAVE_VALIDATION_MAX_RELATED_MODULES;
+        return Math.max(0, settings.preferenceStore.getInt(PREF_SAVE_VALIDATION_MAX_RELATED_MODULES));
+    }
+
+    static int getSaveValidationMaxRelatedMethods()
+    {
+        ComfortSettings settings = instance;
+        if (settings == null)
+            return DEFAULT_SAVE_VALIDATION_MAX_RELATED_METHODS;
+        return Math.max(0, settings.preferenceStore.getInt(PREF_SAVE_VALIDATION_MAX_RELATED_METHODS));
     }
 
     /** Пауза перед обновлением боковой подсказки списка автодополнения при смене строки, мс. */

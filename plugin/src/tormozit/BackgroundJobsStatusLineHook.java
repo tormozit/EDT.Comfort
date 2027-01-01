@@ -251,14 +251,23 @@ public class BackgroundJobsStatusLineHook implements IStartup
         var listener = new JobChangeAdapter()
         {
             @Override
+            public void scheduled(IJobChangeEvent event)
+            {
+                logJobTiming(event.getJob(), "scheduled", " delayMs=" + event.getDelay());
+            }
+
+            @Override
             public void running(IJobChangeEvent event)
             {
+                logJobTiming(event.getJob(), "running", "");
                 trackSystemJob(event.getJob());
             }
 
             @Override
             public void done(IJobChangeEvent event)
             {
+                IStatus status = event.getResult();
+                logJobTiming(event.getJob(), "done", " status=" + (status == null ? "unknown" : status.getSeverity()));
                 TypePreparationProgress indicator;
                 synchronized (SYSTEM_JOB_PROGRESS)
                 {
@@ -292,6 +301,14 @@ public class BackgroundJobsStatusLineHook implements IStartup
             }
             indicators.forEach(indicator -> indicator.finish(Status.CANCEL_STATUS));
         });
+    }
+
+    private static void logJobTiming(Job job, String phase, String details)
+    {
+        Global.tempLog("edt-job-timing", "nanoTime=" + System.nanoTime() + " phase=" + phase
+            + " job=" + Integer.toHexString(System.identityHashCode(job)) + " system=" + job.isSystem()
+            + " class=" + job.getClass().getName() + " thread=" + Thread.currentThread().getName()
+            + details + " name=" + job.getName());
     }
 
     private static void trackSystemJob(Job job)
@@ -972,23 +989,32 @@ public class BackgroundJobsStatusLineHook implements IStartup
 
     static void nativeModuleFinished(IProgressMonitor monitor)
     {
+        NativeModuleRun run;
+        long finished = System.nanoTime();
+        boolean longRun;
+        boolean canceled;
         synchronized (VALIDATIONS)
         {
-            NativeModuleRun run = NATIVE_MODULE_RUNS.remove(monitor);
+            run = NATIVE_MODULE_RUNS.remove(monitor);
             if (run == null)
                 return;
-            boolean longRun = run.isLong(System.nanoTime());
-            if (run.rescheduled() && monitor.isCanceled())
+            longRun = run.isLong(finished);
+            canceled = monitor.isCanceled();
+            if (run.rescheduled() && canceled)
                 for (var entry : NATIVE_VALIDATION_JOBS.entrySet())
                 {
                     NativeValidationJob job = entry.getValue();
                     if (job.model().get() == run.model() && entry.getKey().getState() == Job.RUNNING)
                         job.retries().put(run.path(), new NativeModuleAge(run.age().firstStarted(), longRun));
                 }
-            if (!longRun)
-                return;
         }
-        redrawValidation();
+        Global.tempLog("edt-module-validation-timing", "module=" + run.path() + " thread=" + Thread.currentThread().getName()
+            + " startedNs=" + run.started() + " finishedNs=" + finished
+            + " attemptUs=" + (finished - run.started()) / 1_000
+            + " sinceFirstAttemptUs=" + (finished - run.age().firstStarted()) / 1_000
+            + " canceled=" + canceled + " rescheduled=" + run.rescheduled());
+        if (longRun)
+            redrawValidation();
     }
 
     private static void scheduleNativeRefresh()

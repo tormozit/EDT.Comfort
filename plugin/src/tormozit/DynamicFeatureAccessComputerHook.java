@@ -229,10 +229,7 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             (Function<Object[], Object>) args -> Boolean.TRUE.equals(args[0])
                 && cachedPropertiesAvailable((DynamicFeatureAccess)args[1]));
         System.getProperties().put("tormozit.dynamicFeatureAccess.lastObject", //$NON-NLS-1$
-            (Function<Object[], Object>) args -> BslStructureInsertCommentTypes.preferDocumentedReturnFields(
-                resolveNarrowedProperty(
-                    dropClosedCollectionSynthetic(BslStructureInsertCommentTypes.widenResolvedColumn(args), args), args),
-                (DynamicFeatureAccess)args[1]));
+            (Function<Object[], Object>) DynamicFeatureAccessComputerHook::lastObject);
         System.getProperties().put("tormozit.bslValidator.checkLastMember",
             (Function<Object[], Object>) DynamicFeatureAccessComputerHook::checkLastMember);
         System.getProperties().put("tormozit.bslValidator.unknownMethodReceiverTypes", //$NON-NLS-1$
@@ -465,7 +462,89 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         return true;
     }
 
+    private static Object lastObject(Object[] args)
+    {
+        var access = (DynamicFeatureAccess)args[1];
+        var environments = (Environments)args[2];
+        boolean trace = InsertLookupTrace.matches(access);
+        String stock = trace ? InsertLookupTrace.entries(args[0]) : null;
+        Object result = currentEditorExports(
+            BslStructureInsertCommentTypes.preferDocumentedReturnFields(resolveNarrowedProperty(
+                dropClosedCollectionSynthetic(BslStructureInsertCommentTypes.widenResolvedColumn(args), args), args),
+                access), access, environments);
+        if (trace)
+            InsertLookupTrace.log(access, "lookup environments=" + environments + " edtEntries=" + stock
+                + " finalEntries=" + InsertLookupTrace.entries(result));
+        return result;
+    }
+
     /** Оставляет свойства типов, допустимых после сужения получателя по условию. */
+    private static Object currentEditorExports(Object result, DynamicFeatureAccess access, Environments environments)
+    {
+        if (!(result instanceof List<?> entries) || !isMethodAccess(access)
+            || !BslXtextDocumentHook.isCurrentEditorValidation(access.eResource()))
+            return result;
+        List<Object> remaining = null;
+        for (int i = 0; i < entries.size(); i++)
+        {
+            Object value = entries.get(i);
+            if (value instanceof FeatureEntry entry && entry.getFeature() instanceof BslContextDefMethod exported
+                && BslDocCommentComputedTypes.removedFromEditorExports(exported.getSourceUri(), access.eResource()))
+            {
+                if (remaining == null)
+                    remaining = new ArrayList<>(entries.subList(0, i));
+            }
+            else if (remaining != null)
+                remaining.add(value);
+        }
+        List<?> visible = remaining == null ? entries : remaining;
+        if (!visible.isEmpty())
+            return visible;
+        var current = new ArrayList<FeatureEntry>();
+        for (var export : BslDocCommentComputedTypes.qualifiedEditorExports(access))
+        {
+            Environments available = export.environments().intersect(environments);
+            if (available.isEmpty() && export.serverCall() && Environments.ALL_CLIENTS.containsAll(environments))
+                available = environments;
+            if (!available.isEmpty())
+                current.add(draftExportEntry(access, export, available));
+        }
+        return current.isEmpty() ? visible : current;
+    }
+
+    private static FeatureEntry draftExportEntry(DynamicFeatureAccess access,
+        BslDocCommentComputedTypes.DraftExport export, Environments available)
+    {
+        // Штатный DynamicFeatureAccessComputer создаёт такую же запись вызова с диапазоном параметров и URI источника.
+        var method = com._1c.g5.v8.dt.bsl.model.BslContextDefFactory.eINSTANCE.createBslContextDefMockMethod();
+        method.setContext(access);
+        method.setSourceUri(export.source());
+        method.setName(export.name());
+        method.setNameRu(export.name());
+        method.setEnvironments(new Environments(export.environments().toArray()));
+        method.setRetVal(export.function());
+        method.setServerCall(export.serverCall());
+        method.setDeprecated(export.deprecated());
+        var parameters = McoreFactory.eINSTANCE.createParamSet();
+        parameters.setMinParams(export.minParameters());
+        parameters.setMaxParams(export.maxParameters());
+        for (boolean out : export.outParameters())
+        {
+            var parameter = McoreFactory.eINSTANCE.createParameter();
+            parameter.setName("Param" + (parameters.getParams().size() + 1)); //$NON-NLS-1$
+            parameter.setNameRu(parameter.getName());
+            parameter.setOut(out);
+            parameters.getParams().add(parameter);
+        }
+        method.getParamSet().add(parameters);
+        var entry = BslFactory.eINSTANCE.createFeatureEntry();
+        entry.setFeature(method);
+        entry.setEnvironments(available);
+        Global.tempLog("bsl-draft-export-validation", "use qualified caller=" + access.eResource().getURI()
+            + " target=" + export.source() + " environments=" + available);
+        return entry;
+    }
+
     private static Object resolveNarrowedProperty(Object entries, Object[] args)
     {
         if (!(entries instanceof List<?> found)
@@ -802,6 +881,12 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
         {
             // Остаётся штатный тип части.
         }
+        if (args[1] instanceof List<?> parts && args[2] instanceof Integer index
+            && index >= 0 && index < parts.size() - 1
+            && parts.get(index + 1) instanceof DynamicFeatureAccess method
+            && method.getSource() == parts.get(index) && InsertLookupTrace.matches(method))
+            InsertLookupTrace.log(method, "lookupReceiver edtTypes=" + InsertLookupTrace.types(args[0])
+                + " lookupTypes=" + InsertLookupTrace.types(result));
         return result;
     }
 
@@ -1234,15 +1319,69 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
                     refined = BslStructureInsertCommentTypes.interactiveExpressionTypes(receiver, environments);
                 }
             // Форматирование предупреждения по-прежнему проверяет полноту и наличие самого метода.
-            return refined.isEmpty() ? original : refined;
+            Object result = refined.isEmpty() ? original : refined;
+            if (InsertLookupTrace.matches(access))
+                InsertLookupTrace.log(access, "validatorReceiver environments=" + environments
+                    + " edtTypes=" + InsertLookupTrace.types(original)
+                    + " checkedTypes=" + InsertLookupTrace.types(result));
+            return result;
         }
         catch (org.eclipse.core.runtime.OperationCanceledException | java.util.concurrent.CancellationException canceled)
         {
             throw canceled;
         }
-        catch (RuntimeException | LinkageError ignored)
+        catch (RuntimeException | LinkageError failure)
         {
+            if (InsertLookupTrace.matches(access))
+                InsertLookupTrace.log(access, "validatorReceiver edtTypes=" + InsertLookupTrace.types(original)
+                    + " refinementFailed=" + failure);
             return original;
+        }
+    }
+
+    // Временная диагностика обращения в ОтчетыСервер.
+    private static final class InsertLookupTrace
+    {
+        static boolean matches(FeatureAccess access)
+        {
+            return "Вставить".equalsIgnoreCase(access.getName()) && access instanceof DynamicFeatureAccess method
+                && method.getSource() instanceof DynamicFeatureAccess receiver
+                && "Группы".equalsIgnoreCase(receiver.getName())
+                && receiver.getSource() instanceof StaticFeatureAccess variable
+                && "СвойстваЭлементов".equalsIgnoreCase(variable.getName())
+                && method.eResource() != null && method.eResource().getURI() != null
+                && method.eResource().getURI().toString().endsWith("/CommonModules/ОтчетыСервер/Module.bsl");
+        }
+
+        static String types(Object value)
+        {
+            if (!(value instanceof List<?> types))
+                return String.valueOf(value);
+            return types.stream().map(type -> type instanceof TypeItem item
+                ? McoreUtil.getTypeName(item) + "/" + item.eClass().getName() + (item.eIsProxy() ? "(proxy)" : "")
+                : String.valueOf(type)).toList().toString();
+        }
+
+        static String entries(Object value)
+        {
+            if (!(value instanceof Collection<?> entries))
+                return String.valueOf(value);
+            return entries.stream().map(item -> {
+                if (!(item instanceof FeatureEntry entry))
+                    return String.valueOf(item);
+                var feature = entry.getFeature();
+                String member = feature instanceof Method method ? method.getName() + "/" + method.getNameRu()
+                    : feature == null ? "null" : feature.eClass().getName();
+                return member + "@" + entry.getEnvironments();
+            }).toList().toString();
+        }
+
+        static void log(FeatureAccess access, String detail)
+        {
+            var node = NodeModelUtils.getNode(access);
+            Global.tempLog("bsl-reports-server-insert", "module=" + access.eResource().getURI()
+                + " offset=" + (node == null ? -1 : node.getOffset())
+                + " thread=" + Thread.currentThread().getName() + " " + detail);
         }
     }
 
@@ -1508,6 +1647,8 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
     {
         if (!(args[2] instanceof FeatureAccess access))
             return fallback;
+        if (InsertLookupTrace.matches(access))
+            InsertLookupTrace.log(access, "warning context=" + InsertLookupTrace.types(args[3]) + " text=" + fallback);
         // unknownLeftPart передаёт типы получателя для обеих штатных проверок этой цепочки.
         if (args[3] instanceof List<?> receiverTypes)
         {
@@ -1585,6 +1726,10 @@ public final class DynamicFeatureAccessComputerHook implements IStartup
             if (!found)
                 UnreadyCommonModule.hold(access, owners);
             boolean complete = !found && refinedMemberListComplete(access, owners);
+            if (InsertLookupTrace.matches(access))
+                InsertLookupTrace.log(access, "warningDecision environments=" + environments
+                    + " checkedTypes=" + InsertLookupTrace.types(owners)
+                    + " methodFound=" + found + " reportMissingMethod=" + complete);
             return complete ? formatMessage.apply(refined) : null;
         }
     }

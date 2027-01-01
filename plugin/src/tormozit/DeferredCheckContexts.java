@@ -6,6 +6,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -29,7 +30,8 @@ import com.e1c.g5.v8.dt.check.settings.ICheckRepository;
  * Общий пересчёт проверок проекта проверяет все объекты, поэтому снимает список целиком
  * ({@link #clear(IProject)}).
  *
- * <p>Элемент для пересчёта — {@code {идентификатор объекта, EClass, сегмент, класс контекста}}
+ * <p>Элемент для пересчёта содержит идентификатор объекта, EClass, сегмент, класс контекста и, при
+ * выборочной проверке, сохранённый набор идентификаторов проверок и методов
  * ({@link ComfortCheckRecompute#recomputeContexts}); ключ — {@code «сегмент\nидентификатор»}, как в шлюзе.
  */
 public final class DeferredCheckContexts
@@ -61,7 +63,7 @@ public final class DeferredCheckContexts
      * @param objectKey папка объекта или формы — по ней считаются объекты; {@code bm:id}, если файла нет
      */
     private record Entry(String segment, Object objectId, EClass eClass, String eClassName, String contextClass,
-        String objectKey)
+        String objectKey, Set<String> checkScope)
     {
         String key()
         {
@@ -78,7 +80,8 @@ public final class DeferredCheckContexts
         List<Long> bmIds = new ArrayList<>();
         for (Object item : contexts)
         {
-            if (item instanceof Object[] entry && entry.length == 4 && entry[0] != null && entry[2] != null)
+            if (item instanceof Object[] entry && (entry.length == 4 || entry.length == 5)
+                && entry[0] != null && entry[2] != null)
             {
                 entries.add(entry);
                 if (entry[0] instanceof Long id)
@@ -94,11 +97,26 @@ public final class DeferredCheckContexts
             EClass eClass = entry[1] instanceof EClass type ? type : null;
             if (entry[3] instanceof Class<?> type)
                 contextClasses.putIfAbsent(type.getName(), type);
+            Set<String> scope = new LinkedHashSet<>();
+            if (entry.length == 5 && entry[4] instanceof Set<?> ids)
+                for (Object id : ids)
+                    if (id instanceof String text)
+                        scope.add(text);
             Entry value = new Entry(String.valueOf(entry[2]), entry[0], eClass, eClassName(eClass),
-                entry[3] instanceof Class<?> type ? type.getName() : String.valueOf(entry[3]), objectKey);
-            stored.put(value.key(), value);
+                entry[3] instanceof Class<?> type ? type.getName() : String.valueOf(entry[3]), objectKey, Set.copyOf(scope));
+            stored.merge(value.key(), value, DeferredCheckContexts::merge);
         }
         changed(project.getName());
+    }
+
+    private static Entry merge(Entry previous, Entry next)
+    {
+        if (previous.checkScope().isEmpty() || next.checkScope().isEmpty())
+            return next.checkScope().isEmpty() ? next : previous;
+        var merged = new LinkedHashSet<>(previous.checkScope());
+        merged.addAll(next.checkScope());
+        return new Entry(next.segment(), next.objectId(), next.eClass(), next.eClassName(), next.contextClass(),
+            next.objectKey(), Set.copyOf(merged));
     }
 
     /** Шлюз пропустил контекст; вызывается для каждого контекста — без чтения модели. */
@@ -289,7 +307,8 @@ public final class DeferredCheckContexts
         Class<?> contextClass = contextClass(entry.contextClass());
         if (eClass == null || contextClass == null)
             return null;
-        return new Object[] {entry.objectId(), eClass, entry.segment(), contextClass};
+        return entry.checkScope().isEmpty() ? new Object[] {entry.objectId(), eClass, entry.segment(), contextClass}
+            : new Object[] {entry.objectId(), eClass, entry.segment(), contextClass, entry.checkScope()};
     }
 
     private static String eClassName(EClass eClass)
@@ -355,20 +374,25 @@ public final class DeferredCheckContexts
         }
     }
 
-    /** Строка: сегмент, «L» и число либо «S» и путь, EClass ({@code nsURI#имя}), класс контекста, ключ объекта. */
+    /** После пяти полей контекста могут идти идентификаторы области выборочной проверки. */
     private static Entry parse(String line)
     {
         String[] parts = line.split("\t", -1); //$NON-NLS-1$
-        if (parts.length != 5 || parts[1].length() < 2)
+        if (parts.length < 5 || parts[1].length() < 2)
             return null;
         Object objectId = parts[1].charAt(0) == 'L' ? Long.valueOf(parts[1].substring(1)) : parts[1].substring(1);
-        return new Entry(parts[0], objectId, null, parts[2], parts[3], parts[4]);
+        Set<String> scope = new LinkedHashSet<>();
+        for (int i = 5; i < parts.length; i++)
+            if (!parts[i].isEmpty())
+                scope.add(parts[i]);
+        return new Entry(parts[0], objectId, null, parts[2], parts[3], parts[4], Set.copyOf(scope));
     }
 
     private static String format(Entry entry)
     {
         return entry.segment() + '\t' + (entry.objectId() instanceof Long ? "L" : "S") + entry.objectId() //$NON-NLS-1$ //$NON-NLS-2$
-            + '\t' + entry.eClassName() + '\t' + entry.contextClass() + '\t' + entry.objectKey();
+            + '\t' + entry.eClassName() + '\t' + entry.contextClass() + '\t' + entry.objectKey()
+            + (entry.checkScope().isEmpty() ? "" : "\t" + String.join("\t", entry.checkScope()));
     }
 
     private static Path file(String projectName)

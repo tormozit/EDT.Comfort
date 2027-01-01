@@ -64,6 +64,15 @@ public class ComfortInitializer extends AbstractPreferenceInitializer
             ComfortSettings.PREF_OPENING_VALIDATION_MIN_LINES,
             ComfortSettings.DEFAULT_OPENING_VALIDATION_MIN_LINES);
         store.setDefault(
+            ComfortSettings.PREF_SAVE_VALIDATION_MAX_RELATED_METHODS,
+            ComfortSettings.DEFAULT_SAVE_VALIDATION_MAX_RELATED_METHODS);
+        store.setDefault(
+            ComfortSettings.PREF_SAVE_VALIDATION_MAX_RELATED_MODULES,
+            ComfortSettings.DEFAULT_SAVE_VALIDATION_MAX_RELATED_MODULES);
+        store.setDefault(
+            ComfortSettings.PREF_AUTOMATIC_VALIDATION_PROBLEM_NOTIFICATION,
+            ComfortSettings.DEFAULT_AUTOMATIC_VALIDATION_PROBLEM_NOTIFICATION);
+        store.setDefault(
             ComfortSettings.PREF_BRACKET_CONTENT_HINT_ENABLED,
             ComfortSettings.DEFAULT_BRACKET_CONTENT_HINT_ENABLED);
         store.setDefault(
