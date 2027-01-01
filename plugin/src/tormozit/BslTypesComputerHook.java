@@ -57,6 +57,7 @@ import com._1c.g5.v8.dt.bsl.model.BslContextDef;
 import com._1c.g5.v8.dt.bsl.model.BslContextDefMethod;
 import com._1c.g5.v8.dt.bsl.model.BslDerivedPropertySource;
 import com._1c.g5.v8.dt.bsl.model.SimpleStatement;
+import com._1c.g5.v8.dt.bsl.model.StaticFeatureAccess;
 import com._1c.g5.v8.dt.bsl.model.typesytem.TypeSystemMode;
 import com._1c.g5.v8.dt.bsl.resource.BslResource;
 import com._1c.g5.v8.dt.bsl.resource.TypesComputer;
@@ -260,32 +261,11 @@ final class BslTypesComputerHook
 
         private static IndexDelta storeIndex(Object[] args)
         {
-            long compareStarted = System.nanoTime();
             IndexDelta delta = indexDelta(args);
-            long compareNs = System.nanoTime() - compareStarted;
             boolean write = delta == null || !delta.identical();
             URI module = args[2] instanceof BslContextDef context ? context.getModuleUri() : null;
-            Global.tempLog("bsl-export-index-store", "module=" + module
-                + " write=" + write + " compared=" + (delta != null)
-                + " compareUs=" + compareNs / 1_000 + " thread=" + Thread.currentThread().getName()
-                + " cacheByDepth=" + System.getProperties().get("tormozit.export.typeCacheByDepth")
-                + " changedReturnKeys=" + (delta == null ? "-" : delta.changedKeys()));
             if (write)
-            {
-                long writeStarted = System.nanoTime();
-                boolean written = false;
-                try
-                {
-                    ((IBmBlob)args[1]).setContent((String)args[5], (InputStream)args[3]);
-                    written = true;
-                }
-                finally
-                {
-                    Global.tempLog("bsl-export-index-store", "module=" + module + " phase=write"
-                        + " elapsedUs=" + (System.nanoTime() - writeStarted) / 1_000 + " written=" + written
-                        + " thread=" + Thread.currentThread().getName());
-                }
-            }
+                ((IBmBlob)args[1]).setContent((String)args[5], (InputStream)args[3]);
             if (module != null && delta != null && delta.draftBaseline() != null)
                 BslXtextDocumentHook.openingDraftIndexCompared(module.trimFragment(), delta.draftBaseline(),
                     delta.draftRestored());
@@ -325,7 +305,6 @@ final class BslTypesComputerHook
                 // У нового BLOB нулевая длина тоже возможна, но EDT ещё должна задать его тип.
                 if (previous.length == 0 && current.length == 0 && args[5].equals(blob.getType()))
                 {
-                    Global.tempLog("bsl-export-index-store", "module=" + module + " emptyIndexReused=true");
                     return new IndexDelta(Set.of(), Map.of(), Map.of(), true);
                 }
                 if (traceIndex)
@@ -995,6 +974,12 @@ final class BslTypesComputerHook
             if (BslDocCommentComputedTypes.traceExchangeReturn(exported.getName()))
                 logIndexedExchangeReturn(indexed, exported);
             refineExportedTypes(indexed, exported);
+            String name = exported.getName();
+            if ("СсылкаНаСертификат".equals(name) || "ПроверитьСертификат".equals(name))
+                Global.tempLog("bsl-unstable-value-types", "exportedReturn module=" + exported.getSourceUri()
+                    + " method=" + name + " types=" + indexed.stream().filter(TypeItem.class::isInstance)
+                        .map(TypeItem.class::cast).map(McoreUtil::getTypeName).toList()
+                    + " thread=" + Thread.currentThread().getName());
             if (exported.getName() != null && FORM_ASSIGNMENT_RETURNS.contains(exported.getName()))
                 Global.tempLog("bsl-form-assignment-export-types", "method=" + exported.getSourceUri() + " names="
                     + indexed.stream().filter(TypeItem.class::isInstance).map(TypeItem.class::cast)
@@ -1317,6 +1302,15 @@ final class BslTypesComputerHook
                 (IRuntimeVersionSupport)args[2]);
         if (expression.getOperation() != BinaryOperation.PLUS)
             return left;
+
+        if (expression.getLeft() instanceof StaticFeatureAccess access && "ДатаДня".equalsIgnoreCase(access.getName())
+            && BslStructureInsertCommentTypes.traceCalendarDate(expression))
+        {
+            var node = NodeModelUtils.findActualNodeFor(expression);
+            Global.tempLog("bsl-calendar-date-types", "plus line=" + (node == null ? -1 : node.getStartLine())
+                + " environments=" + args[4] + " stockResult=" + left.stream().map(McoreUtil::getTypeName).toList()
+                + " thread=" + Thread.currentThread().getName());
+        }
 
         // Для пустой левой части или Arbitrary EDT теряет строковый вариант.
         boolean unknown = left.isEmpty();

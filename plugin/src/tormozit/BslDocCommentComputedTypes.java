@@ -674,18 +674,10 @@ public final class BslDocCommentComputedTypes
         private final boolean buildResourceSet;
         private final BslResource shallowBuild;
         private final Map<URI, Input> inputs = new LinkedHashMap<>();
-        private final Set<URI> secondPassOnly = new HashSet<>();
         private final ReturnTypeShape inputShape = new ReturnTypeShape();
         private Map<URI, List<?>> snapshot;
         private java.util.function.Function<URI, List<?>> orderedReturns;
         private final Set<URI> unorderedTargets = new HashSet<>();
-        private int orderedRequests;
-        private int localPrivate;
-        private int missingCacheVersion;
-        private int missingCacheContext;
-        private int editorCacheInputs;
-        private int expiredCacheTypes;
-        private int emptyCacheTypes;
         private boolean promotedBuild;
 
         ModuleDocReturnPass(Resource resource)
@@ -720,17 +712,9 @@ public final class BslDocCommentComputedTypes
         private List<?> types(URI method, EObject source)
         {
             if (snapshot != null)
-            {
-                List<?> types = snapshot.get(method);
-                if (!inputs.containsKey(method) && secondPassOnly.add(method))
-                    Global.tempLog("bsl-full-doc-return-detail", "module=" + moduleUri
-                        + " event=new-target method=" + method.fragment() + " available=" + (types != null)
-                        + " thread=" + Thread.currentThread().getName());
-                return types;
-            }
+                return snapshot.get(method);
             if (orderedReturns != null)
             {
-                orderedRequests++;
                 List<?> ready = orderedReturns.apply(method);
                 if (ready != null)
                     return ready;
@@ -744,8 +728,6 @@ public final class BslDocCommentComputedTypes
                 if (!(local instanceof Function function))
                     return new Input(null, null);
                 boolean nonExported = !function.isExport();
-                if (nonExported)
-                    localPrivate++;
                 // EDT разрешает ссылки при подготовке состояний, до отбора тел методов.
                 // В кратком режиме сборки тело неэкспортной цели «см.» в отбор не войдёт.
                 if (shallowBuild != null && !promotedBuild && nonExported)
@@ -763,7 +745,6 @@ public final class BslDocCommentComputedTypes
 
         boolean capture(Module module, org.eclipse.xtext.util.CancelIndicator monitor)
         {
-            long started = System.nanoTime();
             Map<URI, List<?>> types = new HashMap<>();
             if (!inputs.isEmpty() && !monitor.isCanceled() && resource instanceof XtextResource xtext)
             {
@@ -784,11 +765,6 @@ public final class BslDocCommentComputedTypes
                     }
                 }
             }
-            long captured = System.nanoTime();
-            long shapeNs = 0;
-            long equalityNs = 0;
-            long diffLogNs = 0;
-            int compared = 0;
             int first = 0;
             int changed = 0;
             if (!monitor.isCanceled())
@@ -803,42 +779,11 @@ public final class BslDocCommentComputedTypes
                     String before = entry.getValue().shape();
                     if (before == null)
                         first++;
-                    else
-                    {
-                        long shapeStarted = System.nanoTime();
-                        String after = outputShape.types(ready);
-                        long equalityStarted = System.nanoTime();
-                        shapeNs += equalityStarted - shapeStarted;
-                        boolean same = before.equals(after);
-                        equalityNs += System.nanoTime() - equalityStarted;
-                        compared++;
-                        if (!same)
-                        {
-                            changed++;
-                            long diffLogStarted = System.nanoTime();
-                            Global.tempLog("bsl-full-doc-return-detail", "module=" + moduleUri
-                                + " event=shape-changed method=" + entry.getKey().fragment()
-                                + " before=" + before + " after=" + after
-                                + " thread=" + Thread.currentThread().getName());
-                            diffLogNs += System.nanoTime() - diffLogStarted;
-                        }
-                    }
+                    else if (!before.equals(outputShape.types(ready)))
+                        changed++;
                 }
             }
             boolean repeat = !unorderedTargets.isEmpty() || first != 0 || changed != 0;
-            Global.tempLog("bsl-full-doc-return-pass", "module=" + moduleUri
-                + " requests=" + inputs.size() + " snapshot=" + (snapshot == null ? 0 : snapshot.size())
-                + " orderedRequests=" + orderedRequests + " unorderedTargets=" + unorderedTargets
-                + " first=" + first + " changed=" + changed
-                + " compared=" + compared + " snapshotUs=" + (captured - started) / 1_000
-                + " shapeUs=" + shapeNs / 1_000 + " equalityUs=" + equalityNs / 1_000
-                + " diffLogUs=" + diffLogNs / 1_000 + " elapsedUs=" + (System.nanoTime() - started) / 1_000
-                + " repeat=" + repeat + " canceled=" + monitor.isCanceled() + " deepBuild=" + promotedBuild
-                + " buildThread=" + buildThread + " buildResourceSet=" + buildResourceSet
-                + " localPrivate=" + localPrivate + " missingCacheVersion=" + missingCacheVersion
-                + " missingCacheContext=" + missingCacheContext + " editorCacheInputs=" + editorCacheInputs
-                + " expiredCacheTypes=" + expiredCacheTypes
-                + " emptyCacheTypes=" + emptyCacheTypes + " thread=" + Thread.currentThread().getName());
             return repeat;
         }
 
@@ -1617,21 +1562,7 @@ public final class BslDocCommentComputedTypes
                     // для «см.». В кэш сборки попадёт её собственный результат, а capture сравнит его с входом.
                     List<?> editor = cached.types(false);
                     if (editor != null && !editor.isEmpty())
-                    {
                         types = editor;
-                        pass.editorCacheInputs++;
-                    }
-                }
-                if (types != null && types.isEmpty())
-                    pass.emptyCacheTypes++;
-                else if (types == null && !local)
-                {
-                    if (cached == null)
-                        pass.missingCacheVersion++;
-                    else if (cached.hash(build) == 0L)
-                        pass.missingCacheContext++;
-                    else
-                        pass.expiredCacheTypes++;
                 }
             }
         }
@@ -2685,10 +2616,7 @@ public final class BslDocCommentComputedTypes
     {
         if (!pureArbitraryReturn(inferred))
             return null;
-        List<TypeItem> result = retainDocumentedTypes(nativeTypes, methodReturnCommentTypes(function, true));
-        if (result != null)
-            traceArbitraryReturn(function, "types", inferred, settingReturnTypes(result)); //$NON-NLS-1$
-        return result;
+        return retainDocumentedTypes(nativeTypes, methodReturnCommentTypes(function, true));
     }
 
     /** Расчётный «Произвольный» может остаться в состоянии EDT после уточнения типов вызовов. */
@@ -2734,12 +2662,6 @@ public final class BslDocCommentComputedTypes
     static boolean arbitraryReturnType(TypeItem type)
     {
         return "Arbitrary".equals(McoreUtil.getTypeName(type)); //$NON-NLS-1$
-    }
-
-    private static void traceArbitraryReturn(EObject context, String stage, List<TypeItem> inferred, String retained)
-    {
-        Global.tempLog("bsl-doc-return-arbitrary", "stage=" + stage + " method=" + EcoreUtil.getURI(context)
-            + " inferred=" + settingReturnTypes(inferred) + " retained=" + retained);
     }
 
     /**
@@ -3320,7 +3242,6 @@ public final class BslDocCommentComputedTypes
         if (pureArbitraryReturn(items) && existing != null
             && existing.getReturnTypes().stream().anyMatch(section -> !section.getTypeDefinitions().isEmpty()))
         {
-            traceArbitraryReturn(context, "description", items, declaredSignature(existing)); //$NON-NLS-1$
             return;
         }
         // До штатного fill: он разворачивает свойства вложенных типов без защиты от циклов, а
@@ -3672,15 +3593,6 @@ public final class BslDocCommentComputedTypes
             return java.util.Set.of();
         }
         boolean build = isBuildThread() || isCheckThread();
-        long started = System.nanoTime();
-        long keyNs = 0;
-        long readNs = 0;
-        long writeNs = 0;
-        long signatureNs = 0;
-        long dependentScanNs = 0;
-        long dependentQueueNs = 0;
-        int functions = 0;
-        int readyFunctions = 0;
         java.util.Set<String> changed = new java.util.HashSet<>();
         java.util.Map<URI, List<?>> changedSources = new java.util.HashMap<>();
         boolean selfReferenced = false;
@@ -3704,8 +3616,6 @@ public final class BslDocCommentComputedTypes
             {
                 if (!isFunction(method))
                     continue;
-                functions++;
-                long keyStarted = System.nanoTime();
                 String label = methodLabel(method);
                 String key = versionKey(label, method);
                 String methodId = method.getUniqueName();
@@ -3717,9 +3627,7 @@ public final class BslDocCommentComputedTypes
                 {
                     previous = typeCacheByKey.get(key);
                 }
-                keyNs += System.nanoTime() - keyStarted;
                 List<?> types;
-                long readStarted = System.nanoTime();
                 remembering.set(Boolean.TRUE);
                 try
                 {
@@ -3728,7 +3636,6 @@ public final class BslDocCommentComputedTypes
                 finally
                 {
                     remembering.remove();
-                    readNs += System.nanoTime() - readStarted;
                 }
                 // Пусто — не запоминаем и не считаем изменением: пустота бывает от недосчёта, а
                 // запись привязана к тексту функции, так что для другого текста она и так не найдётся.
@@ -3744,11 +3651,8 @@ public final class BslDocCommentComputedTypes
                         nextTypes.put(methodId, lastHash);
                     continue;
                 }
-                readyFunctions++;
-                long writeStarted = System.nanoTime();
                 String signature = typeSignature(types);
                 long hash = signatureHash(signature);
-                signatureNs += System.nanoTime() - writeStarted;
                 if (editor != null)
                     nextTypes.put(methodId, hash);
                 boolean switchedType = lastHash != null && lastHash.longValue() != hash;
@@ -3769,21 +3673,16 @@ public final class BslDocCommentComputedTypes
                     logExchangeReturn("source", key + " previousHash=" + lastHash + " hash=" + hash
                         + " notifyDependents=" + notifyDependents + " build=" + build, types);
                 putVersion(method, label, key, types, build, hash, EcoreUtil.getURI(method));
-                writeNs += System.nanoTime() - writeStarted;
             }
             if (editor != null)
                 editor.types = nextTypes;
             if (!changed.isEmpty())
             {
-                long dependentScanStarted = System.nanoTime();
                 var node = org.eclipse.xtext.nodemodel.util.NodeModelUtils.getNode(module);
                 selfReferenced = node != null && referencesAny(node.getText(), changed);
-                long dependentQueueStarted = System.nanoTime();
-                dependentScanNs = dependentQueueStarted - dependentScanStarted;
                 // Тип функции сменился — запасы членов автодополнения у точек могут держать прежний.
                 bumpTypesGeneration();
                 DocReturnDependencies.changed(resource, changedSources);
-                dependentQueueNs = System.nanoTime() - dependentQueueStarted;
             }
         }
         catch (Throwable failure)
@@ -3791,19 +3690,6 @@ public final class BslDocCommentComputedTypes
             // Запомнить не удалось — слияние для этого расчёта останется без новых типов.
             Global.tempLogException(DocReturnDependencies.LOG, "remember-failed module="
                 + (module.eResource() == null ? null : module.eResource().getURI()), failure);
-        }
-        finally
-        {
-            long finished = System.nanoTime();
-            Resource resource = module.eResource();
-            Global.tempLog("bsl-return-scan-timing", "module=" + (resource == null ? null : resource.getURI())
-                + " thread=" + Thread.currentThread().getName() + " build=" + build
-                + " partial=" + (resource instanceof BslResource bsl && bsl.isOnlyMethodReparse())
-                + " startedNs=" + started + " elapsedNs=" + (finished - started)
-                + " functions=" + functions + " ready=" + readyFunctions + " changed=" + changed.size()
-                + " keyNs=" + keyNs + " readNs=" + readNs + " writeNs=" + writeNs
-                + " signatureNs=" + signatureNs + " dependentScanNs=" + dependentScanNs
-                + " dependentQueueNs=" + dependentQueueNs + " localSeeReferences=" + selfReferenced);
         }
         return selfReferenced ? changed : java.util.Set.of();
     }

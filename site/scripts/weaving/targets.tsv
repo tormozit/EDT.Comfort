@@ -1,6 +1,8 @@
 # stage	bundle	class (alternatives separated by |)	hook
 early	org.eclipse.xtext.ui	org.eclipse.xtext.ui.editor.formatting2.ContentFormatter	tormozit.early.Activator$StockTimingWeaving
+early	org.eclipse.xtext	org.eclipse.xtext.resource.DescriptionUtils	tormozit.early.Activator$OutgoingReferenceWeaving
 early	org.eclipse.xtext.builder	org.eclipse.xtext.builder.clustering.CopiedResourceDescription$1	tormozit.early.Activator$GlobalExportUriWeaving
+early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.BslLightStateBasedContainer$1	tormozit.early.Activator$GlobalExportUriWeaving
 early	com._1c.g5.v8.dt.bsl.bm	com._1c.g5.v8.dt.bsl.bm.scoping.BmAwareBslGlobalScopeProvider	tormozit.early.Activator$GlobalPropertyScopeCacheWeaving
 early	com._1c.g5.v8.dt.bsl.bm.ui	com._1c.g5.v8.dt.bsl.bm.ui.refactoring.BslBmReferenceFinder	tormozit.early.Activator$CommonModuleServerCallDiagnostics	[10.0.1.v202610211527,10.0.1.v202610211527]
 early	com._1c.g5.v8.dt.bm.xtext	com._1c.g5.v8.dt.bm.internal.xtext.ResourceDescriptionRepository$ProjectResourceDescriptionsIterator	tormozit.early.Activator$CommonModuleServerCallIndexWeaving	[18.0.0.v202610211527,18.0.0.v202610211527]
@@ -39,9 +41,11 @@ early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.BslResource	tormozit.ea
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.BslResource	tormozit.early.Activator$EarlyWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.typesystem.BslTreeTypeSystem	tormozit.early.Activator$BslDocTargetSearchWeaving
 early	com._1c.g5.v8.dt.bsl.bm.ui	com._1c.g5.v8.dt.internal.bsl.bm.ui.deepanalysis.BslDeepAnalisysService	tormozit.early.Activator$IncrementalEditorValidationWeaving
+early	com._1c.g5.v8.dt.bsl.bm.ui	com._1c.g5.v8.dt.internal.bsl.bm.ui.deepanalysis.BslDeepAnalisysService$3	tormozit.early.Activator$IncrementalEditorValidationWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.DynamicFeatureAccessComputer	tormozit.early.Activator$DynamicFeatureWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.TypesComputer	tormozit.early.Activator$ArrayElementTypesWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.TypesComputer	tormozit.early.Activator$TypeComputationWeaving
+early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.resource.BslAdditionalIndexInformationHelper	tormozit.early.Activator$TypeComputationWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.typesystem.NamingCollectionServiceProvider	tormozit.early.Activator$DynamicFeatureWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.typesystem.UnloadRecordSetInvocationTypesComputer	tormozit.early.Activator$TypeComputationWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.typesystem.util.TypeSystemUtil	tormozit.early.Activator$ArrayElementTypesWeaving
@@ -49,6 +53,7 @@ early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.util.BslUtil	tormozit.early.Plat
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.validation.BslCancelableDiagnostician	tormozit.early.Activator$IncrementalEditorValidationWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.common.ValidatorProcessor	tormozit.early.Activator$IncrementalEditorValidationWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.validation.BslJavaValidator	tormozit.early.Activator$DeprecatedMethodWeaving	[0,29)
+early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.validation.BslJavaValidator	tormozit.early.Activator$FormAttributeAssignmentWeaving
 early	com.e1c.g5.v8.dt.bsl.check	com.e1c.g5.v8.dt.internal.bsl.check.BslDeprecatedObjectCheck	tormozit.early.Activator$DeprecatedMethodWeaving	4.0.303
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.validation.BslJavaValidator	tormozit.early.Activator$PreprocessorPartRangeWeaving
 early	com._1c.g5.v8.dt.bsl	com._1c.g5.v8.dt.bsl.validation.BslJavaValidator	tormozit.early.Activator$UnknownMemberMessageWeaving

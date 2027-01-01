@@ -148,7 +148,7 @@ final class BslSourceModelCache
     }
 
     /** У этих служебных полей EDT derived=false/transient=false; это подтверждено API и логом прогона. */
-    private static boolean computed(EStructuralFeature feature)
+    static boolean computed(EStructuralFeature feature)
     {
         return feature.isDerived() || feature.isTransient()
             || binding(feature)

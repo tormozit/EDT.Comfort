@@ -191,21 +191,6 @@ import tormozit.early.BslSyntaxErrors;
  */
 public final class BslXtextDocumentHook implements IStartup
 {
-    private static Object normalizeGlobalExportUri(Object candidate, Object resourceUri)
-    {
-        if (!(candidate instanceof URI uri) || !uri.isRelative() || !uri.hasEmptyPath()
-            || !(resourceUri instanceof URI base) || !base.isPlatformResource()
-            || !"bsl".equalsIgnoreCase(base.fileExtension())) //$NON-NLS-1$
-            return candidate;
-        String fragment = uri.fragment();
-        if (fragment == null || !(fragment.startsWith("/0/@contextDef/@methods.") //$NON-NLS-1$
-            || fragment.startsWith("/0/@contextDef/@properties."))) //$NON-NLS-1$
-            return candidate;
-
-        // CopiedResourceDescription хранит прокси, а LightStateBasedContainer сравнивает URI его файла с проектом.
-        return uri.resolve(base);
-    }
-
     /** Совпадает с {@code EarlyWeaving.PROP_SKIP_WAIT} раннего бандла. */
     static final String PROP_SKIP_WAIT = "tormozit.bslXtextDoc.skipWaitUpdatingDataModel"; //$NON-NLS-1$
     /** Совпадает с {@code EarlyWeaving.PROP_ASSIST_READ_DEPTH}: глубина вплетённого чтения на потоке. */
@@ -252,8 +237,6 @@ public final class BslXtextDocumentHook implements IStartup
      */
     public static void install()
     {
-        System.getProperties().put("tormozit.globalExport.copyUri", //$NON-NLS-1$
-            (BiFunction<Object, Object, Object>) BslXtextDocumentHook::normalizeGlobalExportUri);
         IncrementalEditorValidation.install();
         SavedModuleValidation.install();
         DocumentedTypeChecks.install();
@@ -3064,7 +3047,6 @@ public final class BslXtextDocumentHook implements IStartup
         private record DocumentationCalls(Map<String, Set<String>> callers, Map<String, Set<String>> callees)
         {
             static final DocumentationCalls EMPTY = new DocumentationCalls(Map.of(), Map.of());
-            private static final String INDEX_LOG = "bsl-documented-type-imports"; //$NON-NLS-1$
             private static final java.util.regex.Pattern SEE_WORD =
                 java.util.regex.Pattern.compile("\\b(?:см|see)\\b",
                     java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.UNICODE_CASE);
@@ -3130,12 +3112,6 @@ public final class BslXtextDocumentHook implements IStartup
                 {
                     if (failure instanceof org.eclipse.core.runtime.OperationCanceledException)
                         throw failure;
-                    Global.tempLogException(INDEX_LOG, "module=" + resource.getURI(), failure);
-                }
-                finally
-                {
-                    Global.tempLog(INDEX_LOG, "module=" + resource.getURI() + " canceled=" + cancel.isCanceled()
-                        + " dependencies=" + found);
                 }
             }
 
@@ -6472,32 +6448,8 @@ public final class BslXtextDocumentHook implements IStartup
             var blobs = event.getBlobEvent();
             boolean associationsChanged = event.getAssociationEvent() != null;
             boolean objectsChanged = event.getChangeEvents() != null && !event.getChangeEvents().isEmpty();
-            var affected = new ArrayList<String>();
-            if (event.getChangeEvents() != null)
-                for (var change : event.getChangeEvents().values())
-                    affected.add(change.getObject().eClass().getName() + ":"
-                        + change.getFeatures().stream().map(feature -> feature.getName()).toList());
-            var association = event.getAssociationEvent();
-            var associated = new ArrayList<String>();
-            var deassociated = new ArrayList<String>();
-            if (association != null && association.getAssociated() != null)
-                for (Object object : association.getAssociated())
-                    if (object instanceof EObject entry)
-                        associated.add(entry.eClass().getName());
-            if (association != null && association.getDeassociated() != null)
-                for (Object object : association.getDeassociated())
-                    if (object instanceof EObject entry)
-                        deassociated.add(entry.eClass().getName());
-            Global.tempLog("bsl-opening-bm-changes", "operation=" + event.getOperationId()
-                + " service=" + event.getServiceId() + " affected=" + affected
-                + " associated=" + associated + " deassociated=" + deassociated
-                + " removedIds=" + (association != null && association.isDeassociated() && deassociated.isEmpty())
-                + " blobs=" + (blobs == null ? null : blobs.getChanged()));
             if (resourceDescriptionUpdate(event))
-            {
-                Global.tempLog("bsl-opening-bm-changes", "derived resource description accepted project=" + project);
                 return;
-            }
             if (!objectsChanged && !associationsChanged && blobs != null
                 && (blobs.getCreated() == null || blobs.getCreated().isEmpty())
                 && (blobs.getRemoved() == null || blobs.getRemoved().isEmpty())
@@ -6518,7 +6470,6 @@ public final class BslXtextDocumentHook implements IStartup
                     String indexName = index.bmGetFqn();
                     boolean retained = indexName != null && IncrementalEditorValidation.OpeningValidationResults
                         .retainIndexDraft(model, indexName + ".mti");
-                    Global.tempLog("bsl-opening-bm-changes", "draft context index=" + indexName + " retained=" + retained);
                     if (retained)
                         return;
                 }

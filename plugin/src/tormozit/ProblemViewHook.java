@@ -1021,12 +1021,9 @@ public final class ProblemViewHook implements IStartup
             forceComfortScope(filters, loader, module == null ? SCOPE_CURRENT_PROJECT : SCOPE_CURRENT_ELEMENT);
             CreationDateSorting.sortNewestFirst(view);
             Global.invokeVoid(filters, "update"); //$NON-NLS-1$
-            Global.tempLog("bsl-partial-validation-notification", "panel project=" + project.getName()
-                + " module=" + module + " filter=" + ProblemViewMarkers.currentFilter(view));
         }
-        catch (Exception | LinkageError failure)
+        catch (Exception | LinkageError ignored)
         {
-            Global.tempLogException("bsl-partial-validation-notification", "panel project=" + project.getName(), failure);
             ToastNotification.show("Автопроверка модулей", "Не удалось настроить панель проблем.", 5_000);
         }
     }

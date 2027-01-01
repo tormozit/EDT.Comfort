@@ -19,6 +19,8 @@ import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListSet;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.BiPredicate;
@@ -138,7 +140,7 @@ public final class ComfortCheckRecompute
 
     private static final String BSL_EXTENSION = "bsl"; //$NON-NLS-1$
     private static final Set<IProject> ACTIVE_NAVIGATOR_VALIDATIONS = ConcurrentHashMap.newKeySet();
-    private static final Set<IProject> ACTIVE_PROJECT_CHECKS = ConcurrentHashMap.newKeySet();
+    private static final Map<IProject, IDerivedDataManager> ACTIVE_PROJECT_CHECKS = new ConcurrentHashMap<>();
 
     private record NavigatorLanguageValidation(IBslDeepAnalisysService analysis, ISuppressSettingsManager suppressions,
         Constructor<?> contextConstructor, Set<String> checkIds, List<IFile> files, IFile trackedModule)
@@ -259,13 +261,17 @@ public final class ComfortCheckRecompute
             && context.getObjectId() instanceof String path && monitor instanceof IProgressMonitor progressMonitor)
         {
             if (running)
-                AutomaticModuleChecks.observe(() -> AutomaticModuleChecks.workerStarted(path, context.getSegmentId(), progressMonitor));
+                AutomaticModuleChecks.observe(() -> AutomaticModuleChecks.workerStarted(path, progressMonitor));
             else
                 AutomaticModuleChecks.workerFinished(progressMonitor, !progressMonitor.isCanceled());
             if (!L_CHECKS_SEGMENT.equals(context.getSegmentId()))
                 return;
             if (running)
             {
+                if (isTracedFormTask(path))
+                    Global.tempLog("bsl-unstable-form-markers", "module=" + path + " task-start"
+                        + " fullRebuild=" + context.isFullRebuild() + " checkIds=" + Global.invoke(context, "getCheckIds")
+                        + " context=" + context.getClass().getName() + " thread=" + Thread.currentThread().getName());
                 NavigatorModuleChecks.workerStarted(path, progressMonitor);
                 BackgroundJobsStatusLineHook.navigatorWorkerStarted(path, progressMonitor);
                 if (model instanceof IBmModel bmModel)
@@ -274,6 +280,12 @@ public final class ComfortCheckRecompute
             else
                 BackgroundJobsStatusLineHook.navigatorWorkerFinished(path, progressMonitor);
         }
+    }
+
+    private static boolean isTracedFormTask(String path)
+    {
+        return path.endsWith("/CommonForms/ВводНаРазныхЯзыках/Module.bsl")
+            || path.endsWith("/Catalogs/_ДемоОрганизации/Forms/ФормаЭлемента/Module.bsl");
     }
 
     private static final class NavigatorModuleChecks implements AutoCloseable
@@ -416,9 +428,8 @@ public final class ComfortCheckRecompute
     {
         private static final int PRIORITY_LINES = 5_000;
         private static final int HEAVY_LINES = 10_000;
-        private static final String LOG = "bsl-module-check-order"; //$NON-NLS-1$
 
-        private record Size(String path, long stamp, int lines, String moduleName)
+        private record Size(String path, long stamp, int lines, String fullModuleName)
         {
             boolean hasPriority()
             {
@@ -428,7 +439,7 @@ public final class ComfortCheckRecompute
 
         private static final Map<String, Size> SIZES = new ConcurrentHashMap<>();
         private static final Comparator<Size> HEAVIEST_FIRST =
-            Comparator.comparingInt(Size::lines).reversed().thenComparing(Size::moduleName).thenComparing(Size::path);
+            Comparator.comparingInt(Size::lines).reversed().thenComparing(Size::fullModuleName).thenComparing(Size::path);
         // Descending size puts modules above HEAVY_LINES ahead of the intermediate group.
         private static final Set<Size> PRIORITY = new ConcurrentSkipListSet<>(HEAVIEST_FIRST);
 
@@ -458,13 +469,11 @@ public final class ComfortCheckRecompute
                         largest = size;
                     }
                 }
-                catch (RuntimeException error)
+                catch (RuntimeException ignored)
                 {
-                    Global.tempLogException(LOG, "navigator.size.error file=" + path, error);
+                    // Этот модуль останется в штатном порядке проверки.
                 }
             }
-            Global.tempLog(LOG, "navigator.size file=" + (largest == null ? null : largest.path())
-                + " lines=" + (largest == null ? 0 : largest.lines()));
             return longest;
         }
 
@@ -525,34 +534,19 @@ public final class ComfortCheckRecompute
         {
             if (!(value instanceof Collection<?> contexts))
                 return;
-            long start = System.nanoTime();
-            int modules = 0;
-            var heavy = new LinkedHashSet<String>();
-            var medium = new LinkedHashSet<String>();
             for (Object element : contexts)
             {
                 if (!(element instanceof IObjectDerivedDataContext context) || !languageSegment(context.getSegmentId())
                     || !(context.getObjectId() instanceof String path))
                     continue;
-                modules++;
                 try
                 {
-                    Size size = SIZES.compute(path, ModuleCheckOrder::readSize);
-                    if (size != null && size.hasPriority())
-                    {
-                        var category = size.lines() > HEAVY_LINES ? heavy : medium;
-                        category.add(path + "=" + size.lines()); //$NON-NLS-1$
-                    }
+                    SIZES.compute(path, ModuleCheckOrder::readSize);
                 }
-                catch (RuntimeException error)
+                catch (RuntimeException ignored)
                 {
-                    Global.tempLog(LOG, "size.error file=" + path + " error=" + error); //$NON-NLS-1$ //$NON-NLS-2$
+                    // Этот модуль останется в штатном порядке проверки.
                 }
-            }
-            if (modules != 0)
-            {
-                Global.tempLog(LOG, "prepare modules=" + modules + " heavy=" + heavy //$NON-NLS-1$ //$NON-NLS-2$
-                    + " medium=" + medium + " ms=" + (System.nanoTime() - start) / 1_000_000); //$NON-NLS-1$
             }
         }
 
@@ -577,28 +571,22 @@ public final class ComfortCheckRecompute
                 }
                 if (stamp != file.getModificationStamp())
                     return null;
-                Size size = new Size(path, stamp, lines, moduleName(path));
+                Size size = new Size(path, stamp, lines, fullModuleName(path));
                 if (size.hasPriority())
                     PRIORITY.add(size);
                 return size;
             }
             catch (CoreException | IOException error)
             {
-                Global.tempLog(LOG, "size.error file=" + path + " error=" + error.getMessage()); //$NON-NLS-1$ //$NON-NLS-2$
                 return null;
             }
         }
 
-        private static String moduleName(String path)
+        private static String fullModuleName(String path)
         {
-            int separator = path.lastIndexOf('/');
-            String file = path.substring(separator + 1);
-            return switch (file)
-            {
-                case "Module.bsl", "ObjectModule.bsl", "ManagerModule.bsl", "RecordSetModule.bsl", "CommandModule.bsl" ->
-                    separator > 0 ? path.substring(path.lastIndexOf('/', separator - 1) + 1, separator) : file;
-                default -> file;
-            };
+            String projectRelativePath = Path.fromPortableString(path).removeFirstSegments(1).toPortableString();
+            GetRef.ModuleRef ref = GetRef.pathToModuleRef(projectRelativePath);
+            return ref != null ? ref.toRefPrefix() : path;
         }
 
         private static Iterator<?> iterator(Object[] args)
@@ -611,8 +599,6 @@ public final class ComfortCheckRecompute
                 {
                     if (scheduled.contains(module.path()) && !running.containsKey(module.path()))
                     {
-                        Global.tempLog(LOG, "priority segment=" + args[1] + " file=" + module.path() //$NON-NLS-1$ //$NON-NLS-2$
-                            + " lines=" + module.lines() + " pending=" + scheduled.size()); //$NON-NLS-1$ //$NON-NLS-2$
                         return List.of(module.path()).iterator();
                     }
                 }
@@ -624,7 +610,7 @@ public final class ComfortCheckRecompute
                     if (!(candidate instanceof String path) || running.containsKey(path))
                         continue;
                     Size size = SIZES.get(path);
-                    String name = size != null ? size.moduleName() : moduleName(path);
+                    String name = size != null ? size.fullModuleName() : fullModuleName(path);
                     int byName = firstName == null ? -1 : name.compareTo(firstName);
                     if (byName < 0 || byName == 0 && path.compareTo(first) < 0)
                     {
@@ -633,11 +619,7 @@ public final class ComfortCheckRecompute
                     }
                 }
                 if (first != null)
-                {
-                    Global.tempLog(LOG, "by-name segment=" + args[1] + " file=" + first
-                        + " name=" + firstName + " pending=" + scheduled.size());
                     return List.of(first).iterator();
-                }
             }
             return scheduled.iterator();
         }
@@ -704,7 +686,7 @@ public final class ComfortCheckRecompute
             toast("Запустить проверки", "Проект недоступен."); //$NON-NLS-1$ //$NON-NLS-2$
             return;
         }
-        if (ACTIVE_PROJECT_CHECKS.contains(project))
+        if (ACTIVE_PROJECT_CHECKS.containsKey(project))
         {
             toast("Запустить проверки", "Проверка проекта " + project.getName() + " уже выполняется.");
             return;
@@ -744,8 +726,7 @@ public final class ComfortCheckRecompute
         MassiveChecksExemptionHook.openManualWindow(project);
         long startMs = System.currentTimeMillis();
         Map<Object, Long> durationsBefore = CheckDurations.snapshot();
-        toast("Запустить проверки", "Запущен пересчет " + checkCount(checkIds) + " проверок проекта " //$NON-NLS-1$ //$NON-NLS-2$
-            + project.getName() + ". По окончании будет показано уведомление.");
+        toast("Запустить проверки", "Запущены проверки (" + checkCount(checkIds) + ") проекта " + project.getName()); //$NON-NLS-1$
 
         IDtProjectManager projectManager = Global.getOsgiService(IDtProjectManager.class);
         // Менеджер хранит активные контексты; внешние библиотеки в число проектов РМ не входят.
@@ -800,7 +781,7 @@ public final class ComfortCheckRecompute
             toast("Запустить проверки", "Не удалось запустить проверку проекта " + project.getName() + ".");
             return;
         }
-        if (!ACTIVE_PROJECT_CHECKS.add(project))
+        if (ACTIVE_PROJECT_CHECKS.putIfAbsent(project, derivedDataManager) != null)
             return;
         @SuppressWarnings("unchecked")
         BiConsumer<String, Object[]> control = (BiConsumer<String, Object[]>) callback;
@@ -826,6 +807,7 @@ public final class ComfortCheckRecompute
                     timing.log("project-control-ready", "");
                     if (monitor.isCanceled() || canceled.get())
                         return Status.CANCEL_STATUS;
+                    AutomaticModuleChecks.finishForFullProjectCheck(derivedDataManager);
                     var before = projectProblemSnapshot(project, Set.of());
                     timing.log("markers-before-read", "");
                     scheduleProjectValidation(scheduler, project, Set.of(), monitor);
@@ -878,7 +860,7 @@ public final class ComfortCheckRecompute
             public void done(IJobChangeEvent event)
             {
                 job.removeJobChangeListener(this);
-                ACTIVE_PROJECT_CHECKS.remove(project);
+                ACTIVE_PROJECT_CHECKS.remove(project, derivedDataManager);
                 IStatus status = event.getResult();
                 timing.log("job-done", " status=" + (status == null ? "unknown" : status.getSeverity()));
             }
@@ -889,7 +871,7 @@ public final class ComfortCheckRecompute
         }
         catch (RuntimeException | Error failure)
         {
-            ACTIVE_PROJECT_CHECKS.remove(project);
+            ACTIVE_PROJECT_CHECKS.remove(project, derivedDataManager);
             throw failure;
         }
     }
@@ -1182,12 +1164,12 @@ public final class ComfortCheckRecompute
     /** Итог штатной расширенной проверки, включая вторую фазу языковых проверок. */
     private static final class AutomaticModuleChecks extends Job
     {
-        private static final String LOG = "bsl-partial-validation-notification";
         private static final Map<IDerivedDataManager, AutomaticModuleChecks> PENDING = new HashMap<>();
         private static final Map<IProgressMonitor, Worker> WORKERS = new WeakHashMap<>();
         private record Worker(AutomaticModuleChecks batch, IFile file) {}
 
         private final IDerivedDataManager manager;
+        private final CountDownLatch fullProjectCheckStarted = new CountDownLatch(1);
         private final Map<String, Job> indicators = new HashMap<>();
         private final Set<IFile> completedModules = new LinkedHashSet<>();
         private final Map<IFile, ProblemSnapshot> before = new ConcurrentHashMap<>();
@@ -1203,8 +1185,17 @@ public final class ComfortCheckRecompute
             setSystem(true);
         }
 
+        private static synchronized void finishForFullProjectCheck(IDerivedDataManager manager)
+        {
+            AutomaticModuleChecks batch = PENDING.get(manager);
+            if (batch != null)
+                batch.fullProjectCheckStarted.countDown();
+        }
+
         private static AutomaticModuleChecks pending(IDerivedDataManager manager)
         {
+            if (ACTIVE_PROJECT_CHECKS.containsValue(manager))
+                return null;
             return PENDING.computeIfAbsent(manager, key ->
             {
                 var batch = new AutomaticModuleChecks(key);
@@ -1222,9 +1213,10 @@ public final class ComfortCheckRecompute
         static synchronized void registerIndicator(Job indicator, IDerivedDataManager manager, String segment)
         {
             var batch = pending(manager);
+            if (batch == null)
+                return;
             batch.indicators.put(segment, indicator);
             batch.revision++;
-            Global.tempLog(LOG, "job registered segment=" + segment + " name=" + indicator.getName());
             indicator.addJobChangeListener(new JobChangeAdapter()
             {
                 @Override public void done(IJobChangeEvent event)
@@ -1235,34 +1227,30 @@ public final class ComfortCheckRecompute
                         batch.indicators.remove(segment, indicator);
                         batch.revision++;
                     }
-                    // При штатном завершении сегмента EDT также отменяет его индикатор.
-                    Global.tempLog(LOG, "job done segment=" + segment + " result=" + event.getResult());
                 }
             });
         }
 
-        static void workerStarted(String path, String segment, IProgressMonitor monitor)
+        static void workerStarted(String path, IProgressMonitor monitor)
         {
             IFile file = ResourcesPlugin.getWorkspace().getRoot().getFile(Path.fromPortableString(path));
             IProject project = file.getProject();
             var manager = manager(project);
             if (manager == null)
-            {
-                Global.tempLog(LOG, "module start without manager segment=" + segment + " file=" + path);
                 return;
-            }
             AutomaticModuleChecks batch;
             boolean capture;
             synchronized (AutomaticModuleChecks.class)
             {
                 batch = pending(manager);
+                if (batch == null)
+                    return;
                 batch.project = project;
                 if (isManualScope(project))
                     batch.excluded = "manual";
                 WORKERS.put(monitor, new Worker(batch, file));
                 batch.revision++;
                 capture = batch.excluded == null;
-                Global.tempLog(LOG, "module start segment=" + segment + " file=" + path + " excluded=" + batch.excluded);
             }
             if (capture)
                 batch.before.computeIfAbsent(file, key -> moduleSnapshots(project, Set.of(key), false).get(key));
@@ -1277,7 +1265,6 @@ public final class ComfortCheckRecompute
             if (completed)
                 batch.completedModules.add(worker.file());
             batch.revision++;
-            Global.tempLog(LOG, "module end file=" + worker.file().getFullPath() + " completed=" + completed);
         }
 
         static void observe(Runnable action)
@@ -1287,9 +1274,9 @@ public final class ComfortCheckRecompute
                 if (ComfortSettings.isAutomaticValidationProblemNotificationEnabled())
                     action.run();
             }
-            catch (RuntimeException | LinkageError failure)
+            catch (RuntimeException | LinkageError ignored)
             {
-                Global.tempLogException(LOG, "observer", failure);
+                // Сбой подготовки уведомления не прерывает проверку EDT.
             }
         }
 
@@ -1306,13 +1293,14 @@ public final class ComfortCheckRecompute
             synchronized (AutomaticModuleChecks.class)
             {
                 batch = pending(manager);
+                if (batch == null)
+                    return;
                 if (request instanceof String reason)
                     batch.excluded = reason;
                 capture = batch.excluded == null && project != null && !modules.isEmpty() && !isManualScope(project);
                 if (capture)
                     batch.pendingSnapshots++;
                 batch.revision++;
-                Global.tempLog(LOG, "request scope=" + scope + " excluded=" + batch.excluded);
             }
             if (!capture)
                 return;
@@ -1339,25 +1327,22 @@ public final class ComfortCheckRecompute
 
         private static boolean isManualScope(IProject project)
         {
-            return ACTIVE_PROJECT_CHECKS.contains(project) || ACTIVE_NAVIGATOR_VALIDATIONS.contains(project)
+            return ACTIVE_PROJECT_CHECKS.containsKey(project) || ACTIVE_NAVIGATOR_VALIDATIONS.contains(project)
                 || MassiveChecksExemptionHook.isManual(project);
         }
 
         @Override
         protected IStatus run(IProgressMonitor monitor)
         {
-            String outcome = "canceled-or-timed-out";
             try
             {
                 long deadline = System.currentTimeMillis() + PROJECT_WAIT_TIMEOUT_MS;
                 while (!monitor.isCanceled() && System.currentTimeMillis() < deadline)
                 {
                     if (!ComfortSettings.isAutomaticValidationProblemNotificationEnabled())
-                    {
-                        outcome = "notification-disabled";
                         return Status.OK_STATUS;
-                    }
-                    Thread.sleep(SETTLE_PAUSE_MS);
+                    if (fullProjectCheckStarted.await(SETTLE_PAUSE_MS, TimeUnit.MILLISECONDS))
+                        return Status.OK_STATUS;
                     Set<IFile> checked;
                     long currentRevision;
                     IProject checkedProject;
@@ -1373,8 +1358,6 @@ public final class ComfortCheckRecompute
                         reason = excluded;
                     }
                     boolean ready = manager.isComputed(L_CHECKS_SEGMENT, CL_CHECKS_SEGMENT);
-                    Global.tempLog(LOG, "settle project=" + checkedProject + " revision=" + currentRevision
-                        + " segmentsReady=" + ready + " excluded=" + reason);
                     if (checkedProject != null && !checkedProject.isAccessible())
                         break;
                     if (!ready)
@@ -1384,6 +1367,8 @@ public final class ComfortCheckRecompute
                         continue;
                     synchronized (AutomaticModuleChecks.class)
                     {
+                        if (fullProjectCheckStarted.getCount() == 0)
+                            return Status.OK_STATUS;
                         if (currentRevision != revision)
                             continue;
                         if (monitor.isCanceled())
@@ -1397,7 +1382,6 @@ public final class ComfortCheckRecompute
                             "В проверенных модулях (" + checked.size() + ") изменился состав проблем: значительные "
                                 + changes.text(),
                             () -> ProblemViewHook.showAutomaticModuleChecks(checkedProject, module), "Показать проблемы");
-                    outcome = "completed modules=" + checked.size() + " significantChanges=" + changes;
                     return Status.OK_STATUS;
                 }
                 return Status.CANCEL_STATUS;
@@ -1411,10 +1395,8 @@ public final class ComfortCheckRecompute
             {
                 return Status.CANCEL_STATUS;
             }
-            catch (RuntimeException | LinkageError failure)
+            catch (RuntimeException | LinkageError ignored)
             {
-                outcome = "failed";
-                Global.tempLogException(LOG, "project=" + project, failure);
                 return Status.OK_STATUS;
             }
             finally
@@ -1424,18 +1406,13 @@ public final class ComfortCheckRecompute
                     PENDING.remove(manager, this);
                     WORKERS.values().removeIf(worker -> worker.batch() == this);
                 }
-                Global.tempLog(LOG, "finish project=" + project + " status=" + outcome);
             }
         }
 
         private ProblemChanges changes(IProject project, Set<IFile> checked)
         {
             if (!before.keySet().containsAll(checked))
-            {
-                Global.tempLog(LOG, "baseline incomplete project=" + project.getName() + " checked=" + checked
-                    + " captured=" + before.keySet());
                 return null;
-            }
             var after = moduleSnapshots(project, checked, true);
             if (!after.keySet().containsAll(checked))
                 return null;
@@ -1458,10 +1435,7 @@ public final class ComfortCheckRecompute
             {
                 var manager = Global.getOsgiService(IMarkerManagerV2.class);
                 if (manager == null)
-                {
-                    Global.tempLog(LOG, "module snapshot unavailable project=" + project.getName() + " modules=" + files);
                     return Map.of();
-                }
                 Map<String, Map<ProblemSnapshot.ProblemKey, Integer>> byPath = new HashMap<>();
                 Set<Object> ids = new LinkedHashSet<>();
                 for (IFile file : files)
@@ -1485,13 +1459,10 @@ public final class ComfortCheckRecompute
                 Map<IFile, ProblemSnapshot> snapshots = new HashMap<>();
                 for (IFile file : files)
                     snapshots.put(file, ProblemSnapshot.fromOccurrences(byPath.get(file.getFullPath().toString())));
-                Global.tempLog(LOG, "module snapshot project=" + project.getName() + " modules=" + files
-                    + " final=" + commit);
                 return snapshots;
             }
-            catch (RuntimeException | LinkageError failure)
+            catch (RuntimeException | LinkageError ignored)
             {
-                Global.tempLogException(LOG, "module snapshot project=" + project.getName() + " modules=" + files, failure);
                 return Map.of();
             }
         }
@@ -1515,6 +1486,13 @@ public final class ComfortCheckRecompute
             if (!quiet)
                 toast("Запустить проверки", "Нечего перепроверять: проект недоступен или список пуст."); //$NON-NLS-1$
             settled.accept(Boolean.FALSE);
+            return;
+        }
+        if (!quiet && Display.getCurrent() != null)
+        {
+            Job.createSystem("Комфорт: подготовка отложенной проверки",
+                (org.eclipse.core.runtime.ICoreRunnable) monitor -> recomputeContexts(project, contexts, false, settled))
+                .schedule();
             return;
         }
         if (quiet && stoppedProject(project))
@@ -1541,6 +1519,7 @@ public final class ComfortCheckRecompute
             MassiveChecksExemptionHook.openManualWindow(project);
         }
         int[] marked = { 0 };
+        var before = quiet ? null : projectProblemSnapshot(project, Set.of());
         long unpreparedSince = System.currentTimeMillis();
         boolean scheduled = manager.updateDerivedData(new IDerivedDataUpdate()
         {
@@ -1569,14 +1548,12 @@ public final class ComfortCheckRecompute
         manager.applyForcedUpdates();
         long startMs = System.currentTimeMillis();
         if (!quiet)
-            toast("Запустить проверки", "Запущен пересчет отложенных проверок проекта " + project.getName() //$NON-NLS-1$
-                + ". По окончании будет показано уведомление.");
+            toast("Запустить проверки", "Запущены отложенные проверки проекта " + project.getName()); //$NON-NLS-1$
 
         Job job = Job.create("Комфорт: пересчет отложенных проверок", monitor -> //$NON-NLS-1$
         {
             // Счёт объектов читает модель — здесь, а не в потоке UI нажатия «Запустить»
             int count = quiet ? 0 : countContextObjects(project, contexts);
-            String label = "объектов проекта " + project.getName() + " (" + count + ")"; //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
             long deadline = System.currentTimeMillis() + PROJECT_WAIT_TIMEOUT_MS;
             boolean completed = false;
             try
@@ -1596,10 +1573,10 @@ public final class ComfortCheckRecompute
                         settled.accept(Boolean.TRUE);
                         if (quiet)
                             break;
-                        int[] counts = errorsAndWarnings(projectProblemInfo(project, Set.of()));
-                        toastWithAction("Запустить проверки", "Завершен пересчет проверок " + label //$NON-NLS-1$
+                        toastWithAction("Запустить проверки", "Завершены отложенные проверки проекта " + project.getName() //$NON-NLS-1$
+                            + " (объектов — " + count + ")"
                             + " за " + LongOperationNotifyHook.formatDuration(endMs - startMs) //$NON-NLS-1$
-                            + ". В проекте ошибок: " + counts[0] + ", предупреждений: " + counts[1] //$NON-NLS-1$ //$NON-NLS-2$
+                            + ". " + projectProblemSummary(project, Set.of(), before) //$NON-NLS-1$
                             + DynamicFeatureAccessComputerHook.unpreparedCommonModuleSummary(unpreparedSince)
                             + CheckDurations.top(durationsBefore, project, endMs - startMs),
                             () -> ProblemViewMarkers.showChecked(project, List.of(), Set.of()),
@@ -1921,7 +1898,7 @@ public final class ComfortCheckRecompute
             timing.log("markers-after-read", "");
         if (monitor.isCanceled() || canceled != null && canceled.get())
             return false;
-        showProjectCheckCompletion(project, "Завершен пересчет " + checkCount(checkIds) + " проверок проекта " //$NON-NLS-1$
+        showProjectCheckCompletion(project, "Завершены проверки (" + checkCount(checkIds) + ") проекта " //$NON-NLS-1$
             + project.getName() + " за " + LongOperationNotifyHook.formatDuration(endMs - startMs) //$NON-NLS-1$
             + (resets == null ? "" : resets.suffix()), counts, startMs, endMs, durationsBefore, Set.of());
         return true;
@@ -1935,8 +1912,8 @@ public final class ComfortCheckRecompute
         var before = projectProblemSnapshot(project, checkIds);
         int selectedCount = selected.size();
         return endMs -> showProjectCheckCompletion(project,
-            "Завершена выборочная проверка проекта " + project.getName() + " за "
-                + LongOperationNotifyHook.formatDuration(endMs - startMs) + ". Выбрано проверок — " + selectedCount,
+            "Завершены проверки (" + selectedCount + ") проекта " + project.getName() + " за "
+                + LongOperationNotifyHook.formatDuration(endMs - startMs),
             projectProblemSummary(project, checkIds, before), startMs, endMs, durationsBefore, checkIds);
     }
 
@@ -1959,7 +1936,7 @@ public final class ComfortCheckRecompute
      */
     private static String checkCount(Set<String> checkIds)
     {
-        return checkIds.isEmpty() ? "всех" : String.valueOf(checkIds.size()); //$NON-NLS-1$
+        return checkIds.isEmpty() ? "все" : String.valueOf(checkIds.size()); //$NON-NLS-1$
     }
 
     /** Пустой набор — все проблемы проекта; иначе только маркеры указанных проверок (по их коду). */
@@ -2051,8 +2028,6 @@ public final class ComfortCheckRecompute
 
     private record ProblemSnapshot(Map<ProblemKey, Integer> occurrences, ProblemTotals totals)
     {
-        private static final String LOG = "manual-check-problem-delta";
-
         private record ProblemKey(Object objectId, Object sourceId, String source, String check, int feature,
             String message, String anchor, boolean significant)
         {
@@ -2071,10 +2046,7 @@ public final class ComfortCheckRecompute
                 var manager = Global.getOsgiService(IMarkerManagerV2.class);
                 MarkerFilter filter = scope.get();
                 if (manager == null || filter == null)
-                {
-                    Global.tempLog(LOG, "snapshot unavailable project=" + project.getName() + " filter=" + filter);
                     return null;
-                }
                 if (commit)
                     manager.commit(List.of(project));
                 var reader = manager.createReader(project);
@@ -2086,14 +2058,10 @@ public final class ComfortCheckRecompute
                 }
                 var snapshot = fromOccurrences(markers);
                 var expected = ProblemTotals.of(reader.getMarkerInfo(filter));
-                boolean complete = snapshot.totals().equals(expected);
-                Global.tempLog(LOG, "snapshot project=" + project.getName() + " filter=" + filter + " commit=" + commit
-                    + " rows=" + snapshot.totals() + " totals=" + expected + " complete=" + complete);
-                return complete ? snapshot : null;
+                return snapshot.totals().equals(expected) ? snapshot : null;
             }
-            catch (RuntimeException | LinkageError failure)
+            catch (RuntimeException | LinkageError ignored)
             {
-                Global.tempLogException(LOG, "snapshot project=" + project.getName(), failure);
                 return null;
             }
         }
@@ -2381,9 +2349,7 @@ public final class ComfortCheckRecompute
             toast("Запустить проверки", "Проверка модулей недоступна для проекта " + project.getName() + ".");
             return;
         }
-        toast("Запустить проверки", //$NON-NLS-1$
-            "Запущен пересчет всех проверок " + objectsLabel
-                + " с вложенными. По окончании будет показано уведомление.");
+        toast("Запустить проверки", "Запущены проверки (все) " + objectsLabel); //$NON-NLS-1$
         boolean traceLanguageChecks = objectsLabel.contains("ВыгрузкаЗагрузкаДанныхXML");
 
         // Режим «Отключить массовые проверки» не должен глушить то, что пользователь запросил сам.
@@ -2573,7 +2539,8 @@ public final class ComfortCheckRecompute
                         if (trace)
                             traceWarningCount(sinceMs, "count.failed " + failure);
                         Global.logError(Debug.TAG, "подсчёт результатов перепроверки", failure); //$NON-NLS-1$
-                        toastWithAction("Запустить проверки", "Перепроверка завершена. Итоговое число проблем недоступно.", //$NON-NLS-1$
+                        toastWithAction("Запустить проверки", "Завершены проверки (все) " + objectsLabel //$NON-NLS-1$
+                            + ". Итоги недоступны.",
                             () -> ProblemViewMarkers.showChecked(project, objects, topIds), "Показать результаты"); //$NON-NLS-1$
                         return org.eclipse.core.runtime.Status.OK_STATUS;
                     }
@@ -2581,7 +2548,7 @@ public final class ComfortCheckRecompute
                         traceWarningCount(sinceMs, "toast other=" + counts.other());
                     var after = before == null ? null
                         : ProblemSnapshot.capture(project, () -> objectProblemFilter(project, topIds), false);
-                    toastWithAction("Запустить проверки", "Завершено проверки " + objectsLabel //$NON-NLS-1$
+                    toastWithAction("Запустить проверки", "Завершены проверки (все) " + objectsLabel //$NON-NLS-1$
                         + " за " + LongOperationNotifyHook.formatDuration(durationMs) //$NON-NLS-1$
                         + ". " + ProblemSnapshot.format(counts, before, after) //$NON-NLS-1$
                         + DynamicFeatureAccessComputerHook.unpreparedCommonModuleSummary(sinceMs)

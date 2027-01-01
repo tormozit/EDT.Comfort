@@ -542,6 +542,8 @@ public final class PlatformDocWeaving implements WeavingHook
             || file.equals("$Enum$CommonAttributeUsersSeparation.type");
         boolean domModel = file.endsWith(".type") && (file.startsWith("DOM") || file.startsWith("XPath"));
         boolean xmlReaderModel = file.equals("XMLReader.type");
+        boolean xmlStringProcessingModel = file.equals(XmlCharacterDeletion.MANAGER_MODEL)
+            || file.equals("GlobalContext.type");
         boolean xdtoFactory = file.equals("XDTOFactory.type");
         boolean valueTree = file.equals("ValueTree.type");
         boolean cellAppearances = file.equals("DynamicListCellAppearances.type");
@@ -549,7 +551,7 @@ public final class PlatformDocWeaving implements WeavingHook
         boolean formattedDocument = file.equals("FormattedDocument.type");
         List<String> clientEnvironments = formattedDocument ? SET_HTML_CLIENTS : CLIENT_ENVIRONMENTS.get(file);
         boolean model = (nodeType != null || pointInTimeModel || markedForDeletionArray || selection || choiceParameterLink || usersSeparation
-            || domModel || xmlReaderModel || xdtoFactory || valueTree || cellAppearances || dynamicListRowPair
+            || domModel || xmlReaderModel || xmlStringProcessingModel || xdtoFactory || valueTree || cellAppearances || dynamicListRowPair
             || clientEnvironments != null
             || resource.endsWith("/ExchangePlansManager.type"))
             && resource.startsWith(PLATFORM_MODEL_PREFIX + "v");
@@ -560,6 +562,7 @@ public final class PlatformDocWeaving implements WeavingHook
         boolean markedForDeletion = markedForDeletionArray && model;
         boolean domMemberPage = false;
         boolean xmlReaderPage = false;
+        boolean xmlStringProcessingPage = false;
         boolean userSettingsDeletePage = false;
         if (!model)
         {
@@ -578,13 +581,14 @@ public final class PlatformDocWeaving implements WeavingHook
             };
             domMemberPage = DOM_MEMBER_PAGE.matcher(resource).matches();
             xmlReaderPage = resource.endsWith(XmlReaderNamespaceLookup.TYPE_PAGE);
+            xmlStringProcessingPage = resource.endsWith(XmlCharacterDeletion.MANAGER_PAGE);
             var clientPage = CLIENT_ENVIRONMENT_PAGE.matcher(resource);
             if (resource.endsWith(SET_HTML_PAGE))
                 clientEnvironments = SET_HTML_CLIENTS;
             else
                 clientEnvironments = clientPage.matches() ? CLIENT_ENVIRONMENTS.get(clientPage.group(1) + ".type") : null;
             if (!pointInTime && !markedForDeletion && collectionNode == null && !domMemberPage && !xmlReaderPage
-                && !userSettingsDeletePage && clientEnvironments == null)
+                && !xmlStringProcessingPage && !userSettingsDeletePage && clientEnvironments == null)
             {
                 code = DATA_PARAMETERS.get(file);
                 if (code == null || !resource.endsWith("/ExchangePlansManager/methods/" + file))
@@ -632,6 +636,10 @@ public final class PlatformDocWeaving implements WeavingHook
             corrected = XmlReaderNamespaceLookup.addToModel(content, resource.substring(0, fileStart));
         else if (xmlReaderPage)
             corrected = XmlReaderNamespaceLookup.addTypePageLink(content, russian);
+        else if (model && xmlStringProcessingModel)
+            corrected = XmlCharacterDeletion.correctModel(content, resource, file.equals(XmlCharacterDeletion.MANAGER_MODEL));
+        else if (xmlStringProcessingPage)
+            corrected = XmlCharacterDeletion.addManagerPageLink(content, resource, russian);
         else if (userSettingsDeletePage)
         {
             String numberLink = "<a href=\"../../../../../../../SyntaxHelperLanguage/def_Number.html\""
@@ -694,6 +702,8 @@ public final class PlatformDocWeaving implements WeavingHook
         String prefix = russian ? "nl/ru/html/" : "nl/en/html/";
         if (resource.equals(prefix + XmlReaderNamespaceLookup.METHOD_PAGE))
             return XmlReaderNamespaceLookup.methodPage(russian);
+        if (resource.equals(prefix + XmlCharacterDeletion.METHOD_PAGE))
+            return XmlCharacterDeletion.methodPage(russian);
         if (!resource.startsWith(prefix + VirtualTypeDocumentation.DIRECTORY))
             return null;
         String path = resource.substring(prefix.length() + VirtualTypeDocumentation.DIRECTORY.length());
@@ -926,6 +936,7 @@ public final class PlatformDocWeaving implements WeavingHook
             // EDT 2026.1 читает href. Прежние версии читают v8uri.
             String pathAttribute = originalContent.contains(" v8uri=\"") ? "v8uri" : "href";
             String content = XmlReaderNamespaceLookup.addToTree(originalContent, pathAttribute);
+            content = XmlCharacterDeletion.moveTreeNode(content);
             int closing = content.lastIndexOf("</root>");
             boolean added = closing >= 0 && !content.contains(DIRECTORY);
             log("satree.xml added=" + added + " pathAttribute=" + pathAttribute);
@@ -955,6 +966,139 @@ public final class PlatformDocWeaving implements WeavingHook
             {
                 // Ошибка записи диагностики не должна прерывать загрузку справки.
             }
+        }
+    }
+
+    private static final class XmlCharacterDeletion
+    {
+        private static final String LOG = "temp-logs/xml-character-deletion.log";
+        private static final String EN = "DeleteDisallowedXMLCharacters";
+        private static final String RU = "УдалитьНедопустимыеСимволыXML";
+        private static final String MANAGER_MODEL = "XMLStringProcessingManager.type";
+        private static final String MANAGER_PAGE =
+            "SyntaxHelperContext/objects/catalog63/catalog565/XMLStringProcessingManager.html";
+        // Сохраняем адрес статьи для существующих ссылок и индекса поиска справки.
+        private static final String METHOD_PAGE =
+            "SyntaxHelperContext/objects/Global_context/methods/catalog1566/" + EN + "6255.html";
+        private static final Pattern METHOD = Pattern.compile(
+            "<methods name=\"" + EN + "\"[^>]*>.*?</methods>", Pattern.DOTALL);
+        private static final Pattern GLOBAL_NODE = Pattern.compile(
+            "<node id=\"(\\d{5})O00053M06255\"[^>]*>(?:</node>)?");
+        private static final Pattern FIND_NODE = Pattern.compile("<node id=\"\\d{5}O02836M06281\"[^>]*>");
+        private static final Pattern FIND_LINK = Pattern.compile(
+            "<a [^>]+/FindDisallowedXMLCharacters6281\\.html\" id=\"method-0\">.*?</a>", Pattern.DOTALL);
+
+        private static String correctModel(String content, String resource, boolean manager)
+        {
+            var method = METHOD.matcher(content);
+            boolean present = method.find();
+            String corrected = content;
+            if (present)
+            {
+                if (manager)
+                {
+                    // Справка и подсказки EDT используют коды метода и параметров.
+                    String member = method.group()
+                        .replaceFirst("(<methods name=\"" + EN + "\")(?![^>]*\\bcode=)", "$1 code=\"6255\"")
+                        .replaceFirst("(<params name=\"CharacterString\")(?![^>]*\\bcode=)", "$1 code=\"6070\"")
+                        .replaceFirst("(<params name=\"Version\")(?![^>]*\\bcode=)", "$1 code=\"3033\"");
+                    corrected = content.substring(0, method.start()) + member + content.substring(method.end());
+                }
+                else
+                    corrected = content.substring(0, method.start()) + content.substring(method.end());
+            }
+            writePlatformCorrectionLog(LOG, "model=" + resource + " present=" + present
+                + " changed=" + !content.equals(corrected));
+            return corrected;
+        }
+
+        private static String moveTreeNode(String content)
+        {
+            var global = GLOBAL_NODE.matcher(content);
+            var sibling = FIND_NODE.matcher(content);
+            boolean hasGlobal = global.find();
+            boolean hasSibling = sibling.find();
+            writePlatformCorrectionLog(LOG, "satree.xml globalNode=" + hasGlobal + " managerMethods=" + hasSibling);
+            if (!hasGlobal || !hasSibling)
+                return content;
+
+            String moved = global.group().replace("O00053M06255", "O02836M06255");
+            StringBuilder tree = new StringBuilder(content);
+            // Сначала редактируем правую позицию, чтобы левая не сместилась.
+            if (global.start() < sibling.start())
+                tree.insert(sibling.start(), moved).delete(global.start(), global.end());
+            else
+                tree.delete(global.start(), global.end()).insert(sibling.start(), moved);
+            return tree.toString();
+        }
+
+        private static String addManagerPageLink(String content, String resource, boolean russian)
+        {
+            var find = FIND_LINK.matcher(content);
+            boolean added = !content.contains(EN) && find.find();
+            writePlatformCorrectionLog(LOG, "manager-page=" + resource + " added=" + added);
+            if (!added)
+                return content;
+
+            String label = russian ? "<span id=\"method-1:1\">" + RU + "</span> (<span id=\"method-1:2\">"
+                + EN + "</span>)" : EN;
+            String link = "<br><a href=\"../../../../" + METHOD_PAGE + "\" id=\"method-1\">" + label + "</a>";
+            return content.substring(0, find.end()) + link + content.substring(find.end());
+        }
+
+        private static InputStream methodPage(boolean russian)
+        {
+            String owner = russian ? "ОбработкаСтрокиXML" : "XMLStringProcessing";
+            String name = russian ? RU : EN;
+            String qualifiedName = owner + "." + name;
+            String source = russian ? "СтрокаСимволов" : "CharacterString";
+            String version = russian ? "Версия" : "Version";
+            String string = russian ? "Строка" : "String";
+            String page = """
+                <!DOCTYPE html><html lang="%s"><head><meta charset="utf-8">
+                <link href="../../../../../style.css" rel="stylesheet"><title>%s</title></head><body>
+                <div class="pagetitle">%s</div>
+                <div id="title" class="title">%s</div><div id="heading" class="heading">%s</div>
+                <div class="since">%s</div>
+                <div id="content" class="content" data-type="function">
+                <div class="chapter"><div class="chapter-title">%s</div>
+                <div class="chapter-content">%s(&lt;%s&gt;, &lt;%s&gt;)</div></div>
+                <div class="chapter"><div class="chapter-title">%s</div><div class="chapter-content">
+                <div class="parameter"><div class="parameter-title"><span id="parameter-0" data-optional="0" data-code="6070">%s</span> (%s)</div>
+                <div class="parameter-content"><div class="types"><a href="../../../../../SyntaxHelperLanguage/def_String.html" id="parameter-0-type-0">%s</a></div>
+                <div class="description" id="parameter-0-description">%s</div></div></div>
+                <div class="parameter"><div class="parameter-title"><span id="parameter-1" data-optional="1" data-code="3033">%s</span> (%s)</div>
+                <div class="parameter-content"><div class="types"><a href="../../../../../SyntaxHelperLanguage/def_String.html" id="parameter-1-type-0">%s</a></div>
+                <div class="description" id="parameter-1-description">%s</div></div></div></div></div>
+                <div class="chapter"><div class="chapter-title">%s</div><div class="chapter-content">
+                <div class="types"><a href="../../../../../SyntaxHelperLanguage/def_String.html" id="type-0">%s</a></div>
+                <div class="description" id="return">%s</div></div></div>
+                <div class="chapter"><div class="chapter-title">%s</div><div class="chapter-content" id="description">%s</div></div>
+                <div class="chapter"><div class="chapter-title">%s</div><div class="chapter-content">
+                <div id="availability" data-envs="thinclient mobilethinclient server thickclient externalconn mobilethickclient mobileserver mobilestandaloneserver">%s</div>
+                </div></div></div></body></html>
+                """.formatted(russian ? "ru" : "en", qualifiedName, qualifiedName,
+                    russian ? "<span id=\"title:1\">" + owner + "</span> (<span id=\"title:2\">XMLStringProcessing</span>)" : owner,
+                    russian ? "<span id=\"heading:1\">" + RU + "</span> (<span id=\"heading:2\">" + EN + "</span>)" : name,
+                    russian ? "Доступен, начиная с версии 8.3.20." : "Available since version 8.3.20.",
+                    russian ? "Синтаксис:" : "Syntax:", qualifiedName, source, version,
+                    russian ? "Параметры:" : "Parameters:", source, russian ? "обязательный" : "required", string,
+                    russian ? "Строка, из которой удаляются недопустимые символы." : "The string to clean.",
+                    version, russian ? "необязательный" : "optional", string,
+                    russian ? "Версия XML для проверки символов. Допустимые значения: «1.0» и «1.1»."
+                        : "The XML version used to check characters. Accepted values are \"1.0\" and \"1.1\".",
+                    russian ? "Возвращаемое значение:" : "Return value:", string,
+                    russian ? "Строка после удаления недопустимых символов." : "The string with disallowed characters removed.",
+                    russian ? "Описание:" : "Description:",
+                    russian ? "Удаляет из строки символы, недопустимые в указанной версии XML."
+                        : "Removes characters that the specified XML version does not allow.",
+                    russian ? "Доступность:" : "Availability:",
+                    russian ? "Тонкий клиент, мобильный клиент, сервер, толстый клиент, внешнее соединение, "
+                        + "мобильное приложение (клиент), мобильное приложение (сервер), мобильный автономный сервер."
+                        : "Thin client, mobile client, server, thick client, external connection, mobile application (client), "
+                            + "mobile application (server), mobile standalone server.");
+            writePlatformCorrectionLog(LOG, "method-page russian=" + russian);
+            return new ByteArrayInputStream(page.getBytes(StandardCharsets.UTF_8));
         }
     }
 

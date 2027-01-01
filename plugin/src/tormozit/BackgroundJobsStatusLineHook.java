@@ -9,6 +9,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
@@ -28,14 +29,20 @@ import org.eclipse.emf.common.util.URI;
 import org.eclipse.emf.ecore.EObject;
 import org.eclipse.jface.text.ITextViewer;
 import org.eclipse.jface.viewers.LabelProvider;
+import org.eclipse.swt.SWT;
 import org.eclipse.swt.SWTException;
 import org.eclipse.swt.graphics.GC;
 import org.eclipse.swt.graphics.Image;
 import org.eclipse.swt.widgets.Control;
 import org.eclipse.swt.widgets.Display;
+import org.eclipse.swt.widgets.Listener;
+import org.eclipse.ui.IPartListener2;
 import org.eclipse.ui.IStartup;
+import org.eclipse.ui.IWindowListener;
+import org.eclipse.ui.IWorkbenchPartReference;
 import org.eclipse.ui.IWorkbenchWindow;
 import org.eclipse.ui.PlatformUI;
+import org.eclipse.ui.progress.IProgressConstants;
 import org.eclipse.xtext.ui.editor.XtextEditor;
 import org.eclipse.xtext.ui.editor.XtextSourceViewer;
 import org.eclipse.xtext.ui.editor.model.IXtextDocument;
@@ -82,6 +89,7 @@ public class BackgroundJobsStatusLineHook implements IStartup
     private static final Map<Job, NativeValidationJob> NATIVE_VALIDATION_JOBS = new WeakHashMap<>();
     private static final Map<IProgressMonitor, NativeModuleRun> NATIVE_MODULE_RUNS = new WeakHashMap<>();
     private static final long SLOW_JOB_DELAY_MS = 2000;
+    private static final Map<Job, JobTiming> JOB_TIMINGS = new WeakHashMap<>();
     private static final long LONG_MODULE_NANOS = TimeUnit.MILLISECONDS.toNanos(SLOW_JOB_DELAY_MS);
     private static final int MAX_VISIBLE_JOBS = 10;
     private static final String OUTLINE_JOB =
@@ -116,7 +124,10 @@ public class BackgroundJobsStatusLineHook implements IStartup
             (BiFunction<String, Job, String>) BackgroundJobsStatusLineHook::panelTitle);
         System.getProperties().put("tormozit.validationPanel.status",
             (BiFunction<String, Job, String>) BackgroundJobsStatusLineHook::panelStatus);
+        System.getProperties().put("tormozit.validationPanel.duration",
+            (BiFunction<String, Job, String>) BackgroundJobsStatusLineHook::withJobDuration);
         installSystemJobProgress(display);
+        new JobDurationRefresh(display).install();
         scheduleRecheck(display);
     }
 
@@ -251,27 +262,32 @@ public class BackgroundJobsStatusLineHook implements IStartup
         var listener = new JobChangeAdapter()
         {
             @Override
-            public void scheduled(IJobChangeEvent event)
-            {
-                logJobTiming(event.getJob(), "scheduled", " delayMs=" + event.getDelay());
-            }
-
-            @Override
             public void running(IJobChangeEvent event)
             {
-                logJobTiming(event.getJob(), "running", "");
-                trackSystemJob(event.getJob());
+                Job job = event.getJob();
+                synchronized (JOB_TIMINGS)
+                {
+                    JobTiming source = job instanceof TypePreparationProgress indicator
+                        ? JOB_TIMINGS.get(indicator.source) : null;
+                    long started = source == null ? System.nanoTime() : source.started();
+                    JOB_TIMINGS.put(job, new JobTiming(started, -1));
+                }
+                trackSystemJob(job);
             }
 
             @Override
             public void done(IJobChangeEvent event)
             {
-                IStatus status = event.getResult();
-                logJobTiming(event.getJob(), "done", " status=" + (status == null ? "unknown" : status.getSeverity()));
+                Job finished = event.getJob();
+                long ended = System.nanoTime();
+                synchronized (JOB_TIMINGS)
+                {
+                    JOB_TIMINGS.computeIfPresent(finished,
+                        (job, timing) -> new JobTiming(timing.started(), ended - timing.started()));
+                }
                 TypePreparationProgress indicator;
                 synchronized (SYSTEM_JOB_PROGRESS)
                 {
-                    Job finished = event.getJob();
                     if (finished instanceof TypePreparationProgress progress)
                         VISIBLE_SYSTEM_JOB_PROGRESS.remove(progress);
                     indicator = SYSTEM_JOB_PROGRESS.remove(finished);
@@ -284,11 +300,22 @@ public class BackgroundJobsStatusLineHook implements IStartup
         };
         manager.addJobChangeListener(listener);
         for (Job job : manager.find(null))
+        {
+            synchronized (JOB_TIMINGS)
+            {
+                if (job.getState() == Job.RUNNING)
+                    JOB_TIMINGS.putIfAbsent(job, new JobTiming(System.nanoTime(), -1));
+            }
             trackSystemJob(job);
+        }
 
         display.disposeExec(() ->
         {
             manager.removeJobChangeListener(listener);
+            synchronized (JOB_TIMINGS)
+            {
+                JOB_TIMINGS.clear();
+            }
             List<TypePreparationProgress> indicators;
             synchronized (SYSTEM_JOB_PROGRESS)
             {
@@ -303,12 +330,133 @@ public class BackgroundJobsStatusLineHook implements IStartup
         });
     }
 
-    private static void logJobTiming(Job job, String phase, String details)
+    private record JobTiming(long started, long elapsedNanos) {}
+
+    private static String withJobDuration(String text, Job job)
     {
-        Global.tempLog("edt-job-timing", "nanoTime=" + System.nanoTime() + " phase=" + phase
-            + " job=" + Integer.toHexString(System.identityHashCode(job)) + " system=" + job.isSystem()
-            + " class=" + job.getClass().getName() + " thread=" + Thread.currentThread().getName()
-            + details + " name=" + job.getName());
+        int state = job.getState();
+        if (text == null || (state != Job.RUNNING && state != Job.NONE))
+            return text;
+        JobTiming timing;
+        synchronized (JOB_TIMINGS)
+        {
+            timing = JOB_TIMINGS.get(job);
+        }
+        if (timing == null)
+            return text;
+        long nanos = timing.elapsedNanos() < 0 ? System.nanoTime() - timing.started() : timing.elapsedNanos();
+        long seconds = TimeUnit.NANOSECONDS.toSeconds(nanos);
+        String duration = String.format(Locale.ROOT, "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60);
+        return text.isEmpty() ? duration : duration + " · " + text;
+    }
+
+    private static final class JobDurationRefresh implements IWindowListener, IPartListener2, Runnable
+    {
+        private final Display display;
+        private final Set<IWorkbenchWindow> windows = new HashSet<>();
+        private final Listener shellVisibility = event -> updateTimer();
+        private boolean ticking;
+
+        JobDurationRefresh(Display display)
+        {
+            this.display = display;
+        }
+
+        void install()
+        {
+            var workbench = PlatformUI.getWorkbench();
+            workbench.addWindowListener(this);
+            for (IWorkbenchWindow window : workbench.getWorkbenchWindows())
+                windowOpened(window);
+            display.disposeExec(() ->
+            {
+                workbench.removeWindowListener(this);
+                windows.forEach(this::detachWindow);
+                windows.clear();
+            });
+        }
+
+        @Override public void windowOpened(IWorkbenchWindow window)
+        {
+            if (!windows.add(window))
+                return;
+            window.getPartService().addPartListener(this);
+            var shell = window.getShell();
+            shell.addListener(SWT.Iconify, shellVisibility);
+            shell.addListener(SWT.Deiconify, shellVisibility);
+            updateTimer();
+        }
+
+        @Override public void windowClosed(IWorkbenchWindow window)
+        {
+            if (windows.remove(window))
+                detachWindow(window);
+            updateTimer();
+        }
+
+        private void detachWindow(IWorkbenchWindow window)
+        {
+            window.getPartService().removePartListener(this);
+            var shell = window.getShell();
+            if (shell != null && !shell.isDisposed())
+            {
+                shell.removeListener(SWT.Iconify, shellVisibility);
+                shell.removeListener(SWT.Deiconify, shellVisibility);
+            }
+        }
+
+        @Override public void windowActivated(IWorkbenchWindow window) { updateTimer(); }
+        @Override public void windowDeactivated(IWorkbenchWindow window) {}
+
+        @Override public void partVisible(IWorkbenchPartReference reference)
+        {
+            if (IProgressConstants.PROGRESS_VIEW_ID.equals(reference.getId()))
+                updateTimer();
+        }
+
+        @Override public void partHidden(IWorkbenchPartReference reference) { partVisible(reference); }
+        @Override public void partClosed(IWorkbenchPartReference reference) { partVisible(reference); }
+
+        private boolean isPanelVisible()
+        {
+            for (IWorkbenchWindow window : windows)
+            {
+                var shell = window.getShell();
+                if (shell == null || shell.isDisposed() || shell.getMinimized())
+                    continue;
+                var page = window.getActivePage();
+                var reference = page == null ? null : page.findViewReference(IProgressConstants.PROGRESS_VIEW_ID);
+                var view = reference == null ? null : reference.getView(false);
+                if (view != null && page.isPartVisible(view))
+                    return true;
+            }
+            return false;
+        }
+
+        private void updateTimer()
+        {
+            boolean visible = !isWorkbenchClosing() && isPanelVisible();
+            if (visible == ticking)
+                return;
+            ticking = visible;
+            display.timerExec(visible ? 0 : -1, this);
+        }
+
+        @Override public void run()
+        {
+            if (isWorkbenchClosing() || !isPanelVisible())
+            {
+                ticking = false;
+                return;
+            }
+            Object manager = progressManager();
+            Object[] infos = activeJobInfos(manager);
+            if (infos != null)
+                for (Object info : infos)
+                    if (Global.invoke(info, "getJob") instanceof Job job && job.getState() == Job.RUNNING)
+                        Global.invoke(manager, "refreshJobInfo", info);
+            display.timerExec(1000, this);
+        }
     }
 
     private static void trackSystemJob(Job job)
@@ -1008,11 +1156,6 @@ public class BackgroundJobsStatusLineHook implements IStartup
                         job.retries().put(run.path(), new NativeModuleAge(run.age().firstStarted(), longRun));
                 }
         }
-        Global.tempLog("edt-module-validation-timing", "module=" + run.path() + " thread=" + Thread.currentThread().getName()
-            + " startedNs=" + run.started() + " finishedNs=" + finished
-            + " attemptUs=" + (finished - run.started()) / 1_000
-            + " sinceFirstAttemptUs=" + (finished - run.age().firstStarted()) / 1_000
-            + " canceled=" + canceled + " rescheduled=" + run.rescheduled());
         if (longRun)
             redrawValidation();
     }
@@ -1544,14 +1687,31 @@ public class BackgroundJobsStatusLineHook implements IStartup
         Object job = Global.invoke(mainJobInfo, "getJob"); //$NON-NLS-1$
         if (!(job instanceof Job mainJob))
             return null;
+        Integer mainPercent = percentOf(mainJobInfo);
         synchronized (VALIDATIONS)
         {
-            ValidationProgress progress = VALIDATIONS.get(mainJob);
-            if (progress != null && progress.editorJob != null)
+            ValidationProgress progress = statusValidationProgress(mainJob);
+            String progressSuffix = progress == null ? "" : progress.suffix();
+            int priority = statusJobPriority(mainJob, mainPercent, progressSuffix);
+            for (Object info : jobInfos)
             {
-                var editorProgress = VALIDATIONS.get(progress.editorJob.get());
-                if (editorProgress != null)
-                    progress = editorProgress;
+                if (priority == 3)
+                    break;
+                if (info == mainJobInfo || !(Global.invoke(info, "getJob") instanceof Job activeJob)
+                    || activeJob.getState() != Job.RUNNING || Boolean.TRUE.equals(Global.invoke(info, "isBlocked")))
+                    continue;
+                Integer percent = percentOf(info);
+                ValidationProgress candidate = statusValidationProgress(activeJob);
+                String suffix = candidate == null ? "" : candidate.suffix();
+                int candidatePriority = statusJobPriority(activeJob, percent, suffix);
+                if (candidatePriority <= priority)
+                    continue;
+                mainJobInfo = info;
+                mainJob = activeJob;
+                mainPercent = percent;
+                progress = candidate;
+                progressSuffix = suffix;
+                priority = candidatePriority;
             }
             if (progress == null || !progress.navigator)
             {
@@ -1562,24 +1722,26 @@ public class BackgroundJobsStatusLineHook implements IStartup
                         ValidationProgress candidate = VALIDATIONS.get(activeJob);
                         if (candidate != null && candidate.navigator && !candidate.navigatorDone)
                         {
+                            String suffix = candidate.suffix();
+                            if (progressSuffix.endsWith("%") && !suffix.endsWith("%"))
+                                continue;
                             progress = candidate;
+                            progressSuffix = suffix;
                             break;
                         }
                     }
                 }
             }
-            if (progress != null)
+            if (progress != null && (mainPercent == null || progressSuffix.endsWith("%")))
             {
                 int taskCount = logicalJobCount(jobInfos);
                 String prefix = taskCount > 1 ? taskCount + ". Проверка." : "Проверка.";
-                String suffix = progress.suffix();
                 if (!progress.navigator && !progress.nativeModule)
-                    logEditorValidation(mainJob, "status-label", "text=" + prefix + progress.moduleName + suffix);
-                return new String[] { prefix, progress.moduleName, suffix };
+                    logEditorValidation(mainJob, "status-label", "text=" + prefix + progress.moduleName + progressSuffix);
+                return new String[] { prefix, progress.moduleName, progressSuffix };
             }
         }
 
-        Integer mainPercent = percentOf(mainJobInfo);
         String taskName = panelTitle(mainJob.getName(), mainJob);
 
         List<Integer> otherPercents = new ArrayList<>();
@@ -1607,6 +1769,26 @@ public class BackgroundJobsStatusLineHook implements IStartup
         int shownPercents = (mainPercent != null ? 1 : 0) + otherPercents.size();
         String prefix = Math.max(jobInfos.length, shownPercents) + ". "; //$NON-NLS-1$
         return new String[] { prefix, taskName, suffix.toString() };
+    }
+
+    private static int statusJobPriority(Job job, Integer percent, String progressSuffix)
+    {
+        // Индикатор скрытого задания уступает обычному. Внутри каждой группы приоритет у задания с процентом.
+        int priority = job instanceof TypePreparationProgress indicator && indicator.source != null ? 0 : 2;
+        return percent != null || progressSuffix.endsWith("%") ? priority + 1 : priority;
+    }
+
+    /** Вызывается под блокировкой VALIDATIONS. */
+    private static ValidationProgress statusValidationProgress(Job job)
+    {
+        ValidationProgress progress = VALIDATIONS.get(job);
+        if (progress != null && progress.editorJob != null)
+        {
+            ValidationProgress editorProgress = VALIDATIONS.get(progress.editorJob.get());
+            if (editorProgress != null)
+                return editorProgress;
+        }
+        return progress;
     }
 
     /** Вызывается под блокировкой VALIDATIONS. */

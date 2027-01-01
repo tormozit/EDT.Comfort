@@ -155,6 +155,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
         private final boolean traceManagerAssignment;
         private final URI moduleUri;
         private final Set<Integer> unstableTypeLines;
+        private final boolean traceUnstableClientCalls;
         private final CancelIndicator cancellation;
         private final BslQueryResultTypes.ParameterCheckPass queryParameters = new BslQueryResultTypes.ParameterCheckPass();
         private final Set<IssueKey> reported = new HashSet<>();
@@ -182,8 +183,16 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             traceManagerAssignment = moduleUri.toString()
                 .endsWith("/DataProcessors/ВыгрузкаЗагрузкаДанныхXML/ObjectModule.bsl"); //$NON-NLS-1$
             String path = moduleUri.toPlatformString(true);
+            traceUnstableClientCalls = path != null
+                && path.endsWith("/CommonModules/ЭлектроннаяПодписьСлужебныйКлиент/Module.bsl");
             if (path == null)
                 unstableTypeLines = Set.of();
+            else if (traceUnstableClientCalls)
+                unstableTypeLines = Set.of(503, 1439, 2067, 2068, 7679, 7684);
+            else if (path.endsWith("/CommonForms/ВводНаРазныхЯзыках/Module.bsl"))
+                unstableTypeLines = Set.of(16);
+            else if (path.endsWith("/Catalogs/_ДемоОрганизации/Forms/ФормаЭлемента/Module.bsl"))
+                unstableTypeLines = Set.of(27, 110);
             else if (path.endsWith("/CommonModules/ВариантыОтчетов/Module.bsl"))
                 unstableTypeLines = Set.of(7354, 7364, 9134);
             else if (path.endsWith("/CommonModules/ИнформационныйЦентрСервер/Module.bsl"))
@@ -253,6 +262,7 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 Environments envs = environments(next);
                 if (envs.isEmpty())
                     continue;
+                int traceLine = traceUnstableClientCalls ? unstableTypeLine(next) : -1;
                 for (Environment environment : envs.toArray())
                 {
                     Environments current = new Environments(environment);
@@ -267,6 +277,11 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                         var node = NodeModelUtils.getNode(next);
                         throw failure;
                     }
+                    if (traceLine > 0)
+                        traceClientCall(traceLine, current, "legacy=" + errors.stream().map(error ->
+                            error.errorCode + " source=" + (error.source == null ? "-" : error.source.eClass().getName())
+                                + " feature=" + (error.feature == null ? "-" : error.feature.getName())
+                                + " message=" + error.message).toList());
                     for (var error : errors)
                     {
                         if (traceManagerAssignment && isManagerAssignment(next))
@@ -572,6 +587,9 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
             FeatureAccess access = invocation.getMethodAccess();
             if (access == null)
                 return;
+            int traceLine = traceUnstableClientCalls ? unstableTypeLine(invocation) : -1;
+            if (traceLine > 0)
+                traceClientCall(traceLine, envs, "invocation=" + access.getName() + " index=" + (indexedTypes != null));
             checkQueryParameter(invocation, envs);
             List<List<TypeItem>> expected = new ArrayList<>();
             for (int i = 0; i < invocation.getParams().size(); i++)
@@ -587,6 +605,10 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 {
                     InputLookup lookup = indexedTypes != null ? indexedInputs(exported, invocation) : null;
                     List<List<TypeItem>> inputs = lookup != null ? lookup.types() : null;
+                    if (traceLine > 0)
+                        traceClientCall(traceLine, envs, "target=" + exported.getSourceUri() + " method="
+                            + exported.getName() + " index=" + (lookup == null ? "disabled" : lookup.status())
+                            + " failedParam=" + (lookup == null ? "-" : lookup.parameter()));
                     if (inputs != null)
                     {
                         methodFound = true;
@@ -600,6 +622,9 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 }
                 if (feature instanceof com._1c.g5.v8.dt.bsl.model.Method local)
                 {
+                    if (traceLine > 0)
+                        traceClientCall(traceLine, envs, "sourceSignature=" + local.getName()
+                            + " resource=" + (local.eResource() == null ? "-" : local.eResource().getURI()));
                     int count = invocation.getParams().size();
                     if (local.eIsProxy() || count > local.getFormalParams().size())
                         return;
@@ -618,7 +643,11 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 // Все варианты родительского типа участвуют в одной проверке аргумента,
                 // включая методы модулей: несовместимость одного варианта недостаточна.
                 if (!(feature instanceof Method method) || method.eIsProxy())
+                {
+                    if (traceLine > 0)
+                        traceClientCall(traceLine, envs, "unresolved signature");
                     return;
+                }
                 methodFound = true;
                 boolean matching = false;
                 for (ParamSet set : method.getParamSet())
@@ -647,6 +676,10 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 if (!matching)
                     return;
             }
+            if (traceLine > 0)
+                traceClientCall(traceLine, envs, "matched=" + methodFound + " expected="
+                    + expected.stream().map(Session::traceTypeNames).toList()
+                    + " unrestricted=" + java.util.Arrays.toString(unrestricted));
             if (!methodFound)
                 return;
             for (int i = 0; i < expected.size(); i++)
@@ -845,6 +878,13 @@ public final class BslValueTypeCheck extends BasicCheck<Object>
                 return -1;
             var node = NodeModelUtils.getNode(value);
             return node != null && unstableTypeLines.contains(node.getStartLine()) ? node.getStartLine() : -1;
+        }
+
+        private void traceClientCall(int line, Environments envs, String detail)
+        {
+            Global.tempLog("bsl-unstable-value-types", "module=" + moduleUri + " line=" + line
+                + " projectValidation=" + projectValidation + " env=" + envs
+                + " thread=" + Thread.currentThread().getName() + " " + detail);
         }
 
         /**

@@ -22,7 +22,6 @@ import org.eclipse.jface.action.IMenuManager;
 import org.eclipse.jface.text.BadLocationException;
 import org.eclipse.jface.text.IDocument;
 import org.eclipse.jface.text.ITextViewerExtension5;
-import org.eclipse.jface.text.IViewportListener;
 import org.eclipse.jface.text.Position;
 import org.eclipse.jface.text.source.IAnnotationModel;
 import org.eclipse.jface.text.source.IAnnotationModelExtension2;
@@ -43,7 +42,6 @@ import org.eclipse.swt.events.MenuAdapter;
 import org.eclipse.swt.events.MenuEvent;
 import org.eclipse.swt.events.SelectionAdapter;
 import org.eclipse.swt.events.SelectionEvent;
-import org.eclipse.swt.widgets.Caret;
 import org.eclipse.swt.widgets.Display;
 import org.eclipse.swt.widgets.Event;
 import org.eclipse.swt.widgets.Menu;
@@ -67,12 +65,6 @@ import com._1c.g5.v8.dt.debug.core.model.breakpoints.IBslBreakpointFactory;
 import com._1c.g5.v8.dt.debug.core.model.breakpoints.IBslLineBreakpoint;
 import com._1c.g5.v8.dt.md.ui.editor.base.DtGranularEditor;
 import com._1c.g5.v8.dt.md.ui.editor.base.DtGranularEditorXtextEditorPage;
-import com.sun.jna.Native;
-import com.sun.jna.Pointer;
-import com.sun.jna.platform.win32.Kernel32;
-import com.sun.jna.platform.win32.User32;
-import com.sun.jna.platform.win32.WinDef.HWND;
-import com.sun.jna.platform.win32.WinUser.GUITHREADINFO;
 
 /**
  * Доработки контекстных меню BSL-редактора EDT: команды работы с текстом
@@ -308,132 +300,11 @@ public class BSLEditorMenuHook implements IStartup
         EmbeddedBslXtextContextHook.attach(editor, textWidget);
         TextEditorIdentifierSelectionHook.attachToTextEditor(editor, textWidget);
         EditorBreakpoints.attach(editor, textWidget);
-        EditorCaretDiagnostics.attach(editor, textWidget);
     }
 
     static void selectBreakpointOnViewShow(IViewPart view, Viewer breakpoints)
     {
         EditorBreakpoints.selectOnViewShow(view, breakpoints);
-    }
-
-    /** Временная диагностика исчезновения каретки в редакторе BSL на Windows. */
-    private static final class EditorCaretDiagnostics
-    {
-        private static final String TOPIC = "bsl-editor-caret"; //$NON-NLS-1$
-        private static final String ATTACHED = "tormozit.bslEditorCaretDiagnostics"; //$NON-NLS-1$
-        private static final int SAMPLE_INTERVAL_MS = 250;
-
-        private final StyledText text;
-        private final Display display;
-        private final String editorId;
-        private final Runnable sample = this::sampleWhileFocused;
-
-        private EditorCaretDiagnostics(BslXtextEditor editor, StyledText text)
-        {
-            this.text = text;
-            display = text.getDisplay();
-            editorId = "editor=" + editor.getPartName() + " hwnd=" + Long.toHexString(text.handle);
-        }
-
-        static void attach(BslXtextEditor editor, StyledText text)
-        {
-            if (!"win32".equals(SWT.getPlatform()) || text.getData(ATTACHED) != null) //$NON-NLS-1$
-                return;
-            text.setData(ATTACHED, Boolean.TRUE);
-            new EditorCaretDiagnostics(editor, text).install(editor.getInternalSourceViewer());
-        }
-
-        private void install(ISourceViewer viewer)
-        {
-            text.addCaretListener(event -> log("caret eventOffset=" + event.caretOffset));
-            text.addListener(SWT.KeyDown, event -> log("key-down modifiers=" + event.stateMask));
-            text.addListener(SWT.MouseDown, event -> log("mouse-down button=" + event.button));
-            text.addListener(SWT.MouseUp, event -> log("mouse-up button=" + event.button));
-            text.addListener(SWT.MouseWheel, event -> log("mouse-wheel count=" + event.count));
-            text.addListener(SWT.Resize, event -> log("resize"));
-            text.addListener(SWT.FocusIn, event ->
-            {
-                log("focus-in");
-                display.asyncExec(() -> log("focus-in after-dispatch"));
-                display.timerExec(SAMPLE_INTERVAL_MS, sample);
-            });
-            text.addListener(SWT.FocusOut, event ->
-            {
-                log("focus-out");
-                display.asyncExec(() -> log("focus-out after-dispatch"));
-                display.timerExec(-1, sample);
-            });
-
-            IViewportListener viewport = verticalOffset -> log("viewport topPixel=" + verticalOffset);
-            viewer.addViewportListener(viewport);
-            text.addDisposeListener(event ->
-            {
-                Global.tempLog(TOPIC, editorId + " dispose");
-                display.timerExec(-1, sample);
-                viewer.removeViewportListener(viewport);
-            });
-            log("attach");
-            if (text.isFocusControl())
-                display.timerExec(SAMPLE_INTERVAL_MS, sample);
-        }
-
-        private void sampleWhileFocused()
-        {
-            if (text.isDisposed())
-                return;
-            log("sample");
-            if (text.isFocusControl())
-                display.timerExec(SAMPLE_INTERVAL_MS, sample);
-        }
-
-        private void log(String event)
-        {
-            if (text.isDisposed())
-            {
-                Global.tempLog(TOPIC, editorId + " " + event + " disposed");
-                return;
-            }
-            String context = editorId + " " + event;
-            try
-            {
-                Caret caret = text.getCaret();
-                String caretState = caret == null ? "none" : caret.isDisposed() ? "disposed"
-                    : Integer.toHexString(System.identityHashCode(caret)) + " visible=" + caret.getVisible()
-                        + " bounds=" + caret.getBounds();
-                Global.tempLog(TOPIC, context + " offset=" + text.getCaretOffset() + " swtFocus="
-                    + text.isFocusControl() + " swtCaret=" + caretState + " client=" + text.getClientArea()
-                    + " topPixel=" + text.getTopPixel() + " horizontalPixel=" + text.getHorizontalPixel()
-                    + " selectionLength=" + text.getSelectionCount() + " blockSelection=" + text.getBlockSelection()
-                    + nativeState());
-            }
-            catch (RuntimeException | LinkageError error)
-            {
-                Global.tempLogException(TOPIC, context, error);
-            }
-        }
-
-        private static String nativeState()
-        {
-            try
-            {
-                GUITHREADINFO info = new GUITHREADINFO();
-                if (!User32.INSTANCE.GetGUIThreadInfo(Kernel32.INSTANCE.GetCurrentThreadId(), info))
-                    return " win32Error=" + Native.getLastError();
-
-                // Младший бит flags меняется при штатном мигании. Само наличие каретки видно по hwndCaret.
-                return " win32Focus=" + handle(info.hwndFocus) + " win32Caret=" + handle(info.hwndCaret)
-                    + " win32Flags=0x" + Integer.toHexString(info.flags) + " win32Bounds=" + info.rcCaret;
-            }
-            catch (RuntimeException | LinkageError error)
-            {
-                return " win32Error=" + error;
-            }
-        }
-
-        private static String handle(HWND window)
-        {
-            return window == null ? "0" : Long.toHexString(Pointer.nativeValue(window.getPointer()));
-        }
     }
 
     /** Меню левой полосы и выделение точки текущей строки в панели «Точки останова». */

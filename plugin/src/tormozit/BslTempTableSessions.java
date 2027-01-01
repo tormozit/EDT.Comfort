@@ -575,11 +575,7 @@ public final class BslTempTableSessions
             Applied applied = (Applied)EcoreUtil.getExistingAdapter(table, Applied.class);
             if (applied == null)
                 continue;
-            boolean known = containsField(applied.source, field);
-            if (table instanceof DbViewOuterParamTable)
-                Global.tempLog("query-parameter-columns", "query=" + resource.getURI() + " parameter=" + applied.source.name()
-                    + " field=" + expression.getContent() + " known=" + known + " complete=" + applied.source.columnsComplete());
-            if (known || !applied.source.columnsComplete())
+            if (!applied.source.columnsComplete() || containsField(applied.source, field))
                 continue;
             for (INode node : NodeModelUtils.findNodesForFeature(expression, QlPackage.Literals.COMMON_EXPRESSION__CONTENT))
             {
@@ -864,14 +860,23 @@ public final class BslTempTableSessions
         Cached cached = cachedSession(literal);
         long generation = BslQueryResultTypes.metadataGeneration();
         Resource resource = literal.eResource();
+        boolean trace = traceAccessValueQuery(literal, resource);
         if (cached != null && !cached.parameterTypesPending && cached.generation == generation && current(cached, resource))
+        {
+            if (trace)
+                logAccessValueQuery(resource, "cache-hit", cached.session, cached.parameterTypesPending, generation);
             return cached.session;
+        }
         Object sourceStamp = resource == null ? null : BslSourceModelCache.stamp(resource);
         long typeRevision = resource == null ? 0 : FunctionReturnTypes.knownContextRevision(resource.getURI());
         // Вычисление параметра может запросить тип результата запроса из того же литерала.
         Set<StringLiteral> computing = COMPUTING_SESSIONS.get();
         if (!computing.add(literal))
+        {
+            if (trace)
+                logAccessValueQuery(resource, "recursive", EMPTY, false, generation);
             return EMPTY;
+        }
         Analysis analysis = new Analysis(literal, cancellation);
         Session result;
         try
@@ -884,8 +889,8 @@ public final class BslTempTableSessions
         }
         catch (RuntimeException | LinkageError e)
         {
-            Global.tempLog("query-parameter-columns", "module=" + (resource == null ? null : resource.getURI())
-                + " queryOffset=" + start(literal) + " failure=" + e);
+            if (trace)
+                logAccessValueQuery(resource, "failed " + e.getClass().getName(), EMPTY, false, generation);
             result = EMPTY;
         }
         finally
@@ -897,7 +902,39 @@ public final class BslTempTableSessions
         Cached computed = new Cached(Map.copyOf(analysis.dependencies), generation, typeRevision, sourceStamp, result,
             analysis.parameterTypesPending);
         sessionCache(literal, true).value = computed;
+        if (trace)
+            logAccessValueQuery(resource, "computed revision=" + typeRevision, result,
+                analysis.parameterTypesPending, generation);
         return result;
+    }
+
+    private static boolean traceAccessValueQuery(StringLiteral literal, Resource resource)
+    {
+        var uri = resource == null ? null : resource.getURI();
+        if (uri == null || uri.segmentCount() < 2
+            || !"УправлениеДоступом".equals(org.eclipse.emf.common.util.URI.decode(uri.segment(uri.segmentCount() - 2))))
+            return false;
+        var node = NodeModelUtils.getNode(literal);
+        return node != null && node.getStartLine() == 170;
+    }
+
+    private static void logAccessValueQuery(Resource resource, String stage, Session session, boolean pending, long generation)
+    {
+        Table table = session.parameters().get("наборызначенийдоступа");
+        var types = table == null ? List.of() : table.columns().stream()
+            .filter(column -> "ЗначениеДоступа".equalsIgnoreCase(column.name()))
+            .map(column -> column.type() == null ? List.of()
+                : column.type().getTypes().stream().map(McoreUtil::getTypeName).toList()).toList();
+        traceAccessValueQuery(resource, "stage=" + stage + " generation=" + generation + " pending=" + pending
+            + " tableFound=" + (table != null) + " columnsComplete=" + (table != null && table.columnsComplete())
+            + " valueTypes=" + types);
+    }
+
+    private static void traceAccessValueQuery(Resource resource, String detail)
+    {
+        Global.tempLog("bsl-unstable-access-query", "module=" + resource.getURI() + " line=170"
+            + " projectValidation=" + BslLiteralValues.isProjectValidation(resource) + " " + detail
+            + " thread=" + Thread.currentThread().getName());
     }
 
     private static boolean current(Cached cached, Resource resource)
@@ -1434,17 +1471,23 @@ public final class BslTempTableSessions
             checkCanceled();
             var environments = method.environments();
             List<TypeItem> nativeTypes = parameterAlternatives(types.computeTypes(value, environments), value);
+            boolean trace = current != null && "НаборыЗначенийДоступа".equalsIgnoreCase(parameter)
+                && traceAccessValueQuery(current, resource);
             if (!nativeTypes.isEmpty() && nativeTypes.stream().noneMatch(type -> isValueTable(type) || type.eIsProxy()
                 || "Arbitrary".equals(McoreUtil.getTypeName(type)))) //$NON-NLS-1$
+            {
+                if (trace)
+                    traceAccessValueQuery(resource, "parameter rejected native="
+                        + nativeTypes.stream().map(McoreUtil::getTypeName).toList());
                 return null;
+            }
             List<TypeItem> valueTypes = nativeTypes;
             boolean refined = false;
             boolean modelReady = !(resource instanceof BslResource bsl) || bsl.isLinkedBatch() || bsl.getContextHolder() != null;
             boolean pending = !modelReady;
-            List<TypeItem> calculated = List.of();
             try
             {
-                calculated = parameterAlternatives(BslStructureInsertCommentTypes.editorExpressionTypes(value), value);
+                List<TypeItem> calculated = parameterAlternatives(BslStructureInsertCommentTypes.editorExpressionTypes(value), value);
                 if (calculated.isEmpty() && BslStructureInsertCommentTypes.interactiveTypesActive())
                     calculated = parameterAlternatives(
                         BslStructureInsertCommentTypes.interactiveExpressionTypes(value, environments), value);
@@ -1462,15 +1505,12 @@ public final class BslTempTableSessions
             }
             parameterTypesPending |= pending;
             List<TypeItem> tableTypes = valueTypes.stream().filter(Analysis::isValueTable).toList();
-            String trace = "module=" + resource.getURI() + " offset=" + start(value) + " parameter=" + parameter
-                + " thread=" + Thread.currentThread().getName() + " environments=" + environments + " pending=" + pending
-                + " nativeTypes=" + nativeTypes.stream().map(McoreUtil::getTypeName).toList()
-                + " refinedTypes=" + calculated.stream().map(McoreUtil::getTypeName).toList();
+            if (trace)
+                traceAccessValueQuery(resource, "parameter modelReady=" + modelReady + " refined=" + refined
+                    + " pending=" + pending + " native=" + nativeTypes.stream().map(McoreUtil::getTypeName).toList()
+                    + " selected=" + valueTypes.stream().map(McoreUtil::getTypeName).toList());
             if (tableTypes.isEmpty())
-            {
-                Global.tempLog("query-parameter-columns", trace + " columns=[]");
                 return null;
-            }
             var composition = BslLiteralValues.describeDynamicColumns(value, tableTypes, resource, false);
             Map<String, TypeDescription> columnTypes = readColumnTypes(tableTypes, value);
             if (refined)
@@ -1481,9 +1521,6 @@ public final class BslTempTableSessions
                 .toList();
             boolean complete = refined && !pending && composition.complete()
                 && BslLiteralValues.withoutUndefined(valueTypes).size() == tableTypes.size();
-            Global.tempLog("query-parameter-columns", trace + " complete=" + complete + " columns=" + columns.stream()
-                .map(column -> column.name() + "=" + (column.type() == null ? List.of()
-                    : column.type().getTypes().stream().map(McoreUtil::getTypeName).toList())).toList());
             return new Table(parameter, columns, complete, null);
         }
 
@@ -1588,7 +1625,7 @@ public final class BslTempTableSessions
             return statements.computeIfAbsent(method, key ->
             {
                 dependencies.put(key, textHash(key));
-                return BslIndexTimings.collect(key, "temp-tables", SimpleStatement.class);
+                return BslMethodStatements.get(key, "temp-tables", this::checkCanceled);
             });
         }
 

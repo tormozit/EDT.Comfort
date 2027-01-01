@@ -2940,7 +2940,7 @@ public final class BslQueryResultTypes implements IInvocationTypesComputerExtens
 
         Plan(Method method, String text)
         {
-            this(method, text, BslIndexTimings.collect(method, "query-types", SimpleStatement.class));
+            this(method, text, BslMethodStatements.get(method, "query-types"));
         }
 
         Plan(Method method, String text, List<SimpleStatement> assignments)
